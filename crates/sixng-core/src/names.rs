@@ -243,6 +243,11 @@ pub const DERIVED: &[&str] = &[
     "lyr0detailuvrotation", "lyr1detailuvrotation", "lyr0detailcurvaturebasecolor", "lyr1detailcurvaturebasecolor",
     "lyr0detailcurvaturemetallic", "lyr1detailcurvaturemetallic", "lyr0detailcurvaturetranslucency", "lyr1detailcurvaturetranslucency",
     "haspuddleswitch", "enabletintsplit",
+    // four-layer ground (standard_uber_4lyr*) macro UV/clamp triplets, tint method pair, tessellation multiplier, and lyr2/3 curvature quads
+    "lookupuvset", "clamplookuptexture", "tinttextureuvset", "clamptinttexture",
+    "tintbumptextureuvset", "clamptintbumptexture", "texturetintmethod", "verttintmethod",
+    "tessellationmultiplier", "lyr2detailcurvaturebasecolor", "lyr3detailcurvaturebasecolor",
+    "lyr2detailcurvaturetranslucency", "lyr3detailcurvaturetranslucency",
     // ped wardrobe property tags: keys whose values fit the name (kittype =
     // groom, hairlength = l01..l09, slodstyle = generic / generic_lob), the
     // audio group, and hair style values. Lower-case joaat search, 2026-11-23
@@ -1485,6 +1490,20 @@ mod tests {
             (0xe795_51d8, "lyr1detailcurvaturetranslucency"),
             (0x042a_8b79, "haspuddleswitch"),
             (0x7351_1514, "enabletintsplit"),
+            // four-layer ground shader parameters
+            (0xf354_f896, "lookupuvset"),
+            (0xeb2d_8045, "clamplookuptexture"),
+            (0x39e5_683c, "tinttextureuvset"),
+            (0x9ede_7c13, "clamptinttexture"),
+            (0x227a_4928, "tintbumptextureuvset"),
+            (0x531d_35e9, "clamptintbumptexture"),
+            (0x8e3f_b0aa, "texturetintmethod"),
+            (0xb1c8_4936, "verttintmethod"),
+            (0x7352_9a7c, "tessellationmultiplier"),
+            (0xc35e_27af, "lyr2detailcurvaturebasecolor"),
+            (0x30bf_5bed, "lyr3detailcurvaturebasecolor"),
+            (0xa19f_6dc1, "lyr2detailcurvaturetranslucency"),
+            (0x2dd3_df13, "lyr3detailcurvaturetranslucency"),
         ] {
             assert_eq!(joaat(expected), h, "hash mismatch for {expected}");
             assert_eq!(lookup(h, Ctx::Param).as_deref(), Some(expected));

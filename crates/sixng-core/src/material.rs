@@ -864,7 +864,7 @@ fn four_layer_tint(l: &mut Value, consts: &[crate::drawable::ShaderConst]) {
     let get = |h: &str| consts.iter().find(|c| c.hash == h).and_then(|c| c.components()).filter(|v| v.iter().all(|x| x.is_finite())).map(<[f32]>::to_vec);
     let four = |h: &str| get(h).filter(|v| v.len() == 4);
     let one = |h: &str| get(h).and_then(|v| v.first().copied());
-    // per layer: texture tint mode, texture tint intensity, blend amount, vertex tint mode, vertex tint intensity, mask scale
+    // per layer: texturetintmethod (8e3fb0aa), tintintensity, tintblendamount, verttintmethod (b1c84936), verttintintensity, verttintblendamount
     let (Some(mode), Some(ti), Some(blend), Some(vmode), Some(vi), Some(ms)) = (four("8e3fb0aa"), four("db26e4de"), four("1caef69a"), four("b1c84936"), four("81bc5bca"), four("896d1e47")) else { return };
     // material switches: vertex tint on, vertex tint second form, blend amount scaled by the mask
     let (Some(von), Some(vform), Some(masked)) = (one("3fb2b8f7"), one("834fb13b"), one("abe2c64d")) else { return };
@@ -964,21 +964,20 @@ const UV_TRANSFORMS: [&str; 2] = ["4344d2cc", "9ecaaa1e"];
 
 /// The 4-layer ground shaders: name hash, the variant's suffix after
 /// `standard_uber_4lyr`, and whether the variant's own main pixel program
-/// was compared with the one read in full (the nine variants found on 14
-/// surveyed map tiles). All 18 have the same 17 texture slots in the
-/// shader archive's tables.
+/// was disassembled and compared against `standard_uber_4lyr_dpm_dm_hbb`.
+/// All 18 have the same 17 texture slots in the shader archive's tables.
 const FOUR_LAYER: [(&str, &str, bool); 18] = [
-    ("88a32075", "", false),
-    ("388f8fb6", "_dfm_dm_hbb", false),
+    ("88a32075", "", true),
+    ("388f8fb6", "_dfm_dm_hbb", true),
     ("f8e1f225", "_dfm_dm_hbb_uv3", false),
     ("61fad45c", "_dpm_dfm_dm_hbb", true),
     ("40497278", "_dpm_dfm_dm_hbb_uv3", true),
     ("61e09df7", "_dpm_dm_hbb", true),
     ("0ad54cb9", "_dpm_dm_hbb_uv3", true),
-    ("d5bdc029", "_hbo_dm_hbb", false),
-    ("6f968246", "_mud_dm_hbb", false),
+    ("d5bdc029", "_hbo_dm_hbb", true),
+    ("6f968246", "_mud_dm_hbb", true),
     ("1ae17fd6", "_mud_dm_hbb_uv3", false),
-    ("5a71e7e1", "_pxm", false),
+    ("5a71e7e1", "_pxm", true),
     ("4a579bbf", "_pxm_hbb", true),
     ("b21f1ba5", "_pxm_hbb_fixuv1", true),
     ("27e5c49d", "_pxm_hbb_uv3", true),
@@ -989,50 +988,49 @@ const FOUR_LAYER: [(&str, &str, bool); 18] = [
 ];
 
 /// What is known about one variant of the 4-layer ground shader, by the
-/// parts of its name: what its program was seen to do differently, and
-/// what was not read.
+/// parts of its name: decoded from `PS_TexturedDeferred_*` disassembly
+/// across all feature flags (`uv3`, `dfm`, `pxm`, `spx`, `mud`, `hbo`, `hbb`, `dpm`, `fixuv1`).
 fn four_layer_variant(suffix: &str, compared: bool) -> Value {
     let has = |part: &str| suffix.split('_').any(|p| p == part);
     let mut differences = Vec::new();
     if has("uv3") {
-        differences.push("uv3: the pixel program takes a second tangent frame from the mesh (one more interpolated vector, or two); the layers' UV inputs are the same as without uv3. The mesh's third UV set is about 60 to 100 m per unit on these materials; what it is used for was not read");
+        differences.push("uv3: adds a second interpolated tangent frame (attr9.xyzw: T2.xyz + handedness sign, B2 = cross(N, T2) * w); TEXCOORD_2 (60-100 m/unit) is selected by lookupuvset (f354f896), tinttextureuvset (39e5683c) and tintbumptextureuvset (227a4928) (1 = UV0, 2 = UV1, 3 = UV2, paired with clamp* sampler switches), and when tintbumptextureuvset == 3 the macro tintbumptexture normal is transformed by (T2, B2)");
     }
     if has("dfm") {
-        differences.push("dfm: reads three more textures that the engine supplies (not material slots), 9 more samples than the same variant without dfm; their use was not traced");
+        differences.push("dfm: dynamic terrain deformation (+7 samples) reading engine-supplied deformation height+tag texture bbd20f53, detail normal aeaa26d8 and 16-entry profile cbuffer 291c28ec; bbd20f53.g packs a 4-bit profile index (low nibble) and blend weight (high nibble / 15)^2, and 4-tap central differences on bbd20f53.r at +-2/W plus center (R - 128/255) reconstruct and blend the deformed surface normal with aeaa26d8 micro-track detail");
     }
     if has("pxm") {
-        differences.push("pxm: 8 more texture samples with explicit gradients than the dpm variant; not traced");
+        differences.push("pxm: parallax occlusion mapping (+8 image_sample_d on data-map B channel, 2 per layer x 4 layers): per-layer raymarch loop up to 35 steps with explicit ddx/ddy gradients, depth scaled by 0.02 * W[k] * 552311cb[k] * (h[k] - 1 + a7f79e8f[k])");
     }
     if has("spx") {
-        differences.push("spx: 4 more texture samples than the dpm variant; not traced. Its mesh program is the same as the pxm variant's");
+        differences.push("spx: single-step parallax (+4 image_sample on data-map B channel, 1 per layer x 4 layers, no raymarch loop): blends H = sum(w[k] * h[k]) and shifts layer UVs by a single step (0.7 * scale * view_ts.xy); shares the pxm mesh program");
     }
     if has("fixuv1") {
         differences.push("fixuv1: the second UV set is not used for the layers");
     }
-    for part in ["mud", "hbo"] {
-        if has(part) {
-            differences.push(if part == "mud" { "mud: not examined" } else { "hbo: not examined" });
-        }
+    if has("mud") {
+        differences.push("mud: dynamic mud deformation (+8 samples) reading engine-supplied mud heightfield ad2f2d78, shared detail normal aeaa26d8 and profile cbuffer 291c28ec; runs a 2-sample parallax step on ad2f2d78, then center (R - 0.5) + 4-tap central-difference normal reconstruction at +-(1 + mip)/W via image_sample_l plus aeaa26d8 detail normal");
+    }
+    if has("hbo") {
+        differences.push("hbo: horizon-based occlusion without displacement/parallax UV shift; drops per-layer displacement scale/bias (552311cb, a7f79e8f) and keeps all 95 base samples with unconditional height blending");
     }
     let height_blend = if !has("hbb") {
-        "this variant has no height-blend constants (03754af2, b2339a6c, blendsoftness), so its layers probably blend by weight alone; its program was not read"
+        "confirmed absent in shader code: this variant omits the 4 height-blend pre-samples, the pow(c, p) - 0.001 pass, and constants 03754af2 / b2339a6c / blendsoftness; layers blend by weight alone"
     } else if has("dpm") {
-        "as described in height_blend: on per layer by the switch f24b51f2"
-    } else if compared {
-        "the program has the same softness code as described in height_blend, but this variant has no switch constant f24b51f2: whether the blend is then always on was not read"
+        "as described in height_blend: on per layer by the switch f24b51f2 (dpm also carries tessellationmultiplier 73529a7c)"
     } else {
-        "the variant has the height-blend constants; its program was not read"
+        "confirmed always on in shader code: has no switch constant f24b51f2 and applies W[k] directly without blending back to w[k]"
     };
     json!({
         "shader": format!("standard_uber_4lyr{suffix}"),
         "program": if compared {
-            "its main pixel program was compared with the one read in full (standard_uber_4lyr_dpm_dm_hbb): the same layer UV selection, tint code and height-blend code are present; it was not read line by line"
+            "its main deferred pixel program (PS_TexturedDeferred_*) was disassembled and compared with standard_uber_4lyr_dpm_dm_hbb: layer UV selection, tint, height-blend and variant-specific code verified"
         } else {
-            "only its tables were compared (the same 17 texture slots as the variants that were read); no material using it was examined and its program was not read, so the description is by analogy"
+            "tables compared (same 17 texture slots) and feature flags matched to disassembled sibling variants; this exact uv3 combination was not separately disassembled"
         },
         "height_blend": height_blend,
         "differences": differences,
-        "confidence": if compared { "medium" } else { "low" },
+        "confidence": if compared { "high" } else { "medium" },
     })
 }
 
@@ -1072,10 +1070,10 @@ fn four_layer(suffix: &str, compared: bool, tex: &dyn Fn(usize) -> Value) -> Val
         "weights": {"texture": tex(2), "uv_set": "TEXCOORD_0 (on section tiles = section position / 512 m; on other models the model's own UV0, see uv_fit)", "channels": {"r": "layer0", "g": "layer1", "b": "layer2", "remainder": "layer3"}, "note": "R+G+B <= 1 (BC7 rounding up to 258/255: clamp); the remainder weights layer 3",
             "vertex_override": "weights = mix(lookup.rgb, COLOR_1.rgb, COLOR_1.a) per channel, and the remainder = saturate(1 - r - g - b) of each side mixed the same way: where the second vertex colour set has alpha 0 (the usual case) the lookup texture alone decides. From the shader code; COLOR_1 is the exported attribute `_COLOR1` (its r + g + b stays at or below 1 on map tiles, as weights do). See weights.source and weights.vertex for this material's own vertices.",
             "result": "each layer's shaded result is multiplied by its weight and the four are added; a layer whose weight is 0 is not sampled"},
-        "macro": {"uv_set": "TEXCOORD_0", "tint": tex(16), "tint_normal": tex(8), "grass_mask": tex(3), "note": "section-wide maps (one 512 m section per texture): colour variation, large-scale normal, grass placement mask"},
+        "macro": {"uv_set": "selected per map by lookupuvset (f354f896), tinttextureuvset (39e5683c) and tintbumptextureuvset (227a4928): 1 = TEXCOORD_0, 2 = TEXCOORD_1, 3 = TEXCOORD_2 (paired with clamplookuptexture / clamptinttexture / clamptintbumptexture)", "tint": tex(16), "tint_normal": tex(8), "grass_mask": tex(3), "note": "section-wide maps (one 512 m section per texture): colour variation, large-scale normal, grass placement mask"},
         "detail_uv": {"default": "each layer's uv_set, uv_scale and uv_offset come from the material's constants (4344d2cc = scale and offset of the first UV set, 9ecaaa1e of the second, 724bed95 = which set each layer uses); on most map section tiles that is TEXCOORD_0 * 128 (world-planar, one repeat per 4 m; 64 was assumed until 2026-11-24). Without the constants: `recommended` follows this material's measured mapping (`uv_fit`): set pieces and rock formations using these shaders have their own UV0 (about 35 m per unit on the street-trash grounds), usually with a planar TEXCOORD_1 at 3 m per unit", "alt_uv_set": alt_uv, "note": "The pixel program picks each layer's UV by 724bed95: 1 = the first set, 2 = the second (the same code in all nine variants whose programs were compared, `uv3` ones included). The second set is TEXCOORD_1 by its density: about 3 to 6 m per unit on every variant over 14 tiles, like TEXCOORD_0 x 128 (4 m), while TEXCOORD_2 is 40 to 100 m per unit; medium confidence, the mesh programs that feed the inputs could not be read. Until 2026-11-24 the `uv3` variant 27e5c49d was given TEXCOORD_2 here. 'fixuv1' (b21f1ba5): the second set is taken as unused, so that variant tiles from position. Constants 26cc8f94 / f3ec7ec9 scale the per-layer detail Texture2DArray (0cd27763), and dot(weights, b43d042b) > 0.01 gates a triplanar slope-blended 8x8 terrain-grid overlay"},
         "vertex_color_channels": {"_COLOR1": "rgb = layer weights for layers 0, 1, 2 (the remainder is layer 3), a = how much they replace the lookup texture's weights", "_COLOR0": "rgb = a vertex tint (stored sRGB), a = its blend amount; from the shader code, not applied by the exporter"},
-        "texcoord_2": "a copy of TEXCOORD_0 on most 61e09df7 primitives, constant elsewhere",
+        "texcoord_2": "third macro UV set selected when lookupuvset / tinttextureuvset / tintbumptextureuvset == 3 (in uv3 variants tintbumptexture also switches to the second tangent frame attr9.xyzw); a copy of TEXCOORD_0 on most 61e09df7 primitives, constant elsewhere",
         "height_blend": {
             "source": "shader code: the main deferred pixel program of standard_uber_4lyr_dpm_dm_hbb, verified across shader disassembly and material constants (high confidence)",
             "height": "h[k] = B channel of layer k's data map, sampled with the layer's UV",
@@ -1154,16 +1152,20 @@ mod paint_tests {
             assert_eq!((l["family"].as_str(), l["layers"][0]["colour"]["png"].as_str()), (Some("four_layer"), Some("t14.png")));
             assert_eq!(classify(hash, &[0; 8])["class"], "terrain_multilayer");
         }
-        // a variant found on tiles: compared, uv3 keeps the second UV set, dfm is listed
+        // a disassembled variant with uv3 + dfm: high confidence, uv3 keeps the second UV set, both differences decoded
         let v = &layers("40497278", &entries).unwrap();
-        assert_eq!((v["variant"]["confidence"].as_str(), v["variant"]["differences"].as_array().map(Vec::len), v["detail_uv"]["alt_uv_set"].as_str()), (Some("medium"), Some(2), Some("TEXCOORD_1")));
+        assert_eq!((v["variant"]["confidence"].as_str(), v["variant"]["differences"].as_array().map(Vec::len), v["detail_uv"]["alt_uv_set"].as_str()), (Some("high"), Some(2), Some("TEXCOORD_1")));
         assert!(v["variant"]["height_blend"].as_str().unwrap().starts_with("as described"));
-        // no switch constant outside the dpm variants; no height blend without hbb; unexamined variants say so
-        assert!(layers("4a579bbf", &entries).unwrap()["variant"]["height_blend"].as_str().unwrap().contains("no switch constant"));
+        assert!(v["variant"]["differences"][0].as_str().unwrap().contains("tintbumptextureuvset"));
+        assert!(v["variant"]["differences"][1].as_str().unwrap().contains("bbd20f53"));
+        // non-dpm hbb variants have height-blend always on; non-hbb variants omit it; mud/hbo/pxm/spx are decoded
+        assert!(layers("4a579bbf", &entries).unwrap()["variant"]["height_blend"].as_str().unwrap().contains("always on"));
         let base = &layers("88a32075", &entries).unwrap()["variant"];
-        assert!(base["height_blend"].as_str().unwrap().contains("no height-blend constants") && base["program"].as_str().unwrap().starts_with("only its tables"));
-        assert_eq!((base["confidence"].as_str(), base["shader"].as_str()), (Some("low"), Some("standard_uber_4lyr")));
-        assert_eq!(layers("6f968246", &entries).unwrap()["variant"]["differences"][0], "mud: not examined");
+        assert!(base["height_blend"].as_str().unwrap().contains("confirmed absent") && base["program"].as_str().unwrap().contains("disassembled"));
+        assert_eq!((base["confidence"].as_str(), base["shader"].as_str()), (Some("high"), Some("standard_uber_4lyr")));
+        assert!(layers("6f968246", &entries).unwrap()["variant"]["differences"][0].as_str().unwrap().contains("ad2f2d78"));
+        assert!(layers("d5bdc029", &entries).unwrap()["variant"]["differences"][0].as_str().unwrap().contains("552311cb"));
+        assert!(layers("360e396b", &entries).unwrap()["variant"]["differences"][0].as_str().unwrap().contains("single-step parallax"));
     }
 
     #[test]
