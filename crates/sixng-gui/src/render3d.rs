@@ -2630,10 +2630,12 @@ impl Uploader {
         let ni: u64 = m.meshes.iter().map(|me| me.indices.len() as u64).sum();
         let mesh_mat: Vec<usize> = m.meshes.iter().map(|me| me.material.unwrap_or(0).min(mats.len() - 1)).collect();
         let order = draw_order(&mesh_mat, |k| mesh_kind(mat_alpha[k], mat_class[k], mat_decal[k].is_some()));
-        // the map's material table: a static model without strand hair whose
-        // textures are all in the shared arrays goes into the shared pools
-        let pooled = m.joints.is_empty() && m.meshes.iter().all(|me| !me.skinned && me.strand_lod.is_none());
-        let gd = self.gd.as_ref().filter(|_| pooled && nv > 0 && ni > 0 && !crate::gpu_draw::opt("nopool")).and_then(|g| {
+        // the map's material table: Map 3D draws every model rigid
+        // (`Instance::new(xf, false)`), so any non-strand model whose textures
+        // fit the shared arrays goes into the shared pools (including rigged
+        // doors, signs, streetlights and palms).
+        let pooled = m.meshes.iter().all(|me| me.strand_lod.is_none());
+        let mut gd = self.gd.as_ref().filter(|_| pooled && nv > 0 && ni > 0 && !crate::gpu_draw::opt("nopool")).and_then(|g| {
             let mut need = 0u64;
             let mut rows: Vec<u8> = Vec::with_capacity(mat_cpu.len() * g.row() as usize);
             for (u, src) in mat_cpu.iter().zip(&mat_src) {
@@ -2735,7 +2737,7 @@ impl Uploader {
                     eb: None,
                     n_edge: 0,
                     material: mesh_mat[k],
-                    skinned: me.skinned,
+                    skinned: if gd.is_some() { false } else { me.skinned },
                     centre: Vec3::from(me.centre),
                     radius: me
                         .verts
@@ -2761,7 +2763,7 @@ impl Uploader {
             vb.unmap();
             ib.unmap();
         }
-        let has_joints = !m.joints.is_empty();
+        let has_joints = gd.is_none() && !m.joints.is_empty();
         let (joints_buf, frame_bg) = if has_joints {
             let nj = m.joints.len();
             let jb = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2780,6 +2782,9 @@ impl Uploader {
             (self.dummy_joints.clone(), self.default_frame_bg.clone())
         };
         let inst = [Instance::new(Mat4::IDENTITY, has_joints)];
+        if let Some(h) = &mut gd {
+            h.set_instances(&inst);
+        }
         let instances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("inst"),
             contents: bytemuck::cast_slice(&inst),

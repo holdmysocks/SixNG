@@ -781,7 +781,12 @@ impl World {
             let tiles = self.tiles.clone();
             std::thread::spawn(move || {
                 crate::mem::lower_thread_priority();
-                let mut tex_cache: HashMap<String, wgpu::Texture> = HashMap::new();
+                let mut tex_cache: HashMap<String, crate::render3d::Tex> = HashMap::new();
+                let use_bc = up
+                    .device
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                    && std::env::var_os("SIXNG_MAP_NO_BC").is_none();
                 while let Ok(cmd) = upload_rx.recv() {
                     if sh.stop.load(Ordering::Relaxed) {
                         return;
@@ -810,13 +815,24 @@ impl World {
                                         }
                                     }
                                 }
+                                if use_bc && !tex_cache.contains_key(&img.key) {
+                                    img.compress();
+                                }
                             }
-                            let mut gm = up.uploader.upload_shared_with(
+                            let mut gm = up.uploader.upload_with(
                                 &up.device,
                                 &up.queue,
                                 &m,
                                 &[],
-                                Some(&mut tex_cache),
+                                &mut |i| match tex_cache.get(&i.key) {
+                                    Some(t) => Some(t.clone()),
+                                    None if crate::render3d::has_pixels(i) => {
+                                        let t = up.uploader.tex(&up.device, &up.queue, i);
+                                        tex_cache.insert(i.key.clone(), t.clone());
+                                        Some(t)
+                                    }
+                                    None => None,
+                                },
                             );
                             gm.stencil = 0; // far field: coverage fallbacks may draw over it
                             if k.ground {
