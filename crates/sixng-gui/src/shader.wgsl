@@ -110,6 +110,18 @@ struct Light {
 
 fn hdr() -> bool { return S.flags.x == 1u; }
 
+fn safe_norm(v: vec3<f32>, fb: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    return select(fb, v * inverseSqrt(l2), l2 > 1e-12);
+}
+
+fn safe_hdr(v: vec3<f32>) -> vec3<f32> {
+    // Reject NaN/Inf/negative values and clamp finite exposed HDR below 64.0
+    // so no degenerate vertex normal or sub-pixel glint can blow up the HDR target.
+    let ok = (v == v) & (v >= vec3(0.0)) & (v <= vec3(65000.0));
+    return min(select(vec3(0.0), v, ok), vec3(64.0));
+}
+
 // 9-tap Poisson disk for shadow PCF, rotated per pixel via `ign(px)`.
 const SHADOW_POISSON = array<vec2<f32>, 9>(
     vec2( 0.0000,  0.0000),
@@ -662,9 +674,9 @@ fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32, px: vec2<f
     r.y = abs(r.y);
     let refl = environment(r, sqrt(a));
     // the sun's (or moon's) glint
-    let l = normalize(F.sun_dir.xyz);
+    let l = safe_norm(F.sun_dir.xyz, vec3(0.0, 1.0, 0.0));
     let ndl = max(dot(n, l), 0.0);
-    let h = normalize(l + v);
+    let h = safe_norm(l + v, n);
     let ndh = max(dot(n, h), 0.0);
     let a2 = a * a;
     let dd = ndh * ndh * (a2 - 1.0) + 1.0;
@@ -676,7 +688,7 @@ fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32, px: vec2<f
     if (l.y > 0.0 || ndl > 0.0) {
         sun = sun_e_n(p, vec3(0.0, 1.0, 0.0), max(l.y, 0.0), px);
     }
-    let glint = D * G * fh / max(4.0 * ndl * ndv, 1e-3) * sun * ndl;
+    let glint = min(D * G * fh / max(4.0 * ndl * ndv, 1e-3), 8.0) * sun * ndl;
     // the water body: light going down, scattered back up (a third of
     // the single-scattering albedo, the usual ocean-colour rule).
     // `waterfog2` / `water_clip_extinction_*` is absorption, so total
@@ -792,14 +804,14 @@ fn map_finish(col0: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     col = col * ap.a + ap.rgb;
     let tf = height_fog(p);
     if (tf < 0.9999) {
-        let dir = normalize(v);
+        let dir = safe_norm(v, vec3(0.0, 0.0, 1.0));
         let g = S.fog0.w;
         let ph = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * dot(dir, S.sun.xyz), 1e-4), 1.5));
         let lit = S.sun_dir_e.rgb * SCN.v[7].rgb * ph + S.moon_dir_e.rgb * SCN.v[8].rgb / (4.0 * PI)
             + 0.5 * (sky_ambient(vec3(0.0, 1.0, 0.0)) + sky_ambient(vec3(0.0, -1.0, 0.0)));
         col = mix(lit, col, tf);
     }
-    return min(col * SCN.v[0].x, vec3(30000.0));
+    return safe_hdr(col * SCN.v[0].x);
 }
 
 // Illuminance (lux) of a placed light of intensity 1 at 1 m: our choice,
@@ -861,7 +873,7 @@ fn map_finish_added(col0: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     let ap = textureSampleLevel(t_ap, lin_clamp, vec3(uv, max(z - 0.5 / AP_N, 0.5 / AP_N)), 0.0);
     let k = clamp(d_km / ap_depth(0.0), 0.0, 1.0);
     let t = mix(1.0, ap.a, k) * height_fog(p);
-    return min(col0 * t * SCN.v[0].x, vec3(30000.0));
+    return safe_hdr(col0 * t * SCN.v[0].x);
 }
 
 @group(1) @binding(0) var<uniform> M: Mat;
@@ -1813,14 +1825,17 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
             discard;
         }
     }
-    var n = normalize(i.nrm);
+    var n = safe_norm(i.nrm, vec3(0.0, 1.0, 0.0));
     if (ff == (i.extra.w < 0.0)) { n = -n; }
     let tl = length(i.tan.xyz);
     var tang = vec3(1.0, 0.0, 0.0);
     var bitang = vec3(0.0, 1.0, 0.0);
     if (tl > 0.1) {
-        tang = normalize(i.tan.xyz - n * dot(n, i.tan.xyz) / tl * tl);
-        bitang = cross(n, tang) * select(1.0, -1.0, i.tan.w < 0.0);
+        let ortho = i.tan.xyz - n * dot(n, i.tan.xyz);
+        if (dot(ortho, ortho) > 1e-8) {
+            tang = normalize(ortho);
+            bitang = cross(n, tang) * select(1.0, -1.0, i.tan.w < 0.0);
+        }
     }
     // ped skin's engine detail (both skin programs; the two per-ped scales
     // on it are 1 up close, which the viewer takes: the strength fades out
@@ -2501,11 +2516,21 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     albedo = albedo * (1.0 - 0.45 * F.misc.x);
     rough = mix(rough, 0.06, wet);
 
-    let v = normalize(F.cam_pos.xyz - i.world);
-    let l = normalize(F.sun_dir.xyz);
-    let h = normalize(v + l);
+    let v = safe_norm(F.cam_pos.xyz - i.world, vec3(0.0, 1.0, 0.0));
+    let l = safe_norm(F.sun_dir.xyz, vec3(0.0, 1.0, 0.0));
+    let h = safe_norm(v + l, n);
     let ndl = max(dot(n, l), 0.0);
     let ndv = max(dot(n, v), 0.001);
+    // Geometric specular anti-aliasing (Tokuyoshi & Kaplanyan): widens GGX roughness
+    // across high-curvature / sub-pixel distant geometry in Map 3D so distant glass
+    // and metallic roofs don't fire single-pixel specular fireflies as the camera moves.
+    let n_dx = dpdx(n);
+    let n_dy = dpdy(n);
+    var rough_spec = rough;
+    if (hdr()) {
+        let spec_var = min(0.5 * (dot(n_dx, n_dx) + dot(n_dy, n_dy)), 0.18);
+        rough_spec = sqrt(clamp(rough * rough + spec_var, 0.0025, 1.0));
+    }
     // Metal flakes in the base coat: each flake (a cell of a grid in space,
     // its size from the coat record) tilts the base coat's highlight by the
     // record's orientation spread. Flakes smaller than a pixel widen the
@@ -2517,11 +2542,12 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let c = floor(p);
         let q = fract(sin(vec3(dot(c, vec3(127.1, 311.7, 74.7)), dot(c, vec3(269.5, 183.3, 246.1)), dot(c, vec3(113.5, 271.9, 124.6)))) * 43758.5453) - 0.5;
         let spread = coat.z * 6.0;
-        nb = normalize(n + q * (2.0 * spread * seen));
+        nb = safe_norm(n + q * (2.0 * spread * seen), n);
         rough = clamp(sqrt(rough * rough + spread * spread * (1.0 - seen)), 0.04, 1.0);
+        rough_spec = max(rough_spec, rough);
     }
     let ndh = max(dot(nb, h), 0.0);
-    let a2 = rough * rough * rough * rough;
+    let a2 = rough_spec * rough_spec * rough_spec * rough_spec;
     let dd = ndh * ndh * (a2 - 1.0) + 1.0;
     var D = a2 / (3.14159 * dd * dd);
     // Anisotropy (brushed metal, carbon weave): the highlight is stretched
@@ -2530,18 +2556,18 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     var n_env = n;
     let tan_len = length(i.tan.xyz);
     if (fin.x > 0.0 && tan_len > 0.001) {
-        let t = normalize(i.tan.xyz - nb * dot(nb, i.tan.xyz));
+        let t = safe_norm(i.tan.xyz - nb * dot(nb, i.tan.xyz), tang);
         let b = cross(nb, t);
-        let a = rough * rough;
+        let a = rough_spec * rough_spec;
         let at = max(a * (1.0 + fin.x), 0.002);
         let ab = max(a * (1.0 - fin.x), 0.002);
         let th = dot(t, h) / at;
         let bh = dot(b, h) / ab;
         let ad = th * th + bh * bh + ndh * ndh;
         D = 1.0 / (3.14159 * at * ab * ad * ad);
-        n_env = normalize(mix(n, cross(cross(b, v), b), fin.x));
+        n_env = safe_norm(mix(n, cross(cross(b, v), b), fin.x), n);
     }
-    let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    let k = (rough_spec + 1.0) * (rough_spec + 1.0) / 8.0;
     let G = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
     var f0 = mix(vec3(0.04), albedo, metal);
     // map architectural glazing: low-E coated skyscraper glass reflects ~10% even head-on
@@ -2572,7 +2598,8 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         f0 = f0 * mix(vec3(1.0), tint, clamp(2.0 * r0, 0.0, 1.0));
     }
     let Fr = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
-    let spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
+    var spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
+    if (hdr()) { spec = min(spec, vec3(24.0)); }
     let kd = (1.0 - Fr) * (1.0 - metal);
     // Terrain tiles (cls == 11), strands (cls == 12), and HDR water (cls == 8)
     // replace `col` below: skip the redundant standard shadow + local-light pass
@@ -2982,7 +3009,7 @@ fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
     if (hdr()) {
         // the sun disc can pass the HDR target's range
         let cl = clouds_along(F.cam_pos.xyz, d, 1e9, CLOUD_STEPS, i.clip.xy);
-        return vec4(min((sky(d) * cl.a + cl.rgb) * SCN.v[0].x, vec3(30000.0)), 1.0);
+        return vec4(safe_hdr((sky(d) * cl.a + cl.rgb) * SCN.v[0].x), 1.0);
     }
     return vec4(aces(sky(d) * F.sky_hor.w), 1.0);
 }
@@ -3103,7 +3130,7 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    var n = normalize(i.nrm + vec3(0.0, 1.0e-4, 0.0));
+    var n = safe_norm(i.nrm, vec3(0.0, 1.0, 0.0));
     if (!ff) { n = -n; }
     var albedo = base.rgb;
     if (F.misc3.x > 0.5) { albedo = albedo * i.tint.rgb; }
@@ -3128,23 +3155,33 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         if (peak > cap) { emissive = emissive * (cap / peak); }
     }
     albedo = albedo * (1.0 - 0.45 * F.misc.x);
-    let v = normalize(F.cam_pos.xyz - i.world);
-    let l = normalize(F.sun_dir.xyz);
-    let h = normalize(v + l);
+    let v = safe_norm(F.cam_pos.xyz - i.world, vec3(0.0, 1.0, 0.0));
+    let l = safe_norm(F.sun_dir.xyz, vec3(0.0, 1.0, 0.0));
+    let h = safe_norm(v + l, n);
     let ndl = max(dot(n, l), 0.0);
     let ndv = max(dot(n, v), 0.001);
     let ndh = max(dot(n, h), 0.0);
-    let a2 = rough * rough * rough * rough;
+    // Geometric specular AA on mid/far cell geometry (prevents sub-pixel sun glints
+    // on distant glass buildings from exploding into blooming white squares).
+    let n_dx = dpdx(n);
+    let n_dy = dpdy(n);
+    var rough_spec = rough;
+    if (hdr()) {
+        let spec_var = min(0.5 * (dot(n_dx, n_dx) + dot(n_dy, n_dy)), 0.18);
+        rough_spec = sqrt(clamp(rough * rough + spec_var, 0.0025, 1.0));
+    }
+    let a2 = rough_spec * rough_spec * rough_spec * rough_spec;
     let dd = ndh * ndh * (a2 - 1.0) + 1.0;
     let D = a2 / (3.14159 * dd * dd);
-    let kk = (rough + 1.0) * (rough + 1.0) / 8.0;
+    let kk = (rough_spec + 1.0) * (rough_spec + 1.0) / 8.0;
     let G = (ndl / (ndl * (1.0 - kk) + kk)) * (ndv / (ndv * (1.0 - kk) + kk));
     var f0 = vec3(0.04);
     if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
         f0 = vec3(0.10);
     }
     let Fr = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
-    let spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
+    var spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
+    if (hdr()) { spec = min(spec, vec3(24.0)); }
     let kd = 1.0 - Fr;
     var col = vec3(0.0);
     if (hdr() && cls == 8u && F.mode.x == 0u) {

@@ -268,13 +268,20 @@ const EV_HI: f32 = 20.0;
 @group(1) @binding(4) var t_hdr: texture_2d<f32>;
 @group(1) @binding(5) var<storage, read_write> HIST: array<atomic<u32>, 128>;
 
+fn safe_rgb(v: vec3<f32>) -> vec3<f32> {
+    // Reject NaN (v != v), Inf (> 65000), and negative values so no single bad
+    // pixel can ever poison exposure histograms or bloom pyramid squares.
+    let ok = (v == v) & (v >= vec3(0.0)) & (v <= vec3(65000.0));
+    return select(vec3(0.0), v, ok);
+}
+
 @compute @workgroup_size(16, 16)
 fn cs_histogram(@builtin(global_invocation_id) id: vec3<u32>) {
     let sz = textureDimensions(t_hdr);
     // every second pixel each way is plenty
     let p = id.xy * 2u;
     if (p.x >= sz.x || p.y >= sz.y) { return; }
-    let c = textureLoad(t_hdr, vec2<i32>(p), 0).rgb;
+    let c = safe_rgb(textureLoad(t_hdr, vec2<i32>(p), 0).rgb);
     let exposure = max(ST.v[0].x, 1e-12);
     let lum = dot(c, vec3(0.2126, 0.7152, 0.0722)) / exposure;
     let ev = log2(max(lum, 1e-9));
@@ -374,24 +381,55 @@ fn vs_full(@builtin(vertex_index) i: u32) -> FsOut {
 @group(1) @binding(7) var t_add: texture_2d<f32>;
 
 fn tap(uv: vec2<f32>, o: vec2<f32>, px: vec2<f32>) -> vec3<f32> {
-    return textureSampleLevel(t_src, lin_clamp, uv + o * px, 0.0).rgb;
+    return safe_rgb(textureSampleLevel(t_src, lin_clamp, uv + o * px, 0.0).rgb);
 }
 
-// 13-tap downsample; the first level also caps fireflies by luminance
+fn bloom_cap(c: vec3<f32>) -> vec3<f32> {
+    // Soft knee above 4.0 (asymptote 8.0 in exposed HDR units): keeps sun/neon
+    // halos warm while preventing sub-pixel specular glints from blowing up into
+    // blinding white squares across the 6-level pyramid.
+    let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return c / (1.0 + max(l - 4.0, 0.0) / 4.0);
+}
+
+fn karis_box(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
+    let avg = (a + b + c + d) * 0.25;
+    let l = dot(avg, vec3(0.2126, 0.7152, 0.0722));
+    let w = 1.0 / (1.0 + l);
+    return vec4(avg * w, w);
+}
+
+// 13-tap Jimenez downsample with Karis weighting and per-tap firefly soft-cap
 @fragment
 fn fs_down(i: FsOut) -> @location(0) vec4<f32> {
     let px = 1.0 / vec2<f32>(textureDimensions(t_src));
     let uv = i.uv;
-    var c = tap(uv, vec2(0.0), px) * 0.125;
-    c += (tap(uv, vec2(-1.0, -1.0), px) + tap(uv, vec2(1.0, -1.0), px) + tap(uv, vec2(-1.0, 1.0), px) + tap(uv, vec2(1.0, 1.0), px)) * 0.125;
-    c += (tap(uv, vec2(-2.0, 0.0), px) + tap(uv, vec2(2.0, 0.0), px) + tap(uv, vec2(0.0, -2.0), px) + tap(uv, vec2(0.0, 2.0), px)) * 0.0625;
-    c += (tap(uv, vec2(-2.0, -2.0), px) + tap(uv, vec2(2.0, -2.0), px) + tap(uv, vec2(-2.0, 2.0), px) + tap(uv, vec2(2.0, 2.0), px)) * 0.03125;
-    let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = c / (1.0 + max(l - 64.0, 0.0) / 64.0);
-    return vec4(c, 1.0);
+    let a = bloom_cap(tap(uv, vec2(-2.0, -2.0), px));
+    let b = bloom_cap(tap(uv, vec2( 0.0, -2.0), px));
+    let c = bloom_cap(tap(uv, vec2( 2.0, -2.0), px));
+    let d = bloom_cap(tap(uv, vec2(-1.0, -1.0), px));
+    let e = bloom_cap(tap(uv, vec2( 1.0, -1.0), px));
+    let f = bloom_cap(tap(uv, vec2(-2.0,  0.0), px));
+    let g = bloom_cap(tap(uv, vec2( 0.0,  0.0), px));
+    let h = bloom_cap(tap(uv, vec2( 2.0,  0.0), px));
+    let j = bloom_cap(tap(uv, vec2(-1.0,  1.0), px));
+    let k = bloom_cap(tap(uv, vec2( 1.0,  1.0), px));
+    let l = bloom_cap(tap(uv, vec2(-2.0,  2.0), px));
+    let m = bloom_cap(tap(uv, vec2( 0.0,  2.0), px));
+    let n = bloom_cap(tap(uv, vec2( 2.0,  2.0), px));
+    // 5 overlapping 2x2 boxes (center 0.5, corners 0.125 each), Karis-weighted
+    let g0 = karis_box(d, e, j, k) * 0.5;
+    let g1 = karis_box(a, b, f, g) * 0.125;
+    let g2 = karis_box(b, c, g, h) * 0.125;
+    let g3 = karis_box(f, g, l, m) * 0.125;
+    let g4 = karis_box(g, h, m, n) * 0.125;
+    let sum = g0 + g1 + g2 + g3 + g4;
+    return vec4(sum.rgb / max(sum.w, 1e-4), 1.0);
 }
 
-// 3x3 tent upsample added to the next finer level
+// 3x3 tent upsample blended with the next finer level (energy-conserving:
+// avoids the 6x unnormalized pyramid accumulation that turned single-pixel
+// glints into large glowing squares).
 @fragment
 fn fs_up(i: FsOut) -> @location(0) vec4<f32> {
     let px = 1.0 / vec2<f32>(textureDimensions(t_src));
@@ -399,8 +437,8 @@ fn fs_up(i: FsOut) -> @location(0) vec4<f32> {
     var c = tap(uv, vec2(0.0), px) * 4.0;
     c += (tap(uv, vec2(-1.0, 0.0), px) + tap(uv, vec2(1.0, 0.0), px) + tap(uv, vec2(0.0, -1.0), px) + tap(uv, vec2(0.0, 1.0), px)) * 2.0;
     c += tap(uv, vec2(-1.0, -1.0), px) + tap(uv, vec2(1.0, -1.0), px) + tap(uv, vec2(-1.0, 1.0), px) + tap(uv, vec2(1.0, 1.0), px);
-    c = c / 16.0 + textureSampleLevel(t_add, lin_clamp, uv, 0.0).rgb;
-    return vec4(c, 1.0);
+    let finer = safe_rgb(textureSampleLevel(t_add, lin_clamp, uv, 0.0).rgb);
+    return vec4(mix(finer, c * (1.0 / 16.0), 0.5), 1.0);
 }
 
 fn aces_fit(x: vec3<f32>) -> vec3<f32> {
@@ -415,8 +453,8 @@ fn aces_fit(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_tonemap(i: FsOut) -> @location(0) vec4<f32> {
-    var c = textureSampleLevel(t_src, lin_clamp, i.uv, 0.0).rgb;
-    let bloom = textureSampleLevel(t_add, lin_clamp, i.uv, 0.0).rgb;
+    var c = safe_rgb(textureSampleLevel(t_src, lin_clamp, i.uv, 0.0).rgb);
+    let bloom = safe_rgb(textureSampleLevel(t_add, lin_clamp, i.uv, 0.0).rgb);
     c = mix(c, bloom, clamp(S.post.x, 0.0, 1.0));
     // contrast about the pivot, then saturation
     let pivot = max(S.post.z, 1e-3);
