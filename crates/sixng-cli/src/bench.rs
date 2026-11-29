@@ -323,6 +323,7 @@ fn models(indexes: &[(ArchiveInfo, ArchiveIndex)], a: &BenchArgs) -> Result<Valu
         lod: sixng_core::export::LodSelection::Default,
         body_shape: Vec::new(),
         head_skin: 0,
+        animal_coat: 0,
         paint: None,
         tex_remap: Default::default(),
         ped_tints: Default::default(),

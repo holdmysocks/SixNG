@@ -85,6 +85,10 @@ pub struct Choice {
     pub slot_source: &'static str,
     /// Presets of the slot (variations of this part).
     pub count: usize,
+    /// 0-based index into the usable variations of this slot.
+    pub index: usize,
+    /// Number of usable (painted or tintable) variations in this slot.
+    pub usable: usize,
     /// True when the chosen albedo is a linear tint mask to be baked through
     /// `palette` and `tint` (`pedtint::bake_animal_tint`), false when it is
     /// already a ready-painted sRGB texture.
@@ -199,37 +203,55 @@ pub fn get(game_root: &Path) -> Result<&'static PartSkins, String> {
     .map_err(|e| e.clone())
 }
 
+/// Slot hash of animal body coat presets (`b53667be`).
+const BODY_SLOT: u32 = 0xac82_ad6b;
+
 impl PartSkins {
     /// A ready-painted skin for the part `name`, whose shader binds the
     /// colour texture `bound`. `painted`: the texture is in a store in an
     /// sRGB format. The preset named after the part comes first, then
     /// untinted presets, then the rest.
     pub fn choose(&self, name: &str, bound: u64, painted: impl Fn(u64) -> bool) -> Option<Choice> {
-        self.choose_skin(name, bound, painted, |_| false)
+        self.choose_skin_index(name, bound, painted, |_| false, 0)
     }
 
-    /// A skin for the part `name`, whose shader binds the colour texture
-    /// `bound`. Supports both ready-painted (`painted`: sRGB texture in store)
-    /// and palette-tinted (`tintable`: linear tint mask with a decoded palette
-    /// and active `tint[0] != 255`) presets.
-    ///
-    /// Searches every set whose `roots` include this animal's root (some
-    /// species share a head drawable across meta resources, placing their root
-    /// in two sets), preferring a set that matches by preset name, then
-    /// drawable tag, then bound texture.
-    ///
-    /// Within the matched slot, priority is:
-    /// 1. the preset named after the drawable when ready-painted;
-    /// 2. a tintable preset matching the drawable's own bound tint mask;
-    /// 3. an untinted ready-painted preset;
-    /// 4. any tintable preset;
-    /// 5. any ready-painted preset.
+    /// Default skin (`index = 0`) for the part `name`, supporting both
+    /// ready-painted (`painted`) and palette-tinted (`tintable`) presets.
     pub fn choose_skin(
         &self,
         name: &str,
         bound: u64,
         painted: impl Fn(u64) -> bool,
         tintable: impl Fn(&Preset) -> bool,
+    ) -> Option<Choice> {
+        self.choose_skin_index(name, bound, painted, tintable, 0)
+    }
+
+    /// Pick variation `index` (wrapping around) for the part `name`, whose
+    /// shader binds `bound`. Supports both ready-painted (`painted`: sRGB
+    /// texture in store) and palette-tinted (`tintable`: linear tint mask with
+    /// a decoded palette and active `tint[0] != 255`) presets.
+    ///
+    /// Searches every set whose `roots` include this animal's root (some
+    /// species share a head drawable across meta resources, placing their root
+    /// in two sets), preferring a set that matches by preset name, then
+    /// drawable tag, then bound texture.
+    ///
+    /// Within the matched slot, usable variations are ordered by tier
+    /// (preserving meta order inside each tier and deduplicating identical
+    /// `(albedo, palette, tint)` records):
+    /// 1. the preset named after the drawable when ready-painted;
+    /// 2. tintable presets matching the drawable's own bound tint mask;
+    /// 3. untinted ready-painted presets;
+    /// 4. other tintable presets;
+    /// 5. other ready-painted presets.
+    pub fn choose_skin_index(
+        &self,
+        name: &str,
+        bound: u64,
+        painted: impl Fn(u64) -> bool,
+        tintable: impl Fn(&Preset) -> bool,
+        index: usize,
     ) -> Option<Choice> {
         let name = name.to_ascii_lowercase();
         let root = animal_root(&name)?;
@@ -242,14 +264,62 @@ impl PartSkins {
         // Presets named after another drawable belong to that drawable.
         let c: Vec<&Preset> = set.presets.iter().filter(|p| p.slot == slot && p.own.as_deref().map_or(true, |o| o == name)).collect();
         let count = c.len();
-        let pick = None
-            .or_else(|| c.iter().copied().find(|p| p.name == h && painted(p.albedo)).map(|p| (p, false)))
-            .or_else(|| c.iter().copied().find(|p| bound != 0 && p.albedo == bound && tintable(p)).map(|p| (p, true)))
-            .or_else(|| c.iter().copied().find(|p| p.untinted() && painted(p.albedo)).map(|p| (p, false)))
-            .or_else(|| c.iter().copied().find(|p| tintable(p)).map(|p| (p, true)))
-            .or_else(|| c.iter().copied().find(|p| painted(p.albedo)).map(|p| (p, false)))?;
-        let (p, tinted) = pick;
-        Some(Choice { albedo: p.albedo, normal: p.normal, preset: p.name, tint: p.tint, palette: p.palette, slot_source, count, tinted })
+        let mut usable: Vec<(&Preset, bool)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for list in [
+            c.iter().copied().filter(|p| p.name == h && painted(p.albedo)).map(|p| (p, false)).collect::<Vec<_>>(),
+            c.iter().copied().filter(|p| bound != 0 && p.albedo == bound && tintable(p)).map(|p| (p, true)).collect(),
+            c.iter().copied().filter(|p| p.untinted() && painted(p.albedo)).map(|p| (p, false)).collect(),
+            c.iter().copied().filter(|p| tintable(p)).map(|p| (p, true)).collect(),
+            c.iter().copied().filter(|p| painted(p.albedo)).map(|p| (p, false)).collect(),
+        ] {
+            for (p, tinted) in list {
+                let key = (p.albedo, if tinted { p.palette } else { 0 }, if tinted { p.tint } else { [0; 3] });
+                if seen.insert(key) {
+                    usable.push((p, tinted));
+                }
+            }
+        }
+        if usable.is_empty() {
+            return None;
+        }
+        let n = usable.len();
+        let pick_i = index % n;
+        let (p, tinted) = usable[pick_i];
+        Some(Choice { albedo: p.albedo, normal: p.normal, preset: p.name, tint: p.tint, palette: p.palette, slot_source, count, index: pick_i, usable: n, tinted })
+    }
+
+    /// Number of usable body-coat variations for an animal root (for the
+    /// viewer's Coat switcher). Prefers the animal's own set and `BODY_SLOT`,
+    /// ignoring presets named after alternate accessory body drawables.
+    pub fn coat_count(
+        &self,
+        root: &str,
+        painted: impl Fn(u64) -> bool,
+        tintable: impl Fn(&Preset) -> bool,
+    ) -> usize {
+        let root = root.to_ascii_lowercase();
+        let body = format!("{root}_body_00");
+        let set = self
+            .sets
+            .iter()
+            .find(|s| s.presets.iter().any(|p| p.own.as_deref() == Some(body.as_str())))
+            .or_else(|| {
+                self.sets
+                    .iter()
+                    .find(|s| s.presets.iter().any(|p| p.own.as_deref().is_some_and(|o| animal_root(o) == Some(root.as_str()))))
+            })
+            .or_else(|| self.sets.iter().find(|s| s.roots.iter().any(|r| r == &root)));
+        let Some(set) = set else { return 0 };
+        let mut seen = std::collections::HashSet::new();
+        for p in set.presets.iter().filter(|p| p.slot == BODY_SLOT && p.own.as_deref().map_or(true, |o| o == body)) {
+            if painted(p.albedo) {
+                seen.insert((p.albedo, 0u32, [0u8; 3]));
+            } else if tintable(p) {
+                seen.insert((p.albedo, p.palette, p.tint));
+            }
+        }
+        seen.len()
     }
 }
 
@@ -332,5 +402,32 @@ mod tests {
         // Bull binds linear tint mask 300 with no painted preset: picks tinted preset 12
         let c = t.choose_skin(bull_body, 300, |_| false, |p| !p.untinted()).unwrap();
         assert_eq!((c.albedo, c.tinted, c.tint, c.palette), (300, true, [141, 255, 11], 0xc171_3805));
+    }
+
+    #[test]
+    fn cycles_coat_variations_and_counts_body_coats() {
+        let bull_body = "crm_cattle_holstein_m_00_body_00";
+        let t = PartSkins {
+            version: CACHE_VERSION,
+            sets: vec![Set {
+                roots: vec!["crm_cattle_holstein_m_00".into()],
+                presets: vec![
+                    preset(1, None, BODY_SLOT, 300, [141, 255, 11], 0xc171_3805),
+                    preset(2, None, BODY_SLOT, 300, [141, 75, 255], 0xc171_3805),
+                    preset(3, None, BODY_SLOT, 301, [205, 171, 60], 0xc171_3805),
+                    // duplicate identical tint record should be deduplicated
+                    preset(4, None, BODY_SLOT, 301, [205, 171, 60], 0xc171_3805),
+                ],
+            }],
+        };
+        assert_eq!(t.coat_count("crm_cattle_holstein_m_00", |_| false, |p| !p.untinted()), 3);
+        let c0 = t.choose_skin_index(bull_body, 300, |_| false, |p| !p.untinted(), 0).unwrap();
+        let c1 = t.choose_skin_index(bull_body, 300, |_| false, |p| !p.untinted(), 1).unwrap();
+        let c2 = t.choose_skin_index(bull_body, 300, |_| false, |p| !p.untinted(), 2).unwrap();
+        let c3 = t.choose_skin_index(bull_body, 300, |_| false, |p| !p.untinted(), 3).unwrap();
+        assert_eq!((c0.index, c0.usable, c0.tint), (0, 3, [141, 255, 11]));
+        assert_eq!((c1.index, c1.usable, c1.tint), (1, 3, [141, 75, 255]));
+        assert_eq!((c2.index, c2.usable, c2.tint), (2, 3, [205, 171, 60]));
+        assert_eq!((c3.index, c3.tint), (0, [141, 255, 11]));
     }
 }

@@ -722,6 +722,8 @@ type Pending = Arc<Mutex<Option<(u64, Result<Loaded, String>)>>>;
 
 /// Face variant the viewer exports ped heads with (`ExportOptions::head_skin`).
 pub static HEAD_SKIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Coat variation the viewer exports animal parts with (`ExportOptions::animal_coat`).
+pub static ANIMAL_COAT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Body shape: one value per control of `bodyshape::CONTROLS`, in its order
 /// (12 `gcweight*` -1..1, 12 `gcmuscle*` 0..1, `gcbutt` 0..1, `gcbreasts`
 /// -1..1), for the game's body-shape rig on the shared skeleton
@@ -789,6 +791,10 @@ fn preset_shape(game: &Path, tag: Option<&str>, items: &[String]) -> Option<Body
 }
 /// Last head exported for the viewer: (variant, variant count, source).
 static HEAD_SKIN_SEEN: Mutex<Option<(usize, usize, String)>> = Mutex::new(None);
+/// Last animal loaded in the viewer: (root name, coat index, usable coat count).
+static ANIMAL_COAT_SEEN: Mutex<Option<(String, usize, usize)>> = Mutex::new(None);
+/// Animal root currently bound to `ANIMAL_COAT` (switching animals resets `ANIMAL_COAT` to 0).
+static ANIMAL_COAT_ROOT: Mutex<String> = Mutex::new(String::new());
 
 #[derive(Default, Clone)]
 pub struct Automation {
@@ -2211,6 +2217,7 @@ impl ModelView {
         }
         self.loading = true;
         *HEAD_SKIN_SEEN.lock().unwrap() = None;
+        *ANIMAL_COAT_SEEN.lock().unwrap() = None;
         self.status = format!("loading {query} …");
         let q = query.to_string();
         let ws = Workspace::new(&self.game, &self.work);
@@ -5158,6 +5165,36 @@ impl ModelView {
             });
             if let Some(k) = step {
                 HEAD_SKIN.store(k, std::sync::atomic::Ordering::Relaxed);
+                let lod = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| lod_level(&l.lods[l.lod]))
+                    .unwrap_or(0);
+                let q = self.query.clone();
+                self.keep_cam_once = true;
+                self.open(&q, lod, ui.ctx());
+            }
+            ui.separator();
+        }
+        let coat_seen = ANIMAL_COAT_SEEN.lock().unwrap().clone();
+        if let Some((_, i, n)) = coat_seen.filter(|(_, _, n)| *n > 1 && !self.loading) {
+            ui.heading("Coat");
+            let mut step = None;
+            ui.horizontal(|ui| {
+                if ui.button("◀").on_hover_text("Previous coat variation").clicked() {
+                    step = Some((i + n - 1) % n);
+                }
+                ui.label(format!("{} / {n}", i + 1));
+                if ui.button("▶").on_hover_text("Next coat variation").clicked() {
+                    step = Some((i + 1) % n);
+                }
+                if i > 0 && ui.button("Reset").on_hover_text("Back to default coat").clicked() {
+                    step = Some(0);
+                }
+            });
+            ui.label(egui::RichText::new("material preset coat variations (body, head and fur tint)").weak().small());
+            if let Some(k) = step {
+                ANIMAL_COAT.store(k, std::sync::atomic::Ordering::Relaxed);
                 let lod = self
                     .loaded
                     .as_ref()
@@ -8499,6 +8536,27 @@ fn load_query_sel(
     // animals: the fragment is a skeleton with a placeholder plane; add the textured parts
     let name = e.name.as_deref().unwrap_or("");
     if crate::assemble::is_animal(name) && e.rtype.as_deref() == Some("ft") {
+        // Switching to a different animal resets the coat variation back to default (0).
+        {
+            let mut cur_root = ANIMAL_COAT_ROOT.lock().unwrap();
+            if !cur_root.eq_ignore_ascii_case(name) {
+                *cur_root = name.to_string();
+                ANIMAL_COAT.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let coat_idx = ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed);
+        if let Ok(ps) = sixng_core::partskin::get(&ws.game) {
+            let ttpf = sixng_core::ttpf::global(&ws.game);
+            let pals = sixng_core::pedtint::palettes(&ws.game).ok();
+            let painted = |h: u64| ttpf.get(h).is_some_and(|(_, t)| matches!(t.dxgi_format, 29 | 72 | 75 | 78 | 91 | 99));
+            let tintable = |p: &sixng_core::partskin::Preset| {
+                !p.untinted() && p.tint[0] != 255 && ttpf.get(p.albedo).is_some() && pals.as_ref().is_some_and(|ps| ps.contains_key(&p.palette))
+            };
+            let n = ps.coat_count(name, painted, tintable);
+            if n > 1 {
+                *ANIMAL_COAT_SEEN.lock().unwrap() = Some((name.to_string(), coat_idx % n, n));
+            }
+        }
         let opts = crate::assemble::animal_options(&ix, name);
         let (selected, parts) = pick(&ix, &opts, &sel);
         let (m, _, names, _, skin, mut colours, mask, _, _) = load_parts(&a, &parts, cache, level, Some(model), &HashMap::new(), &ws.game, &[]);
@@ -10021,8 +10079,17 @@ fn export_load_shaped(
     // a content-pack part of an outfit is read from its own archive
     let a = &*sixng_core::packparts::archive_of(a, e);
     let shaped = shape != NEUTRAL_BODY;
+    let is_animal = e.name.as_deref().is_some_and(|n| sixng_core::partskin::animal_root(n).is_some());
+    let animal_coat = if is_animal { ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
     let shaped_dir = cache.join("shaped");
-    let cache = if shaped { shaped_dir.as_path() } else { cache };
+    let coat_dir = cache.join(format!("coat_{animal_coat}"));
+    let cache = if shaped {
+        shaped_dir.as_path()
+    } else if animal_coat > 0 {
+        coat_dir.as_path()
+    } else {
+        cache
+    };
     let body_shape = if shaped { sixng_core::bodyshape::parse_spec(&body_spec(&shape)).unwrap_or_default() } else { Vec::new() };
     // Heads are exported again each time (small), so the chosen face variant applies.
     let head = sixng_core::headskin::is_head(e.name.as_deref().unwrap_or(""));
@@ -10093,6 +10160,7 @@ fn export_load_shaped(
         lod: export::LodSelection::Default,
         body_shape,
         head_skin: HEAD_SKIN.load(std::sync::atomic::Ordering::Relaxed),
+        animal_coat,
         paint: None,
         tex_remap: Default::default(), ped_tints: Default::default(),
         part_skins: e.name.as_ref().filter(|_| !skins.is_empty()).map(|n| (n.to_ascii_lowercase(), skins.to_vec())).into_iter().collect(),

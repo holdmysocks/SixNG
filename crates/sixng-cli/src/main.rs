@@ -128,6 +128,10 @@ struct OutArgs {
     /// ethnicity; model.json `head_skin.count` says how many there are.
     #[arg(long, default_value_t = 0)]
     head_skin: usize,
+    /// Animal coat variation (`partskin`: 0 = default, 1+ cycles through
+    /// material preset coat variations; wraps around).
+    #[arg(long = "coat", default_value_t = 0)]
+    animal_coat: usize,
     /// Body colour of car-paint materials as sRGB hex (RRGGBB, or AARRGGBB
     /// as `sixng vehicles` lists it; alpha ignored). Without it paint is a
     /// neutral grey.
@@ -166,6 +170,7 @@ impl OutArgs {
                 }
             },
             head_skin: self.head_skin,
+            animal_coat: self.animal_coat,
             paint: self.paint.as_deref().map(|p| match sixng_core::material::parse_paint(p) {
                 Some(c) => c,
                 None => {
@@ -1034,6 +1039,10 @@ enum Cmd {
         /// Face variant for the head, as for extract.
         #[arg(long, default_value_t = 0)]
         head_skin: usize,
+        /// Animal coat variation (`partskin`: 0 = default, 1+ cycles through
+        /// material preset coat variations; wraps around).
+        #[arg(long, default_value_t = 0)]
+        coat: usize,
         /// Texture replacements, `old=new` 64-bit store hashes (hex), comma
         /// separated: a ped variation's skin / dirt / blood overrides, as
         /// `ped-variations` lists them (`tex_remap`).
@@ -1777,7 +1786,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, body_shape, head_skin, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, body_shape, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let prefix = character.to_ascii_lowercase();
@@ -1935,7 +1944,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 },
                 (None, None) => None,
             };
-            let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, paint: None, lod: lod.clone() };
+            let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone() };
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
             }
@@ -2994,7 +3003,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, paint: None, lod: lod.clone() };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: None, lod: lod.clone() };
             let (decals, left) = match livery {
                 Some(f) => {
                     let f = if f.as_os_str().is_empty() { sixng_core::vehlivery::saved_file(&ws.work, &want) } else { f.clone() };

@@ -471,6 +471,10 @@ pub struct ExportOptions {
     /// linked to the head, or into the automatic candidates; wraps around.
     #[serde(default)]
     pub head_skin: usize,
+    /// Animal coat variation index (`partskin`): 0 = default skin/coat,
+    /// 1+ cycles through the part's material preset coat variations (wraps around).
+    #[serde(default)]
+    pub animal_coat: usize,
     /// Body colour for car-paint materials (linear RGB 0..1), e.g. a wreck's
     /// colour from `sixng vehicles`. None = neutral grey stand-in.
     #[serde(default)]
@@ -1945,7 +1949,7 @@ pub(crate) struct BuiltDrawable {
 pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::DrawableInfo, dir: &Path, member: bool, o: &ExportOptions, item: &mut ExportedItem) -> BuiltDrawable {
     let (head, animal_tints) = match head_skin_shaders(a, e, &info.shaders, o, item) {
         Some(h) => (Some(h), Vec::new()),
-        None => match part_skin_shaders(a, e, &info.shaders, item) {
+        None => match part_skin_shaders(a, e, &info.shaders, o, item) {
             Some((sh, rec, tints)) => (Some((sh, rec)), tints),
             None => (None, Vec::new()),
         },
@@ -2831,6 +2835,7 @@ fn part_skin_shaders(
     a: &ArchiveInfo,
     e: &Entry,
     shaders: &[crate::drawable::Shader],
+    o: &ExportOptions,
     item: &mut ExportedItem,
 ) -> Option<(Vec<crate::drawable::Shader>, serde_json::Value, Vec<Option<(u32, [u8; 3])>>)> {
     let name = e.name.as_deref()?;
@@ -2838,7 +2843,7 @@ fn part_skin_shaders(
     let set = crate::ttpf::global(&game_root(a));
     let painted = |h: u64| set.get(h).is_some_and(|(_, t)| matches!(t.dxgi_format, 29 | 72 | 75 | 78 | 91 | 99));
     let bound = |s: &crate::drawable::Shader| s.textures.iter().find(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str())).and_then(|t| u64::from_str_radix(&t.hash64, 16).ok());
-    if !shaders.iter().any(|s| bound(s).is_some_and(|h| !painted(h))) {
+    if o.animal_coat == 0 && !shaders.iter().any(|s| bound(s).is_some_and(|h| !painted(h))) {
         return None;
     }
     let t = match crate::partskin::get(&game_root(a)) {
@@ -2861,11 +2866,11 @@ fn part_skin_shaders(
         .iter()
         .map(|s| {
             let mut s = s.clone();
-            let Some(b) = bound(&s).filter(|&h| !painted(h)) else {
+            let Some(b) = bound(&s).filter(|&h| o.animal_coat > 0 || !painted(h)) else {
                 tints.push(None);
                 return s;
             };
-            let Some(c) = t.choose_skin(name, b, painted, tintable) else {
+            let Some(c) = t.choose_skin_index(name, b, painted, tintable, o.animal_coat) else {
                 tints.push(None);
                 return s;
             };
@@ -2883,8 +2888,9 @@ fn part_skin_shaders(
             }
             recs.push(serde_json::json!({
                 "shader": s.index, "preset": format!("{:08x}", c.preset), "slot_source": c.slot_source, "slot_presets": c.count,
+                "index": c.index, "usable_presets": c.usable,
                 "albedo": format!("{:016x}", c.albedo), "normal": format!("{:016x}", c.normal), "replaced": format!("{b:016x}"),
-                "replaced_was": if set.get(b).is_some() { "a tint mask (linear format)" } else { "in no store" },
+                "replaced_was": if painted(b) { "painted (variation selected)" } else if set.get(b).is_some() { "a tint mask (linear format)" } else { "in no store" },
                 "tint": c.tint, "tint_palette": format!("{:08x}", c.palette),
                 "tint_baked": c.tinted,
             }));
@@ -2892,10 +2898,12 @@ fn part_skin_shaders(
         })
         .collect();
     if recs.is_empty() {
-        item.warnings.push("part skin: no preset with a painted or tint-mask colour texture for this part".into());
+        if o.animal_coat == 0 {
+            item.warnings.push("part skin: no preset with a painted or tint-mask colour texture for this part".into());
+        }
         return None;
     }
-    Some((sh, serde_json::json!({"preset": recs[0]["preset"], "shaders": recs}), tints))
+    Some((sh, serde_json::json!({"preset": recs[0]["preset"], "index": recs[0]["index"], "count": recs[0]["usable_presets"], "shaders": recs}), tints))
 }
 
 /// Skin joints for a drawable. Normally the drawable's own skeleton, bone k =
@@ -5200,7 +5208,7 @@ mod dictionary_tests {
         let a = ArchiveInfo { id: "levels.rpf".into(), path: work.join("levels.rpf"), size: archive.len() as u64, container: "rpf9".into() };
         crate::atomic::write(&a.path, archive).unwrap();
         let o = ExportOptions { out: work.join("out"), png: false, dds: false, raw: false,
-            force: false, skip_embedded_textures: true, lod: LodSelection::Default, body_shape: vec![], head_skin: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
+            force: false, skip_embedded_textures: true, lod: LodSelection::Default, body_shape: vec![], head_skin: 0, animal_coat: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
         let dir = o.out.join("models/levels").join(export_base_name(&e));
         fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("model.json");
