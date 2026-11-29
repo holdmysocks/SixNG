@@ -4318,6 +4318,9 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
     let total = entries.len() as u64;
     let done = AtomicU64::new(0);
     let jfile: std::sync::Mutex<Vec<&Entry>> = Default::default();
+    let cfile: std::sync::Mutex<Vec<&Entry>> = Default::default();
+    let rnet_file: std::sync::Mutex<Vec<&Entry>> = Default::default();
+    let rsta_file: std::sync::Mutex<Vec<&Entry>> = Default::default();
     let found: Vec<(String, Vec<crate::paths::Node>, Vec<Vec<u8>>)> = entries
         .par_iter()
         .filter_map(|e| {
@@ -4329,6 +4332,21 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
             let has_l = m.structs.contains_key(&crate::paths::LINK) && !m.objects(crate::paths::LINK).is_empty();
             if !m.objects(crate::paths::JUNCTION).is_empty() {
                 if let Ok(mut x) = jfile.lock() {
+                    x.push(*e);
+                }
+            }
+            if !m.objects(crate::paths::CORRIDOR).is_empty() {
+                if let Ok(mut x) = cfile.lock() {
+                    x.push(*e);
+                }
+            }
+            if m.structs.contains_key(&crate::paths::RAIL_NETWORK) && !m.objects(crate::paths::RAIL_TRACK).is_empty() {
+                if let Ok(mut x) = rnet_file.lock() {
+                    x.push(*e);
+                }
+            }
+            if m.structs.contains_key(&crate::paths::RAIL_STATION_LIST) && !m.objects(crate::paths::RAIL_STATION).is_empty() {
+                if let Ok(mut x) = rsta_file.lock() {
                     x.push(*e);
                 }
             }
@@ -4351,6 +4369,24 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
         ),
         None => (None, vec![]),
     };
+    let cf = cfile.into_inner().unwrap_or_default();
+    let (cid, corridors) = match cf.iter().max_by_key(|x| x.usize) {
+        Some(e) => (Some(e.id.clone()), Resource::load_sys(&a.path, e).map(|r| crate::paths::corridors(&r)).unwrap_or_default()),
+        None => (None, vec![]),
+    };
+    let rnf = rnet_file.into_inner().unwrap_or_default();
+    let rsf = rsta_file.into_inner().unwrap_or_default();
+    let rsta_res = rsf.iter().max_by_key(|x| x.usize).and_then(|e| Resource::load_sys(&a.path, e).ok().map(|r| (e.id.clone(), r)));
+    let (rid, rsid, rail) = match rnf.iter().max_by_key(|x| x.usize) {
+        Some(e) => (
+            Some(e.id.clone()),
+            rsta_res.as_ref().map(|(id, _)| id.clone()),
+            Resource::load_sys(&a.path, e)
+                .map(|r| crate::paths::rail_network(&r, rsta_res.as_ref().map(|(_, sr)| sr), &nodes, &links))
+                .unwrap_or_default(),
+        ),
+        None => (None, None, crate::paths::RailNetwork::default()),
+    };
     let dir = out.join("paths").join(a.id.trim_end_matches(".rpf"));
     fs::create_dir_all(&dir)?;
     let doc = serde_json::json!({
@@ -4359,8 +4395,13 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
         "note": "GTA V nodes*.ynd equivalent. speed: m/s from a half float (10/30/40/50 mph values). lanes_to/lanes_from per link direction; almost every link has its reverse. street: joaat of a lower-case location key (`sixng annotate` adds street_key, street_label and street_text). Nodes at z = 0.3 are boat paths.",
         "junction_file": jid,
         "junction_note": "junctions: node = junction node index; entrances with their node and turn paths (start/end points, length, target node); phases = traffic-light phases (duration s, lights as u64 hash + boxId). A junction with phases is signalised.",
-        "flags_note": "Node flag_names come from the PNF_ enum value hashes (34 of 51 recovered); unnamed bits are bitN. Link flag_names: GpsCanGoBothWays, ShortCut, LeadsToDeadEnd, LeadsFromDeadEnd are the game's PNLF_ names; [unpaved/track] (bit 5) and [two-way road] (bit 10) are inferred from geometry; [no ambient traffic?] (bit 6) is inferred from node traffic density (set on every link touching a density-0 node).",
-        "nodes": nodes, "links": links, "junctions": junctions,
+        "corridor_file": cid,
+        "corridor_note": "corridors (527ce554): directed road chains between junction endpoints with total distance (m), mean lanes_to, mean speed limit (m/s), and mean traffic density (0..15).",
+        "rail_file": rid,
+        "rail_stations_file": rsid,
+        "rail_note": "rail (79c42c7c + companion a9dd583f): tracks (0bd917c5, walked along RC_TrainTrack class-11 road nodes), junctions (a5db1937, with switch turn rules 4d68fbe6), and stops (f07e2f7d paired 1-to-1 with 27be6fdc platform descriptors).",
+        "flags_note": "Node flag_names come from the PNF_ enum value hashes (38 of 51 recovered); unnamed bits are bitN. Link flag_names: GpsCanGoBothWays, ShortCut, LeadsToDeadEnd, LeadsFromDeadEnd, SingleTrack are the game's PNLF_ names; [no ambient traffic?] (bit 6) and [two-way road] (bit 10) are inferred. Node road_class_name comes from RC_ enum hashes (10 of 14 recovered).",
+        "nodes": nodes, "links": links, "junctions": junctions, "corridors": corridors, "rail": rail,
     });
     crate::atomic::write(dir.join("graph.json"), serde_json::to_vec(&doc)?)?;
     Ok((nodes.len(), links.len(), bad))
