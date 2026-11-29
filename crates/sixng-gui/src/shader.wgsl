@@ -24,10 +24,10 @@ struct Frame {
 struct Mat {
     base: vec4<f32>,
     flags: vec4<u32>,     // x has-bits (1 base 2 normal 4 packed 8 emissive, 64 base on the fourth UV set), y cls, z alpha (0 opaque 1 mask 2 blend), w gap in bits 0-1 (0 ok 1 low 2 flat), bit 2 = verified RG metallic/roughness in t_pk (R = metal, G = roughness, B/A unread), bit 8 = stand-in surface with metallic in bits 16-23 and roughness in bits 24-31, bit 9 = base texture is a tint mask, bit 12 = an emissive shader of another class (lit by its emissive map), bit 13 = the packed map is a vehicle material map (with bit 10 = vehicle parts AO; without bit 10 = world 2-layer RG metallic/roughness), bit 14 = the emissive slot holds the part ramp image with the parts' surfaces, bit 5 = the packed map is ped skin's spec map (green = roughness) with the specular factor x 100 in bits 16-23, bit 6 = ped skin's engine detail bound (6 speculartex2, 7 / 8 the normal and control sheets; tiling in strand.yz, colour strength strand.w, normal strength tile.y), bit 7 = ped skin occlusion (strength tile.x); on skin tile.z = 1 + translucency bias when translucent (0 = none)
-    tile: vec4<f32>,      // fabric detail tile: x UV scale, y rotation, z mean grey value, w bound
+    tile: vec4<f32>,      // w: 1 = fabric detail tile (x UV scale, y rot, z mean), 2 = vehicle part ramps, 3 = 2-layer world (standard_2lyr/prop_2lyr_batch), 4 = 4-layer ground (standard_uber_4lyr*)
     emis: vec4<f32>,      // x emissive scale of the material (from the GLB's emissive strength), yzw the light's colour
     strand: vec4<f32>,    // x a strand piece's width factor this frame (stored over drawn strands; 1 otherwise)
-    glass: array<vec4<f32>, 4>, // ped glass transmission record: [σA, wA], [σB, wB], [d_base, d_max, p, h0], [k, t, d_mask, 1 = glass]
+    glass: array<vec4<f32>, 4>, // ped glass (glass[3].w = 1); when tile.w = 3 or 4 (glass[3].w = 0): 2-layer/4-layer UV & blend params
 };
 
 // rows of the part ramp image: 256 each of the first layer's palette rows,
@@ -1027,8 +1027,9 @@ struct VOut {
     @location(5) col: vec4<f32>,
     @location(6) extra: vec4<f32>,
     @location(7) tint: vec4<f32>,
-    // light a lit vehicle lamp adds (linear colour x intensity)
-    @location(8) lamp: vec3<f32>,
+    // skinned meshes (extra.x >= 0.5): lit vehicle lamp colour in rgb;
+    // unskinned meshes (extra.x < 0.5): smoothly interpolated _COLOR1.rgba
+    @location(8) lamp: vec4<f32>,
     // sticker zone, model of an assembled vehicle
     @location(9) @interpolate(flat) zone: vec2<u32>,
     // a strand ribbon's own dither seed (a hash of its point), so overlapping strands keep different samples
@@ -1076,7 +1077,7 @@ fn mesh_vertex(v: VIn) -> VOut {
     let w = m * vec4(v.pos, 1.0);
     var o: VOut;
     o.seed = (v.vi >> 1u) * 0x9e3779b9u;
-    o.lamp = lamp;
+    o.lamp = select(v.weights, vec4(lamp, 0.0), v.extra.x >= 0.5);
     var wp = w.xyz;
     var edge = v.tan.w;
     var uv1 = v.uv1;
@@ -1754,16 +1755,37 @@ fn mesh_out(i: VOut, ff: bool) -> MeshOut {
     return o;
 }
 
+fn unpack_nrm_xy(rg: vec2<f32>) -> vec3<f32> {
+    let xy = rg * 2.0 - 1.0;
+    return vec3(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
+}
+
+fn pick_uv3(sel: f32, u0: vec2<f32>, u1: vec2<f32>, u2: vec2<f32>) -> vec2<f32> {
+    if (sel < 0.5) { return u0; }
+    if (sel < 1.5) { return u1; }
+    return u2;
+}
+
 fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let fp = footprint(i.world);
-    let uv0_grad = max(length(dpdx(i.uv0)), length(dpdy(i.uv0)));
+    let uv0_dx = dpdx(i.uv0);
+    let uv0_dy = dpdy(i.uv0);
+    let uv1_dx = dpdx(i.uv1);
+    let uv1_dy = dpdy(i.uv1);
+    let uv2_dx = dpdx(i.uv23.xy);
+    let uv2_dy = dpdy(i.uv23.xy);
+    let uv0_grad = max(length(uv0_dx), length(uv0_dy));
     let has = M.flags.x;
     let cls = M.flags.y;
+    let is_ramp = M.tile.w > 1.5 && M.tile.w < 2.5;
+    let is_ml2 = M.tile.w > 2.5 && M.tile.w < 3.5;
+    let is_ml4 = M.tile.w > 3.5 && M.tile.w < 4.5;
+    let col1 = select(vec4(0.0), i.lamp, i.extra.x < 0.5);
     var base = M.base;
     // clothing with a fabric detail tile: the base texture's alpha marks the
     // texels of the sub-material the tile belongs to
     var weave_w = 0.0;
-    if ((has & 1u) != 0u) {
+    if (!is_ml4 && (has & 1u) != 0u) {
         // an upper body with its decorations is laid out in its second UV
         // set (both arms apart; UV0 is mirrored); bit 6 picks the fourth
         var bt = textureSample(t_base, samp, select(select(i.uv0, i.uv23.zw, (has & 64u) != 0u), i.uv1, (has & 128u) != 0u));
@@ -1772,7 +1794,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         if (M.tile.w > 0.5 && M.tile.w < 1.5) { weave_w = bt.a; bt.a = 1.0; }
         base = base * bt;
     }
-    if (M.flags.z == 1u) {
+    if (!is_ml4 && M.flags.z == 1u) {
         // gently lower the alpha cutoff at coarser mip levels in the 3D map so distant
         // tree canopies and foliage keep their coverage instead of thinning into sticks;
         // floor stays well above 0 so M.base.a == 0 hidden placeholders still discard
@@ -1788,10 +1810,16 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     var n = normalize(i.nrm);
     if (ff == (i.extra.w < 0.0)) { n = -n; }
     let tl = length(i.tan.xyz);
+    var tang = vec3(1.0, 0.0, 0.0);
+    var bitang = vec3(0.0, 1.0, 0.0);
+    if (tl > 0.1) {
+        tang = normalize(i.tan.xyz - n * dot(n, i.tan.xyz) / tl * tl);
+        bitang = cross(n, tang) * select(1.0, -1.0, i.tan.w < 0.0);
+    }
     // ped skin's engine detail (both skin programs; the two per-ped scales
     // on it are 1 up close, which the viewer takes: the strength fades out
     // from 6 to 9 m from the camera; the per-tile roughness term as 0)
-    let skin_det_on = (M.flags.w & 64u) != 0u && (M.flags.w & 256u) == 0u && (F.mode.y & 256u) == 0u;
+    let skin_det_on = !is_ml2 && !is_ml4 && (M.flags.w & 64u) != 0u && (M.flags.w & 256u) == 0u && (F.mode.y & 256u) == 0u;
     let det_gx = dpdx(i.uv0 * M.strand.yz);
     let det_gy = dpdy(i.uv0 * M.strand.yz);
     var sd: SkinDet;
@@ -1799,13 +1827,11 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     sd.c = 0.0;
     sd.mask = 0.0;
     if (skin_det_on) { sd = skin_detail(i.uv0, det_gx, det_gy); }
-    if ((has & 2u) != 0u && tl > 0.1) {
-        let t = normalize(i.tan.xyz - n * dot(n, i.tan.xyz) / tl * tl);
-        let b = cross(n, t) * select(1.0, -1.0, i.tan.w < 0.0);
+    if (!is_ml2 && !is_ml4 && (has & 2u) != 0u && tl > 0.1) {
         var tn = textureSample(t_nrm, samp, i.uv0).xyz * 2.0 - 1.0;
         if (skin_det_on) { tn = vec3(tn.xy + M.tile.y * sd.mask * sd.n, tn.z); }
         tn.z = sqrt(max(1.0 - tn.x * tn.x - tn.y * tn.y, 0.0));
-        n = normalize(t * tn.x + b * tn.y + n * tn.z);
+        n = normalize(tang * tn.x + bitang * tn.y + n * tn.z);
     }
     var rough = 0.75;
     var metal = 0.0;
@@ -1822,7 +1848,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // the low and the high of its surface
     var mat_blend = vec2(0.5);
     var sss_t = 0.0;
-    if ((has & 4u) != 0u && (M.flags.w & 8192u) != 0u) {
+    if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 8192u) != 0u) {
         let mm = textureSample(t_pk, samp, i.uv0);
         if ((M.flags.w & 1024u) != 0u) {
             // vehicle / weapon parts material map (`lyr0materialatex`): RG blends per-part
@@ -1836,13 +1862,13 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
             metal = mm.r;
             rough = clamp(mm.g, 0.04, 1.0);
         }
-    } else if ((has & 4u) != 0u && (M.flags.w & 4u) != 0u) {
+    } else if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 4u) != 0u) {
         // verified RG metallic/roughness map (`standard` `speculartex`, 2-layer `lyr0materialatex`):
         // R = metallic, G = roughness; B/A are unread by the game's world shaders
         let p = textureSample(t_pk, samp, i.uv0);
         metal = p.r;
         rough = clamp(p.g, 0.04, 1.0);
-    } else if ((has & 4u) != 0u && (M.flags.w & 32u) != 0u) {
+    } else if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 32u) != 0u) {
         // ped skin's spec map (`speculartex`): green is roughness, no metal,
         // as the game's studio skin program reads it (GGX alpha = roughness
         // squared). Red is the translucency (below), blue the occlusion.
@@ -1854,7 +1880,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         // occlusion: lerp(1, B, the material's strength); diffuse ambient x
         // it, specular ambient x its fourth root (below), direct light not
         if ((M.flags.w & 128u) != 0u) { ao = mix(1.0, sp.b, clamp(M.tile.x, 0.0, 1.0)); }
-    } else if ((has & 4u) != 0u && (F.mode.y & 255u) < 3u) {
+    } else if (!is_ml4 && (has & 4u) != 0u && (F.mode.y & 255u) < 3u) {
         let p = textureSample(t_pk, samp, i.uv0);
         if ((F.mode.y & 255u) == 0u) { rough = p.r; metal = p.g; ao = p.b; }
         else if ((F.mode.y & 255u) == 1u) { ao = p.r; rough = p.g; metal = p.b; }
@@ -1862,6 +1888,145 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         rough = clamp(rough, 0.04, 1.0);
     }
     var albedo = base.rgb;
+    // Two-layer world shaders (`standard_2lyr`, `prop_2lyr_batch`, tile.w == 3):
+    // blends layer 0 (UV0) and layer 1 (UV1) by _COLOR1.r + controltexturetex,
+    // normal blend by max(0, w - _COLOR1.g), then dirtdiffusetex overlay by alpha * _COLOR0.a.
+    if (is_ml2) {
+        let pm = u32(M.glass[2].w + 0.5);
+        var h = 0.0;
+        if ((pm & 8u) != 0u) {
+            let m_uv = select(i.uv0, i.uv1, M.glass[2].y >= 0.5);
+            let m_dx = select(uv0_dx, uv1_dx, M.glass[2].y >= 0.5);
+            let m_dy = select(uv0_dy, uv1_dy, M.glass[2].y >= 0.5);
+            let ctrl = textureSampleGrad(t_primer, samp, m_uv, m_dx, m_dy);
+            h = dot(ctrl, M.glass[1]);
+            if (M.glass[2].x > 0.5) { h = 1.0 - h; }
+        }
+        let t_w = clamp(col1.r * (1.0 + h), 0.0, 1.0);
+        let k_w = 1.0 / max(0.001, M.glass[0].x * M.glass[0].x);
+        let s_w = clamp(t_w / max(0.01, t_w + k_w * (1.0 - t_w)), 0.0, 1.0);
+        var w = clamp(s_w * M.glass[0].y + M.glass[0].z, 0.0, 1.0);
+        if ((pm & 1u) != 0u) {
+            let l1 = textureSampleGrad(t_em, samp, i.uv1, uv1_dx, uv1_dy);
+            if (M.glass[0].w > 0.5) { w = w * l1.a; }
+            albedo = mix(albedo, l1.rgb * M.base.rgb, w);
+        }
+        if ((pm & 4u) != 0u) {
+            let ma1 = textureSampleGrad(t_wear, samp, i.uv1, uv1_dx, uv1_dy);
+            metal = mix(metal, ma1.r, w);
+            rough = clamp(mix(rough, ma1.g, w), 0.04, 1.0);
+        }
+        if (tl > 0.1) {
+            var tn0 = vec3(0.0, 0.0, 1.0);
+            if ((has & 2u) != 0u) { tn0 = unpack_nrm_xy(textureSampleGrad(t_nrm, samp, i.uv0, uv0_dx, uv0_dy).rg); }
+            var tn = tn0;
+            if ((pm & 2u) != 0u) {
+                let tn1 = unpack_nrm_xy(textureSampleGrad(t_tile, samp, i.uv1, uv1_dx, uv1_dy).rg);
+                tn = normalize(mix(tn0, tn1, max(0.0, w - col1.g)));
+            }
+            if ((has & 2u) != 0u || (pm & 2u) != 0u) {
+                n = normalize(tang * tn.x + bitang * tn.y + n * tn.z);
+            }
+        }
+        if ((pm & 16u) != 0u) {
+            let d_uv = pick_uv3(M.glass[2].z, i.uv0, i.uv1, i.uv23.xy);
+            let d_dx = pick_uv3(M.glass[2].z, uv0_dx, uv1_dx, uv2_dx);
+            let d_dy = pick_uv3(M.glass[2].z, uv0_dy, uv1_dy, uv2_dy);
+            let dirt = textureSampleGrad(t_dust, samp, d_uv, d_dx, d_dy);
+            albedo = mix(albedo, dirt.rgb, clamp(dirt.a * i.col.a, 0.0, 1.0));
+        }
+    }
+    // Four-layer ground shaders (`standard_uber_4lyr*`, tile.w == 4):
+    // blends 4 scaled detail layers by section `lookuptexture` (R/G/B/remainder,
+    // overridden by _COLOR1 when _COLOR1.a > 0), plus macro tint & macro normal.
+    if (is_ml4) {
+        let pm = u32(M.glass[3].z + 0.5);
+        let s0 = select(M.glass[0].xy, vec2(128.0), dot(M.glass[0].xy, M.glass[0].xy) < 1e-6);
+        let s1 = select(M.glass[1].xy, vec2(1.0), dot(M.glass[1].xy, M.glass[1].xy) < 1e-6);
+        let u0_s = i.uv0 * s0 + M.glass[0].zw;
+        let dx0_s = uv0_dx * s0;
+        let dy0_s = uv0_dy * s0;
+        let u1_s = i.uv1 * s1 + M.glass[1].zw;
+        let dx1_s = uv1_dx * s1;
+        let dy1_s = uv1_dy * s1;
+        var w = vec4(1.0, 0.0, 0.0, 0.0);
+        if ((pm & 1u) != 0u) {
+            let l_uv = pick_uv3(M.glass[3].x, i.uv0, i.uv1, i.uv23.xy);
+            let l_dx = pick_uv3(M.glass[3].x, uv0_dx, uv1_dx, uv2_dx);
+            let l_dy = pick_uv3(M.glass[3].x, uv0_dy, uv1_dy, uv2_dy);
+            let lk = textureSampleGrad(t_pk, samp, l_uv, l_dx, l_dy).rgb;
+            w = vec4(lk.r, lk.g, lk.b, clamp(1.0 - lk.r - lk.g - lk.b, 0.0, 1.0));
+        }
+        if (col1.a > 0.001) {
+            let vw = vec4(col1.r, col1.g, col1.b, clamp(1.0 - col1.r - col1.g - col1.b, 0.0, 1.0));
+            w = mix(w, vw, col1.a);
+        }
+        if ((has & 1u) == 0u) { w.x = 0.0; }
+        if ((pm & 2u) == 0u) { w.y = 0.0; }
+        if ((pm & 4u) == 0u) { w.z = 0.0; }
+        if ((pm & 8u) == 0u) { w.w = 0.0; }
+        let wsum = w.x + w.y + w.z + w.w;
+        if (wsum > 1e-4) {
+            w = w / wsum;
+        } else {
+            w = vec4(1.0, 0.0, 0.0, 0.0);
+        }
+        var c_sum = vec3(0.0);
+        if (w.x > 0.001 && (has & 1u) != 0u) {
+            let u = select(u0_s, u1_s, M.glass[2].x >= 0.5);
+            let gx = select(dx0_s, dx1_s, M.glass[2].x >= 0.5);
+            let gy = select(dy0_s, dy1_s, M.glass[2].x >= 0.5);
+            c_sum += textureSampleGrad(t_base, samp, u, gx, gy).rgb * w.x;
+        }
+        if (w.y > 0.001 && (pm & 2u) != 0u) {
+            let u = select(u0_s, u1_s, M.glass[2].y >= 0.5);
+            let gx = select(dx0_s, dx1_s, M.glass[2].y >= 0.5);
+            let gy = select(dy0_s, dy1_s, M.glass[2].y >= 0.5);
+            c_sum += textureSampleGrad(t_em, samp, u, gx, gy).rgb * w.y;
+        }
+        if (w.z > 0.001 && (pm & 4u) != 0u) {
+            let u = select(u0_s, u1_s, M.glass[2].z >= 0.5);
+            let gx = select(dx0_s, dx1_s, M.glass[2].z >= 0.5);
+            let gy = select(dy0_s, dy1_s, M.glass[2].z >= 0.5);
+            c_sum += textureSampleGrad(t_tile, samp, u, gx, gy).rgb * w.z;
+        }
+        if (w.w > 0.001 && (pm & 8u) != 0u) {
+            let u = select(u0_s, u1_s, M.glass[2].w >= 0.5);
+            let gx = select(dx0_s, dx1_s, M.glass[2].w >= 0.5);
+            let gy = select(dy0_s, dy1_s, M.glass[2].w >= 0.5);
+            c_sum += textureSampleGrad(t_wear, samp, u, gx, gy).rgb * w.w;
+        }
+        albedo = M.base.rgb * select(c_sum, vec3(1.0), wsum <= 1e-4);
+        let t_uv = pick_uv3(M.glass[3].y, i.uv0, i.uv1, i.uv23.xy);
+        let t_dx = pick_uv3(M.glass[3].y, uv0_dx, uv1_dx, uv2_dx);
+        let t_dy = pick_uv3(M.glass[3].y, uv0_dy, uv1_dy, uv2_dy);
+        if ((pm & 16u) != 0u) {
+            // section-wide macro tint preserves 4 m detail luminance while adding large-scale variation
+            let mt = textureSampleGrad(t_primer, samp, t_uv, t_dx, t_dy).rgb;
+            let lum = dot(albedo, vec3(0.2125, 0.7154, 0.0721));
+            let tinted = mt * clamp(lum / 0.22, 0.35, 1.8);
+            albedo = mix(albedo, tinted, 0.38);
+        }
+        if (tl > 0.1) {
+            var tn = vec3(0.0, 0.0, 1.0);
+            if ((has & 2u) != 0u && w.x > 0.001) {
+                let u = select(u0_s, u1_s, M.glass[2].x >= 0.5);
+                let gx = select(dx0_s, dx1_s, M.glass[2].x >= 0.5);
+                let gy = select(dy0_s, dy1_s, M.glass[2].x >= 0.5);
+                let n0 = unpack_nrm_xy(textureSampleGrad(t_nrm, samp, u, gx, gy).rg);
+                tn = normalize(mix(tn, n0, w.x));
+            }
+            if ((pm & 32u) != 0u) {
+                let mn = unpack_nrm_xy(textureSampleGrad(t_dust, samp, t_uv, t_dx, t_dy).rg);
+                tn = normalize(vec3(tn.xy + mn.xy * 0.5, max(tn.z * mn.z, 0.1)));
+            }
+            if ((has & 2u) != 0u || (pm & 32u) != 0u) {
+                n = normalize(tang * tn.x + bitang * tn.y + n * tn.z);
+            }
+        }
+        rough = 0.85;
+        metal = 0.0;
+    }
     // the model's tint palette entry multiplies the base colour
     if (F.misc3.x > 0.5) { albedo = albedo * i.tint.rgb; }
     // ped skin's detail control (it can only darken)
@@ -1874,7 +2039,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // read at the column the layer detail texture's green gives at this
     // pixel (the vertex tint holds the row at that texture's mean). The
     // rows come as an image with one row per part id (vertex colour alpha).
-    if (M.tile.w > 1.5) {
+    if (is_ramp) {
         let g = textureSample(t_tile, samp, i.uv0).g;
         let id = floor(i.col.a * 255.0 + 0.5);
         albedo = base.rgb * textureSampleLevel(t_em, samp, vec2(clamp(g, 0.004, 0.996), (id + 0.5) / RAMP_ROWS), 0.0).rgb;
@@ -2058,7 +2223,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let wear_dy = dpdy(wear_uv);
     var wear_amt = F.jitter.w;
     let wear_mask = (M.flags.w & 0x8000u) != 0u;
-    let wear_on = M.tile.w > 1.5 || wear_mask;
+    let wear_on = is_ramp || wear_mask;
     if (wear_on && wear_amt < 0.0) {
         wear_amt = textureLoad(t_em, vec2(11, 768 + i32(floor(i.col.a * 255.0 + 0.5))), 0).a;
     }
@@ -2069,7 +2234,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         // first wear layer's palette column from its red (the base paint's
         // from its green) and the 4th wear channel from its blue
         var dt = vec4(0.0);
-        if (M.tile.w > 1.5) {
+        if (is_ramp) {
             dt = textureSample(t_tile, samp, i.uv0);
             u = clamp(dt.r, 0.004, 0.996);
             k = clamp(dt.b * wear_amt * 2.0, 0.0, 1.0);
@@ -2226,7 +2391,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
                     let ga = (textureLoad(t_em, vec2(76, row), 0).a * i.col.g + textureLoad(t_em, vec2(77, row), 0).a) * t.g;
                     dust_sgn = clamp((2.0 * textureLoad(t_em, vec2(84, row), 0).a - 1.0) * dr + ga + (2.0 * textureLoad(t_em, vec2(86, row), 0).a - 1.0) * db, -1.0, 1.0);
                 }
-                tone_on = M.tile.w > 1.5;
+                tone_on = is_ramp;
             } else {
                 let t = wear_threshold(wear_amt);
                 k = smoothstep(t, t + 0.08, m.g);
@@ -2296,7 +2461,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     }
     // class 7, or an emissive shader of another class (flags.w bit 12:
     // a bulb's emissive layer, a neon tube), which lights by its emissive map
-    if (cls == 7u || ((M.flags.w & 4096u) != 0u && (has & 8u) != 0u)) {
+    if (!is_ml2 && !is_ml4 && (cls == 7u || ((M.flags.w & 4096u) != 0u && (has & 8u) != 0u))) {
         var e = albedo;
         if ((has & 8u) != 0u) { e = textureSample(t_em, samp, i.uv0).rgb; }
         emissive = e * M.emis.yzw * F.misc.y * M.emis.x;
@@ -2311,11 +2476,13 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     }
     // vehicle lamps: a lamp's own emissive mesh (bit 11) is lit only while
     // its bone is; reflectors and lenses on a lit lamp bone glow in its colour
-    let lamp_i = max(i.lamp.r, max(i.lamp.g, i.lamp.b));
+    // (only skinned meshes carry lamp glow in i.lamp; unskinned carry _COLOR1)
+    let lamp_rgb = select(vec3(0.0), i.lamp.rgb, i.extra.x >= 0.5);
+    let lamp_i = max(lamp_rgb.r, max(lamp_rgb.g, lamp_rgb.b));
     if ((M.flags.w & 2048u) != 0u) {
         emissive = emissive * min(lamp_i, 1.5);
     } else if (lamp_i > 0.001) {
-        emissive = emissive + i.lamp * F.misc.y;
+        emissive = emissive + lamp_rgb * F.misc.y;
         if (cls == 5u || cls == 6u) { alpha = max(alpha, min(lamp_i, 1.0) * 0.85); }
     }
     // brake heat (instance extra.z < 0, set on brake discs): a hot disc
