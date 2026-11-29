@@ -11,11 +11,17 @@
 //! - layers (`ef888d7e`, +160, array of struct `77f0121d`, 320 bytes).
 //!
 //! A layer holds:
-//! - up to five decal textures (`5adaff50`, u64), which live in the stores
+//! - up to five fixed-slot decal textures (`5adaff50`, `[u64; 5]`: 0 diffuse,
+//!   1 normal, 2 spec, 3 spec2, 4 fifth target), stored in
 //!   `data/ttdb/peds/decorations_*`;
-//! - three ink colours (`0d23ee2d`, ARGB);
+//! - five constant target colours (`10c4c2d8`, `[u32; 5]`, `0xAABBGGRR`
+//!   sRGB for slot 0), used when the matching constant-target flag is set;
+//! - three ink colours (`0d23ee2d`, `0xAAVVSSHH`);
 //! - a clip quad (`207eec03`, four edges `x0 y0 x1 y1` in the part's UV);
-//! - flags, opacity (`c88b9e6d`), saturation, a mode (0..5);
+//! - flags (`4b621302`, copied verbatim to the shader record, with only
+//!   [`SKIP_UV_TRANSFORM`] ORed in by the CPU baker when a layer names its
+//!   own projection mesh — none do in retail data), opacity (`c88b9e6d`),
+//!   saturation, a mode (0..5);
 //! - the UV transform (`8b424621`, a 3x3 matrix stored as three vec4 rows).
 //!
 //! Placement, from the game's bake shader (`PS_BakeDecorations`) and checked
@@ -99,8 +105,21 @@
 //! zoom into one region) are baked on the ped's own mesh and keep the rules
 //! below.
 //!
-//! Left out: mask decals on a layer with no ink, which the game colours at
-//! run time.
+//! Flag bits verified against `PS_BakeDecorations` and the CPU bake job
+//! builder: `0x2` ([`REGION_MASK`]), `0x4` ([`MASK`]), `0x8` ([`WRAP_U`]),
+//! `0x10` ([`WRAP_V`]; `0x1c` is a tiling mask), `0x20` ([`SEAM_WRAP`]),
+//! `0x40` ([`REGION_VERTEX`]), `0x400`/`0x800` (fold U/V), `0x0010_0000`
+//! ([`CONST_DIFFUSE`]), `0x0400_0000`/`0x0800_0000`/`0x1000_0000`
+//! (Multiply/Screen/Overlay), `0x2000_0000` ([`STOCHASTIC_DITHER`]),
+//! `0x4000_0000` ([`SKIP_UV_TRANSFORM`]: set by CPU when a layer carries its
+//! own 3D projection, skipping the 3x3 projective UV transform in the pixel
+//! shader), and `0x8000_0000` ([`MASK_INVERTED`]).
+//!
+//! Safety skip: the CPU baker applies no runtime tint to uninked layers
+//! (an ink word like `0xff00_ff00` is literal opaque black HSV, not a
+//! sentinel), and nearly every uninked mask in the catalogue is a [`MASK`]
+//! layer; any remaining uninked mask decal on a non-mask layer is left out
+//! and counted in [`Skipped::uncoloured_masks`].
 
 use crate::pso::Pso;
 use rayon::prelude::*;
@@ -124,9 +143,9 @@ pub const TAG: u32 = 0xd9f1_087b;
 /// them when no part has that item category.
 pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4492_5bfd, "body lower"), (0x378a_d10c, "head")];
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 15;
+pub const BAKE_RULE: u32 = 16;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -137,8 +156,13 @@ pub const DEFAULT_SKIN_TONE: u32 = 0xac23_15da;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
-    /// Decal textures (non-zero ones of the five, in order).
+    /// Decal texture slots in PSO order (`0` diffuse, `1` normal, `2` spec,
+    /// `3` spec2, `4` fifth target), with trailing zeros omitted.
     pub textures: Vec<u64>,
+    /// Constant diffuse colour (`10c4c2d8[0]`, `0xAABBGGRR` sRGB), used
+    /// when [`CONST_DIFFUSE`] (`0x0010_0000`) is set.
+    #[serde(default)]
+    pub const_diffuse: u32,
     /// Ink words, `0xAAVVSSHH` (HSV and alpha; see [`ink_stops`]).
     pub colours: [u32; 3],
     /// Clip quad: four edges `[x0, y0, x1, y1]` in the part's UV
@@ -237,8 +261,13 @@ fn read_layer(p: &Pso, o: usize, m: &impl Fn(u32) -> Option<usize>) -> Option<La
     let clip = at(0x207e_ec03)?;
     let uv = at(0x8b42_4621)?;
     let p3 = at(0x6eea_8588);
+    let mut textures: Vec<u64> = (0..5).map(|i| le64(d, tex + 8 * i)).collect();
+    while textures.last() == Some(&0) {
+        textures.pop();
+    }
     Some(Layer {
-        textures: (0..5).map(|i| le64(d, tex + 8 * i)).filter(|&h| h != 0).collect(),
+        textures,
+        const_diffuse: at(0x10c4_c2d8).map_or(0, |x| le32(d, x)),
         colours: std::array::from_fn(|i| le32(d, col + 4 * i)),
         clip: std::array::from_fn(|i| std::array::from_fn(|k| f32at(d, clip + 16 * i + 4 * k))),
         flags: at(0x4b62_1302).map_or(0, |x| le32(d, x)),
@@ -693,12 +722,41 @@ impl Layer {
         self.colours.iter().any(|c| c >> 24 != 0)
     }
 
-    /// Head makeup: an ink whose `p3` row has a non-zero fourth value. The
-    /// game then moves that ink toward another colour (a palette lookup in
-    /// another colour space) that is not decoded, so such layers are not
-    /// baked.
+    /// Head makeup: an ink whose `p3` row has a non-zero fourth value,
+    /// shifted toward the ped's skin tone in CIELAB ([`makeup_ink`]).
+    /// An ink word such as `0xff00_ff00` is literal opaque black HSV
+    /// (`H=0, S=255, V=0, A=255`), not a sentinel.
     pub fn is_makeup(&self) -> bool {
         (0..3).any(|i| self.colours[i] >> 24 != 0 && self.p3[i][3] != 0.0)
+    }
+
+    /// Slot 0 (diffuse) texture hash, if present. Never falls back to
+    /// normal/specular slots (`1..5`).
+    pub fn diffuse_texture(&self) -> Option<u64> {
+        self.textures.first().copied().filter(|&h| h != 0)
+    }
+
+    /// Constant diffuse RGBA in linear light when [`CONST_DIFFUSE`] is set:
+    /// `const_diffuse` (`0xAABBGGRR` sRGB) converted to linear RGB (quantised
+    /// to bytes as the game's CPU baker packs it) plus linear alpha.
+    pub fn const_diffuse_rgba(&self) -> [f32; 4] {
+        let [r, g, b, a] = self.const_diffuse.to_le_bytes().map(|x| x as f32 / 255.0);
+        let q = |x: f32| (srgb_to_lin(x).clamp(0.0, 1.0) * 255.0 + 0.5).trunc() / 255.0;
+        [q(r), q(g), q(b), a]
+    }
+
+    /// Periodic seam shift ([`SEAM_WRAP`], `0x20`): shifts decal U by `±m00`
+    /// and V by `±m11` when that lands inside `0..1`, so a decal crossing a
+    /// `0/1` UV wrap seam stays continuous without tiling.
+    pub fn seam_wrap(&self, du: f32, dv: f32) -> (f32, f32) {
+        if self.flags & SEAM_WRAP == 0 {
+            return (du, dv);
+        }
+        let shift = |x: f32, m: f32| {
+            let a = if x - m > 0.0 { x - m } else { x };
+            if x + m < 1.0 { x + m } else { a }
+        };
+        (shift(du, self.uv[0][0]), shift(dv, self.uv[1][1]))
     }
 
     /// The layer with its makeup inks moved toward the skin tone
@@ -781,24 +839,36 @@ pub fn saturate(c: [f32; 3], s: f32) -> [f32; 3] {
 /// (linear colour, coverage).
 ///
 /// Ink 0 colours the whole decal: its gradient at the decal's green, times
-/// ink 0's alpha; with ink 0 off, the decal's own colour. Ink 1 then covers
-/// that by `alpha(ink 1) x red`, and ink 2 by `alpha(ink 2) x blue`, each
-/// with its own gradient at green. Saturation follows; coverage is the
-/// decal's alpha x the layer's opacity.
+/// ink 0's alpha; with all three inks off, the decal keeps its own colour.
+/// Ink 1 then covers by `alpha(ink 1) x red`, and ink 2 by
+/// `alpha(ink 2) x blue`, each with its own gradient at green. When ink 0
+/// is off while ink 1 or ink 2 is on, `PS_BakeDecorations` starts colour
+/// and alpha at 0 and caps alpha at `min(max(prev, ch), decal.a)` per
+/// active secondary ink. Saturation follows; coverage is the resulting
+/// alpha x the layer's opacity.
 pub fn shade(l: &Layer, t: [f32; 4]) -> ([f32; 3], f32) {
+    let (c, a) = shade_raw(l, t);
+    (c, (a * l.opacity).clamp(0.0, 1.0))
+}
+
+/// Like [`shade`], returning `(linear colour, pre-opacity decal alpha)`.
+fn shade_raw(l: &Layer, t: [f32; 4]) -> ([f32; 3], f32) {
     let inks = l.colours.map(ink_stops);
-    let mut c = match &inks[0] {
-        Some(s) => gradient(s, t[1]).map(|x| x * s[1][3]),
-        None => [t[0], t[1], t[2]],
+    let any_secondary = inks[1].is_some() || inks[2].is_some();
+    let (mut c, mut a) = match &inks[0] {
+        Some(s) => (gradient(s, t[1]).map(|x| x * s[1][3]), t[3]),
+        None if any_secondary => ([0.0; 3], 0.0),
+        None => ([t[0], t[1], t[2]], t[3]),
     };
     for (ink, ch) in [(&inks[1], t[0]), (&inks[2], t[2])] {
         if let Some(s) = ink {
             let w = s[1][3] * ch;
             let g = gradient(s, t[1]);
             c = std::array::from_fn(|i| g[i] * w + c[i] * (1.0 - w));
+            a = a.max(ch).min(t[3]);
         }
     }
-    (saturate(c, l.saturation), (t[3] * l.opacity).clamp(0.0, 1.0))
+    (saturate(c, l.saturation), a.clamp(0.0, 1.0))
 }
 
 /// An RGBA8 image.
@@ -841,10 +911,47 @@ impl Image {
         std::array::from_fn(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
     }
 
+    /// Bilinear sample with per-axis wrap (`WRAP_U` / `WRAP_V`): wrapped axes
+    /// tile across `0..1`, while non-wrapped axes return transparent black
+    /// outside `0..1` (matching the baker's D3D12 `BORDER` / `WRAP` samplers).
+    pub fn sample_wrapped(&self, u: f32, v: f32, wrap_u: bool, wrap_v: bool) -> [f32; 4] {
+        if (!wrap_u && !(0.0..=1.0).contains(&u)) || (!wrap_v && !(0.0..=1.0).contains(&v)) {
+            return [0.0; 4];
+        }
+        let coord = |t: f32, n: u32, wrap: bool| -> (u32, u32, f32) {
+            let nf = n as f32;
+            if wrap {
+                let x = (t.rem_euclid(1.0) * nf - 0.5).rem_euclid(nf);
+                let x0 = x.floor() as u32 % n;
+                let x1 = (x0 + 1) % n;
+                (x0, x1, x - x.floor())
+            } else {
+                let x = (t * nf - 0.5).clamp(0.0, nf - 1.0);
+                let x0 = x.floor() as u32;
+                let x1 = (x0 + 1).min(n - 1);
+                (x0, x1, x - x0 as f32)
+            }
+        };
+        let (x0, x1, fx) = coord(u, self.w, wrap_u);
+        let (y0, y1, fy) = coord(v, self.h, wrap_v);
+        let px = |x: u32, y: u32| -> [f32; 4] {
+            let o = 4 * (y as usize * self.w as usize + x as usize);
+            std::array::from_fn(|i| self.rgba[o + i] as f32 / 255.0)
+        };
+        let (a, b, c, d) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+        std::array::from_fn(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+    }
+
     /// A sample as the shader sees it: colour in linear light for an sRGB
     /// image (the sampler decodes it), the stored values otherwise.
     pub fn shader_sample(&self, u: f32, v: f32) -> [f32; 4] {
         let t = self.sample(u, v);
+        if self.srgb { [srgb_to_lin(t[0]), srgb_to_lin(t[1]), srgb_to_lin(t[2]), t[3]] } else { t }
+    }
+
+    /// Like [`Image::shader_sample`], using [`Image::sample_wrapped`].
+    pub fn shader_sample_wrapped(&self, u: f32, v: f32, wrap_u: bool, wrap_v: bool) -> [f32; 4] {
+        let t = self.sample_wrapped(u, v, wrap_u, wrap_v);
         if self.srgb { [srgb_to_lin(t[0]), srgb_to_lin(t[1]), srgb_to_lin(t[2]), t[3]] } else { t }
     }
 }
@@ -858,12 +965,13 @@ pub struct Skipped {
     /// to start from.
     pub makeup: usize,
     /// Mask decals ([`Image::is_mask`]) on a layer with no ink that is not
-    /// itself a mask ([`MASK`]): how the game colours them is not decoded.
+    /// itself a mask ([`MASK`]): skipped as a safety guard (the baker has no
+    /// runtime colour override for uninked layers).
     pub uncoloured_masks: usize,
 }
 
 /// Bake layers, in order, into a part's colour texture (sRGB RGBA8; its
-/// alpha is kept). `decal` gives a layer's first decal texture;
+/// alpha is kept). `decal` gives a layer's diffuse decal texture (slot 0);
 /// `skin_tone` is the ped's skin tone word ([`Catalogue::skin_tone_word`]),
 /// which head makeup starts from; `space` places the texture's UV in the
 /// decoration space ([`Space`]). Makeup with no skin tone, uncoloured
@@ -874,6 +982,26 @@ pub struct Skipped {
 /// UV scales the coverage by `1 - (1 - a) x opacity`, and the loop goes on
 /// after it, so a mask is never drawn itself).
 pub const MASK: u32 = 0x4;
+/// Layer flag: wrap U (`D3D12_TEXTURE_ADDRESS_MODE_WRAP`) instead of
+/// transparent-black `BORDER` sampling on diffuse/mask decals. Together with
+/// [`MASK`] and [`WRAP_V`] (`0x1c`), this forms a tiling mask layer.
+pub const WRAP_U: u32 = 0x8;
+/// Layer flag: wrap V (`D3D12_TEXTURE_ADDRESS_MODE_WRAP`) instead of
+/// transparent-black `BORDER` sampling on diffuse/mask decals.
+pub const WRAP_V: u32 = 0x10;
+/// Layer flag: shift decal U by `±m00` and V by `±m11` when that lands
+/// inside `0..1`, keeping a decal continuous across a `0/1` UV wrap seam.
+pub const SEAM_WRAP: u32 = 0x20;
+/// Layer flag: skip diffuse texture sampling and use [`Layer::const_diffuse`]
+/// (`10c4c2d8[0]`, sRGB `0xAABBGGRR`) directly.
+pub const CONST_DIFFUSE: u32 = 0x0010_0000;
+/// Layer flag: stochastic screen-door alpha dither against
+/// `fract(127507 * cos(23.1407 * du + 2.66514 * dv))`.
+pub const STOCHASTIC_DITHER: u32 = 0x2000_0000;
+/// Shader-record flag ORed in by the CPU baker when a layer carries its own
+/// 3D projection mesh (`layer + 0x00 != 0`; none in retail data): skips the
+/// 3x3 projective UV matrix multiply in `PS_BakeDecorations`.
+pub const SKIP_UV_TRANSFORM: u32 = 0x4000_0000;
 /// Mask flag: the mask's alpha is inverted (`1 - a`): it cuts out.
 pub const MASK_INVERTED: u32 = 0x8000_0000;
 
@@ -898,11 +1026,17 @@ impl Layer {
     }
 
     /// How much of the masked layer shows at record-space UV `(u, v)`:
-    /// `1 - (1 - a) x opacity`, `a` the mask decal's alpha there (clamped
-    /// to its edge texels; inverted with [`MASK_INVERTED`]).
+    /// `1 - (1 - a) x opacity`, `a` the mask decal's alpha there (wrapping
+    /// on axes with [`WRAP_U`] / [`WRAP_V`], else transparent-black border
+    /// outside `0..1`; inverted with [`MASK_INVERTED`]).
     pub fn mask_factor(&self, t: &Image, u: f32, v: f32) -> f32 {
-        let Some((du, dv)) = decal_uv(&self.uv, u, v) else { return 1.0 };
-        let mut a = t.shader_sample(du.clamp(0.0, 1.0), dv.clamp(0.0, 1.0))[3];
+        let (du, dv) = if self.flags & SKIP_UV_TRANSFORM != 0 {
+            (u, v)
+        } else {
+            let Some(uv) = decal_uv(&self.uv, u, v) else { return 1.0 };
+            uv
+        };
+        let mut a = t.shader_sample_wrapped(du, dv, self.flags & WRAP_U != 0, self.flags & WRAP_V != 0)[3];
         if self.flags & MASK_INVERTED != 0 {
             a = 1.0 - a;
         }
@@ -1121,7 +1255,7 @@ pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
             }
         }
         // a mask whose decal is missing leaves the layer whole
-        let mask = mask.and_then(|m| Some((m, m.textures.first().and_then(|&x| decal(x))?)));
+        let mask = mask.and_then(|m| Some((m, m.diffuse_texture().and_then(decal)?)));
         let made;
         let l = if l.is_makeup() {
             let Some(base) = skin_tone else {
@@ -1133,14 +1267,27 @@ pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
         } else {
             l
         };
-        let Some(t) = l.textures.first().and_then(|&x| decal(x)) else {
-            skipped.missing += 1;
-            continue;
+        let const_diff = l.flags & CONST_DIFFUSE != 0;
+        let tex = if const_diff {
+            None
+        } else {
+            let Some(t) = l.diffuse_texture().and_then(decal) else {
+                skipped.missing += 1;
+                continue;
+            };
+            if !l.uses_ink() && t.is_mask() {
+                skipped.uncoloured_masks += 1;
+                continue;
+            }
+            Some(t)
         };
-        if !l.uses_ink() && t.is_mask() {
-            skipped.uncoloured_masks += 1;
-            continue;
-        }
+        let const_rgba = const_diff.then(|| {
+            let c = l.const_diffuse_rgba();
+            (saturate([c[0], c[1], c[2]], l.saturation), c[3])
+        });
+        let (wrap_u, wrap_v) = (l.flags & WRAP_U != 0, l.flags & WRAP_V != 0);
+        let dither = l.flags & STOCHASTIC_DITHER != 0;
+        let skip_uv = l.flags & SKIP_UV_TRANSFORM != 0;
         let blend = l.blend();
         // a whole sheet (no transform) is drawn in the part's own layout:
         // on the upper body that is its second UV set, both sides
@@ -1165,26 +1312,42 @@ pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
                     continue;
                 }
                 let (fu, fv) = l.fold(u, v);
-                let Some((du, dv)) = decal_uv(&l.uv, fu, fv) else { continue };
-                // outside the decal: nothing (its edges are clear in every
-                // decal checked, so this matches clamping too)
-                if !(0.0..=1.0).contains(&du) || !(0.0..=1.0).contains(&dv) {
-                    continue;
-                }
-                let (c, mut k) = shade(l, t.shader_sample(du, dv));
-                if let Some((m, mt)) = &mask {
-                    k *= m.mask_factor(mt, u, v);
-                }
-                // the shader starts the coverage at min(opacity, z), not
-                // at the opacity
+                let (du, dv) = if skip_uv {
+                    (fu, fv)
+                } else {
+                    let Some(uv) = decal_uv(&l.uv, fu, fv) else { continue };
+                    uv
+                };
+                let (du, dv) = l.seam_wrap(du, dv);
+                let (c, decal_a) = if let Some(cr) = const_rgba {
+                    cr
+                } else {
+                    if (!wrap_u && !(0.0..=1.0).contains(&du)) || (!wrap_v && !(0.0..=1.0).contains(&dv)) {
+                        continue;
+                    }
+                    let t = tex.as_ref().unwrap().shader_sample_wrapped(du, dv, wrap_u, wrap_v);
+                    shade_raw(l, t)
+                };
+                // the shader starts coverage at min(opacity, z), scales by
+                // mask_factor, then multiplies by decal_a
+                let mut cov_scale = l.opacity;
                 if let Some(cap) = cap {
                     let z = cap[y * w + x] as f32 / 255.0;
-                    if l.opacity > 0.0 && z < l.opacity {
-                        k *= z / l.opacity;
-                    }
+                    cov_scale = cov_scale.min(z);
                 }
+                if let Some((m, mt)) = &mask {
+                    cov_scale *= m.mask_factor(mt, u, v);
+                }
+                let mut k = (decal_a * cov_scale).clamp(0.0, 1.0);
                 if k <= 0.0 {
                     continue;
+                }
+                if dither {
+                    let h = (127_507.0f32 * (23.1407 * du + 2.66514 * dv).cos()).rem_euclid(1.0);
+                    k = if k >= h { decal_a } else { 0.0 };
+                    if k <= 0.0 {
+                        continue;
+                    }
                 }
                 let p = &mut row[4 * x..4 * x + 3];
                 for i in 0..3 {
@@ -1204,7 +1367,7 @@ mod tests {
 
     fn layer() -> Layer {
         let none = [0.0, f32::MAX, f32::MAX, f32::MAX];
-        Layer { textures: vec![1], colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity(), record_uv: 0 }
+        Layer { textures: vec![1], const_diffuse: 0, colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity(), record_uv: 0 }
     }
 
     fn corner(u: f32, v: f32, colours: [u8; 8]) -> Corner {
@@ -1737,5 +1900,100 @@ mod tests {
         // no triangles: read in place
         assert_eq!(uv_layout_wide(&base, &[], 1).rgba, base.rgba);
         assert_eq!(Space::SecondSet.place(0.75, 0.5), (0.75, 0.5));
+    }
+
+    #[test]
+    fn wrap_flags_tile_and_border_samples_transparent() {
+        // 2x1 mask: left texel clear (alpha 0), right texel opaque (alpha 255)
+        let mt = Image { w: 2, h: 1, rgba: vec![0, 0, 0, 0, 0, 0, 0, 255], srgb: false };
+        let mut m = layer();
+        m.flags = MASK;
+        // scale U by 2 so u = 0.75 maps to du = 1.5 (outside 0..1)
+        m.uv = [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // without WRAP_U: BORDER samples alpha 0 outside 0..1 -> mask_factor = 0
+        assert!((m.mask_factor(&mt, 0.75, 0.5) - 0.0).abs() < 1e-6);
+        // with WRAP_U | WRAP_V (0x1c tiling mask): du = 1.875 wraps to 0.875 -> right texel (alpha 1)
+        m.flags = MASK | WRAP_U | WRAP_V;
+        assert_eq!(m.flags, 0x1c);
+        assert!((m.mask_factor(&mt, 0.875, 0.5) - 1.0).abs() < 1e-6);
+        assert!((m.mask_factor(&mt, 0.625, 0.5) - 0.0).abs() < 1e-6);
+        // textured layer with WRAP_U tiles across u > 1
+        let mut l = layer();
+        l.flags = WRAP_U;
+        l.uv = [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let strip = std::sync::Arc::new(Image { w: 2, h: 1, rgba: vec![255, 0, 0, 255, 0, 0, 255, 255], srgb: true });
+        let mut skin = Image { w: 4, h: 1, rgba: vec![0; 16], srgb: true };
+        bake(&mut skin, &[(&l, None)], &|_| Some(strip.clone()), None, Space::Part);
+        // texels 0..4 have u = 0.125, 0.375, 0.625, 0.875 -> du = 0.25, 0.75, 1.25 (wrap 0.25), 1.75 (wrap 0.75)
+        let r: Vec<u8> = skin.rgba.chunks(4).map(|p| p[0]).collect();
+        let b: Vec<u8> = skin.rgba.chunks(4).map(|p| p[2]).collect();
+        assert_eq!((r, b), (vec![255, 0, 255, 0], vec![0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn seam_wrap_shifts_across_uv_seam() {
+        let mut l = layer();
+        l.flags = SEAM_WRAP;
+        l.uv = [[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 1.0]];
+        // du = 2.25 -> du - m00 = 0.25 > 0; dv = -2.5 -> dv + m11 = 0.5 < 1
+        let (u, v) = l.seam_wrap(2.25, -2.5);
+        assert!((u - 0.25).abs() < 1e-6 && (v - 0.5).abs() < 1e-6, "{u} {v}");
+        // in-range values stay unchanged
+        let (u2, v2) = l.seam_wrap(0.5, 0.5);
+        assert!((u2 - 0.5).abs() < 1e-6 && (v2 - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn const_diffuse_and_slot_preservation() {
+        // slot 0 empty, slot 1 (normal) present -> diffuse_texture() is None, not slot 1!
+        let mut l = layer();
+        l.textures = vec![0, 0x1234_5678];
+        assert_eq!(l.diffuse_texture(), None);
+        // with CONST_DIFFUSE (0x0010_0000), bake uses const_diffuse (0xAABBGGRR sRGB) without needing a texture
+        l.flags = CONST_DIFFUSE;
+        l.const_diffuse = 0xff00_00ff; // opaque sRGB red (R=255, G=0, B=0, A=255)
+        let mut skin = Image { w: 2, h: 1, rgba: vec![0, 0, 0, 255, 0, 0, 0, 255], srgb: true };
+        assert_eq!(bake(&mut skin, &[(&l, None)], &|_| None, None, Space::Part), Skipped::default());
+        assert_eq!(&skin.rgba[..4], &[255, 0, 0, 255]);
+        assert_eq!(&skin.rgba[4..], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn secondary_ink_without_ink0_zeros_base_and_caps_coverage() {
+        let mut l = layer();
+        // ink 0 off (alpha 0), ink 1 pure red (alpha 255)
+        l.colours = [0x0086_0000, 0xffff_ff00, 0];
+        // mask texel where R = 0 (no ink 1) and G = 0.5, A = 1.0 -> coverage must be 0 (not flat green!)
+        let (c0, k0) = shade(&l, [0.0, 0.5, 0.0, 1.0]);
+        assert_eq!(c0, [0.0, 0.0, 0.0]);
+        assert_eq!(k0, 0.0);
+        // where R = 0.5 and A = 1.0 -> coverage = min(0.5, 1.0) = 0.5, colour = 0.5 * red
+        let (c1, k1) = shade(&l, [0.5, 0.5, 0.0, 1.0]);
+        assert!((k1 - 0.5).abs() < 1e-6);
+        assert!((c1[0] - 0.5).abs() < 1e-5 && c1[1] == 0.0 && c1[2] == 0.0, "{c1:?}");
+    }
+
+    #[test]
+    fn stochastic_dither_and_skip_uv_transform_and_black_ink() {
+        // 0xff00_ff00 is literal opaque black HSV (H=0, S=255, V=0, A=255), not a sentinel
+        let black = ink_stops(0xff00_ff00).unwrap();
+        assert_eq!(black[1], [0.0, 0.0, 0.0, 1.0]);
+        // SKIP_UV_TRANSFORM (0x4000_0000) ignores the 3x3 matrix and samples incoming UV directly
+        let mut l = layer();
+        l.flags = SKIP_UV_TRANSFORM;
+        l.uv = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [10.0, 10.0, 1.0]]; // would push everything out of 0..1
+        let white_decal = std::sync::Arc::new(Image { w: 1, h: 1, rgba: vec![255, 255, 255, 255], srgb: true });
+        let mut skin = Image { w: 2, h: 1, rgba: vec![0, 0, 0, 255, 0, 0, 0, 255], srgb: true };
+        bake(&mut skin, &[(&l, None)], &|_| Some(white_decal.clone()), None, Space::Part);
+        assert_eq!(&skin.rgba[..4], &[255, 255, 255, 255]);
+        // STOCHASTIC_DITHER (0x2000_0000) quantises coverage to either 0 or decal_a (never partial grey)
+        let mut dl = layer();
+        dl.flags = STOCHASTIC_DITHER;
+        dl.opacity = 0.5;
+        let mut dskin = Image { w: 16, h: 4, rgba: vec![0; 16 * 4 * 4], srgb: true };
+        bake(&mut dskin, &[(&dl, None)], &|_| Some(white_decal.clone()), None, Space::Part);
+        let rs: Vec<u8> = dskin.rgba.chunks(4).map(|p| p[0]).collect();
+        assert!(rs.iter().all(|&r| r == 0 || r == 255), "expected binary dither, got {rs:?}");
+        assert!(rs.contains(&0) && rs.contains(&255), "expected both 0 and 255 pixels");
     }
 }
