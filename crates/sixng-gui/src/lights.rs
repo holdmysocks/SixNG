@@ -67,35 +67,56 @@ pub fn pack(centre: Vec3, lights: &[GpuLight]) -> (Vec<GpuLight>, Vec<u32>) {
     // brightest first, so a full cell keeps the strongest lights
     kept.sort_by(|a, b| (lum(b) * b.pos_range[3]).total_cmp(&(lum(a) * a.pos_range[3])));
     kept.truncate(MAX_LIGHTS);
-    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); N * N];
+    // Flat fixed-stride per-cell storage avoids 4,096 separate heap Vec allocations per rebuild.
+    let mut counts = vec![0u8; N * N];
+    let mut flat = vec![0u32; N * N * PER_CELL];
     for (i, l) in kept.iter().enumerate() {
         let (x, z, r) = (l.pos_range[0], l.pos_range[2], l.pos_range[3]);
         let c0 = (((x - r - ox) / CELL).floor().max(0.0) as usize).min(N - 1);
         let c1 = (((x + r - ox) / CELL).floor().max(0.0) as usize).min(N - 1);
         let r0 = (((z - r - oz) / CELL).floor().max(0.0) as usize).min(N - 1);
         let r1 = (((z + r - oz) / CELL).floor().max(0.0) as usize).min(N - 1);
+        let r2 = r * r;
         for row in r0..=r1 {
             for col in c0..=c1 {
+                let ci = row * N + col;
+                let n = counts[ci] as usize;
+                if n >= PER_CELL {
+                    continue;
+                }
                 // the light's sphere against the cell's square
                 let cx = (x - ox).clamp(col as f32 * CELL, (col + 1) as f32 * CELL);
                 let cz = (z - oz).clamp(row as f32 * CELL, (row + 1) as f32 * CELL);
                 let (dx, dz) = (x - ox - cx, z - oz - cz);
-                let cell = &mut cells[row * N + col];
-                if dx * dx + dz * dz <= r * r && cell.len() < PER_CELL {
-                    cell.push(i as u32);
+                if dx * dx + dz * dz <= r2 {
+                    flat[ci * PER_CELL + n] = i as u32;
+                    counts[ci] = (n + 1) as u8;
                 }
             }
         }
     }
-    let mut grid = Vec::with_capacity(HEADER + N * N * 2 + kept.len() * 2);
-    grid.extend([ox.to_bits(), oz.to_bits(), CELL.to_bits(), N as u32]);
-    let mut list = Vec::new();
-    for c in &cells {
-        let take = c.len().min(MAX_INDICES.saturating_sub(list.len()));
-        grid.extend([list.len() as u32, take as u32]);
-        list.extend_from_slice(&c[..take]);
+    let mut total_indices = 0usize;
+    for &c in &counts {
+        total_indices += c as usize;
     }
-    grid.extend(list);
+    let total_indices = total_indices.min(MAX_INDICES);
+    let mut grid = Vec::with_capacity(HEADER + N * N * 2 + total_indices);
+    grid.extend([ox.to_bits(), oz.to_bits(), CELL.to_bits(), N as u32]);
+    let mut off = 0usize;
+    for &c in &counts {
+        let take = (c as usize).min(MAX_INDICES.saturating_sub(off));
+        grid.extend([off as u32, take as u32]);
+        off += take;
+    }
+    let mut written = 0usize;
+    for (ci, &c) in counts.iter().enumerate() {
+        let take = (c as usize).min(MAX_INDICES.saturating_sub(written));
+        if take > 0 {
+            let base = ci * PER_CELL;
+            grid.extend_from_slice(&flat[base..base + take]);
+            written += take;
+        }
+    }
     (kept, grid)
 }
 

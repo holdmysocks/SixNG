@@ -357,6 +357,7 @@ pub struct Map3D {
     pub world_tau: f32,
     /// Visible building placements per 128 m cell: (wanted, loaded).
     bld_ready: HashMap<(i32, i32), (u32, u32)>,
+    bld_ready_dirty: bool,
     /// Frame of the last draw log (SIXNG_MAP_DRAWLOG).
     draw_log_frame: u64,
     /// Models in range (on screen or not): kept loaded, not evicted first.
@@ -637,6 +638,7 @@ impl Map3D {
             world: World::new(Path::new(work).join("map")),
             world_tau: 2.5,
             bld_ready: HashMap::new(),
+            bld_ready_dirty: true,
             draw_log_frame: 0,
             keep: HashSet::new(),
             last_fwd: Vec3::Z,
@@ -674,6 +676,8 @@ impl Map3D {
         self.children_list.clear();
         self.buckets.clear();
         self.world = World::new(Path::new(&self.work).join("map"));
+        self.bld_ready.clear();
+        self.bld_ready_dirty = true;
         self.last_eye = Vec3::splat(f32::MAX);
     }
 
@@ -1089,15 +1093,13 @@ impl Map3D {
         let aspect = self.size[0] as f32 / self.size[1].max(1) as f32;
         let vp = Mat4::perspective_rh((self.cam.fov * 1.3).min(3.0), aspect.max(0.1), 0.5, 1.0e5)
             * self.cam.view();
-        let planes: Vec<glam::Vec4> = [
+        let planes: [glam::Vec4; 4] = [
             vp.row(3) + vp.row(0),
             vp.row(3) - vp.row(0),
             vp.row(3) + vp.row(1),
             vp.row(3) - vp.row(1),
         ]
-        .iter()
-        .map(|p| *p / p.truncate().length().max(1e-6))
-        .collect();
+        .map(|p| p / p.truncate().length().max(1e-6));
         let cam_eye = self.cam.eye();
         let cam_fwd = self.cam.forward();
         let in_view = |c: Vec3, r: f32| -> bool {
@@ -1228,7 +1230,22 @@ impl Map3D {
             }
             let l = e.lod.min(5) as usize;
             let rad = rad_of(e);
-            let dist = dist_from(e, eye);
+            // Compute world centre + trig once per entity (reused for look-ahead, frustum, and transform).
+            let (sin_y, cos_y) = e.yaw.sin_cos();
+            let lc = [
+                (e.lo[0] + e.hi[0]) * 0.5,
+                (e.lo[1] + e.hi[1]) * 0.5,
+                (e.lo[2] + e.hi[2]) * 0.5,
+            ];
+            let wc_rage = [
+                e.pos[0] + lc[0] * cos_y - lc[1] * sin_y,
+                e.pos[1] + lc[0] * sin_y + lc[1] * cos_y,
+                e.pos[2] + lc[2],
+            ];
+            let dist = ((wc_rage[0] - eye[0]).powi(2)
+                + (wc_rage[1] - eye[1]).powi(2)
+                + (wc_rage[2] - eye[2]).powi(2))
+            .sqrt();
             let mut draw = true;
             let mut dd = dist;
             let mut fb = false;
@@ -1244,7 +1261,10 @@ impl Map3D {
                         acc.grace.push(i);
                     } else if look_ahead {
                         // not in range here: load it if it is where we are heading
-                        let da = dist_from(e, eye_a);
+                        let da = ((wc_rage[0] - eye_a[0]).powi(2)
+                            + (wc_rage[1] - eye_a[1]).powi(2)
+                            + (wc_rage[2] - eye_a[2]).powi(2))
+                        .sqrt();
                         if !matches!(range(i, e, rad, da, eye_a), 0 | 3) {
                             return;
                         }
@@ -1273,7 +1293,7 @@ impl Map3D {
                     *acc.pend.entry(cells.cell_of(i)).or_insert(0) += 1;
                 }
             }
-            let wc = gl(centre(e));
+            let wc = gl(wc_rage);
             let seen = draw && in_view(wc, rad.min(2000.0));
             acc.keep.insert(e.model);
             // texture size goes by this distance; SLODs carry whole-area
@@ -1302,7 +1322,13 @@ impl Map3D {
             }
             acc.n_ent += 1;
             acc.per_band[l] += 1;
-            let m = Mat4::from_translation(gl(e.pos)) * Mat4::from_rotation_y(e.yaw);
+            let gp = gl(e.pos);
+            let m = Mat4::from_cols_array(&[
+                cos_y, 0.0, -sin_y, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                sin_y, 0.0, cos_y, 0.0,
+                gp.x, gp.y, gp.z, 1.0,
+            ]);
             let inst = Instance::new(m, false);
             acc.want
                 .entry(e.model)
@@ -2204,7 +2230,8 @@ impl Map3D {
         const GLOW_NEAR: f32 = 600.0;
         let shade_r = crate::lights::N as f32 * crate::lights::CELL * 0.75;
         let er = rage(eye);
-        let lin = |b: u8| (b as f32 / 255.0).powf(2.2);
+        static LIN_LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        let lut = LIN_LUT.get_or_init(|| std::array::from_fn(|b| (b as f32 / 255.0).powf(2.2)));
         let mut shade = Vec::new();
         let mut glows = Vec::new();
         data.light_grid.query(er[0] - GLOW_FAR, er[1] - GLOW_FAR, er[0] + GLOW_FAR, er[1] + GLOW_FAR, |i| {
@@ -2216,17 +2243,26 @@ impl Map3D {
                 return;
             }
             let (dx, dy) = (l.pos[0] - er[0], l.pos[1] - er[1]);
-            let d = (dx * dx + dy * dy).sqrt();
+            let d2 = dx * dx + dy * dy;
+            if d2 >= GLOW_FAR * GLOW_FAR {
+                return;
+            }
+            let d = d2.sqrt();
+            let want_shade = d < shade_r && l.range >= 1.0;
+            let want_glow = (d < GLOW_NEAR || l.intensity >= 50.0) && (d < 150.0 || l.range >= 3.0);
+            if !want_shade && !want_glow {
+                return;
+            }
             let p = gl(l.pos);
-            let col = [lin(l.rgb_type[0]), lin(l.rgb_type[1]), lin(l.rgb_type[2])];
-            if d < shade_r && l.range >= 1.0 {
+            let col = [lut[l.rgb_type[0] as usize], lut[l.rgb_type[1] as usize], lut[l.rgb_type[2] as usize]];
+            if want_shade {
                 shade.push(crate::lights::GpuLight {
                     pos_range: [p.x, p.y, p.z, l.range.min(60.0)],
                     col_fe: [col[0] * l.intensity, col[1] * l.intensity, col[2] * l.intensity, l.falloff_exp],
                 });
             }
             // small decorative lights (range under 3 m) glow only near
-            if d < GLOW_FAR && (d < GLOW_NEAR || l.intensity >= 50.0) && (d < 150.0 || l.range >= 3.0) {
+            if want_glow {
                 glows.push(crate::lights::Glow { pos: [p.x, p.y, p.z, l.intensity], col: [col[0], col[1], col[2], 0.0] });
             }
         });
@@ -2547,6 +2583,7 @@ impl Map3D {
                 }
             }
             self.update_visible(&data);
+            self.bld_ready_dirty = true;
             self.stats.frame_upd = self.stats.update_ms;
             self.last_eye = eye;
             self.last_fwd = self.cam.forward();
@@ -2571,6 +2608,7 @@ impl Map3D {
             self.govern();
             self.stats.frame_apply = ta.elapsed().as_secs_f32() * 1000.0;
         } else if got || self.evict_more {
+            self.bld_ready_dirty = true;
             let ta = Instant::now();
             if self.evict_more {
                 if render_state.is_some() {
@@ -2597,8 +2635,10 @@ impl Map3D {
         let tph = Instant::now();
         let er = rage(eye);
         if self.show_terrain {
-            self.world
-                .start(Arc::new(data.h8.clone()), Some((self.game.clone(), self.work.clone())));
+            if !self.world.started() {
+                self.world
+                    .start(Arc::new(data.h8.clone()), Some((self.game.clone(), self.work.clone())));
+            }
             if let Some(rs) = render_state {
                 let ren = self.renderer.as_ref().unwrap();
                 if self.world.poll(rs, ren, 4.0) {
@@ -2618,7 +2658,10 @@ impl Map3D {
                     }
                 }
             }
-            self.update_building_readiness(&data);
+            if self.bld_ready_dirty {
+                self.update_building_readiness(&data);
+                self.bld_ready_dirty = false;
+            }
         }
         {
             let inflight = self.shared.inflight.lock().unwrap().len();

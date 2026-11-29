@@ -719,6 +719,11 @@ impl World {
         self.shared.py.get().is_some()
     }
 
+    /// Whether `start` has already been called.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
     /// Start the pyramid build and the workers (once).
     /// `src` (game, work) lets the build fill cells without collision from
     /// the game's height map.
@@ -968,9 +973,9 @@ impl World {
         let mut out: Vec<Key> = Vec::new();
         let mut ground_n = 0usize;
         let mut max_level = 0u8;
+        let py = self.shared.py.get().unwrap().clone();
         let mut stack = vec![Key::node(0, 0, 0)];
         while let Some(k) = stack.pop() {
-            let py = self.shared.py.get().unwrap().clone();
             if !py.node_inside(k) {
                 continue;
             }
@@ -999,20 +1004,24 @@ impl World {
             let ground = far <= v.ground_r && (v.ground_ok)(r);
             let me = k.with(ground);
             if split {
-                let kids: Vec<Key> = k
-                    .children()
-                    .into_iter()
-                    .filter(|c| py.node_inside(*c))
-                    .collect();
+                let mut kids = [k; 4];
+                let mut nkids = 0usize;
+                for c in k.children() {
+                    if py.node_inside(c) {
+                        kids[nkids] = c;
+                        nkids += 1;
+                    }
+                }
+                let kids = &kids[..nkids];
                 // children replace this node only when all are loaded (either variant)
                 let all = kids.iter().all(|c| {
                     self.node_loaded(c.with(false), mtl4) || self.node_loaded(c.with(true), mtl4)
                 });
                 if all {
-                    stack.extend(kids);
+                    stack.extend_from_slice(kids);
                     continue;
                 }
-                for c in &kids {
+                for c in kids {
                     if !self.node_loaded(c.with(false), mtl4)
                         && !self.node_loaded(c.with(true), mtl4)
                     {
@@ -1046,14 +1055,22 @@ impl World {
                 n.used = self.frame;
             }
         }
-        let inflight = self.shared.inflight.lock().unwrap().clone();
-        want.retain(|(k, _)| !inflight.contains(k) && !self.nodes.contains_key(k));
-        want.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        want.dedup_by_key(|w| w.0);
-        want.truncate(256);
-        self.stats.queued = want.len();
-        *self.shared.queue.lock().unwrap() = want;
-        self.shared.cv.notify_all();
+        if !want.is_empty() || self.stats.queued > 0 {
+            if !want.is_empty() {
+                let inflight = self.shared.inflight.lock().unwrap();
+                want.retain(|(k, _)| !inflight.contains(k) && !self.nodes.contains_key(k));
+                drop(inflight);
+                want.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                want.dedup_by_key(|w| w.0);
+                want.truncate(256);
+            }
+            self.stats.queued = want.len();
+            let notify = !want.is_empty();
+            *self.shared.queue.lock().unwrap() = want;
+            if notify {
+                self.shared.cv.notify_all();
+            }
+        }
         self.selected = out;
         self.stats.drawn = self.selected.len();
         self.stats.ground = ground_n;
