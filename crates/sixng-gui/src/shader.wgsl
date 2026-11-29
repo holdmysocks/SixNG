@@ -197,21 +197,23 @@ fn filled_ground(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let mid = ground_noise(p.xz / 65.0 + 7.3);
     let fine = ground_noise(p.xz / 18.0 + 3.1);
     let micro = ground_noise(p.xz / 4.5 + 11.7);
-    let dry_sand = vec3(0.46, 0.39, 0.28);
-    let wet_sand = vec3(0.24, 0.20, 0.14);
-    let sand = mix(wet_sand, dry_sand, smoothstep(-3.8, -1.6, p.y));
-    let grass = vec3(0.14, 0.17, 0.085);
-    let dry_grass = vec3(0.20, 0.19, 0.105);
-    let scrub = vec3(0.10, 0.125, 0.065);
-    let woods = vec3(0.052, 0.075, 0.036);
-    let rock = vec3(0.25, 0.23, 0.195);
+    let dry_sand = vec3(0.45, 0.39, 0.29);
+    // keep damp shoreline sand strictly at the sea waterline (-4.0..-3.3 m) so
+    // low-lying inland industrial/canal pads don't turn muddy brown
+    let wet_sand = vec3(0.35, 0.30, 0.22);
+    let sand = mix(wet_sand, dry_sand, smoothstep(-4.0, -3.3, p.y));
+    let grass = vec3(0.15, 0.175, 0.10);
+    let dry_grass = vec3(0.21, 0.20, 0.125);
+    let scrub = vec3(0.115, 0.135, 0.08);
+    let woods = vec3(0.068, 0.09, 0.05);
+    let rock = vec3(0.26, 0.24, 0.21);
     var c = mix(grass, dry_grass, smoothstep(0.30, 0.72, mid));
-    c = mix(c, scrub, smoothstep(0.42, 0.75, fine) * 0.55);
-    c = mix(c, woods, smoothstep(0.54, 0.72, big) * 0.85);
+    c = mix(c, scrub, smoothstep(0.42, 0.75, fine) * 0.50);
+    c = mix(c, woods, smoothstep(0.56, 0.74, big) * 0.80);
     // the beach band just above the sea
-    c = mix(sand, c, smoothstep(-2.4, 0.6, p.y + (mid - 0.5) * 2.2));
+    c = mix(sand, c, smoothstep(-3.0, -0.4, p.y + (mid - 0.5) * 1.4));
     c = mix(c, rock, smoothstep(0.26, 0.48, 1.0 - n.y));
-    let detail = 0.86 + 0.18 * fine + 0.10 * micro;
+    let detail = 0.88 + 0.16 * fine + 0.08 * micro;
     return c * detail;
 }
 
