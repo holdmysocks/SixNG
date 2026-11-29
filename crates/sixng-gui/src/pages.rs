@@ -140,10 +140,24 @@ fn ago(secs: u64) -> String {
 
 impl App {
     pub(crate) fn settings(&self) -> AppSettings {
+        let work_trimmed = self.work.trim();
+        let out_trimmed = self.out.trim();
+        // Do not pin the auto-generated portable `<exe_dir>/work` (or
+        // `<work>/out`) into settings.json: otherwise installing a newer
+        // portable release in a fresh folder inherits an older release's work
+        // path from %APPDATA%\SixNG\settings.json.
+        let default_w = crate::fallback_work_dir();
+        let work = (!work_trimmed.is_empty()
+            && !crate::same_path(Path::new(work_trimmed), &default_w))
+        .then(|| work_trimmed.to_string());
+        let default_o = Path::new(work_trimmed).join("out");
+        let out = (!out_trimmed.is_empty()
+            && !crate::same_path(Path::new(out_trimmed), &default_o))
+        .then(|| out_trimmed.to_string());
         AppSettings {
             game: Some(self.game.clone()),
-            work: Some(self.work.clone()),
-            out: Some(self.out.clone()),
+            work,
+            out,
             thumb_budget_mb: Some(self.thumb_budget_mb),
             setup_done: self.setup_done,
         }
@@ -151,6 +165,8 @@ impl App {
 
     /// Rebuild the views that hold the game / work folders.
     pub(crate) fn rebuild_views(&mut self) {
+        let _ = std::fs::create_dir_all(&self.work);
+        sixng_core::names::set_work_dir(Path::new(&self.work));
         self.model = crate::model_view::ModelView::new(&self.game, &self.work);
         self.map2d = crate::map2d::Map2D::new(&self.game, &self.work);
         self.map3d = crate::map3d::Map3D::new(&self.game, &self.work);
@@ -554,6 +570,9 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("💾 Save").clicked() {
+                    self.game = self.game.trim().to_string();
+                    self.work = self.work.trim().to_string();
+                    self.out = self.out.trim().to_string();
                     let st = self.settings();
                     self.settings_msg = match save_settings(&st) {
                         Ok(()) => "Saved.".into(),

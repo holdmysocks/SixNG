@@ -26,7 +26,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
 
 const PRESET: u32 = 0xf795_e8ba;
 const TAG_DRAWABLE: u32 = 0x1c11_4e61;
@@ -176,8 +175,8 @@ fn build(packs: &Path, ix: &crate::scan::ArchiveIndex) -> PartSkins {
 /// The part-skin table (built from the packs.rpf index on first use, then
 /// cached in the work directory).
 pub fn get(game_root: &Path) -> Result<&'static PartSkins, String> {
-    static T: OnceLock<Result<PartSkins, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<PartSkins> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("part_skins.json");
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
@@ -199,8 +198,6 @@ pub fn get(game_root: &Path) -> Result<&'static PartSkins, String> {
         }
         Ok(t)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// Slot hash of animal body coat presets (`b53667be`).

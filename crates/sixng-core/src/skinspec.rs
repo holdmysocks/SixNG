@@ -111,7 +111,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::OnceLock;
 
 const CACHE_VERSION: u32 = 2;
 /// Wardrobe item (meta resources).
@@ -260,8 +259,8 @@ fn build(packs: &Path, ix: &crate::scan::ArchiveIndex) -> SkinSpec {
 /// The skin spec table (built from the packs.rpf index on first use, then
 /// cached in the work directory).
 pub fn get(game_root: &Path) -> Result<&'static SkinSpec, String> {
-    static T: OnceLock<Result<SkinSpec, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<SkinSpec> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("skin_spec.json");
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
@@ -283,8 +282,6 @@ pub fn get(game_root: &Path) -> Result<&'static SkinSpec, String> {
         }
         Ok(t)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// The skin shaders: `ped_standard_skin`, `ped_standard_lod_skin`.
@@ -819,8 +816,8 @@ struct FaceMaps {
 /// `<work>/index/face_maps.json` (apart from `skin_spec.json`, so that
 /// builds without it keep their cache).
 pub fn face_maps(game_root: &Path) -> Result<&'static BTreeMap<u64, u64>, String> {
-    static T: OnceLock<Result<FaceMaps, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<FaceMaps> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("face_maps.json");
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
@@ -857,7 +854,5 @@ pub fn face_maps(game_root: &Path) -> Result<&'static BTreeMap<u64, u64>, String
         }
         Ok(t)
     })
-    .as_ref()
     .map(|t| &t.maps)
-    .map_err(|e| e.clone())
 }

@@ -28,7 +28,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
 
 const PRESET: u32 = 0xf795_e8ba;
 const TAG_DRAWABLE: u32 = 0x4bfd_27dd;
@@ -265,8 +264,8 @@ fn build(packs: &Path, ix: &crate::scan::ArchiveIndex) -> HeadSkins {
 /// The head-skin table (built from the packs.rpf index on first use, then
 /// cached in the work directory).
 pub fn get(game_root: &Path) -> Result<&'static HeadSkins, String> {
-    static T: OnceLock<Result<HeadSkins, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<HeadSkins> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("head_skins.json");
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
@@ -288,8 +287,6 @@ pub fn get(game_root: &Path) -> Result<&'static HeadSkins, String> {
         }
         Ok(t)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 impl HeadSkins {

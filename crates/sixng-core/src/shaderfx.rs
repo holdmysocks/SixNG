@@ -903,8 +903,8 @@ impl ParamIndex {
     /// The index, read from the work directory or built from `shaders.rpf`
     /// (about 2 s) and written there; rebuilt when the archive is newer.
     pub fn get(game_root: &std::path::Path) -> Result<&'static ParamIndex, String> {
-        static T: std::sync::OnceLock<Result<ParamIndex, String>> = std::sync::OnceLock::new();
-        T.get_or_init(|| {
+        static T: crate::names::WorkCache<ParamIndex> = crate::names::WorkCache::new();
+        T.get_or_try_init(|| {
             let work = crate::names::work_dir().ok_or("no work directory")?;
             let (cache, archive) = (work.join("index").join("shader_params.json"), game_root.join("shaders.rpf"));
             let stamp = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -924,8 +924,6 @@ impl ParamIndex {
             }
             Ok(t)
         })
-        .as_ref()
-        .map_err(|e| e.clone())
     }
 }
 

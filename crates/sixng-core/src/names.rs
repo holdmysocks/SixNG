@@ -317,18 +317,66 @@ pub fn joaat_exact(s: &str) -> u32 {
     h.wrapping_add(h << 15)
 }
 
-static WORK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static WORK: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+static WORK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DICT: std::sync::RwLock<Option<std::sync::Arc<Loaded>>> = std::sync::RwLock::new(None);
 
-/// Tell the lookups where the work folder is (call once at start-up). Without
-/// it, or before `sixng names` has run, only the built-in names resolve.
+/// Tell the lookups where the work folder is (at start-up and whenever the
+/// user switches work folders). Without it, or before `sixng names` has run,
+/// only the built-in names resolve.
 pub fn set_work_dir(work: &Path) {
-    let _ = WORK.set(work.to_path_buf());
+    if work.as_os_str().is_empty() {
+        return;
+    }
+    if WORK.read().unwrap().as_deref() == Some(work) {
+        return;
+    }
+    let mut g = WORK.write().unwrap();
+    if g.as_deref() != Some(work) {
+        *g = Some(work.to_path_buf());
+        WORK_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(g);
+        reload();
+    }
 }
 
 /// The work directory set by `set_work_dir` (via `export::Workspace::new`).
 pub fn work_dir() -> Option<PathBuf> {
-    WORK.get().cloned()
+    WORK.read().unwrap().clone()
+}
+
+/// Monotonic generation bumped whenever [`set_work_dir`] switches to a
+/// different work directory.
+pub fn work_dir_gen() -> u64 {
+    WORK_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Process-wide table cache keyed by [`work_dir_gen`].
+///
+/// Unlike `OnceLock<Result<T, String>>`, errors are never permanently cached
+/// (so indexing `packs.rpf` or `anim.rpf` in the background works without a
+/// restart) and switching work folders in Settings automatically invalidates
+/// stale tables.
+pub(crate) struct WorkCache<T: 'static>(std::sync::Mutex<Option<(u64, &'static T)>>);
+
+impl<T: 'static> WorkCache<T> {
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    pub fn get_or_try_init(&self, f: impl FnOnce() -> Result<T, String>) -> Result<&'static T, String> {
+        let gen = work_dir_gen();
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_gen, v)) = *guard {
+            if cached_gen == gen {
+                return Ok(v);
+            }
+        }
+        let v = f()?;
+        let leaked: &'static T = Box::leak(Box::new(v));
+        *guard = Some((gen, leaked));
+        Ok(leaked)
+    }
 }
 
 pub fn dict_path(work: &Path) -> PathBuf {
@@ -391,7 +439,8 @@ fn loaded() -> std::sync::Arc<Loaded> {
     let l = std::sync::Arc::new({
         let mut map: HashMap<u32, Vec<(String, String)>> = HashMap::new();
         let mut exact: HashMap<u32, Vec<(String, String)>> = HashMap::new();
-        if let Some(d) = WORK.get().and_then(|w| std::fs::read(dict_path(w)).ok()).and_then(|b| serde_json::from_slice::<Dict>(&b).ok()) {
+        let cur_work = work_dir();
+        if let Some(d) = cur_work.as_deref().and_then(|w| std::fs::read(dict_path(w)).ok()).and_then(|b| serde_json::from_slice::<Dict>(&b).ok()) {
             for (src, dst) in [(d.names, &mut map), (d.exact, &mut exact)] {
                 for (h, v) in src {
                     if let Ok(h) = u32::from_str_radix(&h, 16) {
@@ -418,7 +467,7 @@ fn loaded() -> std::sync::Arc<Loaded> {
                 v.push((n.to_string(), "derived".into()));
             }
         }
-        let p = WORK.get().and_then(|w| std::fs::read(namehash_path(w)).ok()).and_then(|b| serde_json::from_slice::<Dict>(&b).ok()).unwrap_or_default();
+        let p = cur_work.as_deref().and_then(|w| std::fs::read(namehash_path(w)).ok()).and_then(|b| serde_json::from_slice::<Dict>(&b).ok()).unwrap_or_default();
         Loaded { map, exact, public_map: by_hash(p.names), public_exact: by_hash(p.exact) }
     });
     *DICT.write().unwrap() = Some(l.clone());
@@ -1511,6 +1560,39 @@ mod tests {
         ] {
             assert_eq!(joaat(expected), h, "hash mismatch for {expected}");
             assert_eq!(lookup(h, Ctx::Param).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn work_dir_updates_and_work_cache_retries_and_invalidates() {
+        let prev = work_dir();
+        let a = PathBuf::from("test_work_dir_alpha");
+        let b = PathBuf::from("test_work_dir_beta");
+        set_work_dir(&a);
+        assert_eq!(work_dir().as_deref(), Some(a.as_path()));
+        let g1 = work_dir_gen();
+        // Setting the same directory is a no-op.
+        set_work_dir(&a);
+        assert_eq!(work_dir_gen(), g1);
+
+        let cache: WorkCache<String> = WorkCache::new();
+        // Errors are never permanently cached.
+        assert!(cache.get_or_try_init(|| Err("missing packs.json".into())).is_err());
+        let v1 = cache.get_or_try_init(|| Ok("from_alpha".into())).unwrap();
+        assert_eq!(v1.as_str(), "from_alpha");
+        // Same generation returns cached value without re-running closure.
+        let v1_again = cache.get_or_try_init(|| Ok("should_not_run".into())).unwrap();
+        assert_eq!(v1_again.as_str(), "from_alpha");
+
+        // Switching work directory bumps generation and invalidates cached value.
+        set_work_dir(&b);
+        assert_eq!(work_dir().as_deref(), Some(b.as_path()));
+        assert!(work_dir_gen() > g1);
+        let v2 = cache.get_or_try_init(|| Ok("from_beta".into())).unwrap();
+        assert_eq!(v2.as_str(), "from_beta");
+
+        if let Some(p) = prev {
+            set_work_dir(&p);
         }
     }
 }

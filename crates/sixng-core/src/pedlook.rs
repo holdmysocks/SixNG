@@ -210,8 +210,8 @@ fn build(packs: &Path, ix: &ArchiveIndex) -> Models {
 /// The model table (built from the packs.rpf index on first use, about ten
 /// seconds, then cached in the work directory).
 pub fn models(game_root: &Path) -> Result<&'static Models, String> {
-    static T: OnceLock<Result<Models, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<Models> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("ped_models.json");
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
@@ -233,8 +233,6 @@ pub fn models(game_root: &Path) -> Result<&'static Models, String> {
         }
         Ok(t)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// Names for the models of the outfit list. The list stores only
@@ -610,8 +608,8 @@ fn build_names(game_root: &Path, work: &Path, t: &Models, ix: &ArchiveIndex) -> 
 /// The model name table (built on first use, about twenty seconds when
 /// data.rpf is indexed, then cached as `<work>/index/ped_model_names.json`).
 pub fn model_names(game_root: &Path) -> Result<&'static ModelNames, String> {
-    static T: OnceLock<Result<ModelNames, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<ModelNames> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let t = models(game_root)?;
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("ped_model_names.json");
@@ -632,8 +630,6 @@ pub fn model_names(game_root: &Path) -> Result<&'static ModelNames, String> {
         }
         Ok(n)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// One model of the outfit list, for listing.
@@ -689,8 +685,8 @@ pub struct WardrobeTextures {
 /// The wardrobe texture table (built from the packs.rpf index on first use,
 /// about a minute, then cached as `<work>/index/wardrobe_textures.json`).
 pub fn wardrobe_textures(game_root: &Path) -> Result<&'static WardrobeTextures, String> {
-    static T: OnceLock<Result<WardrobeTextures, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<WardrobeTextures> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("wardrobe_textures.json");
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
@@ -752,8 +748,6 @@ pub fn wardrobe_textures(game_root: &Path) -> Result<&'static WardrobeTextures, 
         }
         Ok(t)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// One variation's skinned items: drawable when found, GUID, skins.
@@ -799,8 +793,8 @@ impl AssetDrawables {
 /// The asset table (built from every wardrobe resource on first use, a
 /// few minutes, then cached as `<work>/index/asset_drawables_v2.json`; version 1, without the body skins, was `asset_drawables.json`, which older builds still use).
 pub fn asset_drawables(a: &ArchiveInfo, ix: &ArchiveIndex) -> Result<&'static AssetDrawables, String> {
-    static T: OnceLock<Result<AssetDrawables, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<AssetDrawables> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let cache = work.join("index").join("asset_drawables_v2.json");
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
@@ -880,8 +874,6 @@ pub fn asset_drawables(a: &ArchiveInfo, ix: &ArchiveIndex) -> Result<&'static As
         }
         Ok(t)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// The whole-body skins of the body sets: per variation, its items on a
@@ -1333,13 +1325,11 @@ pub fn garment_category(category: &str) -> Option<&'static str> {
 }
 
 fn tex_users(work: &Path) -> Result<&'static crate::texusers::TexUsers, String> {
-    static T: OnceLock<Result<crate::texusers::TexUsers, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::names::WorkCache<crate::texusers::TexUsers> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
         let p = work.join("index").join("texture_users.jsonl.gz");
         crate::texusers::TexUsers::load(&p).map_err(|e| format!("texture-users index ({}): {e:#}; build it with `sixng texture-users` (Textures tab, Build index)", p.display()))
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// The drawable for a wardrobe part (see the module notes).

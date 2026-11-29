@@ -30,24 +30,7 @@ use std::sync::{Mutex, OnceLock};
 /// Process-wide cache that stores `Ok(T)` permanently but never caches `Err`,
 /// so indexing `anim.rpf` or `common.rpf` mid-session takes effect on the next
 /// call without restarting.
-struct RetryOnce<T: 'static>(Mutex<Option<&'static T>>);
-
-impl<T: 'static> RetryOnce<T> {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-
-    fn get_or_try_init(&self, f: impl FnOnce() -> Result<T, String>) -> Result<&'static T, String> {
-        let mut guard = self.0.lock().unwrap();
-        if let Some(v) = *guard {
-            return Ok(v);
-        }
-        let v = f()?;
-        let leaked: &'static T = Box::leak(Box::new(v));
-        *guard = Some(leaked);
-        Ok(leaked)
-    }
-}
+use crate::names::WorkCache as RetryOnce;
 
 /// A bone channel of a rig's input or output list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1277,8 +1260,8 @@ pub fn parse_rig_sets_xml(xml: &str) -> HashMap<u32, Vec<RigSetEntry>> {
 /// The `rage__crRigSetManager` table from `anim.rpf` (`anim/rig_sets/rig_sets.zmt`,
 /// RBF0; cached once).
 pub fn rig_sets(game_root: &Path) -> Result<&'static HashMap<u32, Vec<RigSetEntry>>, String> {
-    static R: OnceLock<Result<HashMap<u32, Vec<RigSetEntry>>, String>> = OnceLock::new();
-    R.get_or_init(|| {
+    static R: RetryOnce<HashMap<u32, Vec<RigSetEntry>>> = RetryOnce::new();
+    R.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
         let ix = crate::scan::load_index(&ixp).map_err(|e| format!("anim.rpf index ({}): {e}; index anim.rpf first", ixp.display()))?;
@@ -1296,8 +1279,6 @@ pub fn rig_sets(game_root: &Path) -> Result<&'static HashMap<u32, Vec<RigSetEntr
         }
         Err("rig_sets.zmt (rage__crRigSetManager) not found in anim.rpf".into())
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 const RIGSETS_CACHE_VERSION: u32 = 1;
@@ -1313,8 +1294,8 @@ struct AssetRigSetsCache {
 /// `20e0f6ed` asset registries (built once and cached in
 /// `<work>/index/garment_rigsets.json`).
 fn asset_rigsets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, String> {
-    static T: OnceLock<Result<HashMap<u64, Vec<u32>>, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: RetryOnce<HashMap<u64, Vec<u32>>> = RetryOnce::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
         let cache = work.join("index").join("garment_rigsets.json");
@@ -1350,8 +1331,6 @@ fn asset_rigsets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, St
         }
         Ok(out)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// Select the bind-pose shaping rigs (`generated@source`) for a list of

@@ -160,19 +160,85 @@ fn save_settings(s: &AppSettings) -> std::io::Result<()> {
     }
 }
 
+/// Compare two filesystem paths after lexical component normalization
+/// (case-insensitive on Windows).
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                #[cfg(windows)]
+                {
+                    s.to_ascii_lowercase()
+                }
+                #[cfg(not(windows))]
+                {
+                    s
+                }
+            })
+            .collect()
+    };
+    norm(a) == norm(b)
+}
+
+/// Default work folder when no explicit override is active: `work` next to the
+/// exe (or inside the per-user settings folder for a macOS `.app`).
+pub(crate) fn fallback_work_dir() -> PathBuf {
+    portable_dir()
+        .or_else(sixng_core::user_settings_dir)
+        .map(|d| d.join("work"))
+        .unwrap_or_else(|| PathBuf::from("work"))
+}
+
+/// Resolve the initial work folder: `$SIXNG_WORK`, else a still-existing saved
+/// setting, else `work` next to the exe (or in the user settings folder for a
+/// macOS `.app`).
+///
+/// Older versions persisted the auto-generated portable `<exe_dir>/work` path
+/// into the per-user `settings.json`. If that saved folder was deleted (or is
+/// an empty folder while the current portable install already has an indexed
+/// `<exe_dir>/work/index`), fall back to the current portable/user `work`
+/// folder instead of resurrecting the stale release path.
+fn resolve_default_work(
+    env_work: Option<String>,
+    saved_work: Option<String>,
+    portable: Option<&Path>,
+    user: Option<&Path>,
+) -> String {
+    if let Some(w) = env_work.filter(|s| !s.trim().is_empty()) {
+        return w;
+    }
+    let fallback = portable
+        .or(user)
+        .map(|d| d.join("work"))
+        .unwrap_or_else(|| PathBuf::from("work"));
+    if let Some(w) = saved_work.filter(|s| !s.trim().is_empty()) {
+        let p = Path::new(&w);
+        if p.is_dir() {
+            let superseded_by_portable = portable.is_some()
+                && !same_path(p, &fallback)
+                && !p.join("index").is_dir()
+                && fallback.join("index").is_dir();
+            if !superseded_by_portable {
+                return w;
+            }
+        }
+    }
+    fallback.display().to_string()
+}
+
 /// Work folder: $SIXNG_WORK, else the saved setting, else `work` next to the
 /// exe (in the user settings folder for a macOS .app).
 fn default_work() -> String {
-    if let Ok(w) = std::env::var("SIXNG_WORK") {
-        return w;
-    }
-    if let Some(w) = load_settings().work {
-        return w;
-    }
-    portable_dir()
-        .or_else(sixng_core::user_settings_dir)
-        .map(|d| d.join("work").display().to_string())
-        .unwrap_or_else(|| "work".into())
+    let portable = portable_dir();
+    let user = sixng_core::user_settings_dir();
+    resolve_default_work(
+        std::env::var("SIXNG_WORK").ok(),
+        load_settings().work,
+        portable.as_deref(),
+        user.as_deref(),
+    )
 }
 
 /// Game folder: $SIXNG_GAME, else the saved setting, else empty (the app
@@ -647,7 +713,14 @@ impl App {
         let out = st
             .out
             .clone()
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                let s = s.trim();
+                if s.is_empty() {
+                    return false;
+                }
+                let p = Path::new(s);
+                p.is_dir() || p.parent().is_some_and(|parent| parent.is_dir())
+            })
             .unwrap_or_else(|| Path::new(&work).join("out").display().to_string());
         // the wizard opens on first start or when the game folder is gone (not for automation runs)
         let need_game = game.trim().is_empty() || !Path::new(game.trim()).is_dir();
@@ -1365,14 +1438,18 @@ impl App {
                 if ui.button("Browse…").on_hover_text("Pick the work folder").clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         self.work = p.display().to_string();
+                        self.rebuild_views();
                     }
                 }
                 if ui.button("💾 Save").on_hover_text("Remember these game and work folders (used from the next start, wherever the app is launched from)").clicked() {
+                    self.game = self.game.trim().to_string();
+                    self.work = self.work.trim().to_string();
                     let st = self.settings();
                     self.settings_msg = match save_settings(&st) {
-                        Ok(()) => "Saved. Restart the app to use the new folders everywhere.".into(),
+                        Ok(()) => "Saved.".into(),
                         Err(e) => format!("Could not save settings: {e}"),
                     };
+                    self.rebuild_views();
                 }
                 if !self.settings_msg.is_empty() {
                     ui.label(egui::RichText::new(&self.settings_msg).small());
@@ -2412,6 +2489,79 @@ mod drop_tests {
         assert_eq!(dropped_glb_path(&[dir.clone()]), Some(mglb.clone()));
         assert_eq!(dropped_glb_path(&[mjson]), Some(mglb.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_work_ignores_stale_or_deleted_portable_release_folder() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sixng-work-test-{stamp}"));
+        let new_release = root.join("SixNG-v0.19.2");
+        let old_release = root.join("SixNG-v0.4.0");
+        std::fs::create_dir_all(&new_release).unwrap();
+
+        // 1. Deleted old portable folder: neither saved work nor its parent exists.
+        let dead_old = old_release.join("work");
+        let got = resolve_default_work(
+            None,
+            Some(dead_old.display().to_string()),
+            Some(&new_release),
+            None,
+        );
+        assert_eq!(got, new_release.join("work").display().to_string());
+
+        // 2. Old release folder still exists, but its `work` subfolder was deleted.
+        std::fs::create_dir_all(&old_release).unwrap();
+        let got_deleted_work = resolve_default_work(
+            None,
+            Some(dead_old.display().to_string()),
+            Some(&new_release),
+            None,
+        );
+        assert_eq!(got_deleted_work, new_release.join("work").display().to_string());
+
+        // 3. Existing shared custom work dir is preserved.
+        let custom = root.join("custom_work");
+        std::fs::create_dir_all(&custom).unwrap();
+        let got_custom = resolve_default_work(
+            None,
+            Some(custom.display().to_string()),
+            Some(&new_release),
+            None,
+        );
+        assert_eq!(got_custom, custom.display().to_string());
+
+        // 4. Empty resurrected old work dir (no `index`) yields to a populated
+        //    current portable `work/index`.
+        std::fs::create_dir_all(&dead_old).unwrap();
+        std::fs::create_dir_all(new_release.join("work").join("index")).unwrap();
+        let got_populated = resolve_default_work(
+            None,
+            Some(dead_old.display().to_string()),
+            Some(&new_release),
+            None,
+        );
+        assert_eq!(got_populated, new_release.join("work").display().to_string());
+
+        // 5. Explicit SIXNG_WORK env always wins even if not yet created.
+        let env_custom = root.join("env_work");
+        let got_env = resolve_default_work(
+            Some(env_custom.display().to_string()),
+            Some(custom.display().to_string()),
+            Some(&new_release),
+            None,
+        );
+        assert_eq!(got_env, env_custom.display().to_string());
+
+        // 6. Path comparison ignores trailing slashes / dot segments.
+        assert!(same_path(
+            &new_release.join("work"),
+            &new_release.join(".").join("work"),
+        ));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
