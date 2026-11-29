@@ -2159,31 +2159,40 @@ impl ModelView {
                     let mut facial_driven = 0u64;
                     let mut morphs = Vec::new();
                     let mut morph_keys_driven = 0usize;
-                    if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
-                        let rigs = sixng_core::outfit::load_human_facial_rigs(&game, female);
-                        facial_driven = sixng_core::outfit::add_facial_rigs(&mut ch, &d, c, &joints, &rigs)
-                            .and_then(|v| v["bones_driven"].as_u64())
-                            .unwrap_or(0);
+                    let is_animal = part_names.iter().any(|nm| sixng_core::partskin::animal_root(nm).is_some());
+                    if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 || is_animal {
                         let _ = sixng_core::names::set_work_dir(&work);
                         let archives = sixng_core::game::discover(&game);
-                        if let Some(packs) = archives.iter().find(|a| a.id == "packs.rpf") {
-                            if let Some(solver) = part_names.iter().find_map(|nm| sixng_core::facegraph::solver_for_head(packs, nm, false)) {
-                                if let Some((times, frames, _)) = sixng_core::outfit::eval_facial_clip(&d, c, &solver) {
-                                    let active_idx: Vec<usize> = (0..solver.formula.outputs)
-                                        .filter(|&k| frames.iter().any(|fw| fw.get(k).copied().unwrap_or(0.0).abs() > 1e-4))
-                                        .collect();
-                                    if !active_idx.is_empty() {
-                                        morph_keys_driven = active_idx.len();
-                                        let target_names: Vec<String> = active_idx.iter().map(|&k| sixng_core::facegraph::control_name(k)).collect();
-                                        let mut weights = Vec::with_capacity(times.len() * active_idx.len());
-                                        for fw in &frames {
-                                            for &k in &active_idx {
-                                                weights.push(fw.get(k).copied().unwrap_or(0.0));
+                        if !is_animal {
+                            let rigs = sixng_core::outfit::load_human_facial_rigs(&game, female);
+                            facial_driven = sixng_core::outfit::add_facial_rigs(&mut ch, &d, c, &joints, &rigs)
+                                .and_then(|v| v["bones_driven"].as_u64())
+                                .unwrap_or(0);
+                            if let Some(packs) = archives.iter().find(|a| a.id == "packs.rpf") {
+                                if let Some(solver) = part_names.iter().find_map(|nm| sixng_core::facegraph::solver_for_head(packs, nm, false)) {
+                                    if let Some((times, frames, _)) = sixng_core::outfit::eval_facial_clip(&d, c, &solver) {
+                                        let active_idx: Vec<usize> = (0..solver.formula.outputs)
+                                            .filter(|&k| frames.iter().any(|fw| fw.get(k).copied().unwrap_or(0.0).abs() > 1e-4))
+                                            .collect();
+                                        if !active_idx.is_empty() {
+                                            morph_keys_driven = active_idx.len();
+                                            let target_names: Vec<String> = active_idx.iter().map(|&k| sixng_core::facegraph::control_name(k)).collect();
+                                            let mut weights = Vec::with_capacity(times.len() * active_idx.len());
+                                            for fw in &frames {
+                                                for &k in &active_idx {
+                                                    weights.push(fw.get(k).copied().unwrap_or(0.0));
+                                                }
                                             }
+                                            morphs.push(glb::MorphAnim { times, target_names, weights });
                                         }
-                                        morphs.push(glb::MorphAnim { times, target_names, weights });
                                     }
                                 }
+                            }
+                        } else if let Some(packs) = archives.iter().find(|a| a.id == "packs.rpf") {
+                            if let Some(asolver) = part_names.iter().find_map(|nm| sixng_core::facegraph::animal_solver_for(packs, nm)) {
+                                facial_driven = sixng_core::outfit::add_animal_facial_expressions(&mut ch, &d, c, &joints, &asolver)
+                                    .and_then(|v| v["bones_driven"].as_u64())
+                                    .unwrap_or(0);
                             }
                         }
                     }
@@ -6174,7 +6183,7 @@ fn load_parts(
     // per outfit part: its meshes, its joint list and the joint an attached
     // accessory was moved onto
     let mut rig_parts: Vec<(std::ops::Range<usize>, Vec<glb::Joint>, Option<usize>)> = Vec::new();
-    let mut named_parts: Vec<(std::ops::Range<usize>, Vec<(String, Option<usize>)>)> = Vec::new();
+    let mut named_parts: Vec<(std::ops::Range<usize>, Vec<glb::Joint>)> = Vec::new();
     // per garment: its meshes and how far out it is worn (`levels`)
     let mut layered: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
     // per merged mesh of a garment: its vertex positions before it followed
@@ -6307,9 +6316,10 @@ fn load_parts(
                 if f.is_some() {
                     rig_parts.push((mesh0..mesh0 + m.meshes.len(), m.joints.iter().map(|j| glb::Joint { name: j.name.clone(), parent: j.parent, local: j.local, ibm: j.ibm }).collect(), attached));
                 } else {
-                    // an animal's part: its own joint list, to bind it to the root's skeleton by name
+                    // an animal's part: its own joint list, to bind and merge
+                    // extra head/facial bones onto the root's skeleton by name
                     // (empty for a part without bones, which then rides on the bone nearest to it)
-                    named_parts.push((mesh0..mesh0 + m.meshes.len(), m.joints.iter().map(|j| (j.name.clone(), j.parent)).collect()));
+                    named_parts.push((mesh0..mesh0 + m.meshes.len(), m.joints.iter().map(|j| glb::Joint { name: j.name.clone(), parent: j.parent, local: j.local, ibm: j.ibm }).collect()));
                 }
                 if let Some(&l) = levels.get(&e.off) {
                     layered.push((mesh0..mesh0 + m.meshes.len(), l));
@@ -7315,22 +7325,39 @@ fn place_attached(m: &mut glb::Model) -> Option<usize> {
 /// helper bone goes to the nearest ancestor in the shared skeleton, and an
 /// attached accessory to the bone it was moved onto. Returns whether a
 /// skeleton was found.
-/// Bind the parts of an animal to the model's skeleton: every part comes
-/// with its own joint list, and a vertex joint is the model's joint of the
-/// same name (else of the nearest parent that has one, else the root).
+/// Rebind an animal's parts onto the root's skeleton by bone name, appending
+/// any extra bones from the parts (such as a head drawable's `FACIAL_*` and
+/// `CTRL_analog_*` facial-expression bones) under their matched parent bone.
 /// Weights are scaled to sum to 255. Returns the meshes bound.
-fn rig_by_name(m: &mut glb::Model, parts: &[(std::ops::Range<usize>, Vec<(String, Option<usize>)>)]) -> usize {
+fn rig_by_name(m: &mut glb::Model, parts: &[(std::ops::Range<usize>, Vec<glb::Joint>)]) -> usize {
     if m.joints.is_empty() {
         return 0;
     }
-    let by_name: HashMap<&str, usize> = m.joints.iter().enumerate().map(|(i, j)| (j.name.as_str(), i)).rev().collect();
+    let mut by_name: HashMap<String, usize> = m.joints.iter().enumerate().map(|(i, j)| (j.name.clone(), i)).rev().collect();
     let mut bound = 0;
     for (range, pj) in parts.iter().filter(|p| !p.1.is_empty()) {
-        let map: Vec<u16> = (0..pj.len())
-            .map(|j| {
-                std::iter::successors(Some(j), |&x| pj[x].1.filter(|&p| p != x && p < pj.len())).take(64).find_map(|x| by_name.get(pj[x].0.as_str()).copied()).unwrap_or(0) as u16
-            })
-            .collect();
+        let mut map: Vec<u16> = vec![0; pj.len()];
+        for j in 0..pj.len() {
+            if let Some(&idx) = by_name.get(&pj[j].name) {
+                map[j] = idx as u16;
+            } else if let Some(p) = pj[j].parent.filter(|&p| p < j) {
+                let mp = map[p] as usize;
+                let idx = m.joints.len();
+                m.joints.push(glb::Joint {
+                    name: pj[j].name.clone(),
+                    parent: Some(mp),
+                    local: pj[j].local,
+                    ibm: pj[j].ibm,
+                });
+                by_name.insert(pj[j].name.clone(), idx);
+                map[j] = idx as u16;
+            } else {
+                map[j] = std::iter::successors(Some(j), |&x| pj[x].parent.filter(|&p| p != x && p < pj.len()))
+                    .take(64)
+                    .find_map(|x| by_name.get(&pj[x].name).copied())
+                    .unwrap_or(0) as u16;
+            }
+        }
         let maps: Vec<u16> = map;
         for mi in range.clone() {
             let Some(me) = m.meshes.get_mut(mi) else { continue };
@@ -11129,6 +11156,64 @@ mod tests {
         g.skin_weights.clear();
         rig.bind_groom(&mut gm, &g, Some(&coat));
         assert!(gm.meshes[0].verts.iter().all(|v| v.joints == [0, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+    }
+
+    #[test]
+    fn rig_by_name_appends_extra_facial_bones_and_rebinds_vertices() {
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mut head_v = glb::Vertex::default();
+        head_v.joints = [2, 3, 0, 0];
+        head_v.weights = [192, 64, 0, 0];
+        let mut teeth_v = glb::Vertex::default();
+        teeth_v.joints = [3, 0, 0, 0];
+        teeth_v.weights = [255, 0, 0, 0];
+        let mk_mesh = |verts: Vec<glb::Vertex>| glb::Mesh {
+            name: String::new(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned: false,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let mut m = glb::Model {
+            path: PathBuf::new(),
+            meshes: vec![mk_mesh(vec![head_v]), mk_mesh(vec![teeth_v])],
+            materials: Vec::new(),
+            joints: vec![
+                glb::Joint { name: "SKEL_ROOT".into(), parent: None, local: id, ibm: id },
+                glb::Joint { name: "SKEL_Head".into(), parent: Some(0), local: id, ibm: id },
+            ],
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        let mk_head_joints = || {
+            vec![
+                glb::Joint { name: "SKEL_ROOT".into(), parent: None, local: id, ibm: id },
+                glb::Joint { name: "SKEL_Head".into(), parent: Some(0), local: id, ibm: id },
+                glb::Joint { name: "FACIAL_C_FacialRoot".into(), parent: Some(1), local: id, ibm: id },
+                glb::Joint { name: "FACIAL_C_Jaw".into(), parent: Some(2), local: id, ibm: id },
+            ]
+        };
+        let bound = rig_by_name(&mut m, &[(0..1, mk_head_joints()), (1..2, mk_head_joints())]);
+        assert_eq!(bound, 2);
+        assert_eq!(m.joints.len(), 4);
+        assert_eq!(m.joints[2].name, "FACIAL_C_FacialRoot");
+        assert_eq!(m.joints[2].parent, Some(1));
+        assert_eq!(m.joints[3].name, "FACIAL_C_Jaw");
+        assert_eq!(m.joints[3].parent, Some(2));
+        // Head and teeth vertices stay bound to the appended facial bones rather than collapsing onto SKEL_Head.
+        assert_eq!(m.meshes[0].verts[0].joints[0], 2);
+        assert_eq!(m.meshes[0].verts[0].joints[1], 3);
+        assert_eq!(m.meshes[1].verts[0].joints[0], 3);
+        assert!(m.meshes[0].skinned && m.meshes[1].skinned);
     }
 }
 

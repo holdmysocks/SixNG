@@ -28,6 +28,12 @@
 
 /// joaat("facialtranslation"): the track kind of facial control values.
 pub const FACIAL_TRANSLATION: u32 = 0x364d3bdb;
+/// joaat("bonetranslation"): bone translation track kind in `ComputeScheme`.
+pub const BONE_TRANSLATION: u32 = 0xf791_a95f;
+/// joaat("bonerotation"): bone rotation track kind in `ComputeScheme`.
+pub const BONE_ROTATION: u32 = 0x98e1_750c;
+/// joaat("bonescale"): bone scale track kind in `ComputeScheme`.
+pub const BONE_SCALE: u32 = 0x7aaa_9f60;
 
 /// The recovered control names, sorted.
 pub const NAMES: &[&str] = &[
@@ -121,12 +127,101 @@ pub const NAMES: &[&str] = &[
     "face_tonguewidth",
 ];
 
+/// Recovered animal facial control names (`CTRL_{C,L,R}_*`, sorted),
+/// matching the FACS-style rig controls used by the 16 animal expression
+/// `ComputeScheme`s and `face@face_creatures@*` clip dictionaries.
+pub const ANIMAL_NAMES: &[&str] = &[
+    "CTRL_C_jaw",
+    "CTRL_C_jaw_clench",
+    "CTRL_C_jaw_fwdBack",
+    "CTRL_C_mouth",
+    "CTRL_C_neck_swallow",
+    "CTRL_C_tongue",
+    "CTRL_C_tongue_inOut",
+    "CTRL_C_tongue_narrowWide",
+    "CTRL_C_tongue_press",
+    "CTRL_C_tongue_roll",
+    "CTRL_L_brow_down",
+    "CTRL_L_brow_lateral",
+    "CTRL_L_brow_raiseIn",
+    "CTRL_L_brow_raiseOut",
+    "CTRL_L_ear",
+    "CTRL_L_ear_up",
+    "CTRL_L_eye_blink",
+    "CTRL_L_eye_cheekRaise",
+    "CTRL_L_eye_pupil",
+    "CTRL_L_eye_squeeze",
+    "CTRL_L_eye_squintInner",
+    "CTRL_L_jaw_chinCompress",
+    "CTRL_L_mouth_corner",
+    "CTRL_L_mouth_cornerDepress",
+    "CTRL_L_mouth_cornerPull",
+    "CTRL_L_mouth_dimple",
+    "CTRL_L_mouth_funnelD",
+    "CTRL_L_mouth_funnelU",
+    "CTRL_L_mouth_lipBiteD",
+    "CTRL_L_mouth_lipBiteU",
+    "CTRL_L_mouth_lipsBlow",
+    "CTRL_L_mouth_lipsPressU",
+    "CTRL_L_mouth_lipsRollD",
+    "CTRL_L_mouth_lipsRollU",
+    "CTRL_L_mouth_lipsTogetherD",
+    "CTRL_L_mouth_lipsTogetherU",
+    "CTRL_L_mouth_lowerLipDepress",
+    "CTRL_L_mouth_pressD",
+    "CTRL_L_mouth_pressU",
+    "CTRL_L_mouth_sharpCornerPull",
+    "CTRL_L_mouth_stretch",
+    "CTRL_L_mouth_upperLip",
+    "CTRL_L_mouth_upperLipRaise",
+    "CTRL_L_nose",
+    "CTRL_L_nose_nasolabialDeepen",
+    "CTRL_R_brow_down",
+    "CTRL_R_brow_lateral",
+    "CTRL_R_brow_raiseIn",
+    "CTRL_R_brow_raiseOut",
+    "CTRL_R_ear",
+    "CTRL_R_ear_up",
+    "CTRL_R_eye_blink",
+    "CTRL_R_eye_cheekRaise",
+    "CTRL_R_eye_pupil",
+    "CTRL_R_eye_squeeze",
+    "CTRL_R_eye_squintInner",
+    "CTRL_R_jaw_chinCompress",
+    "CTRL_R_mouth_corner",
+    "CTRL_R_mouth_cornerDepress",
+    "CTRL_R_mouth_cornerPull",
+    "CTRL_R_mouth_dimple",
+    "CTRL_R_mouth_funnelD",
+    "CTRL_R_mouth_funnelU",
+    "CTRL_R_mouth_lipBiteD",
+    "CTRL_R_mouth_lipBiteU",
+    "CTRL_R_mouth_lipsBlow",
+    "CTRL_R_mouth_lipsPressU",
+    "CTRL_R_mouth_lipsRollD",
+    "CTRL_R_mouth_lipsRollU",
+    "CTRL_R_mouth_lipsTogetherD",
+    "CTRL_R_mouth_lipsTogetherU",
+    "CTRL_R_mouth_lowerLipDepress",
+    "CTRL_R_mouth_pressD",
+    "CTRL_R_mouth_pressU",
+    "CTRL_R_mouth_sharpCornerPull",
+    "CTRL_R_mouth_stretch",
+    "CTRL_R_mouth_upperLip",
+    "CTRL_R_mouth_upperLipRaise",
+    "CTRL_R_nose",
+    "CTRL_R_nose_nasolabialDeepen",
+];
+
 /// The name of a facial control id, when it is known.
 pub fn name(id: u32) -> Option<&'static str> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     static BY_ID: OnceLock<HashMap<u32, &'static str>> = OnceLock::new();
-    BY_ID.get_or_init(|| NAMES.iter().map(|n| (crate::meta7a::joaat(n), *n)).collect()).get(&id).copied()
+    BY_ID
+        .get_or_init(|| NAMES.iter().chain(ANIMAL_NAMES).map(|n| (crate::meta7a::joaat(n), *n)).collect())
+        .get(&id)
+        .copied()
 }
 
 /// The name of a facial control id, or its hash in hex.
@@ -166,6 +261,22 @@ mod tests {
         for n in NAMES {
             let m = if let Some(r) = n.strip_prefix("face_l_") { format!("face_r_{r}") } else if let Some(r) = n.strip_prefix("face_r_") { format!("face_l_{r}") } else { continue };
             assert!(NAMES.contains(&m.as_str()), "{n} has no mirror");
+        }
+    }
+
+    #[test]
+    fn animal_sides_mirror() {
+        assert_eq!(ANIMAL_NAMES.len(), 80);
+        assert!(ANIMAL_NAMES.windows(2).all(|w| w[0] < w[1]), "ANIMAL_NAMES must stay sorted");
+        assert_eq!(name(0x35d3_0237), Some("CTRL_C_jaw"));
+        assert_eq!(name(0xced2_05d3), Some("CTRL_L_ear"));
+        assert_eq!(name(0xab4d_e832), Some("CTRL_R_ear"));
+        assert_eq!(crate::meta7a::joaat("bonetranslation"), BONE_TRANSLATION);
+        assert_eq!(crate::meta7a::joaat("bonerotation"), BONE_ROTATION);
+        assert_eq!(crate::meta7a::joaat("bonescale"), BONE_SCALE);
+        for n in ANIMAL_NAMES {
+            let m = if let Some(r) = n.strip_prefix("CTRL_L_") { format!("CTRL_R_{r}") } else if let Some(r) = n.strip_prefix("CTRL_R_") { format!("CTRL_L_{r}") } else { continue };
+            assert!(ANIMAL_NAMES.contains(&m.as_str()), "{n} has no mirror");
         }
     }
 }

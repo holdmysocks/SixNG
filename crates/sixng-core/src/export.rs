@@ -2998,13 +2998,23 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
     for (i, b) in skeleton.iter().enumerate() {
         own_hash.entry(crate::meta7a::joaat(&b.name)).or_insert(i);
     }
-    // An animal part's shared skeleton is its root fragment's.
-    let animal = crate::pedskel::animal(&game_root(a), e.name.as_deref().unwrap_or(""));
+    // An animal part's shared skeleton is its root fragment's (extended with
+    // the head drawable's facial skeleton when a skeletonless sub-part like
+    // `teeth_00` or `eye_00` references `FACIAL_*` bones in its palette).
+    let dname = e.name.as_deref().unwrap_or("");
+    let mut animal = crate::pedskel::animal(&game_root(a), dname);
     // one-bone (rigid) palettes only on ped and animal parts
     let cand: Vec<(&crate::drawable::Model, &Vec<u32>)> =
         info.models.iter().filter_map(|m| m.bone_palette.as_ref().map(|p| (m, p))).filter(|(_, p)| p.len() > 1 || ped_name || animal.is_some()).collect();
     if !own_ok || cand.is_empty() {
         return out;
+    }
+    if let Some(base) = animal {
+        if skeleton.is_empty() && cand.iter().any(|(_, p)| p.iter().any(|h| !base.by_hash.contains_key(h))) {
+            if let Some(full) = crate::pedskel::animal_with_head(&game_root(a), dname) {
+                animal = Some(full);
+            }
+        }
     }
     let female = crate::pedskel::is_female_name(e.name.as_deref().unwrap_or(""));
     // A ped drawable: some palette names one of the drawable's own bones

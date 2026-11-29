@@ -78,8 +78,7 @@ pub fn animal(game_root: &Path, part_name: &str) -> Option<&'static PedSkeleton>
         return None;
     }
     let ix = packs_index()?;
-    let toks: Vec<&str> = part_name.split('_').collect();
-    let root = (2..toks.len()).rev().map(|k| toks[..k].join("_")).find(|r| ix.entries.iter().any(|e| e.rtype.as_deref() == Some("ft") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(r))))?;
+    let root = animal_root_in(ix, part_name)?;
     let cache = CACHE.get_or_init(Default::default);
     if let Some(s) = cache.lock().ok()?.get(&root) {
         return *s;
@@ -88,6 +87,90 @@ pub fn animal(game_root: &Path, part_name: &str) -> Option<&'static PedSkeleton>
     let s: Option<&'static PedSkeleton> = load_fragment(game_root, &real).map(|s| &*Box::leak(Box::new(s)));
     cache.lock().ok()?.insert(root, s);
     s
+}
+
+/// Animal root fragment skeleton extended with its head drawable's facial
+/// skeleton (`FACIAL_*`, `CTRL_analog_*`, eyeballs, jaw, tongue). Animal
+/// `teeth_*` and `eye_*` drawables carry no embedded skeleton of their own,
+/// only a `bone_palette` naming bones from the head drawable's facial rig.
+pub fn animal_with_head(game_root: &Path, part_name: &str) -> Option<&'static PedSkeleton> {
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<&'static PedSkeleton>>>> = OnceLock::new();
+    if !crate::outfit::is_animal(part_name) {
+        return None;
+    }
+    let ix = packs_index()?;
+    let root = animal_root_in(ix, part_name)?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(s) = cache.lock().ok()?.get(&root) {
+        return *s;
+    }
+    let built = build_animal_with_head(game_root, ix, &root, part_name).map(|s| &*Box::leak(Box::new(s)));
+    cache.lock().ok()?.insert(root, built);
+    built
+}
+
+fn animal_root_in(ix: &crate::scan::ArchiveIndex, part_name: &str) -> Option<String> {
+    let toks: Vec<&str> = part_name.split('_').collect();
+    (2..toks.len())
+        .rev()
+        .map(|k| toks[..k].join("_"))
+        .find(|r| ix.entries.iter().any(|e| e.rtype.as_deref() == Some("ft") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(r))))
+}
+
+fn build_animal_with_head(game_root: &Path, ix: &crate::scan::ArchiveIndex, root: &str, part_name: &str) -> Option<PedSkeleton> {
+    let base = animal(game_root, part_name)?;
+    let head0 = format!("{root}_head_00");
+    let head_prefix = format!("{root}_head_");
+    let head_entry = ix
+        .entries
+        .iter()
+        .filter(|e| e.rtype.as_deref() == Some("dr") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&head0)))
+        .max_by_key(|e| e.usize)
+        .or_else(|| {
+            ix.entries
+                .iter()
+                .filter(|e| e.rtype.as_deref() == Some("dr") && e.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().starts_with(&head_prefix.to_ascii_lowercase())))
+                .max_by_key(|e| e.usize)
+        })?;
+    let r = Resource::load(&game_root.join("packs.rpf"), head_entry).ok()?;
+    let extra = find_skeleton(&r);
+    if extra.is_empty() || extra.iter().any(|b| b.bind_matrix.is_none()) {
+        return None;
+    }
+    let mut bones = base.bones.clone();
+    let mut by_hash = base.by_hash.clone();
+    let mut mapped: Vec<Option<usize>> = vec![None; extra.len()];
+    for (k, b) in extra.iter().enumerate() {
+        let mut r_idx = k;
+        while let Some(q) = extra[r_idx].parent.map(|q| q as usize).filter(|&q| q < extra.len() && q != r_idx) {
+            r_idx = q;
+        }
+        let Some(&pi) = extra[r_idx].parent_hash.and_then(|h| base.by_hash.get(&h)) else {
+            continue;
+        };
+        let parent = match b.parent {
+            Some(q) => match mapped.get(q as usize).copied().flatten() {
+                Some(mp) => mp,
+                None => continue,
+            },
+            None => pi,
+        };
+        let Some(pb) = base.bones[pi].bind_matrix else { continue };
+        let Some(local) = b.bind_matrix else { continue };
+        let idx = bones.len();
+        let mut nb = b.clone();
+        nb.index = idx as u16;
+        nb.parent = Some(parent as u16);
+        nb.bind_matrix = Some(crate::gltf::mat_mul(&pb, &local));
+        by_hash.entry(joaat(&nb.name)).or_insert(idx);
+        bones.push(nb);
+        mapped[k] = Some(idx);
+    }
+    if bones.len() == base.bones.len() {
+        return None;
+    }
+    Some(PedSkeleton { source: base.source.clone(), bones, by_hash })
 }
 
 /// Fit tag of a ped part name: the first `_` token that is `mr1`, `fr1`,

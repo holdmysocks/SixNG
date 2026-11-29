@@ -512,9 +512,11 @@ pub fn morph_index(name: &str) -> Option<usize> {
 const FACIAL_ROTATION: u32 = 0xac5b_95d8;
 /// Head expression pipeline PSO struct hash (`cacb19b1051c6b17`, low 32 bits).
 const PSO_HEAD_PIPELINE: u32 = 0x051c_6b17;
+/// Animal expression pipeline PSO struct hash (`ed4d1acbd96e7b60`, low 32 bits).
+const PSO_ANIMAL_PIPELINE: u32 = 0xd96e_7b60;
 /// Head pipeline field: `joaat(<head_name>)` (or `<head_name>_lod1`).
 const FIELD_HEAD_NET: u32 = 0xa280_e9bd;
-/// Head pipeline field: primary `Formula` `ComputeScheme` id hash (`+0x10`).
+/// Head / animal pipeline field: primary `ComputeScheme` id hash (`+0x10`).
 const FIELD_PRIMARY_FORMULA: u32 = 0x5d3c_cc68;
 /// Head pipeline field: secondary 78-input `Formula` `ComputeScheme` id hash
 /// (`0x339174cf` -> 294 outputs, `0x45dc9969` -> 275 outputs, `0x22e1f477` ->
@@ -522,6 +524,68 @@ const FIELD_PRIMARY_FORMULA: u32 = 0x5d3c_cc68;
 const FIELD_SECONDARY_FORMULA: u32 = 0xe61e_77fb;
 /// Head pipeline field: protagonist neural graph-MLP `ComputeScheme` id hash.
 const FIELD_NEURAL_MLP: u32 = 0xc88c_1a0e;
+
+/// One bone channel entry in a [`ComputeScheme`] bone input (`+0x58`) or bone
+/// output (`+0x128`) section.
+///
+/// `mask` bits `0..=2` select the active `(X, Y, Z)` axes; bit 7 (`0x80`)
+/// indicates an additive/relative delta against the bone's rest pose.
+/// `bonetranslation` values are in metres, `bonerotation` in Euler degrees,
+/// and `bonescale` as additive scale deltas (`1.0 + delta`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemeBoneChannel {
+    /// Bone name joaat hash.
+    pub hash: u32,
+    /// Track type hash (`BONE_TRANSLATION`, `BONE_ROTATION`, or `BONE_SCALE`).
+    pub track: u32,
+    /// Axis bitmask (bits 0..2 = X, Y, Z) + bit 7 (`0x80`) = additive delta.
+    pub mask: u8,
+    /// Flat buffer slot index for `[X, Y, Z]`, `None` when that axis bit is clear.
+    pub slots: [Option<u16>; 3],
+}
+
+fn parse_bone_section(sys: &[u8], base: usize) -> Option<(Vec<SchemeBoneChannel>, usize)> {
+    let n = u32le(sys, base)? as usize;
+    if n == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let nf = u32le(sys, base + 0x10)? as usize;
+    let no = u32le(sys, base + 0x20)? as usize;
+    let nd = u32le(sys, base + 0x30)? as usize;
+    if no != n || nd != n {
+        return None;
+    }
+    let pk = ptr_off(u64le(sys, base + 0x08)?)?;
+    let pi = ptr_off(u64le(sys, base + 0x18)?)?;
+    let po = ptr_off(u64le(sys, base + 0x28)?)?;
+    let pd = ptr_off(u64le(sys, base + 0x38)?)?;
+    if pk + n * 8 > sys.len() || pi + nf * 2 > sys.len() || po + n * 2 > sys.len() || pd + n > sys.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut max_slot = 0usize;
+    for i in 0..n {
+        let hash = u32le(sys, pk + i * 8)?;
+        let track = u32le(sys, pk + i * 8 + 4)?;
+        let off = u16le(sys, po + i * 2)? as usize;
+        let mask = sys[pd + i];
+        let mut slots = [None; 3];
+        let mut c = 0usize;
+        for (ax, dst) in slots.iter_mut().enumerate() {
+            if (mask & (1 << ax)) != 0 {
+                if off + c >= nf {
+                    return None;
+                }
+                let s = u16le(sys, pi + (off + c) * 2)?;
+                max_slot = max_slot.max(s as usize + 1);
+                *dst = Some(s);
+                c += 1;
+            }
+        }
+        out.push(SchemeBoneChannel { hash, track, mask, slots });
+    }
+    Some((out, max_slot))
+}
 
 fn u16le(b: &[u8], o: usize) -> Option<u16> {
     b.get(o..o + 2).map(|x| u16::from_le_bytes(x.try_into().unwrap()))
@@ -553,6 +617,10 @@ pub struct ComputeScheme {
     pub id: u32,
     /// Section 1 (`+0x18`): `facialtranslation` / `facialrotation` inputs.
     pub facial_inputs: Vec<SchemeInput>,
+    /// Section 2 (`+0x58`): input bone tracks (e.g. `CTRL_analog_*` on animal rigs).
+    pub bone_inputs: Vec<SchemeBoneChannel>,
+    /// Output bone section (`+0x128`): driven facial bones (e.g. `FACIAL_*` on animal rigs).
+    pub bone_outputs: Vec<SchemeBoneChannel>,
     /// Total number of scalar input floats across all input sections.
     pub total_inputs: usize,
 }
@@ -609,8 +677,11 @@ pub fn parse_scheme(sys: &[u8]) -> Option<ComputeScheme> {
     if !has_facial_track || k != n_floats {
         return None;
     }
+    // Parse input bone section (`+0x58`) and output bone section (`+0x128`).
+    let (bone_inputs, bone_in_max) = parse_bone_section(sys, 0x58).unwrap_or_default();
+    let (bone_outputs, _) = parse_bone_section(sys, 0x128).unwrap_or_default();
     // Account for additional input sections (+0x68 bone rot, +0xa8 aux, +0xd8).
-    let mut total_inputs = max_slot.max(n_floats);
+    let mut total_inputs = max_slot.max(n_floats).max(bone_in_max);
     for off in [0x68usize, 0xa8, 0xd8] {
         let count = u32le(sys, off)? as usize;
         if count > 0 {
@@ -624,7 +695,7 @@ pub fn parse_scheme(sys: &[u8]) -> Option<ComputeScheme> {
             }
         }
     }
-    Some(ComputeScheme { id, facial_inputs, total_inputs })
+    Some(ComputeScheme { id, facial_inputs, bone_inputs, bone_outputs, total_inputs })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1435,6 +1506,262 @@ impl FaceMlp {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Animal facial expression ComputeGraph (ed4d1acbd96e7b60, op 0x5c -> 0x5a)
+// ---------------------------------------------------------------------------
+
+/// The id of a single-stream inline constants resource (used by animal `Op 0x5c`
+/// graphs, where constants live directly in the system page at `+0x30` with byte
+/// length at `+0x28`, rather than in a separate graphics page).
+pub fn inline_constants_id(sys: &[u8]) -> Option<u64> {
+    if sys.len() < 0x30 || u64le(sys, 0x10)? != 0 || u64le(sys, 0x18)? != 0x5000_0030 {
+        return None;
+    }
+    let id = u64le(sys, 0x20)?;
+    let len = u64le(sys, 0x28)? as usize;
+    (id != 0 && len > 0 && 0x30 + len <= sys.len()).then_some(id)
+}
+
+/// Byte slice of an inline constants resource (`sys[0x30..0x30+len]`).
+pub fn inline_constants_data(sys: &[u8]) -> Option<&[u8]> {
+    inline_constants_id(sys)?;
+    let len = u64le(sys, 0x28)? as usize;
+    sys.get(0x30..0x30 + len)
+}
+
+/// Decoded 5-stage animal facial expression `ComputeGraph` (`op 0x5c` ->
+/// `0x5b` -> `0x5f` -> `0x5d` -> `0x5a`).
+///
+/// Drives animal `FACIAL_*` bone translation (metres), rotation (Euler
+/// degrees), and scale deltas from `FACIAL_TRANSLATION` controls and
+/// `CTRL_analog_*` input bone tracks:
+/// 1. `0x5c`: product of input subsets (single pass-through terms + multi-input
+///    combo/corrective products).
+/// 2. `0x5b`: gather term values into flat segment scratch buffer.
+/// 3. `0x5f`: multiply each segment by an `f16` slope.
+/// 4. `0x5d`: add an `f16` bias (for multi-segment piecewise-linear curves).
+/// 5. `0x5a`: range-gated sum (`y` contributes when `lo <= y <= hi`, deduplicated
+///    per term at shared knot boundaries) per output channel.
+#[derive(Clone, Debug)]
+pub struct AnimalFaceGraph {
+    pub id: u64,
+    pub inputs: usize,
+    pub outputs: usize,
+    /// Per term `i`: `(out_term_idx, input_indices)` for `0x5c` product.
+    terms: Vec<(usize, Vec<usize>)>,
+    /// Per output channel `c`: `(out_slot, seg_start, seg_count)`.
+    channels: Vec<(usize, usize, usize)>,
+    /// Per segment `k`: `(term_idx, slope, bias, lo, hi)`.
+    segments: Vec<(usize, f32, f32, f32, f32)>,
+}
+
+impl AnimalFaceGraph {
+    /// Evaluate the 5-stage graph over `inputs`, returning `self.outputs`
+    /// scalar bone-channel outputs.
+    pub fn eval(&self, inputs: &[f32]) -> Vec<f32> {
+        let n_terms = self.terms.iter().map(|(o, _)| o + 1).max().unwrap_or(0);
+        let mut tvals = vec![0.0f32; n_terms];
+        for (out_idx, idxs) in &self.terms {
+            if idxs.is_empty() {
+                continue;
+            }
+            let mut p = 1.0f32;
+            for &ii in idxs {
+                p *= inputs.get(ii).copied().unwrap_or(0.0);
+            }
+            tvals[*out_idx] = p;
+        }
+        let mut out = vec![0.0f32; self.outputs];
+        for &(out_slot, start, cnt) in &self.channels {
+            let mut sum = 0.0f32;
+            // Avoid double-counting a piecewise-linear curve when `y` lands
+            // directly on a shared knot between two consecutive segments of
+            // the same term.
+            let mut last_hit_term: Option<usize> = None;
+            for &(term, slope, bias, lo, hi) in self.segments.get(start..start + cnt).into_iter().flatten() {
+                let x = tvals.get(term).copied().unwrap_or(0.0);
+                let y = x * slope + bias;
+                if y >= lo && y <= hi {
+                    if last_hit_term == Some(term) && y != 0.0 {
+                        continue;
+                    }
+                    sum += y;
+                    last_hit_term = Some(term);
+                }
+            }
+            if let Some(dst) = out.get_mut(out_slot) {
+                *dst = if sum.is_finite() { sum } else { 0.0 };
+            }
+        }
+        out
+    }
+}
+
+/// Parse an animal `Op 0x5c` `ComputeGraph` (system page) paired with its
+/// inline constants slice (`inline_constants_data`).
+pub fn parse_animal_graph(sys: &[u8], constants: &[u8]) -> Option<AnimalFaceGraph> {
+    if sys.len() < 0x100 || u64le(sys, 0x18)? != 0x5000_0060 {
+        return None;
+    }
+    let op_bytes = u32le(sys, 0x10)? as usize;
+    if op_bytes < 160 || 0x60 + op_bytes > sys.len() {
+        return None;
+    }
+    let w = |i: usize| u32le(sys, 0x60 + 4 * i);
+    // Expected 5-op chain: 0x5c (9), 0x5b (9), 0x5f (5), 0x5d (5), 0x5a (11), 0xff00 (1)
+    if (w(0)? & 0xff) != 0x5c
+        || (w(9)? & 0xff) != 0x5b
+        || (w(18)? & 0xff) != 0x5f
+        || (w(23)? & 0xff) != 0x5d
+        || (w(28)? & 0xff) != 0x5a
+    {
+        return None;
+    }
+    let id = u64le(sys, 0x48)?;
+    let n_terms = w(8)? as usize;
+    let n_ch = w(17)? as usize;
+    let n_seg = w(22)? as usize;
+    if n_terms == 0 || n_ch == 0 || n_seg == 0 || w(27)? as usize != n_seg || w(38)? as usize != n_ch {
+        return None;
+    }
+    let ru32 = |base: usize, i: usize| u32le(constants, base + 4 * i);
+    let rf16 = |base: usize, i: usize| u16le(constants, base + 2 * i).map(crate::groom::f16);
+
+    let o5c_out = const_off(w(2)?);
+    let o5c_in = const_off(w(5)?);
+    let o5c_off = const_off(w(6)?);
+    let o5c_cnt = const_off(w(7)?);
+    let mut terms = Vec::with_capacity(n_terms);
+    let mut max_in = 0usize;
+    for i in 0..n_terms {
+        let out_idx = ru32(o5c_out, i)? as usize;
+        let off = ru32(o5c_off, i)? as usize;
+        let cnt = ru32(o5c_cnt, i)? as usize;
+        let mut idxs = Vec::with_capacity(cnt);
+        for k in 0..cnt {
+            let ii = ru32(o5c_in, off + k)? as usize;
+            max_in = max_in.max(ii + 1);
+            idxs.push(ii);
+        }
+        terms.push((out_idx, idxs));
+    }
+
+    let o5b_idx = const_off(w(14)?);
+    let o5f_slp = const_off(w(21)?);
+    let o5d_bia = const_off(w(26)?);
+    let o5a_out = const_off(w(30)?);
+    let o5a_off = const_off(w(32)?);
+    let o5a_lo = const_off(w(33)?);
+    let o5a_hi = const_off(w(35)?);
+    let o5a_cnt = const_off(w(37)?);
+
+    let mut channels = Vec::with_capacity(n_ch);
+    let mut max_out = 0usize;
+    let mut used_seg = 0usize;
+    for c in 0..n_ch {
+        let out_slot = ru32(o5a_out, c)? as usize;
+        let off = ru32(o5a_off, c)? as usize;
+        let cnt = ru32(o5a_cnt, c)? as usize;
+        max_out = max_out.max(out_slot + 1);
+        used_seg = used_seg.max(off + cnt);
+        channels.push((out_slot, off, cnt));
+    }
+    if used_seg > n_seg {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(used_seg);
+    for k in 0..used_seg {
+        let term = ru32(o5b_idx, k)? as usize;
+        let slope = rf16(o5f_slp, k)?;
+        let bias = rf16(o5d_bia, k)?;
+        let lo = rf16(o5a_lo, k)?;
+        let hi = rf16(o5a_hi, k)?;
+        segments.push((term, slope, bias, lo, hi));
+    }
+    Some(AnimalFaceGraph { id, inputs: max_in, outputs: max_out, terms, channels, segments })
+}
+
+/// Complete facial-control-to-bone expression solver for an animal (`crm_*`):
+/// pairs the species' [`ComputeScheme`] with its 5-stage [`AnimalFaceGraph`].
+#[derive(Clone, Debug)]
+pub struct AnimalFaceSolver {
+    pub scheme: ComputeScheme,
+    pub graph: AnimalFaceGraph,
+}
+
+impl AnimalFaceSolver {
+    /// Evaluate driven bone channels from `FACIAL_TRANSLATION` controls and
+    /// input bone deltas (`bone_hash -> (translation_delta_m, euler_xyz_deg)`).
+    /// Returns `(bone_hash, track_hash, mask, [x, y, z])` for every output
+    /// bone channel in `self.scheme.bone_outputs`.
+    pub fn eval_bones(
+        &self,
+        controls: &HashMap<u32, [f32; 2]>,
+        bone_inputs: &HashMap<u32, ([f32; 3], [f32; 3])>,
+    ) -> Vec<(u32, u32, u8, [f32; 3])> {
+        let len = self.graph.inputs.max(self.scheme.total_inputs);
+        let mut buf = vec![0.0f32; len];
+        for inp in &self.scheme.facial_inputs {
+            if inp.track != crate::facecontrols::FACIAL_TRANSLATION {
+                continue;
+            }
+            let Some(&val) = controls.get(&inp.hash) else { continue };
+            for (c, &slot) in inp.slots.iter().enumerate() {
+                if let (Some(dst), Some(&v)) = (buf.get_mut(slot as usize), val.get(c)) {
+                    *dst = v;
+                }
+            }
+        }
+        for b in &self.scheme.bone_inputs {
+            let Some(&(dt, dr)) = bone_inputs.get(&b.hash) else { continue };
+            let src = match b.track {
+                crate::facecontrols::BONE_TRANSLATION => dt,
+                crate::facecontrols::BONE_ROTATION => dr,
+                _ => continue,
+            };
+            for (ax, slot) in b.slots.iter().enumerate() {
+                if let Some(s) = slot {
+                    if let Some(dst) = buf.get_mut(*s as usize) {
+                        *dst = src[ax];
+                    }
+                }
+            }
+        }
+        let raw = self.graph.eval(&buf);
+        self.scheme
+            .bone_outputs
+            .iter()
+            .map(|b| {
+                let mut v = [0.0f32; 3];
+                for (ax, slot) in b.slots.iter().enumerate() {
+                    if let Some(s) = slot {
+                        v[ax] = raw.get(*s as usize).copied().unwrap_or(0.0);
+                    }
+                }
+                (b.hash, b.track, b.mask, v)
+            })
+            .collect()
+    }
+
+    /// `FACIAL_TRANSLATION` control hashes read by this animal solver.
+    pub fn facial_control_hashes(&self) -> Vec<u32> {
+        self.scheme
+            .facial_inputs
+            .iter()
+            .filter(|i| i.track == crate::facecontrols::FACIAL_TRANSLATION)
+            .map(|i| i.hash)
+            .collect()
+    }
+
+    /// Input bone hashes (e.g. `CTRL_analog_*`) read by this animal solver.
+    pub fn input_bone_hashes(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.scheme.bone_inputs.iter().map(|b| b.hash).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
 struct SolverIndex {
     /// `joaat(<head_name>)` (or `<head_name>_lod1`) -> primary `5d3ccc68` `ComputeScheme.id`.
     head_to_scheme: HashMap<u32, u32>,
@@ -1446,6 +1773,10 @@ struct SolverIndex {
     scheme_triples: HashMap<u32, (u64, u64, u64)>,
     /// `ComputeScheme.id` hash -> `(scheme_off, mlp_graph_off, consts_off)`.
     mlp_triples: HashMap<u32, (u64, u64, u64)>,
+    /// Animal model TOC `asset_id` -> `ComputeScheme.id` hash (from `ed4d1acbd96e7b60` PSOs).
+    animal_asset_to_scheme: HashMap<u64, u32>,
+    /// Animal `ComputeScheme.id` hash -> `(scheme_off, op5c_graph_off, inline_consts_off)`.
+    animal_triples: HashMap<u32, (u64, u64, u64)>,
 }
 
 fn pso_field_u32(p: &crate::pso::Pso, def: &crate::meta7a::StructDef, base: usize, hash: u32) -> Option<u32> {
@@ -1465,40 +1796,62 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
             let ws = crate::export::Workspace::new(game, crate::names::work_dir()?);
             let ix = ws.load_index(a).ok()?;
 
-            // 1. Scan small PSOs for head expression pipeline structs (`051c6b17`).
+            // Reverse lookup: entry offset -> TOC 64-bit asset_id (used to map
+            // `ed4d1acbd96e7b60` animal pipeline PSOs to their animal model).
+            let mut off_to_asset: HashMap<u64, u64> = HashMap::new();
+            for (&aid, offs) in ids {
+                for &o in offs {
+                    off_to_asset.entry(o).or_insert(aid);
+                }
+            }
+
+            // 1. Scan small PSOs for human head (`051c6b17`) and animal (`d96e7b60`) pipelines.
             let mut head_to_scheme: HashMap<u32, u32> = HashMap::new();
             let mut head_to_secondary: HashMap<u32, u32> = HashMap::new();
             let mut head_to_mlp: HashMap<u32, u32> = HashMap::new();
+            let mut animal_asset_to_scheme: HashMap<u64, u32> = HashMap::new();
             for e in &ix.entries {
                 if e.kind != crate::classify::Kind::Pso || e.usize > 4096 {
                     continue;
                 }
                 let Ok(raw) = crate::scan::read_entry(&a.path, e) else { continue };
                 let Some(p) = crate::pso::parse(&raw) else { continue };
-                let Some(def) = p.structs.get(&PSO_HEAD_PIPELINE) else { continue };
-                for off in p.meta().objects(PSO_HEAD_PIPELINE) {
-                    let net = pso_field_u32(&p, def, off, FIELD_HEAD_NET).unwrap_or(0);
-                    if net == 0 {
-                        continue;
+                if let Some(def) = p.structs.get(&PSO_HEAD_PIPELINE) {
+                    for off in p.meta().objects(PSO_HEAD_PIPELINE) {
+                        let net = pso_field_u32(&p, def, off, FIELD_HEAD_NET).unwrap_or(0);
+                        if net == 0 {
+                            continue;
+                        }
+                        let scheme = pso_field_u32(&p, def, off, FIELD_PRIMARY_FORMULA).unwrap_or(0);
+                        if scheme != 0 {
+                            head_to_scheme.entry(net).or_insert(scheme);
+                        }
+                        let sec = pso_field_u32(&p, def, off, FIELD_SECONDARY_FORMULA).unwrap_or(0);
+                        if sec != 0 {
+                            head_to_secondary.entry(net).or_insert(sec);
+                        }
+                        let mlp = pso_field_u32(&p, def, off, FIELD_NEURAL_MLP).unwrap_or(0);
+                        if mlp != 0 {
+                            head_to_mlp.entry(net).or_insert(mlp);
+                        }
                     }
-                    let scheme = pso_field_u32(&p, def, off, FIELD_PRIMARY_FORMULA).unwrap_or(0);
-                    if scheme != 0 {
-                        head_to_scheme.entry(net).or_insert(scheme);
-                    }
-                    let sec = pso_field_u32(&p, def, off, FIELD_SECONDARY_FORMULA).unwrap_or(0);
-                    if sec != 0 {
-                        head_to_secondary.entry(net).or_insert(sec);
-                    }
-                    let mlp = pso_field_u32(&p, def, off, FIELD_NEURAL_MLP).unwrap_or(0);
-                    if mlp != 0 {
-                        head_to_mlp.entry(net).or_insert(mlp);
+                }
+                if let Some(def) = p.structs.get(&PSO_ANIMAL_PIPELINE) {
+                    if let Some(&aid) = off_to_asset.get(&e.off) {
+                        for off in p.meta().objects(PSO_ANIMAL_PIPELINE) {
+                            let scheme = pso_field_u32(&p, def, off, FIELD_PRIMARY_FORMULA).unwrap_or(0);
+                            if scheme != 0 {
+                                animal_asset_to_scheme.entry(aid).or_insert(scheme);
+                            }
+                        }
                     }
                 }
             }
 
-            // 2. Index TOC asset_id groups holding (ComputeScheme, Formula|MLP, Constants) triples.
+            // 2. Index TOC asset_id groups holding (ComputeScheme, Formula|MLP|Op5c, Constants) triples.
             let mut scheme_triples: HashMap<u32, (u64, u64, u64)> = HashMap::new();
             let mut mlp_triples: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+            let mut animal_triples: HashMap<u32, (u64, u64, u64)> = HashMap::new();
             for offs in ids.values() {
                 if offs.len() < 3 {
                     continue;
@@ -1506,12 +1859,16 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                 let mut scheme_hit: Option<(u32, u64)> = None;
                 let mut formula_hit: Option<(u64, u64)> = None;
                 let mut mlp_hit: Option<(u64, u64)> = None;
+                let mut animal_hit: Option<(u64, u64)> = None;
                 let mut consts: HashMap<u64, u64> = HashMap::new();
+                let mut inline_consts: HashMap<u64, u64> = HashMap::new();
                 for &o in offs {
                     let Some(e) = small.get(&o) else { continue };
                     let Ok(r) = crate::resource::Resource::load_sys(&a.path, e) else { continue };
                     if let Some(id) = constants_id(&r.sys) {
                         consts.insert(id, o);
+                    } else if let Some(id) = inline_constants_id(&r.sys) {
+                        inline_consts.insert(id, o);
                     } else if r.sys.len() >= 0x78 && u64le(&r.sys, 0x18) == Some(0x5000_0060) {
                         let op0 = (u32le(&r.sys, 0x60).unwrap_or(0) & 0xff) as u8;
                         if op0 == 0x4e {
@@ -1521,6 +1878,10 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                         } else if op0 == 0x2e {
                             if let Some(gid) = u64le(&r.sys, 0x48) {
                                 mlp_hit = Some((gid, o));
+                            }
+                        } else if op0 == 0x5c {
+                            if let Some(gid) = u64le(&r.sys, 0x48) {
+                                animal_hit = Some((gid, o));
                             }
                         }
                     } else if let Some(sc) = parse_scheme(&r.sys) {
@@ -1538,6 +1899,11 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                             mlp_triples.insert(sid, (so, mo, co));
                         }
                     }
+                    if let Some((gid, go)) = animal_hit {
+                        if let Some(&co) = inline_consts.get(&gid) {
+                            animal_triples.insert(sid, (so, go, co));
+                        }
+                    }
                 }
             }
 
@@ -1547,7 +1913,62 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                 head_to_mlp,
                 scheme_triples,
                 mlp_triples,
+                animal_asset_to_scheme,
+                animal_triples,
             }))
+        })
+        .clone()
+}
+
+/// The facial expression bone solver for an animal model (`crm_*`, e.g.
+/// `crm_bear_blackamerican_m_00` or any of its part drawables).
+/// Looks up the model's `ed4d1acbd96e7b60` pipeline PSO (80 animal variants ->
+/// 16 `Op 0x5c` species graphs), falling back to a direct `ComputeScheme` id
+/// match by `joaat(model_name)`.
+pub fn animal_solver_for(a: &crate::game::ArchiveInfo, model_name: &str) -> Option<std::sync::Arc<AnimalFaceSolver>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static SOLVERS: OnceLock<Mutex<HashMap<(String, u32), Option<Arc<AnimalFaceSolver>>>>> = OnceLock::new();
+    let idx = solver_index(a)?;
+    let t = archive_tables(a)?;
+    let small = &t.1;
+    let lo = model_name.to_ascii_lowercase();
+    let root = crate::partskin::animal_root(&lo);
+    let head0 = format!("{lo}_head_00");
+    let root_head0 = root.as_deref().map(|r| format!("{r}_head_00"));
+    let mut candidates = vec![lo.as_str(), head0.as_str()];
+    if let Some(r) = root.as_deref() {
+        if r != lo.as_str() {
+            candidates.push(r);
+        }
+    }
+    if let Some(rh) = root_head0.as_deref() {
+        if rh != head0.as_str() {
+            candidates.push(rh);
+        }
+    }
+    let scheme_id = candidates
+        .iter()
+        .find_map(|c| {
+            idx.animal_asset_to_scheme
+                .get(&crate::meta7a::asset_id(c))
+                .copied()
+                .or_else(|| {
+                    let h = crate::meta7a::joaat(c);
+                    idx.animal_triples.contains_key(&h).then_some(h)
+                })
+        })?;
+    let mut cache = SOLVERS.get_or_init(Default::default).lock().ok()?;
+    cache
+        .entry((a.id.clone(), scheme_id))
+        .or_insert_with(|| {
+            let &(so, go, co) = idx.animal_triples.get(&scheme_id)?;
+            let sr = crate::resource::Resource::load_sys(&a.path, small.get(&so)?).ok()?;
+            let gr = crate::resource::Resource::load_sys(&a.path, small.get(&go)?).ok()?;
+            let cr = crate::resource::Resource::load_sys(&a.path, small.get(&co)?).ok()?;
+            let scheme = parse_scheme(&sr.sys)?;
+            let cdata = inline_constants_data(&cr.sys)?;
+            let graph = parse_animal_graph(&gr.sys, cdata)?;
+            Some(Arc::new(AnimalFaceSolver { scheme, graph }))
         })
         .clone()
 }
@@ -2137,5 +2558,117 @@ mod tests {
         let sec2 = secondary_solver_for_head(packs, "player_story000_01_head_mr1_cau_000_m", false)
             .expect("secondary e61e77fb solver for player_story000_01");
         assert_eq!((sec2.scheme.id, sec2.formula.inputs, sec2.formula.outputs), (0x3391_74cf, 78, 294));
+    }
+
+    #[test]
+    fn animal_face_graph_evaluates_5_stage_pipeline_and_piecewise_segments() {
+        // Build a minimal 5-stage Op 0x5c -> 0x5b -> 0x5f -> 0x5d -> 0x5a graph:
+        // Inputs: x0, x1, x2 (combo switch).
+        // Terms (3):
+        //   t[0] = x0
+        //   t[1] = x1
+        //   t[2] = x2 * x0 * x1  (combo product)
+        // Outputs (2):
+        //   out[0] = piecewise-linear curve on t[0] (2 segments: [0,0.5]->[0,1], [0.5,1]->[1,0]) + combo 2*t[2] in [0, 2]
+        //   out[1] = two-sided curve on t[1] (neg slope +3 in [-3,0], pos slope -4 in [-4,0])
+        let f16b = |v: f32| -> u16 {
+            // Simple exact half encoder for test numbers (small integers & halves)
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127;
+            let mant = bits & 0x7f_ffff;
+            if v == 0.0 {
+                return sign;
+            }
+            let hexp = (exp + 15) as u16;
+            sign | (hexp << 10) | ((mant >> 13) as u16)
+        };
+        let mut cdata = Vec::new();
+        let align16 = |buf: &mut Vec<u8>| {
+            while buf.len() % 16 != 0 {
+                buf.push(0);
+            }
+            ((buf.len() / 16) as u32) << 7 | 2
+        };
+        let push_u32s = |buf: &mut Vec<u8>, xs: &[u32]| {
+            let h = align16(buf);
+            for &x in xs {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            h
+        };
+        let push_f16s = |buf: &mut Vec<u8>, xs: &[f32]| {
+            let h = align16(buf);
+            for &x in xs {
+                buf.extend_from_slice(&f16b(x).to_le_bytes());
+            }
+            h
+        };
+        let h_5c_off = push_u32s(&mut cdata, &[0, 1, 2]);
+        let h_5c_in = push_u32s(&mut cdata, &[0, 1, 2, 0, 1]);
+        let h_5c_out = push_u32s(&mut cdata, &[0, 1, 2]);
+        let h_5c_cnt = push_u32s(&mut cdata, &[1, 1, 3]);
+
+        // 5 segments total: out[0] has segs 0..3, out[1] has segs 3..5
+        let h_5b_idx = push_u32s(&mut cdata, &[0, 0, 2, 1, 1]);
+        let h_5b_off = push_u32s(&mut cdata, &[0, 3]);
+        let h_5b_cnt = push_u32s(&mut cdata, &[3, 2]);
+        let h_5f_slp = push_f16s(&mut cdata, &[2.0, -2.0, 2.0, 3.0, -4.0]);
+        let h_5d_bia = push_f16s(&mut cdata, &[0.0, 2.0, 0.0, 0.0, 0.0]);
+        let h_5a_out = push_u32s(&mut cdata, &[0, 1]);
+        let h_5a_lo = push_f16s(&mut cdata, &[0.0, 0.0, 0.0, -3.0, -4.0]);
+        let h_5a_hi = push_f16s(&mut cdata, &[1.0, 1.0, 2.0, 0.0, 0.0]);
+
+        let mut sys = vec![0u8; 0x100];
+        sys[0x10..0x14].copy_from_slice(&160u32.to_le_bytes());
+        sys[0x18..0x20].copy_from_slice(&0x5000_0060u64.to_le_bytes());
+        sys[0x48..0x50].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        let ops: [u32; 40] = [
+            0x5c, 0x3, h_5c_out, 0, 0x2, h_5c_in, h_5c_off, h_5c_cnt, 3,
+            0x15b, 0xb03, h_5b_off, 0x3, h_5c_out, h_5b_idx, h_5b_off, h_5b_cnt, 2,
+            0x25f, 0xb03, 0xb03, h_5f_slp, 5,
+            0x35d, 0xb03, 0xb03, h_5d_bia, 5,
+            0x45a, 0x5, h_5a_out, 0xb03, h_5b_off, h_5a_lo, h_5b_off, h_5a_hi, h_5b_off, h_5b_cnt, 2,
+            0xff00,
+        ];
+        for (i, &w) in ops.iter().enumerate() {
+            sys[0x60 + 4 * i..0x64 + 4 * i].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let g = parse_animal_graph(&sys, &cdata).unwrap();
+        assert_eq!((g.inputs, g.outputs), (3, 2));
+        // x0 = 0.25 -> seg0 = 0.5, seg1 = 1.5 (out of [0,1]); x1 = -0.5 -> seg3 = -1.5, seg4 = +2.0 (out of [-4,0]); x2 = 0 -> combo = 0
+        let r0 = g.eval(&[0.25, -0.5, 0.0]);
+        assert!((r0[0] - 0.5).abs() < 1e-4 && (r0[1] + 1.5).abs() < 1e-4, "{r0:?}");
+        // x0 = 0.5 (exact knot between seg0 and seg1!) -> must NOT double-count (1.0, not 2.0)
+        // x1 = 0.5, x2 = 1.0 -> combo = 2 * (1.0 * 0.5 * 0.5) = 0.5 -> out[0] = 1.0 + 0.5 = 1.5; out[1] = -2.0
+        let r1 = g.eval(&[0.5, 0.5, 1.0]);
+        assert!((r1[0] - 1.5).abs() < 1e-4 && (r1[1] + 2.0).abs() < 1e-4, "{r1:?}");
+        // x0 = 0.75 -> seg1 = 0.5
+        let r2 = g.eval(&[0.75, 0.0, 0.0]);
+        assert!((r2[0] - 0.5).abs() < 1e-4 && r2[1].abs() < 1e-5, "{r2:?}");
+    }
+
+    #[test]
+    #[ignore = "requires retail game archives via SIXNG_GAME and SIXNG_WORK env vars"]
+    fn retail_animal_expression_solvers() {
+        let (Some(game), Some(work)) = (std::env::var_os("SIXNG_GAME"), std::env::var_os("SIXNG_WORK")) else { return };
+        crate::names::set_work_dir(std::path::Path::new(&work));
+        let ws = crate::export::Workspace::new(&game, &work);
+        let a = ws.resolve("packs").unwrap();
+        let idx = solver_index(&a).expect("solver_index");
+        assert_eq!(idx.animal_triples.len(), 16);
+        assert_eq!(idx.animal_asset_to_scheme.len(), 80);
+
+        let ix = ws.load_index(&a).unwrap();
+        let mut matched = 0usize;
+        for e in &ix.entries {
+            let Some(nm) = e.name.as_deref() else { continue };
+            let aid = crate::meta7a::asset_id(&nm.to_ascii_lowercase());
+            if idx.animal_asset_to_scheme.contains_key(&aid) {
+                matched += 1;
+            }
+        }
+        assert!(matched >= 80, "expected all 80 animal PSOs to match retail drawables, got {matched}");
     }
 }

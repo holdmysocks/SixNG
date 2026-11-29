@@ -777,6 +777,277 @@ pub fn add_facial_expressions(
     }))
 }
 
+fn qmul4(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn qnorm4(q: [f32; 4]) -> [f32; 4] {
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if l > 1e-8 { q.map(|x| x / l) } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
+/// Intrinsic XYZ Euler angles in degrees (`R = Rz * Ry * Rx`) -> unit quaternion.
+fn euler_xyz_deg_to_quat(deg: [f32; 3]) -> [f32; 4] {
+    let (hx, hy, hz) = (
+        deg[0].to_radians() * 0.5,
+        deg[1].to_radians() * 0.5,
+        deg[2].to_radians() * 0.5,
+    );
+    let qx = [hx.sin(), 0.0, 0.0, hx.cos()];
+    let qy = [0.0, hy.sin(), 0.0, hy.cos()];
+    let qz = [0.0, 0.0, hz.sin(), hz.cos()];
+    qnorm4(qmul4(qz, qmul4(qy, qx)))
+}
+
+/// Unit quaternion -> intrinsic XYZ Euler angles in degrees (`R = Rz * Ry * Rx`).
+fn quat_to_euler_xyz_deg(q: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, w] = qnorm4(q);
+    let r20 = 2.0 * (x * z - w * y);
+    let ry = (-r20).clamp(-1.0, 1.0).asin();
+    let rx = (2.0 * (y * z + w * x)).atan2(1.0 - 2.0 * (x * x + y * y));
+    let rz = (2.0 * (x * y + w * z)).atan2(1.0 - 2.0 * (y * y + z * z));
+    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+}
+
+/// Evaluate an animal's [`crate::facegraph::AnimalFaceSolver`] (`Op 0x5c` ->
+/// `0x5b` -> `0x5f` -> `0x5d` -> `0x5a`) over a clip's `FACIAL_TRANSLATION`
+/// controls and any animated `CTRL_analog_*` input bone channels, appending
+/// bone animation channels for every driven `FACIAL_*` bone present on `joints`
+/// and not already animated directly by the clip.
+pub fn add_animal_facial_expressions(
+    channels: &mut Vec<AnimChannel>,
+    d: &crate::anim::ClipDictionary,
+    c: &crate::anim::Clip,
+    joints: &[Joint],
+    solver: &crate::facegraph::AnimalFaceSolver,
+) -> Option<serde_json::Value> {
+    if joints.is_empty() || solver.scheme.bone_outputs.is_empty() {
+        return None;
+    }
+    let controls = crate::anim::clip_facial_controls(d, c);
+    let needed_ctrl: HashSet<u32> = solver.facial_control_hashes().into_iter().collect();
+    let active_ctrl: Vec<&crate::anim::ClipTrack> = controls.iter().filter(|t| needed_ctrl.contains(&t.bone)).collect();
+
+    let mut by_hash: HashMap<u32, usize> = HashMap::new();
+    for (i, j) in joints.iter().enumerate() {
+        by_hash.entry(crate::meta7a::joaat(&j.name)).or_insert(i);
+    }
+    let needed_in_bones: HashSet<u32> = solver.input_bone_hashes().into_iter().collect();
+    let existing_in_ch: Vec<(u32, AnimPath, usize)> = channels
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, ch)| {
+            let bh = crate::meta7a::joaat(&joints.get(ch.joint)?.name);
+            needed_in_bones.contains(&bh).then_some((bh, ch.path, ci))
+        })
+        .collect();
+    if active_ctrl.is_empty() && existing_in_ch.is_empty() {
+        return None;
+    }
+
+    // Rest local TRS for every input and output bone referenced by the solver.
+    let mut rig_bones: HashSet<u32> = needed_in_bones;
+    for b in &solver.scheme.bone_outputs {
+        rig_bones.insert(b.hash);
+    }
+    let mut rest_locals: HashMap<u32, crate::bodyshape::Trs> = HashMap::new();
+    for &bh in &rig_bones {
+        let Some(&ji) = by_hash.get(&bh) else { continue };
+        let m = joints[ji].pose.unwrap_or(joints[ji].bind);
+        if m == [0.0; 16] {
+            rest_locals.insert(bh, ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+            continue;
+        }
+        let local = match joints[ji].parent {
+            Some(p) if p < joints.len() => {
+                let pm = joints[p].pose.unwrap_or(joints[p].bind);
+                if pm == [0.0; 16] { m } else { crate::bodyshape::mul(&crate::drawable::affine_inverse(&pm), &m) }
+            }
+            _ => m,
+        };
+        rest_locals.insert(bh, crate::bodyshape::to_trs(&local));
+    }
+    if rest_locals.is_empty() {
+        return None;
+    }
+
+    let mut times: Vec<f32> = active_ctrl.iter().flat_map(|t| t.times.iter().copied()).collect();
+    for &(_, _, ci) in &existing_in_ch {
+        times.extend(channels[ci].times.iter().copied());
+    }
+    times.sort_by(f32::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    if times.is_empty() {
+        return None;
+    }
+
+    let sample_vec = |ts: &[f32], vs: &[[f32; 4]], t: f32, is_quat: bool| -> [f32; 4] {
+        let n = ts.len().min(vs.len());
+        if n == 0 {
+            return if is_quat { [0.0, 0.0, 0.0, 1.0] } else { [0.0; 4] };
+        }
+        let i = ts[..n].partition_point(|&x| x <= t);
+        if i == 0 {
+            return vs[0];
+        }
+        if i >= n {
+            return vs[n - 1];
+        }
+        let k = ((t - ts[i - 1]) / (ts[i] - ts[i - 1]).max(1e-9)).clamp(0.0, 1.0);
+        let (a, mut b) = (vs[i - 1], vs[i]);
+        if is_quat {
+            let dot: f32 = (0..4).map(|c| a[c] * b[c]).sum();
+            if dot < 0.0 {
+                b = b.map(|x| -x);
+            }
+            qnorm4(std::array::from_fn(|c| a[c] + (b[c] - a[c]) * k))
+        } else {
+            std::array::from_fn(|c| a[c] + (b[c] - a[c]) * k)
+        }
+    };
+
+    let existing: HashSet<(usize, u8)> = channels
+        .iter()
+        .map(|ch| {
+            let p = match ch.path {
+                AnimPath::Translation => 0,
+                AnimPath::Rotation => 1,
+                AnimPath::Scale => 2,
+            };
+            (ch.joint, p)
+        })
+        .collect();
+
+    let mut out_vals: BTreeMap<(usize, u8), Vec<[f32; 4]>> = BTreeMap::new();
+    let mut ctrl_at_t: HashMap<u32, [f32; 2]> = HashMap::with_capacity(active_ctrl.len());
+    let mut bone_in_at_t: HashMap<u32, ([f32; 3], [f32; 3])> = HashMap::new();
+
+    for (fi, &t) in times.iter().enumerate() {
+        ctrl_at_t.clear();
+        for tr in &active_ctrl {
+            let v = sample_vec(&tr.times, &tr.values, t, false);
+            ctrl_at_t.insert(tr.bone, [v[0], v[1]]);
+        }
+        bone_in_at_t.clear();
+        for &(bh, path, ci) in &existing_in_ch {
+            let rest = rest_locals.get(&bh).copied().unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+            let entry = bone_in_at_t.entry(bh).or_insert(([0.0; 3], [0.0; 3]));
+            match path {
+                AnimPath::Translation => {
+                    let v = sample_vec(&channels[ci].times, &channels[ci].values, t, false);
+                    entry.0 = [v[0] - rest.0[0], v[1] - rest.0[1], v[2] - rest.0[2]];
+                }
+                AnimPath::Rotation => {
+                    let q = sample_vec(&channels[ci].times, &channels[ci].values, t, true);
+                    let rconj = [-rest.1[0], -rest.1[1], -rest.1[2], rest.1[3]];
+                    entry.1 = quat_to_euler_xyz_deg(qmul4(rconj, q));
+                }
+                AnimPath::Scale => {}
+            }
+        }
+        for (bh, tr, mask, v) in solver.eval_bones(&ctrl_at_t, &bone_in_at_t) {
+            let ct = match tr {
+                crate::facecontrols::BONE_TRANSLATION => 0u8,
+                crate::facecontrols::BONE_ROTATION => 1u8,
+                crate::facecontrols::BONE_SCALE => 2u8,
+                _ => continue,
+            };
+            let Some(&ji) = by_hash.get(&bh) else { continue };
+            if existing.contains(&(ji, ct)) {
+                continue;
+            }
+            let rest = rest_locals.get(&bh).copied().unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+            let additive = (mask & 0x80) != 0;
+            let val: [f32; 4] = match ct {
+                0 => {
+                    let t_out = if additive {
+                        [rest.0[0] + v[0], rest.0[1] + v[1], rest.0[2] + v[2]]
+                    } else {
+                        std::array::from_fn(|ax| if (mask & (1 << ax)) != 0 { v[ax] } else { rest.0[ax] })
+                    };
+                    [t_out[0], t_out[1], t_out[2], 0.0]
+                }
+                1 => {
+                    if additive {
+                        qnorm4(qmul4(rest.1, euler_xyz_deg_to_quat(v)))
+                    } else {
+                        let base = quat_to_euler_xyz_deg(rest.1);
+                        let deg: [f32; 3] = std::array::from_fn(|ax| if (mask & (1 << ax)) != 0 { v[ax] } else { base[ax] });
+                        euler_xyz_deg_to_quat(deg)
+                    }
+                }
+                _ => {
+                    let s_out = if additive {
+                        [rest.2[0] + v[0], rest.2[1] + v[1], rest.2[2] + v[2]]
+                    } else {
+                        std::array::from_fn(|ax| if (mask & (1 << ax)) != 0 { v[ax] } else { rest.2[ax] })
+                    };
+                    [s_out[0], s_out[1], s_out[2], 0.0]
+                }
+            };
+            let slot = out_vals.entry((ji, ct)).or_insert_with(|| Vec::with_capacity(times.len()));
+            if slot.len() == fi {
+                slot.push(val);
+            } else if let Some(last) = slot.last_mut() {
+                *last = val;
+            }
+        }
+    }
+
+    let mut added = 0usize;
+    let mut driven_joints: HashSet<usize> = HashSet::new();
+    for ((ji, ct), mut values) in out_vals {
+        if values.len() != times.len() {
+            continue;
+        }
+        let bh = crate::meta7a::joaat(&joints[ji].name);
+        let rest = rest_locals.get(&bh).copied().unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+        let moved = match ct {
+            0 => values.iter().any(|v| (0..3).any(|k| (v[k] - rest.0[k]).abs() > 1e-5)),
+            1 => values.iter().any(|v| {
+                let dot = (0..4).map(|k| v[k] * rest.1[k]).sum::<f32>().abs();
+                1.0 - dot > 1e-6
+            }),
+            2 => values.iter().any(|v| (0..3).any(|k| (v[k] - rest.2[k]).abs() > 1e-5)),
+            _ => false,
+        };
+        if !moved {
+            continue;
+        }
+        if ct == 1 {
+            for k in 1..values.len() {
+                let dot: f32 = (0..4).map(|c| values[k - 1][c] * values[k][c]).sum();
+                if dot < 0.0 {
+                    values[k] = values[k].map(|x| -x);
+                }
+            }
+        }
+        let path = match ct {
+            0 => AnimPath::Translation,
+            1 => AnimPath::Rotation,
+            _ => AnimPath::Scale,
+        };
+        channels.push(AnimChannel { joint: ji, path, times: times.clone(), values });
+        driven_joints.insert(ji);
+        added += 1;
+    }
+
+    Some(serde_json::json!({
+        "applied": added > 0,
+        "scheme_id": format!("{:08x}", solver.scheme.id),
+        "controls_read": active_ctrl.len(),
+        "input_bones_read": existing_in_ch.len(),
+        "bones_driven": driven_joints.len(),
+        "channels_added": added,
+        "frames": times.len(),
+    }))
+}
+
 /// Put a clip's movement over the ground (`anim::clip_mover`) on the root
 /// joint: at every key time the root's own translation and rotation (its
 /// channels, else its rest pose) are moved and turned by the mover since
@@ -1335,6 +1606,8 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
     let female = parts.iter().filter_map(|e| e.name.as_deref()).any(crate::pedskel::is_female_name);
     let mut facial_rigs: Option<Vec<&'static crate::bodyshape::Rig>> = None;
     let mut face_solver: Option<Option<std::sync::Arc<crate::facegraph::FaceSolver>>> = None;
+    let mut animal_face_solver: Option<Option<std::sync::Arc<crate::facegraph::AnimalFaceSolver>>> = None;
+    let is_animal = parts.iter().filter_map(|e| e.name.as_deref()).any(|n| crate::partskin::animal_root(n).is_some()) || crate::partskin::animal_root(name).is_some();
     let jaw_joint = joints.iter().position(|j| j.name.eq_ignore_ascii_case("FB_Jaw"));
     for &(d, c) in clips {
         if c.kind != 1 {
@@ -1348,7 +1621,8 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
         }
         let (mut channels, mut stats) = clip_channels(d, c, &joints);
         let mut morph_channels = Vec::new();
-        if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
+        let has_facial = stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0;
+        if has_facial && !is_animal {
             let rigs = facial_rigs.get_or_insert_with(|| load_human_facial_rigs(&crate::export::game_root(a), female));
             if let Some(fr) = add_facial_rigs(&mut channels, d, c, &joints, rigs) {
                 stats["facial_rig"] = fr;
@@ -1364,6 +1638,20 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
                 let jaw_animated = jaw_joint.is_some_and(|ji| channels.iter().any(|ch| ch.joint == ji));
                 if let Some(fe) = add_facial_expressions(&mut morph_channels, &groups, d, c, solver, jaw_animated) {
                     stats["facial_expressions"] = fe;
+                }
+            }
+        } else if is_animal {
+            let asolver = animal_face_solver.get_or_insert_with(|| {
+                parts
+                    .iter()
+                    .filter_map(|e| e.name.as_deref())
+                    .chain(std::iter::once(name))
+                    .find_map(|nm| crate::facegraph::animal_solver_for(a, nm))
+            });
+            if let Some(asolver) = asolver.as_deref() {
+                if let Some(afe) = add_animal_facial_expressions(&mut channels, d, c, &joints, asolver) {
+                    stats["animal_facial_expressions"] = afe;
+                    stats["channels"] = channels.len().into();
                 }
             }
         }
@@ -1845,5 +2133,132 @@ mod tests {
         assert_eq!(mcs[0].weights.len(), 4);
         assert!((mcs[0].weights[2] - 0.75).abs() < 1e-5);
         assert!((mcs[0].weights[3] - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn animal_facial_expressions_drive_bones_from_controls() {
+        use crate::anim::{Animation, Binding, Clip, ClipDictionary, Track, ValueType};
+        // Euler XYZ round-trip check
+        let deg = [20.0f32, -35.0, 45.0];
+        let rt = quat_to_euler_xyz_deg(euler_xyz_deg_to_quat(deg));
+        for k in 0..3 {
+            assert!((rt[k] - deg[k]).abs() < 1e-3, "euler round-trip: {deg:?} vs {rt:?}");
+        }
+
+        // Minimal animal scheme: 1 facial control CTRL_C_jaw (slot 0) -> 1 bone FACIAL_C_Jaw
+        // rotation Z additive (mask 0x84, slot 0) + translation Z additive (mask 0x84, slot 1).
+        let h_jaw_ctrl = crate::meta7a::joaat("CTRL_C_jaw");
+        let h_jaw_bone = crate::meta7a::joaat("FACIAL_C_Jaw");
+        let scheme = crate::facegraph::ComputeScheme {
+            id: 0xdead_beef,
+            facial_inputs: vec![crate::facegraph::SchemeInput {
+                hash: h_jaw_ctrl,
+                track: crate::facecontrols::FACIAL_TRANSLATION,
+                slots: vec![0],
+            }],
+            bone_inputs: Vec::new(),
+            bone_outputs: vec![
+                crate::facegraph::SchemeBoneChannel {
+                    hash: h_jaw_bone,
+                    track: crate::facecontrols::BONE_ROTATION,
+                    mask: 0x84,
+                    slots: [None, None, Some(0)],
+                },
+                crate::facegraph::SchemeBoneChannel {
+                    hash: h_jaw_bone,
+                    track: crate::facecontrols::BONE_TRANSLATION,
+                    mask: 0x84,
+                    slots: [None, None, Some(1)],
+                },
+            ],
+            total_inputs: 1,
+        };
+        // Graph: out[0] = 30.0 * in[0] (in [0, 30] deg), out[1] = -0.05 * in[0] (in [-0.05, 0] m)
+        let f16b = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127;
+            let mant = bits & 0x7f_ffff;
+            if v == 0.0 { return sign; }
+            sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
+        };
+        let mut cdata = Vec::new();
+        let align16 = |buf: &mut Vec<u8>| {
+            while buf.len() % 16 != 0 { buf.push(0); }
+            ((buf.len() / 16) as u32) << 7 | 2
+        };
+        let pu = |buf: &mut Vec<u8>, xs: &[u32]| {
+            let h = align16(buf);
+            for &x in xs { buf.extend_from_slice(&x.to_le_bytes()); }
+            h
+        };
+        let pf = |buf: &mut Vec<u8>, xs: &[f32]| {
+            let h = align16(buf);
+            for &x in xs { buf.extend_from_slice(&f16b(x).to_le_bytes()); }
+            h
+        };
+        let h_5c_off = pu(&mut cdata, &[0]);
+        let h_5c_in = pu(&mut cdata, &[0]);
+        let h_5c_out = pu(&mut cdata, &[0]);
+        let h_5c_cnt = pu(&mut cdata, &[1]);
+        let h_5b_idx = pu(&mut cdata, &[0, 0]);
+        let h_5b_off = pu(&mut cdata, &[0, 1]);
+        let h_5b_cnt = pu(&mut cdata, &[1, 1]);
+        let h_5f_slp = pf(&mut cdata, &[30.0, -0.0625]);
+        let h_5d_bia = pf(&mut cdata, &[0.0, 0.0]);
+        let h_5a_out = pu(&mut cdata, &[0, 1]);
+        let h_5a_lo = pf(&mut cdata, &[0.0, -0.0625]);
+        let h_5a_hi = pf(&mut cdata, &[30.0, 0.0]);
+        let mut sys = vec![0u8; 0x100];
+        sys[0x10..0x14].copy_from_slice(&160u32.to_le_bytes());
+        sys[0x18..0x20].copy_from_slice(&0x5000_0060u64.to_le_bytes());
+        sys[0x48..0x50].copy_from_slice(&1u64.to_le_bytes());
+        let ops: [u32; 40] = [
+            0x5c, 0x3, h_5c_out, 0, 0x2, h_5c_in, h_5c_off, h_5c_cnt, 1,
+            0x15b, 0xb03, h_5b_off, 0x3, h_5c_out, h_5b_idx, h_5b_off, h_5b_cnt, 2,
+            0x25f, 0xb03, 0xb03, h_5f_slp, 2,
+            0x35d, 0xb03, 0xb03, h_5d_bia, 2,
+            0x45a, 0x5, h_5a_out, 0xb03, h_5b_off, h_5a_lo, h_5b_off, h_5a_hi, h_5b_off, h_5b_cnt, 2,
+            0xff00,
+        ];
+        for (i, &w) in ops.iter().enumerate() {
+            sys[0x60 + 4 * i..0x64 + 4 * i].copy_from_slice(&w.to_le_bytes());
+        }
+        let graph = crate::facegraph::parse_animal_graph(&sys, &cdata).unwrap();
+        let solver = crate::facegraph::AnimalFaceSolver { scheme, graph };
+
+        let joints = vec![j("SKEL_Head", None, 0.0), j("FACIAL_C_Jaw", Some(0), 1.0)];
+        let a = Animation {
+            hash: 1,
+            name: "roar".into(),
+            frames: 2,
+            duration: 1.0,
+            tracks: vec![Track {
+                bone: h_jaw_ctrl,
+                kind: crate::facecontrols::FACIAL_TRANSLATION,
+                value: ValueType::Float,
+                frames: vec![[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            }],
+        };
+        let c = Clip {
+            hash: 1,
+            kind: 1,
+            name: "pack:/roar.clip".into(),
+            duration: 1.0,
+            bindings: vec![Binding { animation: 0, start: 0.0, end: 1.0, rate: 1.0, offset: 0.0 }],
+            pending: Vec::new(),
+            sections: 1,
+        };
+        let d = ClipDictionary { name: "t".into(), clips: vec![c], animations: vec![a] };
+        let mut ch = Vec::new();
+        let rep = add_animal_facial_expressions(&mut ch, &d, &d.clips[0], &joints, &solver).unwrap();
+        assert_eq!(rep["applied"], true);
+        assert_eq!(rep["bones_driven"], 1);
+        assert_eq!(rep["channels_added"], 2);
+        let t_ch = ch.iter().find(|x| x.joint == 1 && x.path == AnimPath::Translation).unwrap();
+        assert!((t_ch.values[1][0] - 1.0).abs() < 1e-4 && (t_ch.values[1][2] + 0.0625).abs() < 1e-4, "{:?}", t_ch.values);
+        let r_ch = ch.iter().find(|x| x.joint == 1 && x.path == AnimPath::Rotation).unwrap();
+        let ang = quat_to_euler_xyz_deg(r_ch.values[1]);
+        assert!((ang[2] - 30.0).abs() < 1e-2, "{ang:?}");
     }
 }
