@@ -550,13 +550,21 @@ struct WaterHere {
     ground: f32,
     scat: vec3<f32>,
     ext: vec3<f32>,
+    sea: f32,
+    wave_calm: f32,
+    has_ctrl: bool,
     ok: bool,
 };
 
 // The water maps at world point p (none outside them or before they load).
+// t_water_b.a encodes `1 + sea + sea * wave_calm` (0 unloaded, 1 inland/land,
+// 2..=3 sea with ocean_wave_control calming 0..=1).
 fn water_here(p: vec3<f32>) -> WaterHere {
     var w: WaterHere;
+    w.has_ctrl = false;
     w.ok = false;
+    w.sea = 1.0;
+    w.wave_calm = 1.0;
     let b = S.water5;
     if (b.z <= b.x || b.w <= b.y) { return w; }
     // world (x, up, -y) to the map's x, y
@@ -567,8 +575,13 @@ fn water_here(p: vec3<f32>) -> WaterHere {
     w.ground = a.x;
     w.scat = a.yzw;
     w.ext = e.rgb;
+    w.has_ctrl = e.a > 0.5;
+    if (w.has_ctrl) {
+        w.sea = clamp(e.a - 1.0, 0.0, 1.0);
+        w.wave_calm = clamp(e.a - 2.0, 0.0, 1.0);
+    }
     // no height (the open sea): the timecycle's water, as before the maps
-    w.ok = e.a > 0.5 && a.x > -250.0;
+    w.ok = w.has_ctrl && a.x > -250.0;
     return w;
 }
 
@@ -591,15 +604,21 @@ fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32) -> vec3<f3
     let o = F.cam_pos.xyz;
     let dist = length(o - p);
     let v = (o - p) / max(dist, 1e-3);
-    // inland water (lakes, marsh, canals: a surface above the sea's) has
-    // short fetch: its waves are shorter and flatter than the open sea's
-    let inland = surf > SEA_LEVEL + 0.5;
-    let wscale = select(1.0, INLAND_WAVES, inland);
+    // Sample the water maps first so waves use the real sea/inland mask
+    // (`water_quality_control`) and near-shore calming (`ocean_wave_control`).
+    let wh = water_here(p);
+    // Elevated water surfaces (lakes, reservoirs, pools) are always inland;
+    // at sea level, `wh.sea` distinguishes coastal sea (1) from inland
+    // canals/rivers/lagoons (0).
+    let sea_w = select(0.0, select(1.0, wh.sea, wh.has_ctrl), surf <= SEA_LEVEL + 1.0);
+    let calm = select(1.0, wh.wave_calm, wh.has_ctrl);
+    let wscale = mix(INLAND_WAVES, mix(0.42, 1.0, calm), sea_w);
+    let slope_k = mix(INLAND_SLOPE, mix(0.42, 1.0, calm), sea_w);
     let sn = sea_normal(p / wscale, fp / wscale);
-    var n = sn.xyz;
-    if (inland) { n = normalize(mix(vec3(0.0, 1.0, 0.0), n, INLAND_SLOPE)); }
+    var n = normalize(mix(vec3(0.0, 1.0, 0.0), sn.xyz, slope_k));
     if (dot(n, v) < 0.02) { n = normalize(n + v * (0.02 - dot(n, v))); }
-    let var_micro = (1.0 - WAVE_SHARE) * max(S.water1.w, 0.003) + sn.w;
+    let slope_v = slope_k * slope_k;
+    let var_micro = ((1.0 - WAVE_SHARE) * max(S.water1.w, 0.003) + sn.w) * slope_v;
     let a = clamp(sqrt(2.0 * var_micro) + S.water3.w, SEA_MIN_ROUGH, 0.8);
     let ndv = max(dot(n, v), 1e-3);
     var fr = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
@@ -622,21 +641,23 @@ fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32) -> vec3<f3
     let sun = sun_e(p);
     let glint = D * G * fh / max(4.0 * ndl * ndv, 1e-3) * sun * ndl;
     // the water body: light going down, scattered back up (a third of
-    // the single-scattering albedo, the usual ocean-colour rule)
-    var ssa = S.water1.rgb / max(S.water0.rgb, vec3(1e-5));
+    // the single-scattering albedo, the usual ocean-colour rule).
+    // `waterfog2` / `water_clip_extinction_*` is absorption, so total
+    // extinction is `ext + scat` (20-water.md §20.4).
+    var ssa = S.water1.rgb / max(S.water0.rgb + S.water1.rgb, vec3(1e-5));
     let e_down = sun * max(l.y, 0.0) * 0.98 + PI * sky_ambient(vec3(0.0, 1.0, 0.0)) + local_e(p, vec3(0.0, 1.0, 0.0));
     // the place's own water (the fog atlas) and the bed under it (the
     // water height map): light reaching the bed and coming back through
     // the water adds the bed's colour where the water is shallow
-    let wh = water_here(p);
     var body = vec3(0.0);
     var foam = 0.0;
     if (wh.ok) {
-        ssa = clamp(wh.scat / max(wh.ext, vec3(1e-5)), vec3(0.0), vec3(1.0));
+        let total_ext = wh.ext + wh.scat;
+        ssa = wh.scat / max(total_ext, vec3(1e-5));
         let depth = max(surf - select(wh.ground, bed, bed > NO_BED), 0.0);
         // the view ray refracted into the water (n = 1.33)
         let mu = sqrt(max(1.0 - (1.0 - ndv * ndv) / 1.7689, 0.04));
-        let t = exp(-wh.ext * K_WATER * depth * (1.0 + 1.0 / mu));
+        let t = exp(-total_ext * K_WATER * depth * (1.0 + 1.0 / mu));
         let deep = 0.33 * ssa * e_down / PI * S.water3.rgb;
         body = mix(deep, BED_ALBEDO * e_down / PI, t);
         // surf where the sea turns shallow: bands rolling in towards the
@@ -645,25 +666,25 @@ fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32) -> vec3<f3
         // (shallower, the terrain stands above the sea plane): the surf
         // starts at the water's visible edge
         let shore = 1.0 - smoothstep(0.0, FOAM_DEPTH, max(depth - SURF_HIDDEN, 0.0));
-        if (shore > 0.0 && !inland) {
+        if (shore > 0.0 && sea_w > 0.01) {
             let tm = S.water4.w;
             let brk = foam_noise(p.xz * 0.35 + vec2(tm * 0.05, 0.0)) * foam_noise(p.xz * 0.09 - vec2(0.0, tm * 0.02));
             let band = pow(0.5 + 0.5 * sin(depth * 4.5 + tm * 1.3 + 6.0 * foam_noise(p.xz * 0.05)), 5.0);
-            foam = clamp(shore * (0.35 + 0.65 * band) * (0.5 + 1.0 * brk), 0.0, 1.0);
+            foam = clamp(sea_w * shore * (0.35 + 0.65 * band) * (0.5 + 1.0 * brk), 0.0, 1.0);
         }
     } else {
         body = 0.33 * ssa * e_down / PI * S.water3.rgb;
     }
-    if (edge > 0.0 && !inland) {
+    if (edge > 0.0 && sea_w > 0.01) {
         let tm = S.water4.w;
         let brk = foam_noise(p.xz * 0.35 + vec2(tm * 0.05, 0.0)) * foam_noise(p.xz * 0.09 - vec2(0.0, tm * 0.02));
-        foam = max(foam, clamp(edge * (0.45 + 1.1 * brk), 0.0, 1.0));
+        foam = max(foam, clamp(sea_w * edge * (0.45 + 1.1 * brk), 0.0, 1.0));
     }
     // surf where the water is shallow over the surface drawn under it (a
     // beach mesh running down into the sea plane): measured against the
     // scene's depth, so it follows the visible waterline wherever the land
     // comes from
-    if (scene_under >= 0.0 && !inland) {
+    if (scene_under >= 0.0 && sea_w > 0.01) {
         let tm = S.water4.w;
         let brk = foam_noise(p.xz * 0.35 + vec2(tm * 0.05, 0.0)) * foam_noise(p.xz * 0.09 - vec2(0.0, tm * 0.02));
         // the sea plane lies just over a gently sloping bed along many
@@ -673,7 +694,7 @@ fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32) -> vec3<f3
         let s = 1.0 - smoothstep(0.0, SCENE_FOAM_DEPTH, scene_under);
         // a thin line of foam right at the waterline, broken bands farther out
         let line = 1.0 - smoothstep(0.0, 0.08, scene_under);
-        foam = max(foam, clamp(0.6 * s * band * (0.4 + 1.0 * brk) + line * (0.3 + 0.5 * brk), 0.0, 1.0));
+        foam = max(foam, clamp(sea_w * (0.6 * s * band * (0.4 + 1.0 * brk) + line * (0.3 + 0.5 * brk)), 0.0, 1.0));
     }
     let water = fr * refl + glint + (1.0 - fr) * body;
     return mix(water, FOAM_ALBEDO * e_down / PI, foam * 0.85);

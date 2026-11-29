@@ -2346,8 +2346,9 @@ mod tests {
 }
 
 /// The water grids' global fallbacks for a viewer: the water height map
-/// (metres) and the fog atlas's scattering and extinction (raw values),
-/// each covering the whole grid, row 0 north.
+/// (metres), the fog atlas's scattering and extinction (raw values), and the
+/// map-wide sea mask (`water_quality_control` R) and near-shore wave calming
+/// (`ocean_wave_control` R), each covering the whole grid, row 0 north.
 #[derive(Debug, Clone)]
 pub struct ViewMaps {
     /// The grids' shared box: min x, min y, max x, max y.
@@ -2357,15 +2358,19 @@ pub struct ViewMaps {
     /// Scattering and extinction, three channels each.
     pub scattering: Image,
     pub extinction: Image,
+    /// Sea mask (`water_quality_control` R / 255, 1 = sea, 0 = land/inland), 1 ch.
+    pub sea_mask: Image,
+    /// Ocean wave calming (`ocean_wave_control` R / 255, 0 at coast to 1 offshore), 1 ch.
+    pub wave_scale: Image,
 }
 
-const VIEW_MAGIC: &[u8; 8] = b"SXWVIEW1";
+const VIEW_MAGIC: &[u8; 8] = b"SXWVIEW2";
 
 impl ViewMaps {
     fn to_bytes(&self) -> Vec<u8> {
         let mut b = VIEW_MAGIC.to_vec();
         self.world_box.iter().for_each(|v| b.extend(v.to_le_bytes()));
-        for im in [&self.height, &self.scattering, &self.extinction] {
+        for im in [&self.height, &self.scattering, &self.extinction, &self.sea_mask, &self.wave_scale] {
             for v in [im.w, im.h, im.ch] {
                 b.extend((v as u32).to_le_bytes());
             }
@@ -2386,7 +2391,7 @@ impl ViewMaps {
         };
         let world_box = [f32_at(&mut at)?, f32_at(&mut at)?, f32_at(&mut at)?, f32_at(&mut at)?];
         let mut ims = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..5 {
             let mut u = || -> Option<usize> {
                 let v = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
                 at += 4;
@@ -2398,17 +2403,19 @@ impl ViewMaps {
             at += n * 4;
             ims.push(Image { w, h, ch, px: raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() });
         }
+        let wave_scale = ims.pop()?;
+        let sea_mask = ims.pop()?;
         let extinction = ims.pop()?;
         let scattering = ims.pop()?;
         let height = ims.pop()?;
-        Some(ViewMaps { world_box, height, scattering, extinction })
+        Some(ViewMaps { world_box, height, scattering, extinction, sea_mask, wave_scale })
     }
 
     /// Loads the maps, from the work folder's cache when it is there (the
     /// fallback textures are found by name, else among the unnamed
     /// dictionaries, which takes a while once).
     pub fn load(ws: &crate::export::Workspace) -> Result<ViewMaps> {
-        let cache = ws.work.join("cache").join("water_view_v1.bin");
+        let cache = ws.work.join("cache").join("water_view_v2.bin");
         if let Some(m) = std::fs::read(&cache).ok().and_then(|b| ViewMaps::from_bytes(&b)) {
             return Ok(m);
         }
@@ -2448,7 +2455,49 @@ impl ViewMaps {
         };
         let scattering = rgb(fallback("textures", &fog1.fallback)?);
         let extinction = rgb(fallback("textures", &fog2.fallback)?);
-        let m = ViewMaps { world_box: hgt.world_box(), height, scattering, extinction };
+        // Map-wide ocean control maps (levels.rpf `water_quality_control` dictionary).
+        let (sea_mask, wave_scale) = {
+            let empty = || Image { w: 0, h: 0, ch: 1, px: Vec::new() };
+            let red_norm = |im: Image| -> Image {
+                let px = im.px.chunks(im.ch.max(1)).map(|c| (c[0] / 255.0).clamp(0.0, 1.0)).collect();
+                Image { w: im.w, h: im.h, ch: 1, px }
+            };
+            let lv = ws.resolve("levels")?;
+            let lix = ws.load_index(&lv)?;
+            let mut sea = None;
+            let mut wave = None;
+            // Fast path: the named `water_quality_control` dictionary holds both maps.
+            for e in lix.entries.iter().filter(|e| e.rtype.as_deref() == Some("txd") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("water_quality_control"))) {
+                if let Ok(r) = Resource::load_sys(&lv.path, e) {
+                    let ts = texture::find_textures(&r);
+                    if sea.is_none() {
+                        if let Some(t) = ts.iter().find(|t| t.name.eq_ignore_ascii_case("water_quality_control")) {
+                            sea = load_texture(&lv.path, e, t).ok().map(red_norm);
+                        }
+                    }
+                    if wave.is_none() {
+                        if let Some(t) = ts.iter().find(|t| t.name.eq_ignore_ascii_case("ocean_wave_control")) {
+                            wave = load_texture(&lv.path, e, t).ok().map(red_norm);
+                        }
+                    }
+                }
+            }
+            if sea.is_none() || wave.is_none() {
+                let dicts = dicts_holding(&lv.path, &lix.entries, &["water_quality_control", "ocean_wave_control"]);
+                if sea.is_none() {
+                    if let Some((e, t)) = find_tex(&dicts, "water_quality_control") {
+                        sea = load_texture(&lv.path, e, t).ok().map(red_norm);
+                    }
+                }
+                if wave.is_none() {
+                    if let Some((e, t)) = find_tex(&dicts, "ocean_wave_control") {
+                        wave = load_texture(&lv.path, e, t).ok().map(red_norm);
+                    }
+                }
+            }
+            (sea.unwrap_or_else(empty), wave.unwrap_or_else(empty))
+        };
+        let m = ViewMaps { world_box: hgt.world_box(), height, scattering, extinction, sea_mask, wave_scale };
         if let Some(d) = cache.parent() {
             let _ = std::fs::create_dir_all(d);
         }
@@ -2464,11 +2513,13 @@ mod view_maps_tests {
     #[test]
     fn view_maps_round_trip() {
         let im = |ch: usize| Image { w: 2, h: 3, ch, px: (0..6 * ch).map(|v| v as f32 * 0.5).collect() };
-        let m = ViewMaps { world_box: [-1.0, -2.0, 3.0, 4.0], height: im(1), scattering: im(3), extinction: im(3) };
+        let m = ViewMaps { world_box: [-1.0, -2.0, 3.0, 4.0], height: im(1), scattering: im(3), extinction: im(3), sea_mask: im(1), wave_scale: im(1) };
         let back = ViewMaps::from_bytes(&m.to_bytes()).unwrap();
         assert_eq!(back.world_box, m.world_box);
         assert_eq!(back.height.px, m.height.px);
         assert_eq!(back.extinction.px, m.extinction.px);
+        assert_eq!(back.sea_mask.px, m.sea_mask.px);
+        assert_eq!(back.wave_scale.px, m.wave_scale.px);
         assert!(ViewMaps::from_bytes(b"nope").is_none());
     }
 }

@@ -1200,13 +1200,16 @@ pub fn f16_bits(v: f32) -> u16 {
 }
 
 /// The two water textures' texels (RGBA half floats): A = height,
-/// scattering x 1000; B = extinction x 1000, 1.
+/// scattering x 1000; B = extinction x 1000, control channel `1 + sea + sea * wave`
+/// (0 unloaded; 1 inland/land; 2..=3 sea with near-shore wave calming 0..=1).
 fn water_texels(m: &sixng_core::water::ViewMaps, ground: Option<&dyn Fn(f32, f32) -> Option<f32>>) -> (Vec<u16>, Vec<u16>) {
     let [bx0, by0, bx1, by1] = m.world_box;
     let at = |im: &sixng_core::water::Image, x: usize, y: usize, c: usize| {
         let (ix, iy) = ((x * im.w / WATER_W).min(im.w - 1), (y * im.h / WATER_H).min(im.h - 1));
         im.at(ix, iy, c.min(im.ch - 1))
     };
+    let has_sea = m.sea_mask.w > 0 && m.sea_mask.h > 0;
+    let has_wave = m.wave_scale.w > 0 && m.wave_scale.h > 0;
     let mut a = Vec::with_capacity(WATER_W * WATER_H * 4);
     let mut b = Vec::with_capacity(WATER_W * WATER_H * 4);
     for y in 0..WATER_H {
@@ -1228,7 +1231,9 @@ fn water_texels(m: &sixng_core::water::ViewMaps, ground: Option<&dyn Fn(f32, f32
             for c in 0..3 {
                 b.push(f16_bits(at(&m.extinction, x, y, c) * 1000.0));
             }
-            b.push(f16_bits(1.0));
+            let sea = if has_sea { at(&m.sea_mask, x, y, 0).clamp(0.0, 1.0) } else { 1.0 };
+            let wave = if has_wave { at(&m.wave_scale, x, y, 0).clamp(0.0, 1.0) } else { 1.0 };
+            b.push(f16_bits(1.0 + sea + sea * wave));
         }
     }
     (a, b)
@@ -1247,6 +1252,26 @@ mod water_map_tests {
         assert_eq!(f16_bits(-300.0), 0xdcb0);
         // smallest subnormal
         assert_eq!(f16_bits(5.96e-8), 1);
+    }
+
+    #[test]
+    fn water_texels_packs_sea_and_wave_calm() {
+        use super::{f16_bits, water_texels, WATER_W};
+        use sixng_core::water::{Image, ViewMaps};
+        // 3x1 maps: col 0 = inland (sea=0, wave=0), col 1 = sheltered coast (sea=1, wave=0.25), col 2 = open ocean (sea=1, wave=1)
+        let m = ViewMaps {
+            world_box: [0.0, 0.0, 3.0, 1.0],
+            height: Image { w: 3, h: 1, ch: 1, px: vec![-5.0, -5.0, -5.0] },
+            scattering: Image { w: 3, h: 1, ch: 3, px: vec![0.002; 9] },
+            extinction: Image { w: 3, h: 1, ch: 3, px: vec![0.01; 9] },
+            sea_mask: Image { w: 3, h: 1, ch: 1, px: vec![0.0, 1.0, 1.0] },
+            wave_scale: Image { w: 3, h: 1, ch: 1, px: vec![0.0, 0.25, 1.0] },
+        };
+        let (_a, b) = water_texels(&m, None);
+        // col 0 -> 1.0, col mid -> 2.25, col right -> 3.0
+        assert_eq!(b[3], f16_bits(1.0));
+        assert_eq!(b[(WATER_W / 2) * 4 + 3], f16_bits(2.25));
+        assert_eq!(b[(WATER_W - 1) * 4 + 3], f16_bits(3.0));
     }
 
     #[test]
