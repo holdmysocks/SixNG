@@ -804,11 +804,117 @@ impl CoverGrid {
     }
 }
 
-/// Write one rigged GLB of `parts` (LOD0) at `out`. Textures go to
-/// `<out folder>/textures/`. Each clip becomes one glTF animation, named
-/// `<dictionary>/<clip>`. With `anim_only` the GLB holds the skeleton and
-/// the animations without meshes or textures. Returns the JSON report.
+/// Per-LOD geometry complexity metrics of a drawable's non-part models:
+/// `(internal_lod, vertex_count_sum, index_buffer_bytes, vertex_buffer_bytes)`.
+pub(crate) fn drawable_lod_metrics(info: &crate::drawable::DrawableInfo) -> Vec<(usize, u64, u64, u64)> {
+    let mut by_lod: BTreeMap<usize, (u64, u64, u64)> = BTreeMap::new();
+    for m in info.models.iter().filter(|m| !m.part && !m.geometries.is_empty()) {
+        let acc = by_lod.entry(m.lod).or_default();
+        for &gi in &m.geometries {
+            let Some(g) = info.geometries.get(gi) else { continue };
+            if let Some(vb) = info.buffers.get(g.vertex_buffer) {
+                acc.0 += vb.mesh_blob.as_ref().and_then(|h| h.vertex_count_guess).unwrap_or(0) as u64;
+                acc.2 += vb.bytes;
+            }
+            if let Some(ib) = info.buffers.get(g.index_buffer) {
+                acc.1 += ib.bytes;
+            }
+        }
+    }
+    by_lod.into_iter().map(|(lod, (v, ib, vb))| (lod, v, ib, vb)).collect()
+}
+
+/// Rank `(item, internal_lod, verts, ib_bytes, vb_bytes, entry_usize, entry_off)`
+/// candidates from highest detail (LOD 0) to lowest detail.
+///
+/// Sorting by per-LOD vertex and buffer size rather than total entry `usize`
+/// handles `packs.rpf` parts where the 2-LOD mid copy is slightly larger on
+/// disk than the 1-LOD high copy (`bootsankle` and similar).
+pub fn rank_lod_variants<T: Copy>(variants: &[(T, usize, u64, u64, u64, u64, u64)]) -> Vec<(T, usize)> {
+    let mut ranked = variants.to_vec();
+    ranked.sort_by(|a, b| {
+        (b.2, b.3, b.4, b.5, std::cmp::Reverse(b.6))
+            .cmp(&(a.2, a.3, a.4, a.5, std::cmp::Reverse(a.6)))
+    });
+    ranked.into_iter().map(|(item, lod, ..)| (item, lod)).collect()
+}
+
+/// Inspect all `copies` of a drawable and return `(entry, internal_lod)` ranked
+/// from highest detail (LOD 0) to lowest detail.
+pub(crate) fn rank_entries_lods<'a>(a: &ArchiveInfo, copies: &[&'a Entry]) -> Vec<(&'a Entry, usize)> {
+    let mut variants = Vec::new();
+    for &c in copies {
+        if let Ok(r) = crate::resource::Resource::load(&a.path, c) {
+            let info = crate::drawable::describe(&r);
+            let metrics = drawable_lod_metrics(&info);
+            if metrics.is_empty() {
+                variants.push((c, 0, 0, 0, 0, c.usize, c.off));
+            } else {
+                for (ilod, verts, ib, vb) in metrics {
+                    variants.push((c, ilod, verts, ib, vb, c.usize, c.off));
+                }
+            }
+        }
+    }
+    if variants.is_empty() {
+        return copies.first().map(|&c| vec![(c, 0)]).unwrap_or_default();
+    }
+    rank_lod_variants(&variants)
+}
+
+/// All `(entry, internal_lod)` levels of a character or animal part `e` in
+/// `ix`, ordered from highest detail (LOD 0) to lowest detail. Ped and animal
+/// parts in `packs.rpf` typically store 3 entries under the same name: high
+/// (LOD 0), mid (LOD 1 + LOD 2), and low (LOD 3).
+pub fn part_lod_chain<'a>(a: &ArchiveInfo, ix: &'a ArchiveIndex, e: &'a Entry) -> Vec<(&'a Entry, usize)> {
+    if crate::packparts::is_pack_key(e.off) {
+        return rank_entries_lods(a, &[e]);
+    }
+    let Some(name) = e.name.as_deref() else {
+        return rank_entries_lods(a, &[e]);
+    };
+    let lname = name.to_ascii_lowercase();
+    let copies: Vec<&Entry> = ix
+        .entries
+        .iter()
+        .filter(|c| c.rtype.as_deref() == Some("dr") && c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&lname)))
+        .collect();
+    if copies.is_empty() {
+        rank_entries_lods(a, &[e])
+    } else {
+        rank_entries_lods(a, &copies)
+    }
+}
+
+/// Maximum number of available LOD levels across `parts` (at least 1).
+pub fn outfit_available_lods(a: &ArchiveInfo, ix: &ArchiveIndex, parts: &[&Entry]) -> usize {
+    parts
+        .iter()
+        .map(|e| {
+            let ap = crate::packparts::archive_of(a, e);
+            part_lod_chain(&ap, ix, e).len()
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Write one rigged GLB of `parts` at the LOD selected by `o.lod` (default LOD 0)
+/// at `out`. Textures go to `<out folder>/textures/`. Each clip becomes one
+/// glTF animation, named `<dictionary>/<clip>`. With `anim_only` the GLB holds
+/// the skeleton and the animations without meshes or textures. Returns the JSON
+/// report.
 pub fn export_outfit(a: &ArchiveInfo, parts: &[&Entry], name: &str, out: &Path, o: &ExportOptions, clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)], anim_only: bool, in_place: bool) -> Result<serde_json::Value> {
+    let lod = o.lod.resolve_levels(1)[0];
+    export_outfit_lod(a, None, parts, lod, name, out, o, clips, anim_only, in_place)
+}
+
+/// Like [`export_outfit`], exporting a specific logical `lod` level (0 = highest
+/// detail). When `ix` is `Some`, each part resolves its full multi-entry LOD
+/// chain across same-name copies in `packs.rpf` (LOD 0 = high, LOD 1-2 = mid,
+/// LOD 3 = low); parts with fewer LODs fall back to their lowest available LOD.
+#[allow(clippy::too_many_arguments)]
+pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&Entry], lod: usize, name: &str, out: &Path, o: &ExportOptions, clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)], anim_only: bool, in_place: bool) -> Result<serde_json::Value> {
     if parts.is_empty() {
         bail!("no parts selected");
     }
@@ -826,16 +932,28 @@ pub fn export_outfit(a: &ArchiveInfo, parts: &[&Entry], name: &str, out: &Path, 
     let mut part_joints: Vec<Vec<Joint>> = Vec::new();
     let mut reports = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut max_available_lods = 1usize;
     let main = a;
     for e in parts {
         // a content-pack part (the anatomical inserts, `packparts`) is read from its own archive
         let a = &*crate::packparts::archive_of(main, e);
-        let mut item = ExportedItem { id: e.id.clone(), archive: a.id.clone(), kind: e.kind.name(), rtype: e.rtype.clone(), name: e.name.clone(), status: "ok".into(), files: vec![], error: None, warnings: vec![] };
-        let r = crate::resource::Resource::load(&a.path, e)?;
+        let chain: Vec<(&Entry, usize)> = match ix {
+            Some(ix) if !crate::packparts::is_pack_key(e.off) => part_lod_chain(a, ix, e),
+            _ => rank_entries_lods(a, &[e]),
+        };
+        let avail = chain.len().max(1);
+        max_available_lods = max_available_lods.max(avail);
+        let actual_lod = lod.min(avail - 1);
+        let (chosen, want_ilod) = chain.get(actual_lod).copied().unwrap_or((*e, 0));
+        let mut item = ExportedItem { id: chosen.id.clone(), archive: a.id.clone(), kind: chosen.kind.name(), rtype: chosen.rtype.clone(), name: chosen.name.clone(), status: "ok".into(), files: vec![], error: None, warnings: vec![] };
+        if actual_lod != lod {
+            item.warnings.push(format!("requested LOD {lod}; part has {avail} LOD(s), exported LOD {actual_lod}"));
+        }
+        let r = crate::resource::Resource::load(&a.path, chosen)?;
         let info = crate::drawable::describe(&r);
-        let mut b = crate::export::build_drawable(a, e, &r, &info, &dir, false, &o, &mut item);
-        let pname = e.name.clone().unwrap_or_else(|| e.id.clone());
-        let mut prims: Vec<TriPrim> = b.lod_groups.drain(..).next().unwrap_or_default().into_iter().flat_map(|g| g.prims).collect();
+        let mut b = crate::export::build_drawable(a, chosen, &r, &info, &dir, false, &o, &mut item);
+        let pname = chosen.name.clone().unwrap_or_else(|| chosen.id.clone());
+        let (source_lod, mut prims) = crate::export::pick_lod_prims(&mut b.lod_groups, want_ilod);
         // worn under something: the triangles whose vertices all lie in
         // regions the other parts hide (skin, and clothes drawn as their
         // `_cull_00` twin)
@@ -858,7 +976,7 @@ pub fn export_outfit(a: &ArchiveInfo, parts: &[&Entry], name: &str, out: &Path, 
         }
         let verts: usize = prims.iter().map(|p| p.positions.len()).sum();
         let skinned = prims.iter().any(|p| p.joints.is_some()) && !b.joints.is_empty();
-        reports.push(serde_json::json!({"name": pname, "id": e.id, "vertices": verts, "triangles": prims.iter().map(|p| p.indices.len() / 3).sum::<usize>(), "joints": b.joints.len(), "skinned": skinned, "hidden_triangles": hidden_tris, "warnings": item.warnings}));
+        reports.push(serde_json::json!({"name": pname, "id": chosen.id, "lod": actual_lod, "available_lods": avail, "source_lod": source_lod, "vertices": verts, "triangles": prims.iter().map(|p| p.indices.len() / 3).sum::<usize>(), "joints": b.joints.len(), "skinned": skinned, "hidden_triangles": hidden_tris, "warnings": item.warnings}));
         warnings.extend(item.warnings.iter().map(|w| format!("{pname}: {w}")));
         materials.extend(b.materials.drain(..).map(|mut m| {
             m.name = format!("{pname}/{}", m.name);
@@ -929,7 +1047,7 @@ pub fn export_outfit(a: &ArchiveInfo, parts: &[&Entry], name: &str, out: &Path, 
         groups.clear();
         materials.clear();
     }
-    let extras = serde_json::json!({"outfit": name, "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
+    let extras = serde_json::json!({"outfit": name, "lod": lod, "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
     let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true };
     let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
     crate::atomic::write(out, &glb)?;
@@ -943,7 +1061,7 @@ pub fn export_outfit(a: &ArchiveInfo, parts: &[&Entry], name: &str, out: &Path, 
     }
     let unresolved: usize = groups.iter().flat_map(|g| &g.prims).map(unresolved_of).sum();
     Ok(serde_json::json!({
-        "glb": out, "bytes": glb.len(), "outfit": name, "parts": reports, "joints": joints.len(),
+        "glb": out, "bytes": glb.len(), "outfit": name, "lod": lod, "available_lods": max_available_lods, "parts": reports, "joints": joints.len(),
         "renamed_joints": joints.iter().filter(|j| j.name.contains('.')).map(|j| j.name.clone()).collect::<Vec<_>>(),
         "joint_roots": joints.iter().filter(|j| j.parent.is_none()).map(|j| j.name.clone()).collect::<Vec<_>>(),
         "unresolved_influences": unresolved,
@@ -1076,7 +1194,7 @@ mod tests {
         let parts = outfit_parts(&ix, "player_story000_00");
         assert!(parts.len() >= 5, "{} parts", parts.len());
         let out = std::env::temp_dir().join("sixng_outfit_real").join("outfit.glb");
-        let o = ExportOptions { out: out.parent().unwrap().into(), png: false, dds: false, raw: false, force: true, skip_embedded_textures: true, body_shape: vec![], head_skin: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
+        let o = ExportOptions { out: out.parent().unwrap().into(), png: false, dds: false, raw: false, force: true, skip_embedded_textures: true, lod: crate::export::LodSelection::Default, body_shape: vec![], head_skin: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
         let r = export_outfit(&a, &parts, "player_story000_00", &out, &o, &[(&d, clip)], false, false).unwrap();
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         assert_eq!(r["unresolved_influences"], 0);
@@ -1131,5 +1249,18 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + jl]).unwrap();
         assert_eq!(doc["skins"][0]["skeleton"], 0);
         assert!(doc["nodes"][2]["translation"].is_array());
+    }
+
+    /// A part whose 2-LOD mid entry is larger on disk than its 1-LOD hi entry
+    /// still ranks LOD 0 (hi) > LOD 1 (mid slot 0) > LOD 2 (mid slot 1) > LOD 3 (low).
+    #[test]
+    fn lod_variants_rank_by_mesh_detail_not_entry_size() {
+        let ranked = rank_lod_variants(&[
+            ("mid", 0, 1861, 10_920, 140_000, 276_256, 0x100),
+            ("mid", 1, 1112, 5_460, 80_000, 276_256, 0x100),
+            ("hi", 0, 2480, 16_488, 220_000, 269_280, 0x200),
+            ("low", 0, 683, 2_532, 40_000, 56_816, 0x300),
+        ]);
+        assert_eq!(ranked, [("hi", 0), ("mid", 0), ("mid", 1), ("low", 0)]);
     }
 }

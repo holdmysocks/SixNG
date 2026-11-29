@@ -344,6 +344,108 @@ pub fn category(name: &str) -> Result<Vec<(String, Filter)>> {
     })
 }
 
+/// Which LOD level(s) to write on export.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LodSelection {
+    /// Default behaviour: `extract` writes every populated internal LOD
+    /// (`model.glb`, `model_lodN.glb`), while `outfit` and `vehicle` write
+    /// LOD 0 (highest detail).
+    #[default]
+    Default,
+    /// Export every available LOD level (including sibling `_hi` / `_mid` /
+    /// base or duplicate-named LOD copies when an archive index is available).
+    All,
+    /// Export only these specific LOD levels (0 = highest detail), in order,
+    /// deduplicated.
+    Only(Vec<usize>),
+}
+
+impl LodSelection {
+    /// Parse a CLI `--lod` specification: `"all"` or comma-separated level
+    /// numbers (`"0"`, `"2"`, `"0,2"`, `"1,2,3"`). Levels are 0..=7.
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("--lod cannot be empty (use 0..7, a comma-separated list like 0,2, or \"all\")".into());
+        }
+        if trimmed.eq_ignore_ascii_case("all") {
+            return Ok(Self::All);
+        }
+        let mut levels = Vec::new();
+        for tok in trimmed.split(',') {
+            let tok = tok.trim();
+            if tok.is_empty() {
+                return Err(format!("--lod: empty entry in {s:?} (use 0..7, comma-separated, or \"all\")"));
+            }
+            let n: usize = tok
+                .parse()
+                .map_err(|_| format!("--lod: expected a LOD number (0..7) or \"all\", got {tok:?}"))?;
+            if n > 7 {
+                return Err(format!("--lod: level {n} is out of range (expected 0..=7)"));
+            }
+            if !levels.contains(&n) {
+                levels.push(n);
+            }
+        }
+        Ok(Self::Only(levels))
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    /// JSON representation stored in `model.json` as `requested_lods` (`null`
+    /// for `Default` so existing exports stay unchanged).
+    pub fn requested_json(&self) -> serde_json::Value {
+        match self {
+            Self::Default => serde_json::Value::Null,
+            Self::All => serde_json::json!("all"),
+            Self::Only(v) => serde_json::json!(v),
+        }
+    }
+
+    /// Target LOD levels for single-GLB-per-LOD exporters (`outfit`, `vehicle`),
+    /// given how many LOD tiers exist.
+    pub fn resolve_levels(&self, available: usize) -> Vec<usize> {
+        match self {
+            Self::Default => vec![0],
+            Self::All => (0..available.max(1)).collect(),
+            Self::Only(v) if v.is_empty() => vec![0],
+            Self::Only(v) => v.clone(),
+        }
+    }
+
+    /// Output `.glb` path for one LOD level when exporting `multi` LODs to
+    /// `base`: single-LOD exports always write directly to `base`; multi-LOD
+    /// exports write `base` for LOD 0 and `<stem>_lod<N>.<ext>` for LOD > 0.
+    pub fn glb_path_for_lod(base: &Path, lod: usize, multi: bool) -> PathBuf {
+        if !multi || lod == 0 {
+            return base.to_path_buf();
+        }
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+        let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("glb");
+        base.with_file_name(format!("{stem}_lod{lod}.{ext}"))
+    }
+}
+
+/// Drain the primitives of the requested internal LOD slot from `lod_groups`,
+/// falling back to the highest populated slot `<= want` (else the lowest
+/// populated slot). Returns `(actual_slot, prims)`.
+pub(crate) fn pick_lod_prims(lod_groups: &mut [Vec<crate::gltf::NodeGroup>], want: usize) -> (usize, Vec<crate::gltf::TriPrim>) {
+    let avail: Vec<usize> = lod_groups
+        .iter()
+        .enumerate()
+        .filter(|(_, gs)| gs.iter().any(|g| !g.prims.is_empty()))
+        .map(|(i, _)| i)
+        .collect();
+    let Some(&first) = avail.first() else {
+        return (0, Vec::new());
+    };
+    let chosen = avail.iter().copied().rfind(|&i| i <= want).unwrap_or(first);
+    let prims = std::mem::take(&mut lod_groups[chosen]).into_iter().flat_map(|g| g.prims).collect();
+    (chosen, prims)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub out: PathBuf,
@@ -357,6 +459,10 @@ pub struct ExportOptions {
     pub force: bool,
     /// Skip textures in drawables (only metadata).
     pub skip_embedded_textures: bool,
+    /// LOD level(s) to export (default: all internal LODs for `extract`, LOD 0
+    /// for `outfit` and `vehicle`).
+    #[serde(default)]
+    pub lod: LodSelection,
     /// Body shape for ped clothing (`bodyshape::parse_spec` output): the
     /// shared ped skeleton is posed with the game's body-shape rig. Empty =
     /// neutral body.
@@ -1431,14 +1537,7 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
         (Kind::RageObj | Kind::Resource, Some(_)) => {
             let dir = o.out.join("models").join(&astem).join(&base_name);
             let marker = dir.join("model.json");
-            // Old exports could leave the primary mesh in model_lodN.glb.
-            // Repair those caches, while keeping resources without meshes cached.
-            let missing_model = !dir.join("model.glb").exists() && (requested_member.is_some()
-                || fs::read(&marker).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .and_then(|meta| meta["meshes"].as_array().map(|meshes| !meshes.is_empty())).unwrap_or(false));
-            // An unreadable model.json (cut short, zero-filled, or a new file
-            // followed by an old one's tail) counts as missing.
-            if !o.force && !missing_model && crate::atomic::json_ok(&marker) {
+            if !o.force && model_cache_ok(&dir, &marker, &o.lod, requested_member.is_some()) {
                 item.status = "skipped".into();
                 return Ok(item);
             }
@@ -1482,9 +1581,22 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
             crate::atomic::write(dir.join("sys.bin"), &r.sys)?;
             item.files.push(rel(&o.out, &dir.join("sys.bin")));
             let BuiltDrawable { lod_groups, part_groups, materials: mats, joints, mesh_meta, shader_tex, part_looks, head } = build_drawable(a, e, &r, &info, &dir, requested_member.is_some(), o, &mut item);
-            let all = || lod_groups.iter().flatten().chain(part_groups.iter()).flat_map(|g| &g.prims);
-            let ntris: usize = all().map(|p| p.indices.len() / 3).sum();
-            let nverts: usize = all().map(|p| p.positions.len()).sum();
+            let available_lods: Vec<usize> = lod_exports(&lod_groups).into_iter().map(|(l, _)| l).collect();
+            let (lods, lod_warns) = select_lod_exports(&lod_groups, &o.lod);
+            item.warnings.extend(lod_warns);
+            let write_parts = part_groups.iter().any(|g| !g.prims.is_empty())
+                && match &o.lod {
+                    LodSelection::Default | LodSelection::All => true,
+                    LodSelection::Only(v) => v.contains(&0),
+                };
+            let selected_prims = || {
+                lods.iter()
+                    .flat_map(|(lod, _)| lod_groups[*lod].iter())
+                    .chain(write_parts.then_some(part_groups.iter()).into_iter().flatten())
+                    .flat_map(|g| &g.prims)
+            };
+            let ntris: usize = selected_prims().map(|p| p.indices.len() / 3).sum();
+            let nverts: usize = selected_prims().map(|p| p.positions.len()).sum();
             let extras = serde_json::json!({
                 "source_id": e.id, "type": e.rtype, "coordinate_system": COORDS,
                 "surface_hint": e.name.as_deref().and_then(surface_hint),
@@ -1499,7 +1611,6 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                     let _ = fs::remove_file(old.path());
                 }
             }
-            let lods = lod_exports(&lod_groups);
             let primary = lods.first().map_or(0, |l| l.0);
             // Convertibles: the roof-folding clip as a glTF animation.
             let (roof_anims, roof_info) = roof_animation(a, e.name.as_deref().unwrap_or(""), &joints);
@@ -1520,7 +1631,7 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                     }
                     lod_files.push(rel(&dir, &p));
                 }
-                if part_groups.iter().any(|g| !g.prims.is_empty()) {
+                if write_parts {
                     let p = dir.join("model_parts.glb");
                     let mut ex = extras.clone();
                     ex["parts"] = serde_json::json!(true);
@@ -1549,7 +1660,8 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
             let geometry_bbox = {
                 let mut g = [[f32::MAX; 3], [f32::MIN; 3]];
                 let mut any = false;
-                for mm in mesh_meta.iter().filter(|mm| mm["lod"].as_u64().unwrap_or(0) == if requested_member.is_some() { primary as u64 } else { 0 }) {
+                let bbox_lod = if requested_member.is_some() || !o.lod.is_default() { primary as u64 } else { 0 };
+                for mm in mesh_meta.iter().filter(|mm| mm["lod"].as_u64().unwrap_or(0) == bbox_lod) {
                     if let Ok(b) = serde_json::from_value::<[[f32; 3]; 2]>(mm["bbox"].clone()) {
                         any = true;
                         for k in 0..3 {
@@ -1676,6 +1788,10 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
             if let Some((_, rec)) = head.as_ref().filter(|h| h.1["preset"].is_null()) {
                 j["head_skin"] = rec.clone();
                 j["head_skin_note"] = "Heads bind no textures; the face comes from the material preset whose drawable tag lists this head (source \"linked\"), else from the faces of linked heads with the same sex, body type and ethnicity code (\"auto\"). index / count: the variant chosen with --head-skin. extra_textures: the keyed textures of the face's preset, its own before those of its template (the male or female base head); they are added to the material's textures under their key as param_hash. The key names are not recovered and no shader slot is known for them, so the GLB material does not use them.".into();
+            }
+            if !o.lod.is_default() {
+                j["requested_lods"] = o.lod.requested_json();
+                j["available_lods"] = serde_json::json!(available_lods);
             }
             crate::atomic::write(&marker, serde_json::to_vec_pretty(&j)?)?;
             item.files.push(rel(&o.out, &marker));
@@ -2844,6 +2960,18 @@ fn export_texture(r: &Resource, t: &texture::TexInfo, dir: &Path, o: &ExportOpti
 
 /// Export many entries in parallel, appending to `<out>/manifest.jsonl`.
 pub fn export_many(a: &ArchiveInfo, entries: &[&Entry], o: &ExportOptions, progress: Progress) -> Result<Vec<ExportedItem>> {
+    export_many_inner(a, None, entries, o, progress)
+}
+
+/// Export many entries in parallel with archive-index awareness so `--lod`
+/// can resolve sibling LOD entries (`_hi`/`_mid`/base or duplicate-named
+/// character/animal parts in `packs.rpf`) when requested.
+pub fn export_many_in_index(a: &ArchiveInfo, ix: &ArchiveIndex, entries: &[&Entry], o: &ExportOptions, progress: Progress) -> Result<Vec<ExportedItem>> {
+    let sibs = (!o.lod.is_default()).then(|| SiblingIndex::new(ix));
+    export_many_inner(a, sibs.as_ref(), entries, o, progress)
+}
+
+fn export_many_inner(a: &ArchiveInfo, sibs: Option<&SiblingIndex<'_>>, entries: &[&Entry], o: &ExportOptions, progress: Progress) -> Result<Vec<ExportedItem>> {
     fs::create_dir_all(&o.out)?;
     let manifest = Mutex::new(
         fs::OpenOptions::new().create(true).append(true).open(o.out.join("manifest.jsonl"))?,
@@ -2853,7 +2981,11 @@ pub fn export_many(a: &ArchiveInfo, entries: &[&Entry], o: &ExportOptions, progr
     let items: Vec<ExportedItem> = entries
         .par_iter()
         .map(|e| {
-            let it = export_entry(a, e, o).unwrap_or_else(|err| ExportedItem {
+            let res = match sibs {
+                Some(s) => export_entry_in_siblings(a, s, e, o),
+                None => export_entry(a, e, o),
+            };
+            let it = res.unwrap_or_else(|err| ExportedItem {
                 id: e.id.clone(),
                 archive: a.id.clone(),
                 kind: e.kind.name(),
@@ -2876,6 +3008,263 @@ pub fn export_many(a: &ArchiveInfo, entries: &[&Entry], o: &ExportOptions, progr
         })
         .collect();
     Ok(items)
+}
+
+/// Lookup table of sibling LOD copies in an archive index:
+/// - duplicate-named `dr` entries (ped and animal parts in `packs.rpf`, where
+///   LOD 0, LOD 1+2, and LOD 3 share one name), and
+/// - `<stem>_hi` / `<stem>_mid` / `<stem>` sibling sets (vehicles, weapons,
+///   vehicle parts and wheels in `levels.rpf` / `data.rpf`).
+pub(crate) struct SiblingIndex<'a> {
+    by_name: std::collections::HashMap<String, Vec<&'a Entry>>,
+    by_stem: std::collections::HashMap<String, StemSiblings<'a>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StemSiblings<'a> {
+    pub hi: Option<&'a Entry>,
+    pub mid: Option<&'a Entry>,
+    pub low: Option<&'a Entry>,
+}
+
+impl<'a> StemSiblings<'a> {
+    fn count(&self) -> usize {
+        self.hi.is_some() as usize + self.mid.is_some() as usize + self.low.is_some() as usize
+    }
+
+    fn update(slot: &mut Option<&'a Entry>, e: &'a Entry) {
+        if slot.map_or(true, |cur| (e.usize, std::cmp::Reverse(e.off)) > (cur.usize, std::cmp::Reverse(cur.off))) {
+            *slot = Some(e);
+        }
+    }
+}
+
+impl<'a> SiblingIndex<'a> {
+    pub(crate) fn new(ix: &'a ArchiveIndex) -> Self {
+        let mut by_name: std::collections::HashMap<String, Vec<&'a Entry>> = std::collections::HashMap::new();
+        let mut by_stem: std::collections::HashMap<String, StemSiblings<'a>> = std::collections::HashMap::new();
+        for e in &ix.entries {
+            if !matches!(e.rtype.as_deref(), Some("dr" | "ft")) {
+                continue;
+            }
+            let Some(n) = e.name.as_deref() else { continue };
+            let n = n.to_ascii_lowercase();
+            if e.rtype.as_deref() == Some("dr") {
+                by_name.entry(n.clone()).or_default().push(e);
+            }
+            if let Some(stem) = n.strip_suffix("_hi") {
+                StemSiblings::update(&mut by_stem.entry(stem.to_string()).or_default().hi, e);
+            } else if let Some(stem) = n.strip_suffix("_mid") {
+                StemSiblings::update(&mut by_stem.entry(stem.to_string()).or_default().mid, e);
+            } else {
+                StemSiblings::update(&mut by_stem.entry(n).or_default().low, e);
+            }
+        }
+        Self { by_name, by_stem }
+    }
+
+    /// Resolve a multi-entry LOD chain `(entry, internal_lod)` ordered from
+    /// highest detail (LOD 0) to lowest detail, or `None` when `e` has no
+    /// sibling LOD copies (ordinary single-entry model).
+    fn chain(&self, a: &ArchiveInfo, e: &'a Entry) -> Option<Vec<(&'a Entry, usize)>> {
+        if e.id.contains('#') || !matches!(e.rtype.as_deref(), Some("dr" | "ft")) {
+            return None;
+        }
+        let name = e.name.as_deref()?.to_ascii_lowercase();
+        // 1. Duplicate-named `dr` entries (packs.rpf ped/animal parts).
+        if e.rtype.as_deref() == Some("dr") {
+            if let Some(copies) = self.by_name.get(&name).filter(|v| v.len() > 1) {
+                let chain = crate::outfit::rank_entries_lods(a, copies);
+                if chain.len() > 1 {
+                    return Some(chain);
+                }
+            }
+        }
+        // 2. `_hi` / `_mid` / plain sibling entries (vehicles, weapons, parts).
+        let stem = name.strip_suffix("_hi").or_else(|| name.strip_suffix("_mid")).unwrap_or(&name);
+        let sib = self.by_stem.get(stem).filter(|s| s.count() > 1)?;
+        let mut chain = Vec::new();
+        for copy in [sib.hi, sib.mid, sib.low].into_iter().flatten() {
+            if let Ok(r) = Resource::load(&a.path, copy) {
+                let info = crate::drawable::describe(&r);
+                let mut slots: Vec<usize> = info.models.iter().filter(|m| !m.part && !m.geometries.is_empty()).map(|m| m.lod).collect();
+                slots.sort_unstable();
+                slots.dedup();
+                if slots.is_empty() {
+                    chain.push((copy, 0));
+                } else {
+                    for s in slots {
+                        chain.push((copy, s));
+                    }
+                }
+            }
+        }
+        (chain.len() > 1).then_some(chain)
+    }
+}
+
+/// Export `e` using `sibs` when `o.lod` is explicitly set and `e` belongs to a
+/// multi-entry LOD chain (`_hi`/`_mid`/base or duplicate-named copies). Falls
+/// back to [`export_entry`] for ordinary single-entry models or `LodSelection::Default`.
+fn export_entry_in_siblings(a: &ArchiveInfo, sibs: &SiblingIndex<'_>, e: &Entry, o: &ExportOptions) -> Result<ExportedItem> {
+    if o.lod.is_default() {
+        return export_entry(a, e, o);
+    }
+    let Some(chain) = sibs.chain(a, e) else {
+        return export_entry(a, e, o);
+    };
+    let astem = game::index_stem(&a.id);
+    let base_name = export_base_name(e);
+    let dir = o.out.join("models").join(&astem).join(&base_name);
+    let marker = dir.join("model.json");
+    let mut item = ExportedItem {
+        id: e.id.clone(),
+        archive: a.id.clone(),
+        kind: e.kind.name(),
+        rtype: e.rtype.clone(),
+        name: e.name.clone(),
+        status: "ok".into(),
+        files: vec![],
+        error: None,
+        warnings: vec![],
+    };
+    if !o.force && model_cache_ok(&dir, &marker, &o.lod, false) {
+        item.status = "skipped".into();
+        return Ok(item);
+    }
+    let _lock = lock_export_dir(&dir)?;
+    fs::create_dir_all(&dir)?;
+    crate::atomic::clean_temps(&dir.join("textures"));
+    for old in fs::read_dir(&dir)?.flatten() {
+        let n = old.file_name().to_string_lossy().to_string();
+        if n == "model.glb" || n == "model_parts.glb" || (n.starts_with("model_lod") && n.ends_with(".glb")) {
+            let _ = fs::remove_file(old.path());
+        }
+    }
+    let mut picks: Vec<(usize, &Entry, usize)> = Vec::new();
+    match &o.lod {
+        LodSelection::Default | LodSelection::All => {
+            for (lod_idx, &(src, ilod)) in chain.iter().enumerate() {
+                picks.push((lod_idx, src, ilod));
+            }
+        }
+        LodSelection::Only(want) => {
+            for &req in want {
+                let actual = req.min(chain.len() - 1);
+                if actual != req {
+                    item.warnings.push(format!("requested LOD {req} not present; exported LOD {actual} (model has {} LODs)", chain.len()));
+                }
+                if !picks.iter().any(|(l, _, _)| *l == actual) {
+                    let (src, ilod) = chain[actual];
+                    picks.push((actual, src, ilod));
+                }
+            }
+        }
+    }
+    // Load and build each distinct source entry at most once (e.g. `_mid`
+    // holds both logical LOD 1 and logical LOD 2).
+    let mut built_cache: std::collections::HashMap<u64, (crate::drawable::DrawableInfo, BuiltDrawable)> = std::collections::HashMap::new();
+    let mut primary_shaders: Option<Vec<crate::drawable::Shader>> = None;
+    let mut primary_mats_json: Option<serde_json::Value> = None;
+    let mut glb_file = None;
+    let mut lod_files = Vec::new();
+    let mut lod_sources = serde_json::Map::new();
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    let mut exported_meshes = Vec::new();
+    for &(lod_idx, src, ilod) in &picks {
+        if !built_cache.contains_key(&src.off) {
+            let r = Resource::load(&a.path, src)?;
+            let mut info = crate::drawable::describe(&r);
+            if let Ok(ix) = crate::shaderfx::ParamIndex::get(&game_root(a)) {
+                for s in &mut info.shaders {
+                    for c in &mut s.constants {
+                        c.ty = ix.kind(&s.name_hash, &c.hash).map(|k| crate::shaderfx::member_type(k).to_string());
+                    }
+                }
+            }
+            if !o.skip_embedded_textures && !info.embedded_textures.is_empty() {
+                let tdir = dir.join("textures");
+                fs::create_dir_all(&tdir)?;
+                for t in &info.embedded_textures {
+                    if let Err(err) = export_texture(&r, t, &tdir, o, &mut item) {
+                        item.warnings.push(format!("{}: {err}", t.name));
+                    }
+                }
+            }
+            let b = build_drawable(a, src, &r, &info, &dir, false, o, &mut item);
+            built_cache.insert(src.off, (info, b));
+        }
+        let (info, b) = &built_cache[&src.off];
+        let avail: Vec<usize> = b.lod_groups.iter().enumerate().filter(|(_, gs)| gs.iter().any(|g| !g.prims.is_empty())).map(|(i, _)| i).collect();
+        let Some(&first_slot) = avail.first() else { continue };
+        let slot = avail.iter().copied().rfind(|&i| i <= ilod).unwrap_or(first_slot);
+        let groups = &b.lod_groups[slot];
+        let tris: usize = groups.iter().flat_map(|g| &g.prims).map(|p| p.indices.len() / 3).sum();
+        let verts: usize = groups.iter().flat_map(|g| &g.prims).map(|p| p.positions.len()).sum();
+        if tris == 0 {
+            continue;
+        }
+        total_tris += tris;
+        total_verts += verts;
+        for mm in b.mesh_meta.iter().filter(|mm| mm["lod"].as_u64().unwrap_or(0) == slot as u64) {
+            let mut m = mm.clone();
+            m["lod"] = serde_json::json!(lod_idx);
+            m["source_lod"] = serde_json::json!(slot);
+            m["source_id"] = serde_json::json!(src.id);
+            exported_meshes.push(m);
+        }
+        let fname = if lod_idx == 0 { "model.glb".to_string() } else { format!("model_lod{lod_idx}.glb") };
+        let p = dir.join(&fname);
+        let (roof_anims, roof_info) = roof_animation(a, src.name.as_deref().unwrap_or(""), &b.joints);
+        let ex = serde_json::json!({
+            "source_id": src.id, "type": src.rtype, "coordinate_system": COORDS,
+            "surface_hint": src.name.as_deref().and_then(surface_hint),
+            "lod": lod_idx, "source_lod": slot, "roof_animation": roof_info,
+        });
+        let nm = format!("{}{}", e.name.as_deref().unwrap_or("model"), if lod_idx == 0 { String::new() } else { format!("_lod{lod_idx}") });
+        let opt = crate::gltf::GlbOptions { animations: &roof_anims, ..Default::default() };
+        crate::atomic::write(&p, crate::gltf::mesh_glb_with(&nm, groups, &b.materials, &b.joints, ex, &opt))?;
+        item.files.push(rel(&o.out, &p));
+        if glb_file.is_none() {
+            glb_file = Some(rel(&dir, &p));
+            primary_shaders = Some(info.shaders.clone());
+            primary_mats_json = Some(serde_json::json!(info.shaders.iter().zip(b.shader_tex.iter()).map(|(s, st)| {
+                let c = classify_shader(s, st);
+                let mut m = serde_json::json!({
+                    "shader": s.index, "shader_name_hash": s.name_hash, "shader_name": crate::names::shader(&s.name_hash), "classification": c,
+                    "base_color": if is_paint(s, st) { None } else { st.base.clone() }, "normal": st.normal, "normal_green": "directx (+Y down); invert G for glTF/OpenGL",
+                    "textures": st.entries,
+                });
+                let (values, unread) = parameter_values(s);
+                m["parameters"] = values.into();
+                m["parameters_not_read"] = unread.into();
+                m
+            }).collect::<Vec<_>>()));
+        }
+        lod_files.push(rel(&dir, &p));
+        lod_sources.insert(lod_idx.to_string(), serde_json::json!({"id": src.id, "name": src.name, "internal_lod": slot, "vertices": verts, "triangles": tris}));
+    }
+    let j = serde_json::json!({
+        "source": { "archive": a.id, "id": e.id, "offset": e.off, "streams": e.streams },
+        "name": e.name, "type": e.rtype,
+        "glb": glb_file, "lod_glbs": lod_files,
+        "requested_lods": o.lod.requested_json(),
+        "available_lods": (0..chain.len()).collect::<Vec<_>>(),
+        "lod_sources": lod_sources,
+        "vertex_count": total_verts, "triangle_count": total_tris,
+        "coordinate_system": COORDS,
+        "meshes": exported_meshes,
+        "materials": primary_mats_json.clone().unwrap_or_else(|| serde_json::json!([])),
+    });
+    crate::atomic::write(&marker, serde_json::to_vec_pretty(&j)?)?;
+    item.files.push(rel(&o.out, &marker));
+    if let (Some(shaders), Some(mats_v)) = (primary_shaders, primary_mats_json) {
+        let mats = dir.join("materials.json");
+        crate::atomic::write(&mats, serde_json::to_vec_pretty(&readable_materials(&base_name, &shaders, &mats_v))?)?;
+        item.files.push(rel(&o.out, &mats));
+    }
+    Ok(item)
 }
 
 /// Rough output-size estimate: decompressed bytes of the selection (PNG of
@@ -4282,6 +4671,34 @@ fn gap_candidates(draws: &[(u64, usize)], lo: u64, hi: u64) -> Option<&[(u64, us
     Some(&draws[s..e])
 }
 
+fn model_cache_ok(dir: &Path, marker: &Path, lod: &LodSelection, requested_member: bool) -> bool {
+    if !crate::atomic::json_ok(marker) {
+        return false;
+    }
+    let Ok(bytes) = fs::read(marker) else { return false };
+    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    if lod.is_default() {
+        // A prior single-LOD export must not satisfy a default full export.
+        if !meta["requested_lods"].is_null() {
+            return false;
+        }
+        // Old exports could leave the primary mesh in model_lodN.glb.
+        // Repair those caches, while keeping resources without meshes cached.
+        let has_meshes = meta["meshes"].as_array().map(|meshes| !meshes.is_empty()).unwrap_or(false);
+        let missing_model = !dir.join("model.glb").exists() && (requested_member || has_meshes);
+        return !missing_model;
+    }
+    if meta["requested_lods"] != lod.requested_json() {
+        return false;
+    }
+    let Some(glbs) = meta["lod_glbs"].as_array() else { return false };
+    if glbs.is_empty() {
+        let has_meshes = meta["meshes"].as_array().map(|meshes| !meshes.is_empty()).unwrap_or(false);
+        return !requested_member && !has_meshes;
+    }
+    glbs.iter().all(|g| g.as_str().is_some_and(|f| dir.join(f).exists()))
+}
+
 fn lod_exports(groups: &[Vec<crate::gltf::NodeGroup>]) -> Vec<(usize, String)> {
     let mut lods = Vec::new();
     for (lod, gs) in groups.iter().enumerate() {
@@ -4290,6 +4707,36 @@ fn lod_exports(groups: &[Vec<crate::gltf::NodeGroup>]) -> Vec<(usize, String)> {
         lods.push((lod, name));
     }
     lods
+}
+
+fn select_lod_exports(groups: &[Vec<crate::gltf::NodeGroup>], sel: &LodSelection) -> (Vec<(usize, String)>, Vec<String>) {
+    match sel {
+        LodSelection::Default | LodSelection::All => (lod_exports(groups), Vec::new()),
+        LodSelection::Only(want) => {
+            let avail: Vec<usize> = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, gs)| gs.iter().any(|g| !g.prims.is_empty()))
+                .map(|(lod, _)| lod)
+                .collect();
+            if avail.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            let mut lods = Vec::new();
+            let mut warns = Vec::new();
+            for &req in want {
+                let actual = avail.iter().copied().rfind(|&l| l <= req).unwrap_or(avail[0]);
+                if actual != req {
+                    warns.push(format!("requested LOD {req} not present; exported LOD {actual}"));
+                }
+                if !lods.iter().any(|(l, _)| *l == actual) {
+                    let name = if actual == 0 { "model.glb".into() } else { format!("model_lod{actual}.glb") };
+                    lods.push((actual, name));
+                }
+            }
+            (lods, warns)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4545,7 +4992,7 @@ mod dictionary_tests {
         let a = ArchiveInfo { id: "levels.rpf".into(), path: work.join("levels.rpf"), size: archive.len() as u64, container: "rpf9".into() };
         crate::atomic::write(&a.path, archive).unwrap();
         let o = ExportOptions { out: work.join("out"), png: false, dds: false, raw: false,
-            force: false, skip_embedded_textures: true, body_shape: vec![], head_skin: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
+            force: false, skip_embedded_textures: true, lod: LodSelection::Default, body_shape: vec![], head_skin: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
         let dir = o.out.join("models/levels").join(export_base_name(&e));
         fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("model.json");
@@ -4659,5 +5106,75 @@ mod dictionary_tests {
         assert_eq!(Filter::default().select_exports(&ix).unwrap()[0].id, e.id);
         let f = Filter { ids: vec![e.id.clone(), format!("{}#alpha_01", e.id)], ..Default::default() };
         assert_eq!(f.select_exports(&ix).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lod_selection_parsing_and_paths() {
+        assert_eq!(LodSelection::parse("all").unwrap(), LodSelection::All);
+        assert_eq!(LodSelection::parse("ALL").unwrap(), LodSelection::All);
+        assert_eq!(LodSelection::parse("0").unwrap(), LodSelection::Only(vec![0]));
+        assert_eq!(LodSelection::parse("2, 0, 2, 1").unwrap(), LodSelection::Only(vec![2, 0, 1]));
+        assert!(LodSelection::parse("").is_err());
+        assert!(LodSelection::parse("8").is_err());
+        assert!(LodSelection::parse("high").is_err());
+        assert!(LodSelection::parse("1,,2").is_err());
+
+        let base = Path::new("/tmp/ali.glb");
+        assert_eq!(LodSelection::glb_path_for_lod(base, 2, false), Path::new("/tmp/ali.glb"));
+        assert_eq!(LodSelection::glb_path_for_lod(base, 0, true), Path::new("/tmp/ali.glb"));
+        assert_eq!(LodSelection::glb_path_for_lod(base, 2, true), Path::new("/tmp/ali_lod2.glb"));
+        assert_eq!(LodSelection::Default.resolve_levels(4), vec![0]);
+        assert_eq!(LodSelection::All.resolve_levels(4), vec![0, 1, 2, 3]);
+        assert_eq!(LodSelection::Only(vec![1, 3]).resolve_levels(4), vec![1, 3]);
+    }
+
+    #[test]
+    fn selective_lod_exports_pick_exact_or_nearest_lower() {
+        let group = || crate::gltf::NodeGroup { name: "m".into(), prims: vec![crate::gltf::TriPrim {
+            name: "tri".into(), positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None, tangents: None, uvs: vec![], colors: None, colors1: None, regions: None, tint: None, indices: vec![0, 1, 2],
+            material: None, joints: None, weights: None, joints1: None, weights1: None, morphs: Vec::new(),
+        }] };
+        let groups = vec![vec![group()], vec![group()], vec![], vec![group()]];
+        // Exact match
+        let (lods, warns) = select_lod_exports(&groups, &LodSelection::Only(vec![1]));
+        assert_eq!(lods, [(1, "model_lod1.glb".into())]);
+        assert!(warns.is_empty());
+        // Missing slot 2 falls back to highest populated <= 2 (slot 1) with a warning
+        let (lods, warns) = select_lod_exports(&groups, &LodSelection::Only(vec![2]));
+        assert_eq!(lods, [(1, "model_lod1.glb".into())]);
+        assert_eq!(warns.len(), 1);
+        // Requesting 1 and 2 deduplicates to slot 1
+        let (lods, warns) = select_lod_exports(&groups, &LodSelection::Only(vec![1, 2]));
+        assert_eq!(lods, [(1, "model_lod1.glb".into())]);
+        assert_eq!(warns.len(), 1);
+        // Requesting 0 and 3 writes both
+        let (lods, warns) = select_lod_exports(&groups, &LodSelection::Only(vec![0, 3]));
+        assert_eq!(lods, [(0, "model.glb".into()), (3, "model_lod3.glb".into())]);
+        assert!(warns.is_empty());
+        // Default / All keeps existing primary naming
+        let (lods, warns) = select_lod_exports(&groups, &LodSelection::Default);
+        assert_eq!(lods, [(0, "model.glb".into()), (1, "model_lod1.glb".into()), (3, "model_lod3.glb".into())]);
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn model_cache_tracks_requested_lods() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sixng-lod-cache-test-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("model.json");
+        // Single-LOD export of LOD 2
+        crate::atomic::write(&marker, br#"{"meshes":[{"lod":2}],"glb":"model_lod2.glb","lod_glbs":["model_lod2.glb"],"requested_lods":[2]}"#).unwrap();
+        crate::atomic::write(dir.join("model_lod2.glb"), b"glTF").unwrap();
+        assert!(model_cache_ok(&dir, &marker, &LodSelection::Only(vec![2]), false));
+        // Requesting another LOD or default full export invalidates the cache
+        assert!(!model_cache_ok(&dir, &marker, &LodSelection::Only(vec![1]), false));
+        assert!(!model_cache_ok(&dir, &marker, &LodSelection::All, false));
+        assert!(!model_cache_ok(&dir, &marker, &LodSelection::Default, false));
+        // Removing the GLB invalidates the cache
+        fs::remove_file(dir.join("model_lod2.glb")).unwrap();
+        assert!(!model_cache_ok(&dir, &marker, &LodSelection::Only(vec![2]), false));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

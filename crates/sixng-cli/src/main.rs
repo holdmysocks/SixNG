@@ -133,6 +133,11 @@ struct OutArgs {
     /// neutral grey.
     #[arg(long)]
     paint: Option<String>,
+    /// LOD level(s) to export: a number (0 = highest detail, 1, 2, 3),
+    /// comma-separated list (e.g. "1,2"), or "all". Without it, extract
+    /// writes every populated internal LOD of each selected entry.
+    #[arg(long)]
+    lod: Option<String>,
 }
 
 impl OutArgs {
@@ -144,6 +149,14 @@ impl OutArgs {
             raw: self.raw,
             force: self.force,
             skip_embedded_textures: self.no_embedded_textures,
+            lod: match self.lod.as_deref().map(export::LodSelection::parse) {
+                None => export::LodSelection::Default,
+                Some(Ok(v)) => v,
+                Some(Err(e)) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            },
             body_shape: match self.body_shape.as_deref().map(sixng_core::bodyshape::parse_spec) {
                 None => Vec::new(),
                 Some(Ok(v)) => v,
@@ -625,6 +638,12 @@ enum Cmd {
         /// Texture output: png, dds, or both.
         #[arg(long, default_value = "png")]
         tex: String,
+        /// LOD level(s) to export: 0 (highest detail / `_hi`, default), 1
+        /// (`_mid` LOD 0), 2 (`_mid` LOD 1), 3 (base/low), a comma-separated
+        /// list (e.g. "0,2"), or "all". When multiple levels or "all" are
+        /// given, one GLB is written per level (`<name>_lod<N>.glb`).
+        #[arg(long)]
+        lod: Option<String>,
     },
     Vehicles {
         /// Archive (default packs).
@@ -999,6 +1018,14 @@ enum Cmd {
         /// Texture output: png, dds, or both.
         #[arg(long, default_value = "png")]
         tex: String,
+        /// LOD level(s) to export: 0 (highest detail, default), 1, 2, 3, a
+        /// comma-separated list (e.g. "0,2"), or "all". Character and animal
+        /// parts in packs.rpf store up to four LODs across their archive
+        /// copies (LOD 0 = high, LOD 1-2 = mid, LOD 3 = low); when multiple
+        /// levels or "all" are given, one GLB is written per level
+        /// (`<name>_lod<N>.glb`).
+        #[arg(long)]
+        lod: Option<String>,
         /// Body shape, as for extract (e.g. "gcweightbelly=0.5"). Without it a
         /// --look outfit is posed in its own body-shape preset (from
         /// common.rpf's body-type XML; "gcweightback=0" for neutral).
@@ -1516,7 +1543,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let ix = ws.load_index(&a)?;
             let selected = filter.to_filter()?.select_exports(&ix)?;
             let sel: Vec<_> = selected.iter().collect();
-            do_export(&a, &sel, oa, pr, out)?;
+            do_export(&a, &ix, &sel, oa, pr, out)?;
         }
         Cmd::ExtractCategory { category, name, limit, out: oa } => {
             let parts = export::category(category)?;
@@ -1532,7 +1559,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 f.limit = *limit;
                 let sel = f.select(&ix)?;
-                all.push(do_export_collect(&a, &sel, oa, pr.clone())?);
+                all.push(do_export_collect(&a, &ix, &sel, oa, pr.clone())?);
             }
             out.print(&json!({"ok": true, "category": category, "results": all}));
         }
@@ -1749,7 +1776,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, body_shape, head_skin, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, body_shape, head_skin, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let prefix = character.to_ascii_lowercase();
@@ -1907,7 +1934,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 },
                 (None, None) => None,
             };
-            let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, paint: None };
+            let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, paint: None, lod: lod.clone() };
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
             }
@@ -2014,7 +2041,26 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let (name, pal, rows) = sixng_core::pedtint::parse_spec(t).map_err(|e| anyhow!(e))?;
                 eo.ped_tints.insert(name, (pal, rows));
             }
-            let mut r = sixng_core::outfit::export_outfit(&a, &sel, &prefix, &glb, &eo, &clip_refs, *anim_only, *in_place)?;
+            let lod_sel = eo.lod.clone();
+            let target_lods = match &lod_sel {
+                export::LodSelection::All => {
+                    let avail = sixng_core::outfit::outfit_available_lods(&a, &ix, &sel);
+                    lod_sel.resolve_levels(avail)
+                }
+                _ => lod_sel.resolve_levels(1),
+            };
+            let multi_lod = target_lods.len() > 1;
+            let mut results = Vec::with_capacity(target_lods.len());
+            let mut first_glb = glb.clone();
+            for (li, &lod_level) in target_lods.iter().enumerate() {
+                let target_path = export::LodSelection::glb_path_for_lod(&glb, lod_level, multi_lod);
+                if li == 0 {
+                    first_glb = target_path.clone();
+                }
+                let r = sixng_core::outfit::export_outfit_lod(&a, Some(&ix), &sel, lod_level, &prefix, &target_path, &eo, &clip_refs, *anim_only, *in_place)?;
+                results.push(r);
+            }
+            let mut hair_report = serde_json::Value::Null;
             if *hair && !*anim_only {
                 // the strand pieces of the outfit, then the extra styles
                 let slots: Vec<String> = if hair_slots.iter().any(|s| s == "all") { Vec::new() } else { hair_slots.clone() };
@@ -2038,7 +2084,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let o = sixng_core::hairexport::Options { density: *hair_density, max_strands: *hair_max, points: *hair_points, guides: !*hair_no_guides, settle: !*hair_no_settle };
                 let (mut prims, mut rows) = (Vec::new(), Vec::new());
                 // the head as written, to find which of its UV sets the root UVs are in
-                let model = std::fs::read(&glb).ok();
+                let model = std::fs::read(&first_glb).ok();
                 let head = model.as_deref().and_then(sixng_core::hairexport::head_from_glb);
                 // a hat of the outfit: the scalp hair is pressed under it, as in the viewer
                 let hats: Vec<String> = outfit_of.map(|of| of.parts.iter().filter(|p| p.slot == "hat").map(|p| p.drawable.to_ascii_lowercase()).collect()).unwrap_or_default();
@@ -2080,10 +2126,22 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let bytes = sixng_core::gltf::strands_glb(&format!("{prefix}_hair"), &prims, json!({"character": prefix, "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"}));
                 let size = bytes.len();
                 sixng_core::atomic::write(&file, bytes)?;
-                r["hair"] = json!({"file": file, "bytes": size, "pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
+                hair_report = json!({"file": file, "bytes": size, "pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
             }
-            r["seconds"] = t.elapsed().as_secs_f64().into();
-            out.print(&json!({"ok": true, "result": r}));
+            if results.len() == 1 {
+                let mut r = results.pop().unwrap();
+                if !hair_report.is_null() {
+                    r["hair"] = hair_report;
+                }
+                r["seconds"] = t.elapsed().as_secs_f64().into();
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let mut resp = json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()});
+                if !hair_report.is_null() {
+                    resp["hair"] = hair_report;
+                }
+                out.print(&resp);
+            }
         }
         Cmd::PedLook { model, archive } => {
             let a = ws.resolve(archive)?;
@@ -2905,7 +2963,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -2934,7 +2992,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, paint: None };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, paint: None, lod: lod.clone() };
             let (decals, left) = match livery {
                 Some(f) => {
                     let f = if f.as_os_str().is_empty() { sixng_core::vehlivery::saved_file(&ws.work, &want) } else { f.clone() };
@@ -2945,12 +3003,33 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 None => Default::default(),
             };
-            let mut r = sixng_core::vehexport::export_vehicle(&a, &ix, v, *config, &with, &without, !*no_wheels, &decals, glb, &oa.opts())?;
-            if livery.is_some() {
-                r["livery"]["left_out"] = json!(left);
+            let mut eo = oa.opts();
+            let lod_sel = eo.lod.clone();
+            let target_lods = match &lod_sel {
+                export::LodSelection::All => {
+                    let avail = sixng_core::vehexport::vehicle_available_lods(&ix, &want);
+                    lod_sel.resolve_levels(avail)
+                }
+                _ => lod_sel.resolve_levels(1),
+            };
+            let multi_lod = target_lods.len() > 1;
+            let mut results = Vec::with_capacity(target_lods.len());
+            for &lod_level in &target_lods {
+                eo.lod = export::LodSelection::Only(vec![lod_level]);
+                let target_path = export::LodSelection::glb_path_for_lod(glb, lod_level, multi_lod);
+                let mut r = sixng_core::vehexport::export_vehicle(&a, &ix, v, *config, &with, &without, !*no_wheels, &decals, &target_path, &eo)?;
+                if livery.is_some() {
+                    r["livery"]["left_out"] = json!(left);
+                }
+                results.push(r);
             }
-            r["seconds"] = t.elapsed().as_secs_f64().into();
-            out.print(&json!({"ok": true, "result": r}));
+            if results.len() == 1 {
+                let mut r = results.pop().unwrap();
+                r["seconds"] = t.elapsed().as_secs_f64().into();
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                out.print(&json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()}));
+            }
         }
         Cmd::Vehicles { archive, out: po } => {
             let a = ws.resolve(archive)?;
@@ -3590,6 +3669,7 @@ fn toc_walk(cipher: &mut dyn sixng_core::rpf9toc::ArchiveCipher, f: &mut std::fs
 
 fn do_export_collect(
     a: &sixng_core::game::ArchiveInfo,
+    ix: &sixng_core::scan::ArchiveIndex,
     sel: &[&sixng_core::scan::Entry],
     oa: &OutArgs,
     pr: Progress,
@@ -3600,7 +3680,7 @@ fn do_export_collect(
             "ids": sel.iter().take(50).map(|e| &e.id).collect::<Vec<_>>()}));
     }
     let t = Instant::now();
-    let items = export::export_many(a, sel, &oa.opts(), pr)?;
+    let items = export::export_many_in_index(a, ix, sel, &oa.opts(), pr)?;
     let ok = items.iter().filter(|i| i.status == "ok").count();
     let skipped = items.iter().filter(|i| i.status == "skipped").count();
     // Keep the summary short: id + message only (full detail is in manifest.jsonl).
@@ -3614,8 +3694,8 @@ fn do_export_collect(
         "manifest": oa.out.join("manifest.jsonl")}))
 }
 
-fn do_export(a: &sixng_core::game::ArchiveInfo, sel: &[&sixng_core::scan::Entry], oa: &OutArgs, pr: Progress, out: &Out) -> Result<()> {
-    let v = do_export_collect(a, sel, oa, pr)?;
+fn do_export(a: &sixng_core::game::ArchiveInfo, ix: &sixng_core::scan::ArchiveIndex, sel: &[&sixng_core::scan::Entry], oa: &OutArgs, pr: Progress, out: &Out) -> Result<()> {
+    let v = do_export_collect(a, ix, sel, oa, pr)?;
     out.print(&json!({"ok": true, "result": v}));
     Ok(())
 }

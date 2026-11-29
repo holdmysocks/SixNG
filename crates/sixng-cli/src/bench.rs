@@ -320,6 +320,7 @@ fn models(indexes: &[(ArchiveInfo, ArchiveIndex)], a: &BenchArgs) -> Result<Valu
         raw: false,
         force: true,
         skip_embedded_textures: false,
+        lod: sixng_core::export::LodSelection::Default,
         body_shape: Vec::new(),
         head_skin: 0,
         paint: None,

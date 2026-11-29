@@ -28,6 +28,47 @@ enum View {
     Item(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExportLod {
+    All,
+    Level(usize),
+}
+
+impl ExportLod {
+    const CHOICES: [ExportLod; 5] = [
+        ExportLod::Level(0),
+        ExportLod::Level(1),
+        ExportLod::Level(2),
+        ExportLod::Level(3),
+        ExportLod::All,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ExportLod::All => "All LODs",
+            ExportLod::Level(0) => "LOD 0 (High)",
+            ExportLod::Level(1) => "LOD 1 (Med)",
+            ExportLod::Level(2) => "LOD 2 (Low-Med)",
+            ExportLod::Level(3) => "LOD 3 (Low)",
+            ExportLod::Level(_) => "LOD",
+        }
+    }
+
+    fn as_option(self) -> Option<usize> {
+        match self {
+            ExportLod::All => None,
+            ExportLod::Level(n) => Some(n),
+        }
+    }
+
+    fn cli_arg(self) -> String {
+        match self {
+            ExportLod::All => "all".into(),
+            ExportLod::Level(n) => n.to_string(),
+        }
+    }
+}
+
 pub struct Library {
     view: View,
     back: Vec<View>,
@@ -40,6 +81,10 @@ pub struct Library {
     can_render_thumbnails: bool,
     /// part ids of put-together models (animals, characters), by item id
     parts: std::collections::HashMap<String, Option<Vec<String>>>,
+    /// Selected LOD level for character (`#outfit:`) exports (default: LOD 0).
+    character_export_lod: ExportLod,
+    /// Selected LOD level for other model exports (default: All LODs).
+    model_export_lod: ExportLod,
 }
 
 /// Readable name from a model name: `phoenix_hi` → "Phoenix",
@@ -162,6 +207,8 @@ impl Library {
             tile: 150.0,
             can_render_thumbnails: false,
             parts: Default::default(),
+            character_export_lod: ExportLod::Level(0),
+            model_export_lod: ExportLod::All,
         }
     }
 
@@ -624,26 +671,48 @@ impl Library {
                 if id.contains("#outfit:") {
                     ui.horizontal(|ui| {
                         let hover = if mv.shows_look_of(id) {
-                            format!("Queues a job: the outfit and body shape shown in the 3D viewer as one rigged GLB (glTF + textures) in {out_root}/characters")
+                            format!("Queues a job: the outfit and body shape shown in the 3D viewer as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level")
                         } else {
-                            format!("Queues a job: the character's first outfit in its own body-shape preset as one rigged GLB (glTF + textures) in {out_root}/characters. Open it in the 3D viewer to pick another outfit or body shape first.")
+                            format!("Queues a job: the character's first outfit in its own body-shape preset as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level. Open it in the 3D viewer to pick another outfit or body shape first.")
                         };
                         if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
-                            if let Some((file, args)) = mv.outfit_export(id, out_root) {
+                            if let Some((file, args)) = mv.outfit_export(id, out_root, self.character_export_lod.as_option()) {
                                 *act = Some(Action::Job(format!("export {file}"), args));
                             }
                         }
+                        egui::ComboBox::from_id_salt("char_export_lod")
+                            .selected_text(self.character_export_lod.label())
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for choice in ExportLod::CHOICES {
+                                    ui.selectable_value(&mut self.character_export_lod, choice, choice.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs writes one GLB per available level).");
                     });
                 } else {
                 ui.horizontal(|ui| {
                     let (ids, hover) = match &parts {
-                        Some(p) => (p.join(","), format!("Queues a job: extract the {} parts to {out_root} (one glTF each, in the same bind pose, so they line up when imported together)", p.len())),
-                        None => (id.to_string(), format!("Queues a job: extract to {out_root}")),
+                        Some(p) => (p.join(","), format!("Queues a job: extract the {} parts to {out_root} at the selected LOD level (one glTF each, in the same bind pose, so they line up when imported together)", p.len())),
+                        None => (id.to_string(), format!("Queues a job: extract to {out_root} at the selected LOD level")),
                     };
                     if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
                         let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| id.to_string());
-                        *act = Some(Action::Job(format!("export {name}"), vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), "both".into()]));
+                        let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), "both".into()];
+                        args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
+                        *act = Some(Action::Job(format!("export {name}"), args));
                     }
+                    egui::ComboBox::from_id_salt("model_export_lod")
+                        .selected_text(self.model_export_lod.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for choice in [ExportLod::All, ExportLod::Level(0), ExportLod::Level(1), ExportLod::Level(2), ExportLod::Level(3)] {
+                                ui.selectable_value(&mut self.model_export_lod, choice, choice.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs exports every available LOD).");
                 });
                 }
             });

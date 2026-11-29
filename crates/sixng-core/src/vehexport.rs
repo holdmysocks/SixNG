@@ -180,28 +180,66 @@ fn pick<'v>(s: &'v Value, keys: &HashSet<u32>) -> Option<&'v Value> {
     (!e.is_null()).then_some(e)
 }
 
-/// Model stems (names without `_hi`) of an archive: the high LOD copy where
-/// there is one, else the plain one; the largest of several.
-fn stems<'x>(ix: &'x ArchiveIndex) -> HashMap<String, &'x Entry> {
-    let mut out: HashMap<String, (bool, &Entry)> = HashMap::new();
+/// Sibling LOD entries for one vehicle/part model stem (`<stem>_hi`,
+/// `<stem>_mid`, `<stem>`).
+#[derive(Clone, Copy, Default)]
+struct StemLods<'x> {
+    hi: Option<&'x Entry>,
+    mid: Option<&'x Entry>,
+    low: Option<&'x Entry>,
+}
+
+impl<'x> StemLods<'x> {
+    fn update(slot: &mut Option<&'x Entry>, e: &'x Entry) {
+        if slot.map_or(true, |x| (e.usize, std::cmp::Reverse(e.off)) > (x.usize, std::cmp::Reverse(x.off))) {
+            *slot = Some(e);
+        }
+    }
+
+    /// Choose `(entry, internal_lod)` for a logical LOD level (0 = highest
+    /// detail `_hi`, 1 = `_mid` LOD 0, 2 = `_mid` LOD 1, 3+ = base/low).
+    fn pick(&self, lod: usize) -> Option<(&'x Entry, usize)> {
+        if self.hi.is_none() && self.mid.is_none() {
+            return self.low.map(|e| (e, lod));
+        }
+        match lod {
+            0 => self.hi.map(|e| (e, 0)).or_else(|| self.mid.map(|e| (e, 0))).or_else(|| self.low.map(|e| (e, 0))),
+            1 => self.mid.map(|e| (e, 0)).or_else(|| self.low.map(|e| (e, 0))).or_else(|| self.hi.map(|e| (e, 1))),
+            2 => self.mid.map(|e| (e, 1)).or_else(|| self.low.map(|e| (e, 0))).or_else(|| self.hi.map(|e| (e, 2))),
+            _ => self.low.map(|e| (e, 0)).or_else(|| self.mid.map(|e| (e, 1))).or_else(|| self.hi.map(|e| (e, lod))),
+        }
+    }
+
+    /// Number of logical LOD tiers present for this stem (up to 4: hi + mid[0,1] + low).
+    fn tier_count(&self) -> usize {
+        (self.hi.is_some() as usize + if self.mid.is_some() { 2 } else { 0 } + self.low.is_some() as usize).max(1)
+    }
+}
+
+/// Model stems (names without `_hi` / `_mid`) of an archive with their sibling
+/// LOD copies.
+fn stems_by_lod<'x>(ix: &'x ArchiveIndex) -> HashMap<String, StemLods<'x>> {
+    let mut out: HashMap<String, StemLods<'x>> = HashMap::new();
     for e in ix.entries.iter().filter(|e| matches!(e.rtype.as_deref(), Some("ft") | Some("dr"))) {
         let Some(n) = e.name.as_deref() else { continue };
         let n = n.to_ascii_lowercase();
-        if n.ends_with("_mid") {
-            continue;
-        }
-        let (stem, hi) = match n.strip_suffix("_hi") {
-            Some(s) => (s.to_string(), true),
-            None => (n, false),
-        };
-        match out.get(&stem) {
-            Some((h, x)) if (*h, x.usize) >= (hi, e.usize) => {}
-            _ => {
-                out.insert(stem, (hi, e));
-            }
+        if let Some(stem) = n.strip_suffix("_hi") {
+            StemLods::update(&mut out.entry(stem.to_string()).or_default().hi, e);
+        } else if let Some(stem) = n.strip_suffix("_mid") {
+            StemLods::update(&mut out.entry(stem.to_string()).or_default().mid, e);
+        } else {
+            StemLods::update(&mut out.entry(n).or_default().low, e);
         }
     }
-    out.into_iter().map(|(k, v)| (k, v.1)).collect()
+    out
+}
+
+/// Number of LOD tiers available for `model` in `ix` (typically 4 when `_hi`,
+/// `_mid` and base exist).
+pub fn vehicle_available_lods(ix: &ArchiveIndex, model: &str) -> usize {
+    stems_by_lod(ix)
+        .get(&model.to_ascii_lowercase())
+        .map_or(1, StemLods::tier_count)
 }
 
 struct Piece {
@@ -239,13 +277,15 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
     }
     let paint = o.paint;
 
-    let stems = stems(ix);
-    let by_asset: HashMap<u64, &Entry> = stems.iter().map(|(s, e)| (asset_id(s), *e)).collect();
-    let by_hash: HashMap<u32, &Entry> = stems.iter().map(|(s, e)| (joaat(s), *e)).collect();
-    let base = *stems.get(&model).ok_or_else(|| anyhow!("no model named {model} in {}", a.id))?;
-    let resolve = |e: &Value| -> Option<&'x Entry> {
+    let requested_lod = o.lod.resolve_levels(1)[0];
+    let stems = stems_by_lod(ix);
+    let by_asset: HashMap<u64, StemLods<'x>> = stems.iter().map(|(s, e)| (asset_id(s), *e)).collect();
+    let by_hash: HashMap<u32, StemLods<'x>> = stems.iter().map(|(s, e)| (joaat(s), *e)).collect();
+    let base_stem = stems.get(&model).copied().ok_or_else(|| anyhow!("no model named {model} in {}", a.id))?;
+    let (base, base_ilod) = base_stem.pick(requested_lod).ok_or_else(|| anyhow!("no model named {model} in {}", a.id))?;
+    let resolve = |e: &Value| -> Option<(&'x Entry, usize)> {
         let by_a = e["asset"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).and_then(|x| by_asset.get(&x));
-        by_a.or_else(|| hex32(&e["model"]).and_then(|h| by_hash.get(&h))).copied()
+        by_a.or_else(|| hex32(&e["model"]).and_then(|h| by_hash.get(&h))).and_then(|s| s.pick(requested_lod))
     };
 
     // the configuration's parts, and what they fit
@@ -269,17 +309,17 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
         .filter(|(p, _)| u32::from_str_radix(p, 16).is_ok_and(|p| fitted.contains(&p)))
         .flat_map(|(_, k)| k.as_array().into_iter().flatten().filter_map(hex32))
         .collect();
-    // (model, bone, stock bones replaced, body, what it is)
-    let mut fit: Vec<(&'x Entry, u32, Vec<u32>, bool, String)> = Vec::new();
+    // (model, internal_lod, bone, stock bones replaced, body, what it is)
+    let mut fit: Vec<(&'x Entry, usize, u32, Vec<u32>, bool, String)> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
-    let mut add = |e: &Value, body: bool, what: String, fit: &mut Vec<(&'x Entry, u32, Vec<u32>, bool, String)>| {
+    let mut add = |e: &Value, body: bool, what: String, fit: &mut Vec<(&'x Entry, usize, u32, Vec<u32>, bool, String)>| {
         let hides = e["hides"].as_array().into_iter().flatten().filter_map(hex32).collect();
         match resolve(e) {
             // brake discs, drums and calipers are modelled around a unit
             // disc for the wheels; they are not fitted
-            Some(en) if en.name.as_deref().is_some_and(|n| ["brakedisc_", "drumbrake_", "caliper_"].iter().any(|w| n.to_ascii_lowercase().starts_with(w))) => unresolved.push(format!("{what}: {} is a brake model; which wheels it goes on is not known, so it is not fitted", en.name.clone().unwrap_or_default())),
-            Some(en) if en.name.as_deref().is_some_and(|n| ["rim_", "tyre_"].iter().any(|w| n.to_ascii_lowercase().starts_with(w))) => {}
-            Some(en) if en.off != base.off => fit.push((en, hex32(&e["bone"]).unwrap_or(0), hides, body, what)),
+            Some((en, _)) if en.name.as_deref().is_some_and(|n| ["brakedisc_", "drumbrake_", "caliper_"].iter().any(|w| n.to_ascii_lowercase().starts_with(w))) => unresolved.push(format!("{what}: {} is a brake model; which wheels it goes on is not known, so it is not fitted", en.name.clone().unwrap_or_default())),
+            Some((en, _)) if en.name.as_deref().is_some_and(|n| ["rim_", "tyre_"].iter().any(|w| n.to_ascii_lowercase().starts_with(w))) => {}
+            Some((en, ilod)) if en.off != base.off => fit.push((en, ilod, hex32(&e["bone"]).unwrap_or(0), hides, body, what)),
             Some(_) => {}
             None => unresolved.push(format!("{what}: model {} not found", e["model"].as_str().unwrap_or("?"))),
         }
@@ -307,25 +347,25 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
             add(e, false, format!("switch {}", s["name"].as_str().unwrap_or("?")), &mut fit);
         }
     }
-    fit.sort_by_key(|f| !f.3);
+    fit.sort_by_key(|f| !f.4);
     // A model two parts fit on the same bone goes on once (a pickup's rear
     // bumper is an element of its bed part and of the part in the rear
     // bumper slot). What the stock pieces lose is the sum of both.
     let mut repeated = 0;
     let mut once: HashSet<(u64, u32)> = HashSet::new();
-    let hidden: HashSet<u32> = fit.iter().flat_map(|f| f.2.iter().copied()).collect();
+    let hidden: HashSet<u32> = fit.iter().flat_map(|f| f.3.iter().copied()).collect();
     fit.retain(|f| {
-        let new = once.insert((f.0.off, f.1));
+        let new = once.insert((f.0.off, f.2));
         repeated += usize::from(!new);
         new
     });
 
-    let build = |e: &Entry| -> Result<(Piece, Vec<crate::gltf::Material>)> {
+    let build = |e: &Entry, want_lod: usize| -> Result<(Piece, Vec<crate::gltf::Material>)> {
         let mut item = ExportedItem { id: e.id.clone(), archive: a.id.clone(), kind: e.kind.name(), rtype: e.rtype.clone(), name: e.name.clone(), status: "ok".into(), files: vec![], error: None, warnings: vec![] };
         let r = crate::resource::Resource::load(&a.path, e)?;
         let info = crate::drawable::describe(&r);
         let mut b = crate::export::build_drawable(a, e, &r, &info, &dir, false, &o, &mut item);
-        let prims: Vec<TriPrim> = b.lod_groups.drain(..).next().unwrap_or_default().into_iter().flat_map(|g| g.prims).collect();
+        let (_, prims) = crate::export::pick_lod_prims(&mut b.lod_groups, want_lod);
         // rims and tyres (`c5cdbdd2`, the tyre shaders) carry part ids of the
         // vehicle they are on, like its own parts
         let parts_materials = b.materials.iter().map(|m| m.extras["classification"]["stand_in"] == "parts" || wheel_material(&m.name)).collect();
@@ -335,7 +375,7 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
     };
 
     // the vehicle itself
-    let (mut piece, base_materials) = build(base)?;
+    let (mut piece, base_materials) = build(base, base_ilod)?;
     let joints = std::mem::take(&mut piece.joints);
     let joint_of: HashMap<u32, usize> = joints.iter().enumerate().map(|(i, j)| (joaat(&j.name.to_ascii_lowercase()), i)).collect();
     let mut bind: HashMap<u32, Mat> = joints.iter().map(|j| (joaat(&j.name.to_ascii_lowercase()), j.bind)).collect();
@@ -427,13 +467,13 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
     push(piece.name.clone(), &piece.id, "vehicle", std::mem::take(&mut piece.prims), Ok(base_materials), &mut groups, &mut materials, &mut reports);
 
     let mut skipped: Vec<String> = Vec::new();
-    for (e, bone, _, body, what) in &fit {
+    for (e, ilod, bone, _, body, what) in &fit {
         let pn = e.name.clone().unwrap_or_else(|| e.id.clone());
         if *bone != 0 && !bind.contains_key(bone) && !body {
             skipped.push(format!("{pn} ({what}): the vehicle has no bone {bone:08x}"));
             continue;
         }
-        let (mut p, mats) = match build(e) {
+        let (mut p, mats) = match build(e, *ilod) {
             Ok(x) => x,
             Err(err) => {
                 warnings.push(format!("{pn}: {err:#}"));
@@ -480,12 +520,12 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
         wheel_report = json!({"wheels": 0, "note": "a boat (vehicle type 9 or 10): no wheels are fitted"});
     }
     if wheels && !boat {
-        let named = |prefix: &str| part_names.iter().find(|p| p.starts_with(prefix)).and_then(|p| stems.get(&p.to_ascii_lowercase()).copied());
-        let models: Vec<&Entry> = [named("rim_"), named("tyre_")].into_iter().flatten().collect();
+        let named = |prefix: &str| part_names.iter().find(|p| p.starts_with(prefix)).and_then(|p| stems.get(&p.to_ascii_lowercase())?.pick(requested_lod));
+        let models: Vec<(&Entry, usize)> = [named("rim_"), named("tyre_")].into_iter().flatten().collect();
         let mut placed = 0;
         let mut built: Vec<(Piece, std::result::Result<Vec<crate::gltf::Material>, usize>, f32)> = Vec::new();
-        for e in &models {
-            match build(e) {
+        for &(e, ilod) in &models {
+            match build(e, ilod) {
                 Ok((p, mut mats)) => {
                     // the vertices bring the colour: no stand-in colour on top
                     if look.is_some() {
@@ -536,26 +576,27 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
             .filter_map(|p| mods.get(&part_hash(p)))
             .filter_map(|m| {
                 let slot = hex32(&m["slot"]).filter(|s| BRAKE_SLOTS.contains(s) || RIM_LIGHT_SLOTS.contains(s))?;
-                let n = m["elements"].as_array()?.iter().find_map(|e| resolve(e))?.name.clone()?.to_ascii_lowercase();
-                Some((slot, n.strip_suffix("_hi").unwrap_or(&n).to_string()))
+                let n = m["elements"].as_array()?.iter().find_map(|e| resolve(e))?.0.name.clone()?.to_ascii_lowercase();
+                let stem = n.strip_suffix("_hi").or_else(|| n.strip_suffix("_mid")).unwrap_or(&n);
+                Some((slot, stem.to_string()))
             })
             .collect();
         let axle_brakes = brake_axles(part("brakedisc_").or_else(|| part("drumbrake_")).as_deref(), part("caliper_").as_deref(), &slot_models);
         // the rim light rings go on the brakes the same way
         let rim_lights = rim_light_axles(&slot_models);
         // each distinct model once, with the axles it is on
-        let mut brake_models: Vec<(&Entry, [bool; 2])> = Vec::new();
+        let mut brake_models: Vec<((&Entry, usize), [bool; 2])> = Vec::new();
         for (axle, n) in axle_brakes.iter().enumerate().flat_map(|(i, a)| [(i, &a.0), (i, &a.1)]).chain(rim_lights.iter().enumerate()) {
-            let Some(e) = n.as_ref().and_then(|n| stems.get(n).copied()) else { continue };
-            match brake_models.iter_mut().find(|b| b.0.off == e.off) {
+            let Some(e) = n.as_ref().and_then(|n| stems.get(n)?.pick(requested_lod)) else { continue };
+            match brake_models.iter_mut().find(|b| b.0.0.off == e.0.off && b.0.1 == e.1) {
                 Some(b) => b.1[axle] = true,
                 None => brake_models.push((e, std::array::from_fn(|i| i == axle))),
             }
         }
         let mut brakes: Vec<(Piece, std::result::Result<Vec<crate::gltf::Material>, usize>, [bool; 2])> = Vec::new();
-        for (e, on) in &brake_models {
-            match build(e) {
-                Ok((p, mats)) => brakes.push((p, Ok(mats), *on)),
+        for &((e, ilod), on) in &brake_models {
+            match build(e, ilod) {
+                Ok((p, mats)) => brakes.push((p, Ok(mats), on)),
                 Err(err) => warnings.push(format!("{}: {err:#}", e.name.clone().unwrap_or_default())),
             }
         }
@@ -602,17 +643,17 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
             }
             placed += 1;
         }
-        wheel_report = json!({"moved_out": fit_out, "widened": fit_wide, "models": models.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "wheels": placed, "rim_ratio": ratio, "rim_factor": rim_factor, "brake_models": brake_models.iter().map(|b| b.0.name.clone()).collect::<Vec<_>>(), "brakes_by_axle": {"front": {"disc": axle_brakes[0].0, "caliper": axle_brakes[0].1}, "rear": {"disc": axle_brakes[1].0, "caliper": axle_brakes[1].1}}, "wheels_with_brakes": braked, "note": "the wheel is scaled to the collision disc's radius; rim and bead are scaled about the axle by rim_factor so that the rim has the configuration's rim_ratio of the tyre's radius (1 = the models' own share). Brakes are scaled to the wheel's stored brake disc."});
+        wheel_report = json!({"moved_out": fit_out, "widened": fit_wide, "models": models.iter().map(|(e, _)| e.name.clone()).collect::<Vec<_>>(), "wheels": placed, "rim_ratio": ratio, "rim_factor": rim_factor, "brake_models": brake_models.iter().map(|b| b.0.0.name.clone()).collect::<Vec<_>>(), "brakes_by_axle": {"front": {"disc": axle_brakes[0].0, "caliper": axle_brakes[0].1}, "rear": {"disc": axle_brakes[1].0, "caliper": axle_brakes[1].1}}, "wheels_with_brakes": braked, "note": "the wheel is scaled to the collision disc's radius; rim and bead are scaled about the axle by rim_factor so that the rim has the configuration's rim_ratio of the tyre's radius (1 = the models' own share). Brakes are scaled to the wheel's stored brake disc."});
     }
     if groups.iter().all(|g| g.prims.is_empty()) {
         bail!("nothing to export for {model}");
     }
     let stickers = crate::vehlivery::add(&mut groups, &mut materials, livery);
-    let extras = json!({"vehicle": model, "configuration": config, "parts_key": cfg["parts_key"], "colour": cfg["colour"], "paint_coat": paint_coat, "coordinate_system": crate::export::COORDS});
+    let extras = json!({"vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"], "colour": cfg["colour"], "paint_coat": paint_coat, "coordinate_system": crate::export::COORDS});
     let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true });
     crate::atomic::write(out, &glb)?;
     Ok(json!({
-        "glb": out, "bytes": glb.len(), "vehicle": model, "configuration": config, "configurations": configs.len(),
+        "glb": out, "bytes": glb.len(), "vehicle": model, "lod": requested_lod, "available_lods": base_stem.tier_count(), "configuration": config, "configurations": configs.len(),
         "pieces": reports, "joints": joints.len(), "stock_triangles_replaced": dropped,
         "part_colours": if look.is_some() { "the configuration's" } else { "as exported (the vehicle has no part colours per configuration)" },
         "paint": paint, "paint_coat": paint_coat, "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
@@ -624,7 +665,7 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
 /// --list-parts`: part name, slot, whether it is a library part, how many
 /// of the vehicle's configurations name it and its models.
 pub fn list_parts(ix: &ArchiveIndex, vehicle: &Value) -> Value {
-    let stems = stems(ix);
+    let stems = stems_by_lod(ix);
     let by_asset: HashMap<u64, &String> = stems.keys().map(|s| (asset_id(s), s)).collect();
     let by_hash: HashMap<u32, &String> = stems.keys().map(|s| (joaat(s), s)).collect();
     let mut used: HashMap<u32, usize> = HashMap::new();
@@ -723,5 +764,32 @@ mod tests {
         assert_eq!(p[0].positions[0], [3.0, 0.0, 0.0]);
         assert_eq!(p[0].normals.as_ref().unwrap()[0], [-1.0, 0.0, 0.0]);
         assert_eq!(p[0].indices, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn stem_lod_picking_maps_four_vehicle_tiers() {
+        let mk = |name: &str, off: u64, usize: u64| Entry {
+            id: format!("levels.rpf@{off:x}"), off, csize: usize, usize,
+            streams: vec![], kind: crate::classify::Kind::RageObj, sub: String::new(),
+            ext: "rsc".into(), name: Some(name.into()), rtype: Some("ft".into()), members: vec![],
+        };
+        let hi = mk("comet7_hi", 0x10, 1_000_000);
+        let mid = mk("comet7_mid", 0x20, 600_000);
+        let low = mk("comet7", 0x30, 80_000);
+        let full = StemLods { hi: Some(&hi), mid: Some(&mid), low: Some(&low) };
+        assert_eq!(full.tier_count(), 4);
+        assert_eq!(full.pick(0).map(|(e, l)| (e.off, l)), Some((hi.off, 0)));
+        assert_eq!(full.pick(1).map(|(e, l)| (e.off, l)), Some((mid.off, 0)));
+        assert_eq!(full.pick(2).map(|(e, l)| (e.off, l)), Some((mid.off, 1)));
+        assert_eq!(full.pick(3).map(|(e, l)| (e.off, l)), Some((low.off, 0)));
+        // Without _mid, LOD 1 and 2 fall back to base/low
+        let no_mid = StemLods { hi: Some(&hi), mid: None, low: Some(&low) };
+        assert_eq!(no_mid.tier_count(), 2);
+        assert_eq!(no_mid.pick(0).map(|(e, l)| (e.off, l)), Some((hi.off, 0)));
+        assert_eq!(no_mid.pick(1).map(|(e, l)| (e.off, l)), Some((low.off, 0)));
+        assert_eq!(no_mid.pick(2).map(|(e, l)| (e.off, l)), Some((low.off, 0)));
+        // Single plain entry passes the requested internal LOD straight through
+        let plain = StemLods { hi: None, mid: None, low: Some(&low) };
+        assert_eq!(plain.pick(2).map(|(e, l)| (e.off, l)), Some((low.off, 2)));
     }
 }

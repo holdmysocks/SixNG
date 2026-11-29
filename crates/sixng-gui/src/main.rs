@@ -528,6 +528,8 @@ struct App {
     body_shape: String,
     /// Face variant for ped head exports.
     head_skin: usize,
+    /// Selected LOD for Archives tab exports (`None` = All LODs, `Some(n)` = LOD `n`).
+    extract_lod: Option<usize>,
     tab: Tab,
     model: model_view::ModelView,
     cli: Cli,
@@ -671,6 +673,7 @@ impl App {
             tex_dds: false,
             body_shape: String::new(),
             head_skin: 0,
+            extract_lod: None,
         };
         a.map3d.load_settings();
         a.refresh();
@@ -965,6 +968,10 @@ Optional layers not exported yet (the map works without them): {}.", opt.join(",
             raw: false,
             force: false,
             skip_embedded_textures: false,
+            lod: match self.extract_lod {
+                None => export::LodSelection::Default,
+                Some(n) => export::LodSelection::Only(vec![n]),
+            },
             body_shape,
             head_skin: self.head_skin,
             paint: None,
@@ -975,7 +982,7 @@ Optional layers not exported yet (the map works without them): {}.", opt.join(",
             ctx,
             move |pr| {
                 let sel: Vec<&Entry> = idxs.iter().map(|&i| &ix.entries[i]).collect();
-                let items = export::export_many(&a, &sel, &opts, pr).map_err(|e| e.to_string())?;
+                let items = export::export_many_in_index(&a, &ix, &sel, &opts, pr).map_err(|e| e.to_string())?;
                 let ok = items.iter().filter(|i| i.status == "ok").count();
                 let sk = items.iter().filter(|i| i.status == "skipped").count();
                 let er = items.iter().filter(|i| i.status == "error").count();
@@ -1516,6 +1523,21 @@ impl App {
                 if ui.add_enabled(!busy && !self.filtered.is_empty(), egui::Button::new(format!("Extract all {} filtered", self.filtered.len()))).clicked() {
                     self.extract(&ctx, true);
                 }
+                let lod_label = match self.extract_lod {
+                    None => "All LODs".to_string(),
+                    Some(n) => format!("LOD {n}"),
+                };
+                egui::ComboBox::from_id_salt("archives_extract_lod")
+                    .selected_text(lod_label)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.extract_lod, None, "All LODs");
+                        for n in 0..4 {
+                            ui.selectable_value(&mut self.extract_lod, Some(n), format!("LOD {n}"));
+                        }
+                    })
+                    .response
+                    .on_hover_text("LOD level to export for extracted models (0 = highest detail, 3 = lowest poly).");
                 if ui.button("Clear selection").clicked() {
                     self.selected.clear();
                 }

@@ -2149,8 +2149,10 @@ impl ModelView {
     /// viewer's default too). The body shape is the panel's when the viewer
     /// shows it, else the outfit's own preset (the export's default). A
     /// character the game lists no outfit for exports its own default parts.
+    /// `lod`: `Some(n)` exports LOD `n` (0 = highest detail); `None` exports
+    /// all available LOD levels (`--lod all`).
     /// Returns the file name and the job arguments.
-    pub(crate) fn outfit_export(&self, id: &str, out_root: &str) -> Option<(String, Vec<String>)> {
+    pub(crate) fn outfit_export(&self, id: &str, out_root: &str, lod: Option<usize>) -> Option<(String, Vec<String>)> {
         let (archive, prefix) = id.split_once("#outfit:")?;
         let prefix = prefix.split('#').next().unwrap_or(prefix);
         let shown = self.look_of(id);
@@ -2165,12 +2167,21 @@ impl ModelView {
                     .map(|_| 0)
             }
         };
-        let file = match look {
-            Some(k) => format!("{prefix}_outfit{}.glb", k + 1),
-            None => format!("{prefix}.glb"),
+        let stem = match look {
+            Some(k) => format!("{prefix}_outfit{}", k + 1),
+            None => prefix.to_string(),
+        };
+        let file = match lod {
+            Some(n) if n > 0 => format!("{stem}_lod{n}.glb"),
+            _ => format!("{stem}.glb"),
         };
         let out = Path::new(out_root).join("characters").join(&file);
         let mut args: Vec<String> = vec!["outfit".into(), prefix.into(), "--archive".into(), archive.into(), "-o".into(), out.display().to_string(), "--tex".into(), "both".into()];
+        match lod {
+            None => args.extend(["--lod".into(), "all".into()]),
+            Some(n) if n > 0 => args.extend(["--lod".into(), n.to_string()]),
+            Some(_) => {}
+        }
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
         }
@@ -9916,6 +9927,7 @@ fn export_load_shaped(
         raw: false,
         force: head || shaped || !skins.is_empty() || !decorations.is_empty() || stale_deco || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
         skip_embedded_textures: false,
+        lod: export::LodSelection::Default,
         body_shape,
         head_skin: HEAD_SKIN.load(std::sync::atomic::Ordering::Relaxed),
         paint: None,
@@ -10070,6 +10082,24 @@ mod tests {
         for ((name, v), (c, want)) in parsed.iter().zip(sixng_core::bodyshape::CONTROLS.iter().zip(shape)) {
             assert_eq!((name.as_str(), *v), (c.0, want));
         }
+    }
+
+    #[test]
+    fn outfit_export_encodes_requested_lod() {
+        let mv = super::ModelView::new("", "");
+        let (f0, a0) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0)).unwrap();
+        assert_eq!(f0, "cs_ali.glb");
+        assert!(!a0.iter().any(|x| x == "--lod"));
+
+        let (f2, a2) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(2)).unwrap();
+        assert_eq!(f2, "cs_ali_lod2.glb");
+        let idx = a2.iter().position(|x| x == "--lod").unwrap();
+        assert_eq!(a2[idx + 1], "2");
+
+        let (fall, aall) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", None).unwrap();
+        assert_eq!(fall, "cs_ali.glb");
+        let idx = aall.iter().position(|x| x == "--lod").unwrap();
+        assert_eq!(aall[idx + 1], "all");
     }
 
     #[test]
