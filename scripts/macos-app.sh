@@ -4,7 +4,7 @@
 # --universal builds Apple Silicon and Intel and joins them with lipo; it needs
 # both targets (rustup target add aarch64-apple-darwin x86_64-apple-darwin).
 # --prebuilt packages existing release binaries instead of building them.
-# Needs Rust and CMake (brew install cmake). Ad-hoc signed; not notarised.
+# Needs Rust. Ad-hoc signed; not notarised.
 set -eu
 cd "$(dirname "$0")/.."
 universal=0

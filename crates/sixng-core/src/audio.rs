@@ -7,7 +7,7 @@
 //! `[u16 length][packet]` records packed into 2 KiB blocks (a record never
 //! crosses a block; a zero length or the end of the block moves to the next
 //! block). Export is a lossless remux into Ogg Opus (`.opus`), or decoded to
-//! 16-bit WAV with libopus.
+//! 16-bit WAV with pure-Rust Opus (`rusty-opus`).
 //!
 //! Header (little-endian): `ADAT`, u32 flags, u32 stream count N, u32 header
 //! length; then (by flag) a u32 word (0x0040_0000), N u16 first-chunk indices
@@ -703,16 +703,21 @@ pub fn ogg_opus(pk: &[Vec<u8>], samples: u32, tag: &str) -> Vec<u8> {
 #[cfg(feature = "opus-decode")]
 pub fn decode(pk: &[Vec<u8>], samples: u32) -> Result<(u8, Vec<i16>)> {
     let ch = packet_channels(pk);
-    let mut dec = opus::Decoder::new(48000, if ch == 2 { opus::Channels::Stereo } else { opus::Channels::Mono }).map_err(|e| anyhow!("opus: {e}"))?;
+    let mut dec = rusty_opus::OpusDecoder::new(48_000, ch as usize).map_err(|e| anyhow!("opus: {e}"))?;
     let mut pcm = Vec::new();
-    let mut buf = vec![0i16; 5760 * ch as usize];
+    let mut buf = vec![0.0f32; 5760 * ch as usize];
+    let mut last_n = 960usize;
+    let to_i16 = |x: f32| (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
     for p in pk {
-        match dec.decode(p, &mut buf, false) {
-            Ok(n) => pcm.extend_from_slice(&buf[..n * ch as usize]),
+        match dec.decode(p, 5760, &mut buf) {
+            Ok(n) => {
+                last_n = n.max(120);
+                pcm.extend(buf[..n * ch as usize].iter().map(|&x| to_i16(x)));
+            }
             Err(_) => {
                 // keep timing: a lost packet decodes as concealment
-                if let Ok(n) = dec.decode(&[], &mut buf, false) {
-                    pcm.extend_from_slice(&buf[..n * ch as usize]);
+                if let Ok(n) = dec.decode(&[], last_n, &mut buf) {
+                    pcm.extend(buf[..n * ch as usize].iter().map(|&x| to_i16(x)));
                 }
             }
         }
@@ -725,8 +730,8 @@ pub fn decode(pk: &[Vec<u8>], samples: u32) -> Result<(u8, Vec<i16>)> {
     Ok((ch, pcm))
 }
 
-/// Built without the `opus-decode` feature (no libopus): Opus can't be
-/// decoded; export it as `.opus` instead.
+/// Built without the `opus-decode` feature: Opus can't be decoded; export it
+/// as `.opus` instead.
 #[cfg(not(feature = "opus-decode"))]
 pub fn decode(_pk: &[Vec<u8>], _samples: u32) -> Result<(u8, Vec<i16>)> {
     Err(anyhow!("this build has no Opus decoder (built without the opus-decode feature); export as .opus instead"))
@@ -1169,5 +1174,40 @@ mod tests {
             assert_eq!(channels, 1);
             assert_eq!(pcm, vec![0; 10]);
         }
+    }
+
+    #[cfg(feature = "opus-decode")]
+    #[test]
+    fn opus_decode_roundtrip_and_plc() {
+        // Encode a short 440 Hz stereo sine wave and verify `decode()` reproduces
+        // it with pre-skip trimming and preserves timing across a lost packet.
+        let mut enc = rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio).unwrap();
+        let frame_samples = 960usize;
+        let mut packets = Vec::new();
+        let mut out_pkt = vec![0u8; 4000];
+        for f in 0..6usize {
+            let mut input = vec![0.0f32; frame_samples * 2];
+            for i in 0..frame_samples {
+                let t = (f * frame_samples + i) as f32 / 48_000.0;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
+                input[i * 2] = s;
+                input[i * 2 + 1] = -s;
+            }
+            let len = enc.encode(&input, frame_samples, &mut out_pkt).unwrap();
+            packets.push(out_pkt[..len].to_vec());
+        }
+        let target_frames = 4000u32;
+        let (ch, pcm) = decode(&packets, target_frames).unwrap();
+        assert_eq!(ch, 2);
+        assert_eq!(pcm.len(), target_frames as usize * 2);
+        let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 8000, "expected audible decoded tone, got peak={peak}");
+
+        // Corrupt the middle packet to exercise packet-loss concealment (PLC).
+        let mut with_loss = packets.clone();
+        with_loss[2] = vec![0xFF; 3];
+        let (ch_plc, pcm_plc) = decode(&with_loss, target_frames).unwrap();
+        assert_eq!(ch_plc, 2);
+        assert_eq!(pcm_plc.len(), target_frames as usize * 2);
     }
 }

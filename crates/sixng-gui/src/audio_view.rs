@@ -3,7 +3,7 @@
 //! Stream names are hashes in the game data (not recovered), so streams are
 //! listed by bank offset and stream id. A stream that `dialogue_links.json`
 //! links to a subtitle shows the speaker and line. Playback decodes the Opus packets
-//! with libopus in a background thread and plays them through the default
+//! in a background thread and plays them through the default
 //! output device.
 
 use eframe::egui;
