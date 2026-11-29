@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// drive Colour Set B wear, curvature Overlay, and Linear Light on
 /// `ped_standard_muv`.
 pub const SPECULAR_PARAM: &str = "c6f46e79";
+/// Shader slot of `speculartex2` (`joaat("speculartex2")`), whose green channel
+/// modulates roughness via pivoted Overlay on `ped_standard_muv`.
+pub const SPECULAR2_PARAM: &str = "739e3d0d";
 
 /// One channel of a tiling texture with its mip chain.
 pub struct Tex {
@@ -166,6 +169,12 @@ struct Layer {
     weight: f32,
     /// Colour Set B (`tintmasktint[4 + L]`): stops (linear) and weight (opacity x alpha)
     stops_b: Option<([[f32; 3]; 3], f32)>,
+    /// `tintmaskroughness[L]` and `tintmaskroughnessopacity[L]`
+    rough: f32,
+    rough_weight: f32,
+    /// `tintmaskmetallic[L]` and `tintmaskmetallicopacity[L]`
+    metal: f32,
+    metal_weight: f32,
     invert: bool,
     scale: [f32; 2],
     rot: (f32, f32),
@@ -180,6 +189,11 @@ struct Sub {
     stops_b: Option<[[f32; 3]; 3]>,
     alpha_b: f32,
     tile: Option<Arc<Tex>>,
+    /// `tilematerialmap.R` (channel 0): tiling base roughness 0..1.
+    tile_rough: Option<Arc<Tex>>,
+    /// `tilematerialmap.B` (channel 2): tiling metallic map when bit `0x10000`
+    /// of `tileflags | tilepresetflags` is set.
+    tile_metal: Option<Arc<Tex>>,
     /// The tile's material map alpha: how much of the glass shader's opacity
     /// the texel has (`ped_standard_muv_alpha` multiplies it by the
     /// speculartex alpha).
@@ -194,6 +208,14 @@ struct Sub {
     curv_mult: f32,
     /// `abrasionmapblendamount` (`2830b00c`): Linear Light blend weight for `speculartex.B`
     detail_blend: f32,
+    /// `tileroughnessmultiplier` (`ba09f178`)
+    rough_mult: f32,
+    /// `tilemetallic` (`6c75b6b2`)
+    metallic: f32,
+    /// Bit `0x10000` of `tileflags | tilepresetflags`: use `tilematerialmap.B` for metallic.
+    use_metal_map: bool,
+    /// `roughnessmapblendamount` (`cf86f980`)
+    rough_blend: f32,
 }
 
 /// What a garment preset says about its eight sub-materials.
@@ -205,6 +227,8 @@ pub struct Fabric {
     curv_pivot_lin: f32,
     /// `abrasionmapblendmidtone` (`7d578005`): Linear Light pivot for `speculartex.B`.
     detail_pivot: f32,
+    /// `roughnessmapblendmidtone` (`913f3671`): pivoted Overlay midpoint for `speculartex2.G`.
+    rough_pivot: f32,
 }
 
 fn library_result(game: &Path) -> Result<&'static Library, String> {
@@ -291,6 +315,7 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
             let tile = lib.tile(preset, s);
             let scale = tile.as_ref().and_then(|t| t.scale).unwrap_or(1.0);
             let sw = lib.sub_wear(preset, s);
+            let ss = lib.sub_surface(preset, s);
             let pattern = lib.pattern(preset, s).and_then(|pat| {
                 let map = texture_rgba(game, &pat.map)?;
                 let mk_tint = |c: Option<[u8; 4]>| c.filter(|x| x[3] > 0).map(|x| (matlib::stops([x[0], x[1], x[2]]), x[3] as f32 / 255.0));
@@ -308,13 +333,25 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 .layers(preset, s)
                 .into_iter()
                 .filter_map(|l| {
-                    let tint = l.tint?;
-                    let stops_b = l.tint2.filter(|t| t[3] > 0).map(|t| (matlib::stops([t[0], t[1], t[2]]), l.opacity * t[3] as f32 / 255.0));
+                    let (stops, weight) = match l.tint {
+                        Some(tint) if l.opacity > 0.0 => (matlib::stops([tint[0], tint[1], tint[2]]), l.opacity * tint[3] as f32 / 255.0),
+                        _ => ([[0.0; 3]; 3], 0.0),
+                    };
+                    let rough_weight = l.roughness_opacity.clamp(0.0, 1.0);
+                    let metal_weight = l.metallic_opacity.clamp(0.0, 1.0);
+                    if weight <= 0.0 && rough_weight <= 0.0 && metal_weight <= 0.0 {
+                        return None;
+                    }
+                    let stops_b = l.tint2.filter(|t| t[3] > 0 && l.opacity > 0.0).map(|t| (matlib::stops([t[0], t[1], t[2]]), l.opacity * t[3] as f32 / 255.0));
                     Some(Layer {
                         mask: texture(game, &l.mask_map, 0)?,
-                        stops: matlib::stops([tint[0], tint[1], tint[2]]),
-                        weight: l.opacity * tint[3] as f32 / 255.0,
+                        stops,
+                        weight,
                         stops_b,
+                        rough: l.roughness.clamp(0.0, 1.0),
+                        rough_weight,
+                        metal: l.metallic.clamp(0.0, 1.0),
+                        metal_weight,
                         invert: l.invert,
                         scale: [l.scale[0].unwrap_or(scale), l.scale[1].or(l.scale[0]).unwrap_or(scale)],
                         rot: sc(l.rotation),
@@ -328,6 +365,8 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 stops_b: cb.map(|x| matlib::stops([x[0], x[1], x[2]])),
                 alpha_b: cb.map_or(0.0, |x| x[3] as f32 / 255.0),
                 tile: tile.as_ref().and_then(|t| texture(game, &t.material_map, 1)),
+                tile_rough: tile.as_ref().and_then(|t| texture(game, &t.material_map, 0)),
+                tile_metal: if ss.use_metal_map { tile.as_ref().and_then(|t| texture(game, &t.material_map, 2)) } else { None },
                 cover: tile.as_ref().and_then(|t| texture(game, &t.material_map, 3)),
                 scale,
                 rot: sc(tile.as_ref().and_then(|t| t.rotation)),
@@ -336,6 +375,10 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 curv_blend: sw.curv_blend,
                 curv_mult: sw.curv_mult,
                 detail_blend: sw.detail_blend,
+                rough_mult: ss.roughness_mult,
+                metallic: ss.metallic,
+                use_metal_map: ss.use_metal_map,
+                rough_blend: ss.roughness_blend,
             });
         }
         subs.iter().any(|s| s.stops.is_some()).then(|| {
@@ -344,6 +387,7 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 albedo_var: pwear.albedo_var,
                 curv_pivot_lin: srgb_to_linear(pwear.curv_pivot),
                 detail_pivot: pwear.detail_pivot,
+                rough_pivot: pwear.roughness_pivot,
             })
         })
     })();
@@ -453,6 +497,9 @@ impl Fabric {
                         None => continue,
                     }
                 } else {
+                    if l.weight <= 0.0 {
+                        continue;
+                    }
                     (l.stops, l.weight)
                 };
                 let p = turn([uv[0] * l.scale[0], uv[1] * l.scale[1]], l.rot);
@@ -511,6 +558,61 @@ impl Fabric {
         c
     }
 
+    /// Evaluate `[roughness, metallic]` (0..1) for sub-material `sub` at tiling
+    /// UV `uv`, matching `ped_standard_muv`'s deferred pixel shader:
+    /// 1. `tilematerialmap.R * tileroughnessmultiplier` (and scalar `tilemetallic`,
+    ///    or `tilematerialmap.B` when bit `0x10000` of `tileflags | tilepresetflags` is set).
+    /// 2. Pivoted Overlay with `speculartex2.G` around `roughnessmapblendmidtone`,
+    ///    blended by `roughnessmapblendamount`.
+    /// 3. Up to 4 tint-mask layers (`tintmaskroughness` / `tintmaskmetallic` ×
+    ///    their respective opacities).
+    fn surface_mr(&self, sub: &Sub, uv: [f32; 2], foot: f32, gutter: bool, spec2_g: Option<f32>) -> [f32; 2] {
+        let turn = |p: [f32; 2], (sn, cs): (f32, f32)| [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs];
+        let tile_uv = turn([uv[0] * sub.scale, uv[1] * sub.scale], sub.rot);
+        let tile_foot = foot * sub.scale.abs();
+        let mut r = match &sub.tile_rough {
+            Some(t) => if gutter { t.mean() } else { t.sample(tile_uv[0], tile_uv[1], tile_foot) },
+            None => 0.5,
+        };
+        r = (r * sub.rough_mult).clamp(0.0, 1.0);
+        let mut m = if sub.use_metal_map {
+            match &sub.tile_metal {
+                Some(t) => if gutter { t.mean() } else { t.sample(tile_uv[0], tile_uv[1], tile_foot) },
+                None => sub.metallic,
+            }
+        } else {
+            sub.metallic
+        }
+        .clamp(0.0, 1.0);
+        if let Some(g) = spec2_g {
+            if sub.rough_blend > 0.0 {
+                let g = g.clamp(0.0, 1.0);
+                let p = self.rough_pivot.clamp(1e-4, 1.0 - 1e-4);
+                let ov = if r < p { (r * g) / p } else { 1.0 - ((1.0 - r) * (1.0 - g)) / (1.0 - p) };
+                r = (r + (ov - r) * sub.rough_blend).clamp(0.0, 1.0);
+            }
+        }
+        if !gutter {
+            for l in &sub.layers {
+                if l.rough_weight <= 0.0 && l.metal_weight <= 0.0 {
+                    continue;
+                }
+                let p = turn([uv[0] * l.scale[0], uv[1] * l.scale[1]], l.rot);
+                let mv = l.mask.sample(p[0] + l.shift[0], p[1] + l.shift[1], foot * l.scale[0].abs().max(l.scale[1].abs()));
+                let mask = if l.invert { 1.0 - mv } else { mv };
+                if l.rough_weight > 0.0 {
+                    let w = (mask * l.rough_weight).clamp(0.0, 1.0);
+                    r = (r + (l.rough - r) * w).clamp(0.0, 1.0);
+                }
+                if l.metal_weight > 0.0 {
+                    let w = (mask * l.metal_weight).clamp(0.0, 1.0);
+                    m = (m + (l.metal - m) * w).clamp(0.0, 1.0);
+                }
+            }
+        }
+        [r, m]
+    }
+
     /// The tile's material map alpha of sub-material `s` at tiling UV `uv`
     /// (0..1); None when the sub-material has no tile.
     fn cover(&self, s: usize, uv: [f32; 2], foot: f32) -> Option<f32> {
@@ -546,6 +648,9 @@ pub struct Baked {
     pub h: u32,
     /// RGBA8, sRGB colour.
     pub px: Vec<u8>,
+    /// Optional glTF 2.0 `metallicRoughnessTexture` (RGBA8 linear: R = 255,
+    /// G = roughness, B = metallic, A = 255), baked when `bake_mr` is true.
+    pub mr_px: Option<Vec<u8>>,
     /// With `detail`: the sub-material whose weave is left to the shader.
     pub main: Option<usize>,
 }
@@ -556,6 +661,11 @@ pub struct Baked {
 /// channels drive Colour Set B wear, curvature Overlay, and Linear Light in
 /// linear space — matching `ped_standard_muv`. Otherwise `shade` (`speculartex2`,
 /// slot `739e3d0d`, RGBA8) is used as a fallback multiplier (G / 125).
+///
+/// When `bake_mr` is true, also bakes a glTF 2.0 `metallicRoughnessTexture`
+/// (`G` = roughness, `B` = metallic) from `tilematerialmap.R/B`, per-sub
+/// `tileroughnessmultiplier` / `tilemetallic` / `tileflags`, `spec2.G`
+/// (`speculartex2`, slot `739e3d0d`), and tint-mask roughness/metallic layers.
 ///
 /// `ids` gives the sub-material per texel at a size (the garment's `materialid`
 /// texture, red channel x 63); without it the sub-material is each triangle's
@@ -572,12 +682,15 @@ pub fn bake(
     sh: u32,
     shade: &[u8],
     spec: Option<(u32, u32, &[u8])>,
+    spec2: Option<(u32, u32, &[u8])>,
     tris: &[Tri],
     fab: &Fabric,
     ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
     detail: bool,
+    bake_mr: bool,
 ) -> Option<Baked> {
     let spec = spec.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
+    let spec2 = spec2.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
     let (bw, bh) = match spec {
         Some((w, h, _)) => (w, h),
         None => {
@@ -723,7 +836,31 @@ pub fn bake(
             };
         }
     });
-    Some(Baked { w, h, px, main })
+    let mr_px = bake_mr.then(|| {
+        let mut mr = vec![0u8; n * 4];
+        mr.par_chunks_exact_mut(4 * w as usize).enumerate().for_each(|(y, row)| {
+            let vf = (y as f32 + 0.5) / h as f32;
+            for x in 0..w as usize {
+                let k = y * w as usize + x;
+                let s = sub_at(k);
+                let [r, m] = if let Some(sr) = fab.sub_or_first(s) {
+                    let s2g = spec2.map(|(s2w, s2h, s2p)| {
+                        let uf = (x as f32 + 0.5) / w as f32;
+                        sample_rgba_bilinear(s2w, s2h, s2p, uf, vf)[1]
+                    });
+                    fab.surface_mr(sr, uv[k], foot[k], sub[k] == 255, s2g)
+                } else {
+                    [1.0, 0.0]
+                };
+                row[x * 4] = 255;
+                row[x * 4 + 1] = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row[x * 4 + 2] = (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row[x * 4 + 3] = 255;
+            }
+        });
+        mr
+    });
+    Some(Baked { w, h, px, mr_px, main })
 }
 
 #[cfg(test)]
@@ -746,21 +883,36 @@ mod tests {
     fn a_print_layer_is_baked_over_the_colour_times_the_shade() {
         let red = [[1.0, 0.0, 0.0]; 3];
         let blue = [[0.0, 0.0, 1.0]; 3];
-        let print = Layer { mask: flat(255), stops: blue, weight: 1.0, stops_b: None, invert: false, scale: [1.0; 2], rot: (0.0, 1.0), shift: [0.0; 2] };
+        let print = Layer {
+            mask: flat(255),
+            stops: blue,
+            weight: 1.0,
+            stops_b: None,
+            rough: 0.0,
+            rough_weight: 0.0,
+            metal: 0.0,
+            metal_weight: 0.0,
+            invert: false,
+            scale: [1.0; 2],
+            rot: (0.0, 1.0),
+            shift: [0.0; 2],
+        };
         let fab = Fabric {
             subs: vec![
-                Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), layers: vec![print], curv_mult: 1.0, ..Default::default() },
-                Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, ..Default::default() },
+                Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), layers: vec![print], curv_mult: 1.0, rough_mult: 1.0, rough_blend: 1.0, ..Default::default() },
+                Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, rough_mult: 1.0, rough_blend: 1.0, ..Default::default() },
             ],
             albedo_var: 0.0,
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
+            rough_pivot: 0.5,
         };
         // a 2 x 2 texture covered by two triangles; shade G 125 left, 250 right
         let shade: Vec<u8> = (0..4).flat_map(|k| [0, if k % 2 == 0 { 125 } else { 250 }, 0, 255]).collect();
         let tris = full_quad(0);
-        let b = bake(2, 2, &shade, None, &tris, &fab, &|_, _| None, false).unwrap();
+        let b = bake(2, 2, &shade, None, None, &tris, &fab, &|_, _| None, false, false).unwrap();
         assert_eq!((b.w, b.h), (2048, 2048));
+        assert!(b.mr_px.is_none());
         let at = |x: usize, y: usize| &b.px[(y * b.w as usize + x) * 4..][..4];
         // the print (blue) over the red, the shade kept: x 1 on the left, x 2 (clamped) on the right
         let blue_at = |p: &[u8]| p[0] == 0 && p[1] == 0 && p[2] >= 254 && p[3] == 255;
@@ -768,11 +920,11 @@ mod tests {
         assert!(blue_at(at(2040, 10)), "{:?}", at(2040, 10));
         // sub-material 1 from the materialid map: red, no print; half the shade at G 62
         let shade_dim: Vec<u8> = (0..4).flat_map(|_| [0, 62, 0, 255]).collect();
-        let b = bake(2, 2, &shade_dim, None, &tris, &fab, &|w, h| Some(vec![1; (w * h) as usize]), false).unwrap();
+        let b = bake(2, 2, &shade_dim, None, None, &tris, &fab, &|w, h| Some(vec![1; (w * h) as usize]), false, false).unwrap();
         let p = &b.px[..4];
         assert!(p[0] > 120 && p[0] < 135 && p[1] == 0 && p[2] == 0, "{p:?}");
         // nothing maps into the texture: no bake
-        assert!(bake(2, 2, &shade, None, &[], &fab, &|_, _| None, false).is_none());
+        assert!(bake(2, 2, &shade, None, None, &[], &fab, &|_, _| None, false, false).is_none());
     }
 
     #[test]
@@ -790,25 +942,28 @@ mod tests {
                 curv_blend: 1.0,
                 curv_mult: 4.0,
                 detail_blend: 0.5,
+                rough_mult: 1.0,
+                rough_blend: 1.0,
                 ..Default::default()
             }],
             albedo_var: 1.0,
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
+            rough_pivot: 0.5,
         };
         let tris = full_quad(0);
         // Neutral speculartex (R=0, G=128, B=128) leaves linear colour near `dark`
         let spec_neutral: Vec<u8> = (0..16).flat_map(|_| [0, 128, 128, 255]).collect();
-        let bn = bake(4, 4, &spec_neutral, Some((4, 4, &spec_neutral)), &tris, &fab, &|_, _| None, false).unwrap();
+        let bn = bake(4, 4, &spec_neutral, Some((4, 4, &spec_neutral)), None, &tris, &fab, &|_, _| None, false, false).unwrap();
         let pn = &bn.px[..4];
         // Bright wear + positive curvature + positive detail brightens and shifts warm
         let spec_worn: Vec<u8> = (0..16).flat_map(|_| [255, 220, 200, 255]).collect();
-        let bw = bake(4, 4, &spec_worn, Some((4, 4, &spec_worn)), &tris, &fab, &|_, _| None, false).unwrap();
+        let bw = bake(4, 4, &spec_worn, Some((4, 4, &spec_worn)), None, &tris, &fab, &|_, _| None, false, false).unwrap();
         let pw = &bw.px[..4];
         assert!(pw[0] > pn[0] + 100 && pw[0] > pw[2] + 40, "neutral={pn:?} worn={pw:?}");
         // Negative curvature darkens significantly
         let spec_dark: Vec<u8> = (0..16).flat_map(|_| [0, 40, 128, 255]).collect();
-        let bd = bake(4, 4, &spec_dark, Some((4, 4, &spec_dark)), &tris, &fab, &|_, _| None, false).unwrap();
+        let bd = bake(4, 4, &spec_dark, Some((4, 4, &spec_dark)), None, &tris, &fab, &|_, _| None, false, false).unwrap();
         let pd = &bd.px[..4];
         assert!(pd[0] < pn[0] / 2, "neutral={pn:?} dark={pd:?}");
     }
@@ -828,15 +983,114 @@ mod tests {
             tints_b: [None; 3],
         };
         let fab = Fabric {
-            subs: vec![Sub { stops: Some(white), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), pattern: Some(pat), curv_mult: 1.0, ..Default::default() }],
+            subs: vec![Sub { stops: Some(white), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), pattern: Some(pat), curv_mult: 1.0, rough_mult: 1.0, rough_blend: 1.0, ..Default::default() }],
             albedo_var: 0.0,
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
+            rough_pivot: 0.5,
         };
         let spec_neutral: Vec<u8> = (0..16).flat_map(|_| [0, 128, 128, 255]).collect();
-        let b = bake(4, 4, &spec_neutral, Some((4, 4, &spec_neutral)), &full_quad(0), &fab, &|_, _| None, false).unwrap();
+        let b = bake(4, 4, &spec_neutral, Some((4, 4, &spec_neutral)), None, &full_quad(0), &fab, &|_, _| None, false, false).unwrap();
         let p = &b.px[..4];
         // Overlay with g=0.5 is identity -> pink preserved (not white!)
         assert!(p[0] >= 250 && p[1] < 80 && p[2] > 140 && p[2] < 180, "{p:?}");
+    }
+
+    #[test]
+    fn metallic_roughness_bakes_tile_spec2_and_tint_layers() {
+        let white = [[1.0, 1.0, 1.0]; 3];
+        // Sub 0: scalar leather/zipper with tile_rough=0.6 * mult=0.5 => base r=0.30, scalar metallic=0.90
+        // Sub 1: metal-map mode with tile_rough=0.8, tile_metal=0.4
+        // Sub 2: surface-only tint-mask layer overriding roughness=0.2 (weight 0.5) and metallic=1.0 (weight 1.0)
+        let surface_layer = Layer {
+            mask: flat(255),
+            stops: [[0.0; 3]; 3],
+            weight: 0.0,
+            stops_b: None,
+            rough: 0.2,
+            rough_weight: 0.5,
+            metal: 1.0,
+            metal_weight: 1.0,
+            invert: false,
+            scale: [1.0; 2],
+            rot: (0.0, 1.0),
+            shift: [0.0; 2],
+        };
+        let fab = Fabric {
+            subs: vec![
+                Sub {
+                    stops: Some(white),
+                    alpha: 1.0,
+                    tile_rough: Some(flat(153)), // 153/255 = 0.6
+                    scale: 1.0,
+                    rot: (0.0, 1.0),
+                    curv_mult: 1.0,
+                    rough_mult: 0.5,
+                    metallic: 0.9,
+                    use_metal_map: false,
+                    rough_blend: 1.0,
+                    ..Default::default()
+                },
+                Sub {
+                    stops: Some(white),
+                    alpha: 1.0,
+                    tile_rough: Some(flat(204)), // 0.8
+                    tile_metal: Some(flat(102)), // 0.4
+                    scale: 1.0,
+                    rot: (0.0, 1.0),
+                    curv_mult: 1.0,
+                    rough_mult: 1.0,
+                    metallic: 0.0,
+                    use_metal_map: true,
+                    rough_blend: 1.0,
+                    ..Default::default()
+                },
+                Sub {
+                    stops: Some(white),
+                    alpha: 1.0,
+                    tile_rough: Some(flat(204)), // 0.8
+                    scale: 1.0,
+                    rot: (0.0, 1.0),
+                    layers: vec![surface_layer],
+                    curv_mult: 1.0,
+                    rough_mult: 1.0,
+                    metallic: 0.0,
+                    use_metal_map: false,
+                    rough_blend: 0.0,
+                    ..Default::default()
+                },
+            ],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+        };
+        let spec: Vec<u8> = (0..16).flat_map(|_| [0, 128, 128, 255]).collect();
+        // Neutral speculartex2.G (~0.5) is identity at pivot 0.5: sub 0 stays r=0.30 (~77), m=0.90 (~230)
+        let spec2_mid: Vec<u8> = (0..16).flat_map(|_| [255, 128, 0, 128]).collect();
+        let b0 = bake(4, 4, &spec, Some((4, 4, &spec)), Some((4, 4, &spec2_mid)), &full_quad(0), &fab, &|_, _| None, false, true).unwrap();
+        let mr0 = &b0.mr_px.as_ref().unwrap()[..4];
+        assert_eq!(mr0[0], 255);
+        assert_eq!(mr0[3], 255);
+        assert!((mr0[1] as i32 - 77).abs() <= 2, "sub0 neutral mr={mr0:?}");
+        assert!((mr0[2] as i32 - 230).abs() <= 1, "sub0 metallic mr={mr0:?}");
+
+        // Glossy speculartex2.G (64/255 ~= 0.251): pivoted overlay at r=0.30, p=0.5 => (0.30 * 0.251) / 0.5 ~= 0.151 (~38)
+        let spec2_gloss: Vec<u8> = (0..16).flat_map(|_| [255, 64, 0, 128]).collect();
+        let b0g = bake(4, 4, &spec, Some((4, 4, &spec)), Some((4, 4, &spec2_gloss)), &full_quad(0), &fab, &|_, _| None, false, true).unwrap();
+        let mr0g = &b0g.mr_px.as_ref().unwrap()[..4];
+        assert!((mr0g[1] as i32 - 38).abs() <= 2, "sub0 glossy mr={mr0g:?}");
+
+        // Sub 1 metal-map mode: G ~= 204 (0.8), B ~= 102 (0.4 from tile_metal, ignoring scalar 0.0)
+        let b1 = bake(4, 4, &spec, Some((4, 4, &spec)), Some((4, 4, &spec2_mid)), &full_quad(1), &fab, &|_, _| None, false, true).unwrap();
+        let mr1 = &b1.mr_px.as_ref().unwrap()[..4];
+        assert!((mr1[1] as i32 - 204).abs() <= 2, "sub1 rough mr={mr1:?}");
+        assert!((mr1[2] as i32 - 102).abs() <= 2, "sub1 metal-map mr={mr1:?}");
+
+        // Sub 2 tint-mask surface override: r = lerp(0.8, 0.2, 0.5) = 0.5 (~128), m = lerp(0.0, 1.0, 1.0) = 1.0 (255)
+        let b2 = bake(4, 4, &spec, Some((4, 4, &spec)), None, &full_quad(2), &fab, &|_, _| None, false, true).unwrap();
+        let mr2 = &b2.mr_px.as_ref().unwrap()[..4];
+        assert!((mr2[1] as i32 - 128).abs() <= 2, "sub2 layer rough mr={mr2:?}");
+        assert_eq!(mr2[2], 255, "sub2 layer metal mr={mr2:?}");
     }
 }

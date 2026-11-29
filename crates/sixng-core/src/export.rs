@@ -625,6 +625,8 @@ const WHEEL_RIM: &str = "c5cdbdd2";
 struct ShaderTextures {
     base: Option<String>,
     normal: Option<String>,
+    /// Baked glTF 2.0 `metallicRoughnessTexture` URI (clothing `ped_standard_muv*`).
+    metallic_roughness: Option<String>,
     /// The `emissivetex` map, when the shader has one that decodes.
     emissive: Option<String>,
     entries: Vec<serde_json::Value>,
@@ -2330,6 +2332,14 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                     g["pbrMetallicRoughness"]["baseColorFactor"] = serde_json::json!(f);
                 }
             }
+            if let Some(mr) = &st.metallic_roughness {
+                if !g["pbrMetallicRoughness"].is_object() {
+                    g["pbrMetallicRoughness"] = serde_json::json!({});
+                }
+                g["pbrMetallicRoughness"]["metallicRoughnessTexture"] = serde_json::json!({"uri": mr});
+                g["pbrMetallicRoughness"]["metallicFactor"] = serde_json::json!(1.0);
+                g["pbrMetallicRoughness"]["roughnessFactor"] = serde_json::json!(1.0);
+            }
             g
         },
         extras: {
@@ -2482,6 +2492,15 @@ fn bake_fabric(
                 .and_then(|x| image::open(o.out.join(x["png"].as_str()?)).ok())
                 .map(|i| i.to_rgba8())
         };
+        let spec2_img = if rec["shade_source"] == "speculartex2.g" {
+            Some(shade.clone())
+        } else {
+            st.entries
+                .iter()
+                .find(|x| x["param_hash"] == crate::fabric::SPECULAR2_PARAM && x["png"].is_string())
+                .and_then(|x| image::open(o.out.join(x["png"].as_str()?)).ok())
+                .map(|i| i.to_rgba8())
+        };
         let glass = shaders.get(si).is_some_and(|s| s.name_hash == "1c43a65b");
         let mut tris = triangles(si);
         tris.iter_mut().for_each(|t| t.glass = glass);
@@ -2491,12 +2510,14 @@ fn bake_fabric(
             let m = image::imageops::resize(&m, w, h, image::imageops::FilterType::Nearest);
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
-        let key = crate::meta7a::joaat(&format!("v2:{part}/{si}/{preset:08x}/{}/{}", ids_png.is_some(), spec_img.is_some()));
+        let key = crate::meta7a::joaat(&format!("v3:{part}/{si}/{preset:08x}/{}/{}/{}", ids_png.is_some(), spec_img.is_some(), spec2_img.is_some()));
         let p = tdir.join(format!("fabric_{preset:08x}_{key:08x}.png"));
-        if o.force || !p.exists() {
+        let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
+        if o.force || !p.exists() || !p_mr.exists() {
             let (w, h) = shade.dimensions();
             let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
-            let Some(b) = crate::fabric::bake(w, h, shade.as_raw(), spec_arg, &tris, &fab, &ids, false) else {
+            let spec2_arg = spec2_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+            let Some(b) = crate::fabric::bake(w, h, shade.as_raw(), spec_arg, spec2_arg, &tris, &fab, &ids, false, true) else {
                 // `bake_ped_tint` deferred writing the fallback PNG when `fab` loaded;
                 // write it now so the GLB never references a missing file if no UV1 tris exist.
                 if let Some(fp) = rec["png"].as_str().map(|s| o.out.join(s)).filter(|fp| o.force || !fp.exists()) {
@@ -2529,12 +2550,19 @@ fn bake_fabric(
             if texture::save_png(&p, &b.px, b.w, b.h).is_err() {
                 continue;
             }
+            if let Some(mr) = &b.mr_px {
+                let _ = texture::save_png(&p_mr, mr, b.w, b.h);
+            }
         }
         st.base = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p)));
+        if p_mr.exists() {
+            st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr)));
+            rec["metallic_roughness_png"] = rel(&o.out, &p_mr).into();
+        }
         rec["png"] = rel(&o.out, &p).into();
         rec["per_vertex"] = false.into();
         rec["preset"] = format!("{preset:08x}").into();
-        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), and speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light); the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, the tile normal map, stitches, dirt and sheen".into();
+        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), and speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light); metallicRoughnessTexture (G = roughness, B = metallic) = tilematerialmap.R * tileroughnessmultiplier (and tilemetallic, or tilematerialmap.B when tileflags/tilepresetflags bit 0x10000 is set), speculartex2.G pivoted Overlay, and tint-mask roughness/metallic layers; the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, the tile normal map, stitches, dirt and sheen".into();
         done.push(si);
     }
     done

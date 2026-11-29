@@ -156,9 +156,18 @@ pub const CURVATURE_MIDTONE: u32 = 0x8d9c_4984;
 /// `abrasionmapblendmidtone` default `0.5`).
 pub const ABRASION_MAP_BLEND: u32 = 0x2830_b00c;
 pub const ABRASION_MAP_MIDTONE: u32 = 0x7d57_8005;
-/// Clothing roughness-map blend midtone (`roughnessmapblendmidtone`,
-/// preset-level, default `0.5`).
+/// Clothing roughness-map blend amount (`roughnessmapblendamount`, default `1.0`)
+/// and midtone pivot (`roughnessmapblendmidtone`, preset-level, default `0.5`).
+pub const ROUGHNESS_MAP_BLEND: u32 = 0xcf86_f980;
 pub const ROUGHNESS_MAP_MIDTONE: u32 = 0x913f_3671;
+/// Clothing tile roughness multiplier (`tileroughnessmultiplier`, default `1.0`)
+/// and scalar metallic (`tilemetallic`, default `0.0`).
+pub const TILE_ROUGHNESS_MULT: u32 = 0xba09_f178;
+pub const TILE_METALLIC: u32 = 0x6c75_b6b2;
+/// Clothing tile flag words (`tileflags` and `tilepresetflags`, default `0`);
+/// bit `0x10000` selects `tilematerialmap.B` instead of scalar `tilemetallic`.
+pub const TILE_FLAGS: u32 = 0x521a_cac3;
+pub const TILE_PRESET_FLAGS: u32 = 0x424e_c6e2;
 
 /// Index format version of [`Index`].
 pub const VERSION: u32 = 7;
@@ -267,6 +276,16 @@ pub struct Layer {
     pub tint: Option<[u8; 4]>,
     pub tint2: Option<[u8; 4]>,
     pub opacity: f32,
+    /// `tintmaskroughness[layer]` and `tintmaskroughnessopacity[layer]`.
+    #[serde(default)]
+    pub roughness: f32,
+    #[serde(default)]
+    pub roughness_opacity: f32,
+    /// `tintmaskmetallic[layer]` and `tintmaskmetallicopacity[layer]`.
+    #[serde(default)]
+    pub metallic: f32,
+    #[serde(default)]
+    pub metallic_opacity: f32,
     pub flags: u32,
     /// Bit 2 of the flags: the mask is used as 1 - mask.
     pub invert: bool,
@@ -289,8 +308,9 @@ pub struct Tile {
     pub rotation: Option<f32>,
 }
 
-/// Preset-level `speculartex` (`c6f46e79`) wear/detail parameters (decoded from
-/// `ped_standard_muv` and the `0xF00` clothing block builder).
+/// Preset-level `speculartex` (`c6f46e79`) and `speculartex2` (`739e3d0d`)
+/// wear/detail parameters (decoded from `ped_standard_muv` and the `0xF00`
+/// clothing block builder).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PresetWear {
     /// `albedovariationblendamount` (`8dffd2cd`, block `+0xe20`, default 0.0):
@@ -302,11 +322,37 @@ pub struct PresetWear {
     /// `abrasionmapblendmidtone` (`7d578005`, block `+0xe1c`, default 0.5):
     /// Linear Light pivot for `speculartex.B`.
     pub detail_pivot: f32,
+    /// `roughnessmapblendmidtone` (`913f3671`, default 0.5):
+    /// pivoted Overlay midpoint for `speculartex2.G` roughness modulation.
+    pub roughness_pivot: f32,
 }
 
 impl Default for PresetWear {
     fn default() -> Self {
-        Self { albedo_var: 0.0, curv_pivot: 0.5, detail_pivot: 0.5 }
+        Self { albedo_var: 0.0, curv_pivot: 0.5, detail_pivot: 0.5, roughness_pivot: 0.5 }
+    }
+}
+
+/// Per-sub-material clothing roughness and metallic parameters (decoded from
+/// `ped_standard_muv`'s deferred pixel shader).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubSurface {
+    /// `tileroughnessmultiplier` (`ba09f178`, default 1.0): multiplies `tilematerialmap.R`.
+    pub roughness_mult: f32,
+    /// `tilemetallic` (`6c75b6b2`, default 0.0): scalar metallic when bit `0x10000`
+    /// of `tileflags | tilepresetflags` is clear.
+    pub metallic: f32,
+    /// True when bit `0x10000` of `tileflags | tilepresetflags` is set:
+    /// `tilematerialmap.B` supplies per-texel metallic instead of scalar `tilemetallic`.
+    pub use_metal_map: bool,
+    /// `roughnessmapblendamount` (`cf86f980`, default 1.0): blend weight for the
+    /// `speculartex2.G` pivoted Overlay on roughness.
+    pub roughness_blend: f32,
+}
+
+impl Default for SubSurface {
+    fn default() -> Self {
+        Self { roughness_mult: 1.0, metallic: 0.0, use_metal_map: false, roughness_blend: 1.0 }
     }
 }
 
@@ -457,7 +503,14 @@ impl Library {
         (0..4u8)
             .filter_map(|l| {
                 let mask = pick(&p.textures, base.map(|b| &b.textures[..]), j("tintmaskmap"), l, sub).or_else(|| d.texture(j("tintmaskmap"))).filter(|&h| h != 0)?;
-                let opacity = f("tintmaskopacity", l).filter(|&o| o > 0.0)?;
+                let opacity = f("tintmaskopacity", l).unwrap_or(0.0).max(0.0);
+                let roughness_opacity = f("tintmaskroughnessopacity", l).unwrap_or(0.0).max(0.0);
+                let metallic_opacity = f("tintmaskmetallicopacity", l).unwrap_or(0.0).max(0.0);
+                if opacity <= 0.0 && roughness_opacity <= 0.0 && metallic_opacity <= 0.0 {
+                    return None;
+                }
+                let roughness = f("tintmaskroughness", l).unwrap_or(0.0);
+                let metallic = f("tintmaskmetallic", l).unwrap_or(0.0);
                 let flags = pick(&p.ints, base.map(|b| &b.ints[..]), j("tintmaskflags"), l, sub).or_else(|| d.int(j("tintmaskflags"))).unwrap_or(0) as u32;
                 Some(Layer {
                     layer: l,
@@ -465,6 +518,10 @@ impl Library {
                     tint: c(l),
                     tint2: c(4 + l),
                     opacity,
+                    roughness,
+                    roughness_opacity,
+                    metallic,
+                    metallic_opacity,
                     flags,
                     invert: flags & 4 != 0,
                     scale: [f("tintmaskscale", 2 * l), f("tintmaskscale", 2 * l + 1)],
@@ -523,6 +580,47 @@ impl Library {
             albedo_var: pick_scalar(j("albedovariationblendamount"), 0.0),
             curv_pivot: pick_scalar(0x8d9c_4984, 0.5),
             detail_pivot: pick_scalar(0x7d57_8005, 0.5),
+            roughness_pivot: pick_scalar(ROUGHNESS_MAP_MIDTONE, 0.5),
+        }
+    }
+
+    /// Per-sub-material clothing roughness and metallic parameters (at wear = 0):
+    /// preset entry for `sub` (else preset sub 255), else base material, else tile, else defaults.
+    pub fn sub_surface(&self, preset: u32, sub: usize) -> SubSurface {
+        let Some(p) = self.presets.get(&preset) else { return SubSurface::default() };
+        let base = p.bases.get(sub).and_then(|b| self.base.get(b));
+        let tile = Some(p.tiles.get(sub).copied().unwrap_or(0))
+            .filter(|&t| t != 0)
+            .or_else(|| base.map(|b| b.tiles[0]))
+            .and_then(|t| self.tiles.get(&t));
+        let pick_f = |name: u32, def: f32| {
+            p.floats
+                .iter()
+                .find(|x| x.0 == name && (x.1 == 0 || x.1 == 255) && x.2 as usize == sub)
+                .or_else(|| p.floats.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255) && x.2 == 255))
+                .or_else(|| base?.floats.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255)))
+                .or_else(|| tile?.floats.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255)))
+                .map(|x| x.3)
+                .or_else(|| self.defaults.float(name))
+                .unwrap_or(def)
+        };
+        let pick_i = |name: u32| {
+            p.ints
+                .iter()
+                .find(|x| x.0 == name && (x.1 == 0 || x.1 == 255) && x.2 as usize == sub)
+                .or_else(|| p.ints.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255) && x.2 == 255))
+                .or_else(|| base?.ints.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255)))
+                .or_else(|| tile?.ints.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255)))
+                .map(|x| x.3)
+                .or_else(|| self.defaults.int(name))
+                .unwrap_or(0)
+        };
+        let flags = (pick_i(TILE_FLAGS) | pick_i(TILE_PRESET_FLAGS)) as u32;
+        SubSurface {
+            roughness_mult: pick_f(TILE_ROUGHNESS_MULT, 1.0),
+            metallic: pick_f(TILE_METALLIC, 0.0).clamp(0.0, 1.0),
+            use_metal_map: (flags & 0x1_0000) != 0,
+            roughness_blend: pick_f(ROUGHNESS_MAP_BLEND, 1.0).clamp(0.0, 1.0),
         }
     }
 
@@ -1182,5 +1280,59 @@ mod tests {
         assert_eq!(pat0.map, "212c05bd1206da4f");
         assert_eq!(pat0.scale, [Some(25.0), Some(25.0)]);
         assert!(lib.pattern(0x22, 1).is_none());
+    }
+
+    #[test]
+    fn sub_surface_and_layer_mr_resolve_defaults_and_flags() {
+        let j = crate::meta7a::joaat;
+        assert_eq!(
+            (j("tileroughnessmultiplier"), j("tilemetallic"), j("tileflags"), j("tilepresetflags"), j("roughnessmapblendamount"), j("roughnessmapblendmidtone")),
+            (TILE_ROUGHNESS_MULT, TILE_METALLIC, TILE_FLAGS, TILE_PRESET_FLAGS, ROUGHNESS_MAP_BLEND, ROUGHNESS_MAP_MIDTONE)
+        );
+        let mut lib = Library::default();
+        lib.defaults.floats.insert(format!("{TILE_ROUGHNESS_MULT:08x}"), 1.0);
+        lib.defaults.floats.insert(format!("{ROUGHNESS_MAP_BLEND:08x}"), 1.0);
+        lib.defaults.floats.insert(format!("{ROUGHNESS_MAP_MIDTONE:08x}"), 0.5);
+        let mut tile = Record::default();
+        tile.floats.push((TILE_ROUGHNESS_MULT, 255, 255, 0.75));
+        tile.floats.push((TILE_METALLIC, 255, 255, 0.9));
+        lib.tiles.insert(0x33, tile);
+        let mut base = Record::default();
+        base.tiles[0] = 0x33;
+        // Surface-only tint-mask layer (albedo opacity 0, roughness/metallic opacities > 0)
+        base.textures.push((j("tintmaskmap"), 0, 255, 0x1111_2222_3333_4444));
+        base.floats.push((j("tintmaskroughness"), 0, 255, 0.2));
+        base.floats.push((j("tintmaskroughnessopacity"), 0, 255, 0.8));
+        base.floats.push((j("tintmaskmetallic"), 0, 255, 1.0));
+        base.floats.push((j("tintmaskmetallicopacity"), 0, 255, 0.6));
+        lib.base.insert(0x11, base);
+        let mut preset = Record::default();
+        preset.bases[0] = 0x11;
+        preset.bases[1] = 0x11;
+        preset.floats.push((ROUGHNESS_MAP_MIDTONE, 255, 255, 0.42));
+        preset.floats.push((ROUGHNESS_MAP_BLEND, 255, 0, 0.5));
+        preset.ints.push((TILE_PRESET_FLAGS, 255, 1, 0x1_0000));
+        lib.presets.insert(0x22, preset);
+
+        let pw = lib.preset_wear(0x22);
+        assert!((pw.roughness_pivot - 0.42).abs() < 1e-6);
+
+        let s0 = lib.sub_surface(0x22, 0);
+        assert!((s0.roughness_mult - 0.75).abs() < 1e-6);
+        assert!((s0.metallic - 0.9).abs() < 1e-6);
+        assert!(!s0.use_metal_map);
+        assert!((s0.roughness_blend - 0.5).abs() < 1e-6);
+
+        let s1 = lib.sub_surface(0x22, 1);
+        assert!(s1.use_metal_map);
+        assert!((s1.roughness_blend - 1.0).abs() < 1e-6);
+
+        let layers = lib.layers(0x22, 0);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].opacity, 0.0);
+        assert!((layers[0].roughness - 0.2).abs() < 1e-6);
+        assert!((layers[0].roughness_opacity - 0.8).abs() < 1e-6);
+        assert!((layers[0].metallic - 1.0).abs() < 1e-6);
+        assert!((layers[0].metallic_opacity - 0.6).abs() < 1e-6);
     }
 }

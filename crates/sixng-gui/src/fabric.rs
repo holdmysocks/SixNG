@@ -35,7 +35,7 @@ pub fn bake(
             tris.push(sixng_core::fabric::Tri { uv0: v.map(|v| v.uv0), uv1: v.map(|v| v.uv1), sub: (v[0].col[1] >> 2) & 7, per_vertex, glass });
         }
     }
-    let b = sixng_core::fabric::bake(sw, sh, &m.images[image].mips[0].2, spec, &tris, fab, ids, detail)?;
+    let b = sixng_core::fabric::bake(sw, sh, &m.images[image].mips[0].2, spec, None, &tris, fab, ids, detail, false)?;
     m.images[image].mips = glb::mip_chain(b.w, b.h, b.px);
     Some(b.main)
 }
