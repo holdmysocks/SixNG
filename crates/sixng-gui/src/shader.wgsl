@@ -356,11 +356,17 @@ fn clouds_along(o: vec3<f32>, d: vec3<f32>, tmax: f32, max_steps: i32, px: vec2<
     // diagonal hatch)
     let jit = fract(ign(px) + 0.35 * cloud_hash(px * 1.37));
     let l = normalize(F.sun_dir.xyz);
+    let is_moon = dot(l, S.moon.xyz) > 0.99;
     let lup = smoothstep(-0.05, 0.05, l.y);
     let c = dot(d, l);
     let g = 0.6;
     let ph = 0.7 * (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * c, 1.5)) + 0.3 / (4.0 * PI);
-    let amb = sky_ambient(vec3(0.0, 1.0, 0.0));
+    // Keep daytime solar multiple-scattering unchanged; damp lunar cloud scatter
+    // at night so clouds read as moon-rimmed silhouettes rather than bright white
+    // daytime cutouts once night auto-exposure adapts up.
+    let direct_k = select(4.0, 0.28, is_moon);
+    let amb_k = select(1.0, 0.35, is_moon);
+    let amb = sky_ambient(vec3(0.0, 1.0, 0.0)) * amb_k;
     let sun_key = key_e(vec3(o.x, 0.5 * (y0 + y1), o.z));
     let sig = S.cloud0.w;
     var tr = 1.0;
@@ -389,7 +395,7 @@ fn clouds_along(o: vec3<f32>, d: vec3<f32>, tmax: f32, max_steps: i32, px: vec2<
         let above = cloud_density_coarse(p.xz + l.xz * ((y1 - p.y) * 0.5 / max(l.y, 0.08)));
         let t_key = exp(-above * sig * (y1 - y0) * (1.0 - h) * 0.6 / max(l.y, 0.08)) * lup;
         let powder = 1.0 - exp(-2.0 * od * 4.0);
-        let s_in = sun_key * t_key * ph * (0.5 + 0.5 * powder) * 4.0 + amb * (0.45 + 0.35 * h + 0.2 * t_key);
+        let s_in = sun_key * t_key * ph * (0.5 + 0.5 * powder) * direct_k + amb * (0.45 + 0.35 * h + 0.2 * t_key);
         lit += tr * s_in * (1.0 - st);
         tr *= st;
         if (tr < 0.01) { break; }
@@ -746,16 +752,19 @@ fn map_finish(col0: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
 
 // Illuminance (lux) of a placed light of intensity 1 at 1 m: our choice,
 // tuned by eye against the night timecycle (not decoded).
-const LIGHT_K: f32 = 0.65;
+const LIGHT_K: f32 = 0.85;
 // Share of a light's intensity its corona shows towards the camera: a
 // street lamp sends most of its light down, and the sprite stands for the
 // lamp's glass only (our choice).
 const GLOW_K: f32 = 0.12;
-// a light's sphere: nothing nearer than this (m)
-const LIGHT_NEAR: f32 = 0.25;
+// Fixture softening radius (m): avoids singularities on walls/parapets next to lamps.
+const LIGHT_NEAR: f32 = 0.65;
+// Cap extreme floodlights (up to 100k in lights.bin) to match vs_glow's cap.
+const LIGHT_MAX_INTENSITY: f32 = 2500.0;
 
 // Illuminance on a surface at p facing n from the placed lights whose
-// range reaches p: inverse square, windowed to zero at the range.
+// range reaches p: inverse square with RAGE `falloffExponent` (`col_fe.w`)
+// and smooth zero window at range.
 fn local_e(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (!hdr()) { return vec3(0.0); }
     let cells = LG[3];
@@ -772,11 +781,18 @@ fn local_e(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     for (var k = 0u; k < count; k++) {
         let l = LT[LG[base + first + k]];
         let d = l.pos_range.xyz - p;
-        let d2 = max(dot(d, d), LIGHT_NEAR * LIGHT_NEAR);
-        let q = d2 / (l.pos_range.w * l.pos_range.w);
-        let win = clamp(1.0 - q * q, 0.0, 1.0);
-        let ndl = max(dot(n, d * inverseSqrt(d2)), 0.0);
-        e += l.col_fe.rgb * (LIGHT_K * win * win * ndl / d2);
+        let r2 = l.pos_range.w * l.pos_range.w;
+        let raw_d2 = dot(d, d);
+        if (raw_d2 >= r2) { continue; }
+        let q = raw_d2 / r2;
+        let win = 1.0 - q * q;
+        let fe = clamp(l.col_fe.w, 1.0, 256.0);
+        let falloff = (win * win) / (1.0 + fe * q);
+        let d2 = raw_d2 + LIGHT_NEAR * LIGHT_NEAR;
+        let ndl = max(dot(n, d * inverseSqrt(max(raw_d2, 1e-6))), 0.0);
+        let peak = max(l.col_fe.r, max(l.col_fe.g, l.col_fe.b));
+        let lc = l.col_fe.rgb * select(1.0, LIGHT_MAX_INTENSITY / peak, peak > LIGHT_MAX_INTENSITY);
+        e += lc * (LIGHT_K * falloff * ndl / d2);
     }
     return e;
 }
