@@ -449,7 +449,7 @@ impl StrandData {
             let ramps: Vec<ParamRamp> = s["materials"].as_array().into_iter().flatten().filter_map(|n| pramp(&v["parameter_ramps"][n.as_str()?])).collect();
             if let (Some(h), Ok(r)) = (hash(s), <[ParamRamp; 4]>::try_from(ramps)) {
                 d.param_sets.insert(h, r);
-                d.param_flags.insert(h, (s["UseStandardBsdf"].as_bool().unwrap_or(false), (s["FresnelScale"].as_f64().unwrap_or(255.0) as f32 / 255.0).max(0.5)));
+                d.param_flags.insert(h, (s["UseStandardBsdf"].as_bool().unwrap_or(false), (s["FresnelScale"].as_f64().unwrap_or(255.0) as f32 / 255.0).clamp(0.0, 1.0)));
             }
         }
         d
@@ -468,8 +468,10 @@ impl StrandData {
 
     /// Of a parameter set: whether its strands are lit by the standard
     /// lighting (UseStandardBsdf: lighting type 0; else the hair lighting,
-    /// type 6), and its reflectance scale max(0.5, FresnelScale / 255) on
-    /// F0 = 0.0465.
+    /// type 6), and its raw `FresnelScale / 255` reflectance scale in `0..=1`
+    /// on keratin `F0 = 0.046461` (`PS_HairStrandGBuffer` writes unclamped
+    /// `F0`; `TL_PS_PBR_MATERIAL_HAIR` floors the scale at `0.5` for ambient
+    /// environment specular only).
     pub fn param_flags(&self, name: u32) -> Option<(bool, f32)> {
         self.param_flags.get(&name).copied()
     }
@@ -581,7 +583,8 @@ mod tests {
         let s = d.colour_set(10).unwrap();
         assert!((s[0].at(0.0)[0] - 0.1).abs() < 2e-3 && (s[1].at(0.3)[0] - 1.0).abs() < 1e-4 && (s[0].at(1.0)[0] - 0.4).abs() < 2e-3);
         assert!(d.colour_set(11).is_none());
-        assert_eq!(d.param_flags(12), Some((true, 0.5)));
+        let (std_bsdf, fscale) = d.param_flags(12).unwrap();
+        assert!(std_bsdf && (fscale - 102.0 / 255.0).abs() < 1e-6, "got ({std_bsdf}, {fscale})");
         // roughness, fill (translucency), profile (binormal roughness), coverage
         let p = d.param_set(12).unwrap()[3].at(0.5);
         assert!((p[0] - 0.5).abs() < 1e-4 && (p[1] - 0.25).abs() < 1e-4 && (p[2] - 0.9).abs() < 1e-4 && (p[3] - 1.0).abs() < 1e-4, "{p:?}");

@@ -1037,8 +1037,16 @@ fn mesh_vertex(v: VIn) -> VOut {
         let c1 = F.view_proj * vec4(w.xyz + side, 1.0);
         let ppm = length((c1.xy / c1.w - c0.xy / c0.w) * 0.5 * F.frame.yz);
         let rmin = min(0.5 * npx / max(ppm, 1e-3), 0.005);
-        // (a strand lit by the hair lighting keeps its profile in uv1.x: there the share rides on uv1.y, 1 .. 1.4)
-        if (uv1.y > 1.5) { uv1.x = clamp(r / rmin, 0.0, 1.0); } else if (uv1.y > 0.5) { uv1.y = 1.0 + 0.4 * clamp(r / rmin, 0.0, 1.0); }
+        // Standard-BSDF strands carry `1000 + FresnelScale/255` in uv1.y and coverage share in uv1.x.
+        // Hair-fibre strands keep their profile in uv1.x and pack both piece-constant `FresnelScale`
+        // (`10 + round(fs * 255)`) and coverage (`0.1 + 0.4 * share`, keeping a 0.1 guard band around
+        // integer boundaries) into uv1.y.
+        if (uv1.y > 500.0) {
+            uv1.x = clamp(r / rmin, 0.0, 1.0);
+        } else if (uv1.y > 0.5) {
+            let fs_bin = round(clamp(uv1.y - 1.0, 0.0, 1.0) * 255.0);
+            uv1.y = 10.0 + fs_bin + 0.1 + 0.4 * clamp(r / rmin, 0.0, 1.0);
+        }
         wp = w.xyz + side * edge * max(r, rmin);
         // the sun shadow pass (no target size) with a widening factor: the ribbon of the game's ray-traced passes,
         // flat, turned by a random direction per strand (here a hash of the strand's root normal and the
@@ -1668,7 +1676,7 @@ fn mesh_out(i: VOut, ff: bool) -> MeshOut {
     o.mask = 0xffffffffu;
     // a strand thinner than its drawn width: the game keeps a pixel with a probability equal to the
     // covered share (a dither it averages over frames); here each sample of the pixel is kept or not
-    let cov = select(clamp((i.uv1.y - 1.0) * 2.5, 0.0, 1.0), i.uv1.x, i.uv1.y > 1.5);
+    let cov = select(clamp((i.uv1.y - floor(i.uv1.y) - 0.1) * 2.5, 0.0, 1.0), i.uv1.x, i.uv1.y > 500.0);
     if (M.flags.y == 12u && i.uv1.y > 0.5 && cov < 0.999) {
         // the game's offset: 5.58824 x ((strand id + frame + 37) & 63), its strand id from the strand's own bits;
         // here a hash of the ribbon's point (one pattern for every strand would keep the same samples wherever
@@ -2450,19 +2458,21 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
             let e_h = env_tab(nv_h, 0.5 + 0.5 * rg_h);
             let e_r = e_h.x;
             let e_g = max(e_h.y, 0.001);
-            let f0_h = 0.046461;
+            let fscale_h = select(1.0, clamp((floor(i.uv1.y) - 10.0) / 255.0, 0.0, 1.0), ramped && i.uv1.y <= 500.0);
+            let f0_h = 0.046461 * max(0.5, fscale_h);
             let fenv = clamp((0.3 + 1.4 * o_h) * mix(0.55 + 0.65 * m_h, 1.4 + 0.16 * m_h, m_h) * (e_r * (1.0 - f0_h) + e_g * f0_h), 0.0, 1.0);
             let refl_h = environment(reflect(-v, tube), clamp(rg_h, 0.0, 1.0)) * F.misc.w;
             let spec_g = refl_h * fenv * (1.0 + (1.0 / e_g - 1.0) * f0_h);
             let amb_g = sky_h * albedo * hair_ambient(tdir, v, g0h, o_h) * (1.0 - fenv) + spec_g;
             // the game multiplies its light sum by the light's shadow (1 here without the sun shadow map)
             col = direct_h * sh * ao_direct + amb_g * ao;
-            // a set with UseStandardBsdf (uv1.y = 2 + reflectance scale; nearly all hair and fur): the game
-            // lights the strand by its standard lighting, with the atlas colour as base colour, the ramp's
-            // roughness, the tube normal and F0 = 0.0465 x the scale
-            if (i.uv1.y > 1.5) {
+            // a set with UseStandardBsdf (uv1.y = 1000 + FresnelScale / 255): the game writes
+            // F0 = 0.046461 * (FresnelScale / 255) unclamped into GBuffer2 and lights the strand
+            // by its standard PBR BSDF (lighting type 0), with the atlas colour as base colour,
+            // the ramp's roughness, and the tube normal.
+            if (i.uv1.y > 500.0) {
                 let rs = clamp(g0h, 0.05, 1.0);
-                let f0s = vec3(0.0465 * clamp(i.uv1.y - 2.0, 0.5, 1.0));
+                let f0s = vec3(0.046461 * clamp(i.uv1.y - 1000.0, 0.0, 1.0));
                 let nls = max(dot(tube, l), 0.0);
                 let nvs = max(dot(tube, v), 0.001);
                 let hs = normalize(v + l);

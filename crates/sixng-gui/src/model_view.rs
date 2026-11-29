@@ -1675,7 +1675,7 @@ impl ModelView {
                                 // the piece type, by the game's hair LOD presets (TargetThickness 1.5 hair and fur, 0.5 brows,
                                 // lashes, beard, 0.25 body hair): it sets how many strands the game draws at a distance; not used yet
                                 let thick = match t.slot.as_str() { "brows" | "lashes" | "beard" => 1.0, "bodyhair" => 2.0, _ => 0.0 };
-                                let lit = pn.and_then(|n| d.param_flags(n)).filter(|_| !force_hair_sum).map_or(1.0, |(std, fs)| if std { 2.0 + fs } else { 1.0 });
+                                let lit = pn.and_then(|n| d.param_flags(n)).map_or(2.0, |(std, fs)| if std && !force_hair_sum { 1000.0 + fs } else { 1.0 + fs });
                                 if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: slot {:?} lighting flag {lit} (sets flags {:?}, forced hair sum {force_hair_sum})", t.slot, pn.map(|n| d.param_flags(n))); }
                                 if let (Some(ps), Some(lp)) = (ps, lod_presets.as_ref()) {
                                     lod = strand_lod(&lp[match t.slot.as_str() { "brows" => "Brows", "lashes" => "Lashes", "beard" => "Beard", "body hair" => "BodyHair", _ => "Default" }], &ps[0], &coat);
@@ -1697,7 +1697,7 @@ impl ModelView {
                                 if let (Some(ps), Some(lp)) = (ps, lod_presets.as_ref()) {
                                     lod = strand_lod(&lp["Animal"], &ps[0], &coat);
                                 }
-                                let lit = d.param_flags(pn).filter(|_| !force_hair_sum).map_or(1.0, |(std, fs)| if std { 2.0 + fs } else { 1.0 });
+                                let lit = d.param_flags(pn).map_or(2.0, |(std, fs)| if std && !force_hair_sum { 1000.0 + fs } else { 1.0 + fs });
                                 if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: animal fur sets colour={cn:08x} ({}) param={pn:08x} ({}) lighting flag {lit} skin={}", cs.is_some(), ps.is_some(), !skin.is_empty()); }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
                                 let tint_mul = |s: usize| if skin.is_empty() { [255u8; 3] } else { blend(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8) };
@@ -2329,7 +2329,7 @@ impl ModelView {
             if !self.ped_clip.status.is_empty() {
                 ui.label(egui::RichText::new(&self.ped_clip.status).weak().small());
             }
-            ui.label(egui::RichText::new("A clip of anim.rpf on this animal's skeleton. A dictionary alone plays its move or idle clip; some dictionaries hold clips whose animation data is stored elsewhere and is not decoded. The fur is bound to the nearest skin and moves with the body.").weak().small());
+            ui.label(egui::RichText::new("A clip of anim.rpf on this animal's skeleton. A dictionary alone plays its move or idle clip; some dictionaries hold clips whose animation data is stored elsewhere and is not decoded. Fur uses the groom's stored bone weights (falling back to nearest skin where absent).").weak().small());
         });
     }
 
