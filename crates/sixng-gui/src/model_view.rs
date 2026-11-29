@@ -3,7 +3,7 @@
 //! loads the GLB + textures and shows it with PBR shading, debug views,
 //! car paint, LOD switch, skeleton and screenshots.
 use crate::glb;
-use crate::render3d::{self, Camera, GpuModel, LineV, Look, Renderer3D};
+use crate::render3d::{self, Camera, CameraPreset, GpuModel, LineV, Look, Renderer3D};
 use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{Mat4, Quat, Vec3};
@@ -4602,20 +4602,88 @@ impl ModelView {
             return;
         };
         self.poll(rs);
-        // ↑/↓ step through the picker list (when no text field has focus)
-        if self.show_picker && !ctx.egui_wants_keyboard_input() && !self.loading {
-            let d = ui.input(|i| {
-                if i.key_pressed(egui::Key::ArrowDown) {
-                    1
-                } else if i.key_pressed(egui::Key::ArrowUp) {
-                    -1
-                } else {
-                    0
+        // Ensure the picker list is populated so Prev / Next / Random work even when the drawer is hidden.
+        if !self.show_picker {
+            let ws = Workspace::new(&self.game, &self.work);
+            self.picker.ensure_loaded(ws, self.indexes.clone(), &ctx);
+        }
+        // Keyboard shortcuts (when no text field has focus and no modifier keys are held):
+        //   ↑/↓ (with picker open) or [/]: previous / next model
+        //   R (orbit mode): random model from the current picker list
+        //   1..6 (orbit mode): Front / Back / Left / Right / Top / 3/4 camera presets
+        //   0 / F (orbit mode): reset view (3/4 + fit) / fit model bounds
+        if !ctx.egui_wants_keyboard_input() {
+            let no_mods = ui.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command);
+            if no_mods {
+                if !self.loading {
+                    let nav = ui.input(|i| {
+                        if (self.show_picker && i.key_pressed(egui::Key::ArrowDown))
+                            || i.key_pressed(egui::Key::CloseBracket)
+                        {
+                            1i8
+                        } else if (self.show_picker && i.key_pressed(egui::Key::ArrowUp))
+                            || i.key_pressed(egui::Key::OpenBracket)
+                        {
+                            -1i8
+                        } else if !self.cam.fly && i.key_pressed(egui::Key::R) {
+                            2i8
+                        } else {
+                            0i8
+                        }
+                    });
+                    let pick = match nav {
+                        -1 => self.picker.step(-1),
+                        1 => self.picker.step(1),
+                        2 => self.picker.random(),
+                        _ => None,
+                    };
+                    if let Some(id) = pick {
+                        self.open(&id, 0, &ctx);
+                    }
                 }
-            });
-            if d != 0 {
-                if let Some(id) = self.picker.step(d) {
-                    self.open(&id, 0, &ctx);
+                if !self.cam.fly {
+                    let cam_cmd = ui.input(|i| {
+                        if i.key_pressed(egui::Key::Num1) {
+                            Some(0u8)
+                        } else if i.key_pressed(egui::Key::Num2) {
+                            Some(1u8)
+                        } else if i.key_pressed(egui::Key::Num3) {
+                            Some(2u8)
+                        } else if i.key_pressed(egui::Key::Num4) {
+                            Some(3u8)
+                        } else if i.key_pressed(egui::Key::Num5) {
+                            Some(4u8)
+                        } else if i.key_pressed(egui::Key::Num6) {
+                            Some(5u8)
+                        } else if i.key_pressed(egui::Key::Num0) {
+                            Some(6u8)
+                        } else if i.key_pressed(egui::Key::F) {
+                            Some(7u8)
+                        } else {
+                            None
+                        }
+                    });
+                    match cam_cmd {
+                        Some(0) => self.cam.apply_preset(CameraPreset::Front),
+                        Some(1) => self.cam.apply_preset(CameraPreset::Back),
+                        Some(2) => self.cam.apply_preset(CameraPreset::Left),
+                        Some(3) => self.cam.apply_preset(CameraPreset::Right),
+                        Some(4) => self.cam.apply_preset(CameraPreset::Top),
+                        Some(5) => self.cam.apply_preset(CameraPreset::ThreeQuarter),
+                        Some(6) => {
+                            let bbox = self.gpu.as_ref().map(|g| g.bbox);
+                            self.cam.reset_view(bbox);
+                            self.ped_clip.travel = Vec3::ZERO;
+                        }
+                        Some(7) => {
+                            if let Some(g) = &self.gpu {
+                                self.cam.fly = false;
+                                self.cam.frame_bbox(g.bbox[0], g.bbox[1]);
+                                self.ped_clip.travel = Vec3::ZERO;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -4623,24 +4691,32 @@ impl ModelView {
         ui.horizontal(|ui| {
             ui.toggle_value(&mut self.show_picker, "☰ Models")
                 .on_hover_text("Show / hide the model list");
-            if self.show_picker {
-                if ui
-                    .add_enabled(!self.loading, egui::Button::new("◀"))
-                    .on_hover_text("previous in list (↑)")
-                    .clicked()
-                {
-                    if let Some(id) = self.picker.step(-1) {
-                        self.open(&id, 0, &ctx);
-                    }
+            let can_nav = !self.loading && self.picker.has_filtered();
+            if ui
+                .add_enabled(can_nav, egui::Button::new("◀"))
+                .on_hover_text("Previous model in list (↑ or [)")
+                .clicked()
+            {
+                if let Some(id) = self.picker.step(-1) {
+                    self.open(&id, 0, &ctx);
                 }
-                if ui
-                    .add_enabled(!self.loading, egui::Button::new("▶"))
-                    .on_hover_text("next in list (↓)")
-                    .clicked()
-                {
-                    if let Some(id) = self.picker.step(1) {
-                        self.open(&id, 0, &ctx);
-                    }
+            }
+            if ui
+                .add_enabled(can_nav, egui::Button::new("▶"))
+                .on_hover_text("Next model in list (↓ or ])")
+                .clicked()
+            {
+                if let Some(id) = self.picker.step(1) {
+                    self.open(&id, 0, &ctx);
+                }
+            }
+            if ui
+                .add_enabled(can_nav, egui::Button::new("🎲"))
+                .on_hover_text("Random model from the current list (R)")
+                .clicked()
+            {
+                if let Some(id) = self.picker.random() {
+                    self.open(&id, 0, &ctx);
                 }
             }
             ui.separator();
@@ -5012,7 +5088,7 @@ impl ModelView {
             if self.cam.fly {
                 "fly: WASD/QE, Shift fast, drag look"
             } else {
-                "orbit: drag · pan: right drag · zoom: wheel · double-click: frame"
+                "orbit: drag · pan: right drag · zoom: wheel · 1–6/F/0: camera · [/]/R: browse · drop .glb"
             },
             egui::FontId::proportional(11.0),
             egui::Color32::from_white_alpha(160),
@@ -5285,6 +5361,38 @@ impl ModelView {
                 ui.checkbox(&mut self.joint_labels, "labels");
             }
             ui.checkbox(&mut self.cam.fly, "fly camera");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Camera:");
+            for preset in CameraPreset::ALL {
+                if ui
+                    .small_button(preset.label())
+                    .on_hover_text(format!("{} view (key {})", preset.label(), preset.hotkey_hint()))
+                    .clicked()
+                {
+                    self.cam.apply_preset(preset);
+                }
+            }
+            if ui
+                .small_button("Fit")
+                .on_hover_text("Frame the model bounds (key F or double-click)")
+                .clicked()
+            {
+                if let Some(g) = &self.gpu {
+                    self.cam.fly = false;
+                    self.cam.frame_bbox(g.bbox[0], g.bbox[1]);
+                    self.ped_clip.travel = Vec3::ZERO;
+                }
+            }
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset to 3/4 view and frame the model (key 0)")
+                .clicked()
+            {
+                let bbox = self.gpu.as_ref().map(|g| g.bbox);
+                self.cam.reset_view(bbox);
+                self.ped_clip.travel = Vec3::ZERO;
+            }
         });
         ui.separator();
         ui.heading("Light");

@@ -346,6 +346,64 @@ impl Look {
     }
 }
 
+/// Standard orbit camera viewpoints for the model viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraPreset {
+    ThreeQuarter,
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+}
+
+impl CameraPreset {
+    pub const ALL: [CameraPreset; 6] = [
+        Self::ThreeQuarter,
+        Self::Front,
+        Self::Back,
+        Self::Left,
+        Self::Right,
+        Self::Top,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThreeQuarter => "3/4",
+            Self::Front => "Front",
+            Self::Back => "Back",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Top => "Top",
+        }
+    }
+
+    pub fn hotkey_hint(self) -> &'static str {
+        match self {
+            Self::Front => "1",
+            Self::Back => "2",
+            Self::Left => "3",
+            Self::Right => "4",
+            Self::Top => "5",
+            Self::ThreeQuarter => "6",
+        }
+    }
+
+    /// `(yaw, pitch)` in radians for this viewpoint.
+    pub fn angles(self) -> (f32, f32) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        match self {
+            Self::ThreeQuarter => (0.6, 0.35),
+            Self::Front => (0.0, 0.0),
+            Self::Back => (PI, 0.0),
+            Self::Left => (-FRAC_PI_2, 0.0),
+            Self::Right => (FRAC_PI_2, 0.0),
+            // Stay slightly inside the +/-1.55 clamp so look_at_rh with Vec3::Y up is non-singular.
+            Self::Top => (0.0, 1.54),
+        }
+    }
+}
+
 pub struct Camera {
     pub target: Vec3,
     pub yaw: f32,
@@ -464,6 +522,23 @@ impl Camera {
         self.near = (r * 0.002).max(0.01);
         self.far = (r * 50.0).max(1000.0);
         self.eye = self.eye();
+    }
+
+    /// Snap the orbit camera to a standard viewpoint while preserving target and zoom.
+    pub fn apply_preset(&mut self, preset: CameraPreset) {
+        self.fly = false;
+        let (yaw, pitch) = preset.angles();
+        self.yaw = yaw;
+        self.pitch = pitch;
+        self.eye = self.eye();
+    }
+
+    /// Reset to the default 3/4 viewpoint and frame `bbox` when provided.
+    pub fn reset_view(&mut self, bbox: Option<[Vec3; 2]>) {
+        self.apply_preset(CameraPreset::ThreeQuarter);
+        if let Some([lo, hi]) = bbox {
+            self.frame_bbox(lo, hi);
+        }
     }
 }
 
@@ -4809,5 +4884,36 @@ mod cull_tests {
         assert!(c.sees(Vec3::new(52.0, 0.0, -50.0), 2.0));
         // a big sphere around the camera
         assert!(c.sees(Vec3::new(0.0, 0.0, 30.0), 40.0));
+    }
+
+    #[test]
+    fn camera_presets_produce_finite_views_and_expected_directions() {
+        use super::{Camera, CameraPreset};
+        let mut cam = Camera::default();
+        cam.fly = true;
+        cam.target = Vec3::new(1.0, 2.0, 3.0);
+        cam.dist = 5.0;
+        for preset in CameraPreset::ALL {
+            cam.apply_preset(preset);
+            assert!(!cam.fly);
+            assert_eq!(cam.target, Vec3::new(1.0, 2.0, 3.0));
+            assert_eq!(cam.dist, 5.0);
+            let view = cam.view();
+            assert!(view.to_cols_array().iter().all(|v| v.is_finite()), "non-finite view for {preset:?}");
+        }
+        cam.apply_preset(CameraPreset::Front);
+        assert!((cam.forward() - Vec3::NEG_Z).length() < 1e-5);
+        cam.apply_preset(CameraPreset::Back);
+        assert!((cam.forward() - Vec3::Z).length() < 1e-5);
+        cam.apply_preset(CameraPreset::Left);
+        assert!((cam.forward() - Vec3::NEG_X).length() < 1e-5);
+        cam.apply_preset(CameraPreset::Right);
+        assert!((cam.forward() - Vec3::X).length() < 1e-5);
+        cam.apply_preset(CameraPreset::Top);
+        assert!(cam.forward().y < -0.99);
+
+        cam.reset_view(Some([Vec3::splat(-1.0), Vec3::splat(1.0)]));
+        assert_eq!(cam.target, Vec3::ZERO);
+        assert_eq!((cam.yaw, cam.pitch), CameraPreset::ThreeQuarter.angles());
     }
 }

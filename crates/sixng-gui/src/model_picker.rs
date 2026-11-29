@@ -153,6 +153,8 @@ pub struct ModelPicker {
     settings: PathBuf,
     /// One-click indexing of missing archives: (stage text, done, total, finished result).
     indexing: Option<Arc<Mutex<(String, u64, u64, Option<Result<(), String>>)>>>,
+    /// PRNG state for picking random models from the current filtered list.
+    rng_state: u64,
 }
 
 impl ModelPicker {
@@ -186,6 +188,7 @@ impl ModelPicker {
             recents: saved.recents,
             favourites: saved.favourites,
             settings,
+            rng_state: 0,
         }
     }
 
@@ -591,6 +594,11 @@ impl ModelPicker {
         }
     }
 
+    /// Whether the current filtered list has any models to navigate.
+    pub fn has_filtered(&self) -> bool {
+        self.items.is_some() && !self.filtered.is_empty()
+    }
+
     /// Previous / next model in the current list (for ↑/↓ and the toolbar).
     pub fn step(&mut self, d: i64) -> Option<String> {
         let items = self.items.as_ref()?;
@@ -614,6 +622,45 @@ impl ModelPicker {
         self.cursor = Some(c);
         self.scroll_to_cursor = true;
         Some(items[self.filtered[c] as usize].id.clone())
+    }
+
+    /// Pick a random model from the current filtered list, avoiding repeating
+    /// the current cursor when more than one model is shown.
+    pub fn random(&mut self) -> Option<String> {
+        if self.rng_state == 0 {
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            self.rng_state = ns | 1;
+        }
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        self.random_with_seed(x)
+    }
+
+    /// Deterministic random pick from `filtered` using `seed` (skips `cursor`
+    /// when `filtered.len() > 1`).
+    pub fn random_with_seed(&mut self, seed: u64) -> Option<String> {
+        let items = self.items.as_ref()?;
+        let n = self.filtered.len();
+        if n == 0 {
+            return None;
+        }
+        let idx = if n == 1 {
+            0
+        } else if let Some(cur) = self.cursor.filter(|&c| c < n) {
+            let r = (seed % (n as u64 - 1)) as usize;
+            if r >= cur { r + 1 } else { r }
+        } else {
+            (seed % n as u64) as usize
+        };
+        self.cursor = Some(idx);
+        self.scroll_to_cursor = true;
+        Some(items[self.filtered[idx] as usize].id.clone())
     }
 
     /// Draw the picker. Returns an entry id to open.
@@ -997,5 +1044,48 @@ mod name_tests {
         assert_eq!(derived_name("prop_am_bench_01a_mid", Cat::Props, &veh), "prop am bench 01a (mid detail)");
         assert_eq!(derived_name("lo_rvr_bridge_slod2", Cat::Buildings, &veh), "lo rvr bridge (LOD)");
         assert_eq!(derived_name("veg_tree_slodge", Cat::Vegetation, &veh), "veg tree slodge");
+    }
+
+    #[test]
+    fn step_and_random_navigate_filtered_list() {
+        let mut p = ModelPicker::new("__nonexistent_test_dir__");
+        let items: Vec<Item> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|n| Item {
+                id: format!("levels.rpf@{n}"),
+                name: n.into(),
+                lname: n.into(),
+                rtype: "dr",
+                cat: Cat::Props,
+                bytes: 100,
+                variant: false,
+            })
+            .collect();
+        p.items = Some(Arc::new(items));
+        p.filtered = vec![0, 1, 2, 3];
+
+        assert!(p.has_filtered());
+        assert_eq!(p.step(1).as_deref(), Some("levels.rpf@a"));
+        assert_eq!(p.step(1).as_deref(), Some("levels.rpf@b"));
+        assert_eq!(p.step(-1).as_deref(), Some("levels.rpf@a"));
+        // Clamps at start
+        assert_eq!(p.step(-1), None);
+
+        // Random never repeats current cursor when len > 1
+        for seed in 0..20u64 {
+            let prev = p.cursor;
+            let got = p.random_with_seed(seed).unwrap();
+            assert_ne!(p.cursor, prev);
+            assert!(p.scroll_to_cursor);
+            assert!(got.starts_with("levels.rpf@"));
+        }
+
+        // Single item always picks index 0; empty list returns None
+        p.filtered = vec![2];
+        p.cursor = Some(0);
+        assert_eq!(p.random_with_seed(42).as_deref(), Some("levels.rpf@c"));
+        p.filtered.clear();
+        assert!(!p.has_filtered());
+        assert_eq!(p.random_with_seed(42), None);
     }
 }

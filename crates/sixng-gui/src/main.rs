@@ -1051,6 +1051,30 @@ impl App {
             self.cli_started = true;
             self.apply_cli(&ctx);
         }
+        // Drag-and-drop: dropping a .glb file (or an exported model folder / model.json)
+        // anywhere on the window opens it directly in the Model viewer.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
+        });
+        if let Some(path) = dropped_glb_path(&dropped) {
+            self.tab = Tab::Model;
+            self.model.open(&path.display().to_string(), 0, &ctx);
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop_glb_overlay"),
+            ));
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop a .glb file or exported model folder to open in Model Viewer",
+                egui::TextStyle::Heading.resolve(&ctx.global_style()),
+                egui::Color32::WHITE,
+            );
+        }
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Library, "🏠 Library");
@@ -2286,8 +2310,72 @@ fn human(n: u64) -> String {
     }
 }
 
+/// Resolve the first dropped file or folder that points to an openable `.glb`:
+/// - a `.glb` file directly,
+/// - a `model.json` file whose directory contains `model.glb`, or
+/// - a directory containing `model.glb` (or another `.glb` file).
+pub(crate) fn dropped_glb_path(paths: &[PathBuf]) -> Option<PathBuf> {
+    for p in paths {
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+            return Some(p.clone());
+        }
+        if p.is_file()
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("model.json"))
+        {
+            if let Some(m) = p.parent().map(|d| d.join("model.glb")).filter(|m| m.is_file()) {
+                return Some(m);
+            }
+        }
+        if p.is_dir() {
+            let primary = p.join("model.glb");
+            if primary.is_file() {
+                return Some(primary);
+            }
+            if let Ok(rd) = std::fs::read_dir(p) {
+                let mut glbs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|c| c.is_file() && c.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("glb")))
+                    .collect();
+                glbs.sort();
+                if let Some(first) = glbs.into_iter().next() {
+                    return Some(first);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(dead_code)]
 fn unused(_: Filter) {}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_dropped_glb_model_json_and_export_dirs() {
+        assert_eq!(dropped_glb_path(&[]), None);
+        assert_eq!(dropped_glb_path(&[PathBuf::from("notes.txt")]), None);
+        assert_eq!(
+            dropped_glb_path(&[PathBuf::from("readme.md"), PathBuf::from("car.GLB")]),
+            Some(PathBuf::from("car.GLB"))
+        );
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sixng-drop-test-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mglb = dir.join("model.glb");
+        let mjson = dir.join("model.json");
+        std::fs::write(&mglb, b"glTF").unwrap();
+        std::fs::write(&mjson, b"{}").unwrap();
+
+        assert_eq!(dropped_glb_path(&[dir.clone()]), Some(mglb.clone()));
+        assert_eq!(dropped_glb_path(&[mjson]), Some(mglb.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
 
 #[cfg(test)]
 mod gpu_loss_tests {
