@@ -23,9 +23,23 @@
 //! scan of levels.rpf (two minutes) and kept in
 //! `<work>/index/vehicle_light_archetypes.json`.
 //!
-//! Not decoded: what each flash type number looks like over time (there is
-//! no table of them in the meta resources; 29 numbers are in use) and the
-//! two clocks (`1b953013`).
+//! Light animation waveforms: field `1b953013` (`texture64`, kept as `clock`
+//! in `vehicles.json`) is the 64-bit texture id of a waveform-and-colour
+//! atlas in the vehicle texture stores (`R8G8B8A8_UNORM`; two atlases are in
+//! use: a 512 x 512 emergency siren/strobe atlas and a 256 x 256 general
+//! vehicle/aircraft/flicker atlas). Each flash type number `k` addresses a
+//! 12-pixel horizontal band counted from the bottom of the texture
+//! (`from_bot = 12 * k .. 12 * k + 12`), split into three 4-pixel sub-rows:
+//! `[0..4)` looping waveform, `[4..8)` turn-on transition, `[8..12)` turn-off
+//! transition (track 0 is black/off, track 1 steady white, higher tracks
+//! hold coloured steady, strobe, wig-wag, alternating and rotating-beacon
+//! waveforms). Horizontal X advances at 30 pixels per second at `speed = 1.0`
+//! (`256 px = 8.533 s`, `512 px = 17.067 s`), and `offset` is a shift in
+//! texture-time seconds (applied after `speed`: half-cycle `4.265625 s` =
+//! `128 / 30 s` is identical at speeds 6, 9 and 11). The sampled RGB
+//! multiplies the lamp's light-set colour (white ambulance siren sets take
+//! red/blue/amber/white from the atlas; white DRLs use amber track 7 for
+//! switchback indicators while amber indicators use white track 6).
 
 use crate::meta7a::{self, Meta};
 use crate::resource::Resource;
@@ -412,5 +426,204 @@ impl Index {
             }
         }
         (!pats.is_empty() || !lamp_lights.is_empty()).then(|| json!({"patterns": pats, "pack": pack, "archetypes": arch, "lamp_lights": lamp_lights}))
+    }
+}
+
+/// Height in pixels of one animation track in a light-animation texture,
+/// counted from the bottom of the image: `[0..4)` loop, `[4..8)` turn-on
+/// transition, `[8..12)` turn-off transition.
+pub const TRACK_PITCH: u32 = 12;
+/// Pixel offset from the bottom of a track to the middle of its 4-pixel
+/// looping waveform sub-row.
+pub const LOOP_ROW_OFFSET: u32 = 2;
+/// Horizontal playback rate in pixels per second at `speed = 1.0`.
+pub const ANIM_FPS: f64 = 30.0;
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Parse a pattern's 64-bit `texture64` (`clock`) hex string.
+pub fn parse_texture_id(s: &str) -> Option<u64> {
+    let s = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    if s.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok().filter(|&id| id != 0)
+}
+
+/// A decoded vehicle light-animation waveform-and-colour atlas (`1b953013`,
+/// `texture64` in `0f93517e` pattern records).
+#[derive(Clone, Debug)]
+pub struct LightAnimTex {
+    pub width: u32,
+    pub height: u32,
+    /// Decoded linear RGB rows (top-to-bottom, `width * height` entries).
+    rgb: Vec<[f32; 3]>,
+}
+
+impl LightAnimTex {
+    /// Build from top-to-bottom RGBA8 pixels (`R8G8B8A8_UNORM`, sRGB encoded).
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+        let n = (width as usize).checked_mul(height as usize)?;
+        if width == 0 || height == 0 || rgba.len() < n * 4 {
+            return None;
+        }
+        let rgb = rgba[..n * 4]
+            .chunks_exact(4)
+            .map(|p| [srgb_u8_to_linear(p[0]), srgb_u8_to_linear(p[1]), srgb_u8_to_linear(p[2])])
+            .collect();
+        Some(Self { width, height, rgb })
+    }
+
+    /// Number of complete 12-pixel tracks stored in this atlas.
+    pub fn track_count(&self) -> u32 {
+        self.height / TRACK_PITCH
+    }
+
+    /// Sample one track's looping waveform at `t_sec` (seconds), returning
+    /// linear RGB in `0..=1`. Returns `[0.0; 3]` for track 0 or out-of-range
+    /// tracks.
+    pub fn sample(&self, track: u32, t_sec: f64, speed: f32, offset: f32) -> [f32; 3] {
+        if track == 0 || self.width == 0 || self.height == 0 {
+            return [0.0; 3];
+        }
+        let from_bot = track.saturating_mul(TRACK_PITCH).saturating_add(LOOP_ROW_OFFSET);
+        if from_bot >= self.height {
+            return [0.0; 3];
+        }
+        let y = (self.height - 1 - from_bot) as usize;
+        let w = self.width as usize;
+        let spd = if speed > 0.0 && speed.is_finite() { speed as f64 } else { 1.0 };
+        let off = if offset.is_finite() { offset as f64 } else { 0.0 };
+        let px = ((t_sec * spd - off) * ANIM_FPS).rem_euclid(self.width as f64);
+        let x0 = (px.floor() as usize) % w;
+        let x1 = (x0 + 1) % w;
+        let f = (px - px.floor()) as f32;
+        let a = self.rgb[y * w + x0];
+        let b = self.rgb[y * w + x1];
+        [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+    }
+
+    /// Combine a lamp's `(offset, track)` steps at `t_sec` by channel-wise max.
+    pub fn sample_steps(&self, steps: &[(f32, u32)], t_sec: f64, speed: f32) -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        for &(offset, track) in steps {
+            let c = self.sample(track, t_sec, speed, offset);
+            out[0] = out[0].max(c[0]);
+            out[1] = out[1].max(c[1]);
+            out[2] = out[2].max(c[2]);
+        }
+        out
+    }
+}
+
+/// Decode a light-animation texture (`texture64` / `clock`) from the game's
+/// TTPF texture stores into memory.
+pub fn load_anim_tex(game_root: &Path, texture_id: u64) -> Option<LightAnimTex> {
+    if texture_id == 0 {
+        return None;
+    }
+    let (store, tex) = crate::ttpf::global(game_root).get(texture_id)?;
+    let data = store.data(tex).ok()?;
+    let (rgba, w, h) = crate::ttpf::decode_rgba(tex, &data, 0).ok()?;
+    LightAnimTex::from_rgba(w, h, &rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_atlas() -> LightAnimTex {
+        // 256 x 96 atlas: 8 tracks of 12 px from bottom.
+        // Track 1: steady white; Track 6: 50% duty white blink (x < 128 on);
+        // Track 7: 50% duty red/blue alternating (x < 128 red, x >= 128 blue).
+        let (w, h) = (256u32, 96u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut fill_track = |track: u32, f: &dyn Fn(u32) -> [u8; 3]| {
+            for dy in 0..4 {
+                let y = h - 1 - (track * TRACK_PITCH + dy);
+                for x in 0..w {
+                    let c = f(x);
+                    let o = ((y * w + x) * 4) as usize;
+                    rgba[o] = c[0];
+                    rgba[o + 1] = c[1];
+                    rgba[o + 2] = c[2];
+                    rgba[o + 3] = 255;
+                }
+            }
+        };
+        fill_track(1, &|_| [255, 255, 255]);
+        fill_track(6, &|x| if x < 128 { [255, 255, 255] } else { [0, 0, 0] });
+        fill_track(7, &|x| if x < 128 { [255, 0, 0] } else { [0, 0, 255] });
+        LightAnimTex::from_rgba(w, h, &rgba).unwrap()
+    }
+
+    #[test]
+    fn parse_texture_id_accepts_hex_and_rejects_zero() {
+        assert_eq!(parse_texture_id("0268c00593b5fc21"), Some(0x0268_c005_93b5_fc21));
+        assert_eq!(parse_texture_id("0x7f9aebc14fea3b15"), Some(0x7f9a_ebc1_4fea_3b15));
+        assert_eq!(parse_texture_id("0000000000000000"), None);
+        assert_eq!(parse_texture_id(""), None);
+        assert_eq!(parse_texture_id("not-hex"), None);
+    }
+
+    #[test]
+    fn sample_tracks_timing_and_half_cycle_offset() {
+        let a = synthetic_atlas();
+        assert_eq!(a.track_count(), 8);
+        // track 0 and out-of-range tracks are always off
+        assert_eq!(a.sample(0, 0.0, 1.0, 0.0), [0.0; 3]);
+        assert_eq!(a.sample(99, 0.0, 1.0, 0.0), [0.0; 3]);
+        // track 1 is steady white at any time/offset
+        let w = a.sample(1, 3.7, 2.0, 1.2);
+        assert!((w[0] - 1.0).abs() < 1e-5 && (w[1] - 1.0).abs() < 1e-5 && (w[2] - 1.0).abs() < 1e-5);
+        // track 6: 50% duty at 30 px/s -> 256 / 30 = 8.5333 s cycle; half-cycle = 4.2667 s.
+        // Regardless of speed (6, 9, 11), offset 4.2667 shifts by half a cycle (180 deg out of phase).
+        let half = 128.0 / ANIM_FPS as f32;
+        for spd in [1.0f32, 6.0, 9.0, 11.0] {
+            let on = a.sample(6, 0.05, spd, 0.0);
+            let opp = a.sample(6, 0.05, spd, half);
+            assert!(on[0] > 0.99 && opp[0] < 0.01, "speed {spd}: on={on:?} opp={opp:?}");
+        }
+        // track 7: alternating red/blue
+        let r = a.sample(7, 1.0, 1.0, 0.0);
+        let b = a.sample(7, 1.0, 1.0, half);
+        assert!(r[0] > 0.99 && r[2] < 0.01, "red={r:?}");
+        assert!(b[2] > 0.99 && b[0] < 0.01, "blue={b:?}");
+        // multi-step max combines alternating red + blue to purple when both overlap
+        let both = a.sample_steps(&[(0.0, 7), (half, 7)], 1.0, 1.0);
+        assert!(both[0] > 0.99 && both[2] > 0.99, "both={both:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn retail_light_animation_atlases_decode_and_match_tracks() {
+        let game = std::env::var("SIXNG_GAME").expect("set SIXNG_GAME to the game install root");
+        let root = Path::new(&game);
+        // Emergency siren/strobe atlas (512 x 512)
+        let siren = load_anim_tex(root, 0x0268_c005_93b5_fc21).expect("siren atlas");
+        assert_eq!((siren.width, siren.height), (512, 512));
+        assert_eq!(siren.sample(0, 0.0, 1.0, 0.0), [0.0; 3]);
+        let red = siren.sample(2, 0.0, 1.0, 0.0);
+        let blue = siren.sample(3, 0.0, 1.0, 0.0);
+        let amber = siren.sample(4, 0.0, 1.0, 0.0);
+        assert!(red[0] > 0.9 && red[1] < 0.01 && red[2] < 0.01, "siren track 2 red={red:?}");
+        assert!(blue[2] > 0.9 && blue[0] < 0.01, "siren track 3 blue={blue:?}");
+        assert!(amber[0] > 0.3 && amber[1] > 0.02 && amber[2] < 0.01, "siren track 4 amber={amber:?}");
+        // General vehicle/indicator/aircraft atlas (256 x 256)
+        let gen = load_anim_tex(root, 0x7f9a_ebc1_4fea_3b15).expect("general atlas");
+        assert_eq!((gen.width, gen.height), (256, 256));
+        let half = 128.0 / ANIM_FPS as f32;
+        let ind_on = gen.sample(6, 0.1, 11.0, 0.0);
+        let ind_off = gen.sample(6, 0.1, 11.0, half);
+        assert!(ind_on[0] > 0.9 && ind_off[0] < 0.01, "indicator track 6: on={ind_on:?} off={ind_off:?}");
+        let amb_on = gen.sample(7, 0.1, 11.0, 0.0);
+        assert!(amb_on[0] > 0.9 && amb_on[1] > 0.05 && amb_on[2] < 0.01, "indicator track 7 amber={amb_on:?}");
     }
 }

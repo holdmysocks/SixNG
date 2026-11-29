@@ -150,6 +150,8 @@ struct PatternRec {
     #[serde(default)]
     speed: f32,
     #[serde(default)]
+    clock: String,
+    #[serde(default)]
     lamps: Vec<LampRec>,
 }
 
@@ -161,11 +163,13 @@ struct LampRec {
 }
 
 /// One light pattern of a vehicle: per lamp the bone name hash and its
-/// steps of (phase offset, flash type number).
+/// steps of (phase offset in texture-time seconds, waveform track number).
 pub struct LightPattern {
     pub name: String,
     pub slot: String,
     pub speed: f32,
+    /// 64-bit `texture64` (`1b953013`) id of the waveform-and-colour atlas.
+    pub texture: Option<u64>,
     pub lamps: Vec<(u32, Vec<(f32, u32)>)>,
 }
 
@@ -477,7 +481,7 @@ fn load(game: &str, work: &str, path: &Path) -> anyhow::Result<HashMap<String, V
                 lights: v.lights.map(|l| {
                     let hex = |s: &str| u32::from_str_radix(s, 16).unwrap_or(0);
                     std::sync::Arc::new(Lights {
-                        patterns: l.patterns.into_iter().map(|(name, p)| LightPattern { name, slot: p.slot, speed: p.speed, lamps: p.lamps.into_iter().map(|x| (hex(&x.bone), x.steps)).collect() }).collect(),
+                        patterns: l.patterns.into_iter().map(|(name, p)| LightPattern { name, slot: p.slot, speed: p.speed, texture: sixng_core::vehlights::parse_texture_id(&p.clock), lamps: p.lamps.into_iter().map(|x| (hex(&x.bone), x.steps)).collect() }).collect(),
                         pack: l.pack,
                         archetypes: l.archetypes.into_iter().map(|(k, v)| (hex(&k), v)).collect(),
                         lamp_lights: l

@@ -858,6 +858,10 @@ pub struct ModelView {
     pub siren: usize,
     /// The siren patterns of the loaded vehicle that reach its bones.
     sirens: Vec<Siren>,
+    /// Decoded light-animation waveform atlases (`texture64` -> atlas, None
+    /// when unavailable) and the ids currently decoding on a worker thread.
+    light_anims: Arc<Mutex<HashMap<u64, Option<Arc<sixng_core::vehlights::LightAnimTex>>>>>,
+    light_anims_loading: std::collections::HashSet<u64>,
     /// The loaded vehicle's light patterns and the names the configuration
     /// on show links.
     veh_lights: Option<Arc<crate::vehicle_db::Lights>>,
@@ -1265,6 +1269,8 @@ impl ModelView {
             siren_sound: Default::default(),
             siren: 0,
             sirens: Vec::new(),
+            light_anims: Arc::new(Mutex::new(HashMap::new())),
+            light_anims_loading: std::collections::HashSet::new(),
             veh_lights: None,
             cfg_patterns: Vec::new(),
             siren_dirty: false,
@@ -1936,7 +1942,7 @@ impl ModelView {
 
     /// The loaded model is complete (a vehicle has its data, parts and wheels).
     fn idle_for_model(&self) -> bool {
-        if self.parts_request.is_some() || self.fit_parts_once.is_some() || self.random_parts_once || !self.hair.settled() || self.auto.then.is_some() || self.auto.find_hair || self.auto.export_hair || self.hair.fitting || self.ped_clip.loading || self.clip_picker.busy() || (!self.ped_clip.want.trim().is_empty() && self.ped_clip.anim.is_none() && self.ped_clip.status.starts_with("loading")) {
+        if self.parts_request.is_some() || self.fit_parts_once.is_some() || self.random_parts_once || !self.hair.settled() || self.auto.then.is_some() || self.auto.find_hair || self.auto.export_hair || self.hair.fitting || self.ped_clip.loading || self.clip_picker.busy() || (!self.ped_clip.want.trim().is_empty() && self.ped_clip.anim.is_none() && self.ped_clip.status.starts_with("loading")) || (self.siren > 0 && !self.light_anims_loading.is_empty()) {
             return false;
         }
         let Some(l) = self
@@ -4637,12 +4643,40 @@ impl ModelView {
             }
             let siren = self.siren.checked_sub(1).and_then(|i| self.sirens.get(i));
             if let Some(s) = siren {
+                let anim = s.texture.and_then(|id| {
+                    let cached = self.light_anims.lock().unwrap().get(&id).cloned();
+                    match cached {
+                        Some(entry) => {
+                            self.light_anims_loading.remove(&id);
+                            entry
+                        }
+                        None => {
+                            if !self.game.is_empty() && self.light_anims_loading.insert(id) {
+                                let game = PathBuf::from(&self.game);
+                                let cache = self.light_anims.clone();
+                                let ctx = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let tex = sixng_core::vehlights::load_anim_tex(&game, id).map(Arc::new);
+                                    cache.lock().unwrap().insert(id, tex);
+                                    ctx.request_repaint();
+                                });
+                            }
+                            None
+                        }
+                    }
+                });
                 for (ji, steps, col) in &s.lamps {
-                    let k = steps.iter().map(|(o, ty)| flash(*ty, t * s.speed as f64 - *o as f64)).fold(0.0, f32::max);
-                    if let (true, Some(m)) = (k > 0.0, skin.get_mut(*ji)) {
-                        m.x_axis.w = col[0] * k;
-                        m.y_axis.w = col[1] * k;
-                        m.z_axis.w = col[2] * k;
+                    let rgb = match &anim {
+                        Some(tex) => tex.sample_steps(steps, t, s.speed),
+                        None => {
+                            let k = steps.iter().map(|(o, ty)| flash(*ty, t * s.speed as f64 - *o as f64)).fold(0.0, f32::max);
+                            [k, k, k]
+                        }
+                    };
+                    if let (true, Some(m)) = (rgb[0].max(rgb[1]).max(rgb[2]) > 0.0, skin.get_mut(*ji)) {
+                        m.x_axis.w = col[0] * rgb[0];
+                        m.y_axis.w = col[1] * rgb[1];
+                        m.z_axis.w = col[2] * rgb[2];
                     }
                 }
             }
@@ -5239,7 +5273,7 @@ impl ModelView {
                             }
                         })
                         .response
-                        .on_hover_text("The vehicle's light patterns that reach its siren and strobe bones. Read from the game's files: which lamps a pattern uses, each lamp's phase offset in the cycle and its flash type number, the pattern's speed, and the lamp's light archetype name. Not read: what a flash type looks like over time (0 is shown as off, 1 as steady, 6 as an even blink, every other number as a double flash), the length of the cycle (shown as one second at speed 1) and how bright each lamp is (all the same here). A lamp's colour is its light set's in the game's light archetypes (the stored bytes taken as linear); many siren lamps are white lights behind a coloured lens. Patterns marked 'pack' are in the vehicle's light pack without a part of this configuration linking them.");
+                        .on_hover_text("The vehicle's light patterns that reach its siren and strobe bones. Read from the game's files: which lamps a pattern uses, each lamp's phase offset (texture-time seconds) and track number, the pattern's speed, the lamp's light-set colour, and the pattern's light-animation waveform-and-colour atlas (texture64, 12 px per track from the bottom, 30 px/s at speed 1.0, multiplying the lamp's colour). Patterns marked 'pack' are in the vehicle's light pack without a part of this configuration linking them.");
                 }
                 if !self.sirens.is_empty() {
                     let s = &mut self.siren_sound;
@@ -9315,10 +9349,12 @@ fn find_steering_wheel(model: &glb::Model) -> Option<(usize, Vec3)> {
 }
 
 /// One siren pattern on the loaded model: per lamp the joint, its steps of
-/// (phase offset, flash type number) and its light (linear colour x intensity).
+/// (phase offset in texture-time seconds, track number) and its base light
+/// colour (multiplied by the waveform atlas's sampled RGB).
 struct Siren {
     label: String,
     speed: f32,
+    texture: Option<u64>,
     lamps: Vec<(usize, Vec<(f32, u32)>, [f32; 3])>,
 }
 
@@ -9374,7 +9410,7 @@ fn find_sirens(model: &glb::Model, lights: &crate::vehicle_db::Lights, linked: &
         let flashing = p.lamps.iter().any(|(_, s)| s.iter().any(|x| x.1 > 1));
         let speed = if p.speed != 1.0 { format!(", speed {}", p.speed) } else { String::new() };
         let label = format!("{} {} (slot {}, {n} lamps{speed}{})", if flashing { "flashing" } else { "steady" }, p.name, p.slot, if is_linked { "" } else { ", pack" });
-        out.push((is_linked, Siren { label, speed: if p.speed > 0.0 { p.speed } else { 1.0 }, lamps }));
+        out.push((is_linked, Siren { label, speed: if p.speed > 0.0 { p.speed } else { 1.0 }, texture: p.texture, lamps }));
     }
     // linked first, flashing before steady
     out.sort_by_key(|(l, s)| (!*l, s.label.starts_with("steady")));
