@@ -102,9 +102,9 @@ pub struct Groom {
     pub styles: Vec<Style>,
     /// System +0x12D: how the game places its clumped strands (shader
     /// archive reading): 0 = hashed clump centres in the root triangle
-    /// (mode 2), 1 = one strand per thread around a guide strand's root
-    /// (mode 16), 2 = clump centre at the triangle's centroid (mode 4, not
-    /// grown here), other = no clumping.
+    /// (mode 2), 1 = single-guide clump transport around a guide strand's root
+    /// (mode 16, `smh_gen_16`), 2 = clump centre at the triangle's centroid
+    /// (mode 4), other = no clumping.
     pub clump_type: u8,
     /// A1, per guide strand (low 16 bits): a root triangle (index into
     /// `roots`) with the guide as a corner. Empty when absent.
@@ -1556,19 +1556,119 @@ impl Groom {
                 out.push(p);
             }
         };
+        // Minimal-arc parallel transport of vector `v` from unit tangent `a` to unit tangent `b`.
+        let transport = |v: [f32; 3], a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+            let c_dot = dot(a, b).clamp(-1.0, 1.0);
+            if c_dot >= 0.999_999 {
+                return v;
+            }
+            if c_dot <= -0.999_999 {
+                return [-v[0], -v[1], -v[2]];
+            }
+            let k = cross(a, b);
+            let kv = cross(k, v);
+            let s = dot(k, v) / (1.0 + c_dot);
+            [
+                v[0] * c_dot + kv[0] + k[0] * s,
+                v[1] * c_dot + kv[1] + k[1] * s,
+                v[2] * c_dot + kv[2] + k[2] * s,
+            ]
+        };
+        // Mode 16 (`smh_gen_16`): single-guide clump transport. Places the child root at
+        // `centre[0] + (1 - pull(0)) * radius * off0` in the guide's root tangent plane and
+        // parallel-transports the transverse offset along consecutive guide segment tangents
+        // (averaging incoming/outgoing segment tangents at each interior CV), tapering radius
+        // by `(1 - pull(u))` and clamping total arc length to `len`.
+        #[allow(clippy::too_many_arguments)]
+        let walk_transport = |out: &mut Vec<[f32; 3]>, centre: &[[f32; 3]], fa: [f32; 3], fb: [f32; 3], radius: f32, tx: f32, ty: f32, len: f32, nr: [f32; 3]| {
+            let total: f32 = centre.windows(2).map(|p| { let e = sub(p[1], p[0]); dot(e, e).sqrt() }).sum::<f32>().max(1e-9);
+            let mut off_dir = [tx * fa[0] + ty * fb[0], tx * fa[1] + ty * fb[1], tx * fa[2] + ty * fb[2]];
+            let mut t_prev = unit(sub(centre[1.min(centre.len() - 1)], centre[0]), nr);
+            let r0 = (1.0 - pull(0.0)) * radius;
+            let mut p = [centre[0][0] + r0 * off_dir[0], centre[0][1] + r0 * off_dir[1], centre[0][2] + r0 * off_dir[2]];
+            out.push(p);
+            let (mut arc, mut used) = (0.0f32, 0.0f32);
+            for j in 1..centre.len() {
+                let e = sub(centre[j], centre[j - 1]);
+                let seg = dot(e, e).sqrt();
+                arc += seg;
+                let t_seg = unit(e, t_prev);
+                off_dir = transport(off_dir, t_prev, t_seg);
+                let off_cv = if j + 1 < centre.len() {
+                    let t_next = unit(sub(centre[j + 1], centre[j]), t_seg);
+                    let t_mid = unit([t_seg[0] + t_next[0], t_seg[1] + t_next[1], t_seg[2] + t_next[2]], t_seg);
+                    transport(off_dir, t_seg, t_mid)
+                } else {
+                    off_dir
+                };
+                let r = (1.0 - pull(arc / total)) * radius;
+                let target = [centre[j][0] + r * off_cv[0], centre[j][1] + r * off_cv[1], centre[j][2] + r * off_cv[2]];
+                let step = seg.min((len - used).max(0.0));
+                let step = if step > 0.000_976_562_5 { step } else { 0.0 };
+                used += step;
+                let dir = unit(sub(target, p), t_seg);
+                p = [p[0] + dir[0] * step, p[1] + dir[1] * step, p[2] + dir[2] * step];
+                out.push(p);
+                t_prev = t_seg;
+            }
+        };
+        // Project a child root onto its scalp triangle to get clamped barycentric weights for UV/colour/skin.
+        let tri_bary = |t: [u32; 3], p: [f32; 3], fallback_idx: usize| -> [f32; 3] {
+            let (a, b, c_pt) = (self.points[t[0] as usize * k], self.points[t[1] as usize * k], self.points[t[2] as usize * k]);
+            let (v0, v1, v2) = (sub(b, a), sub(c_pt, a), sub(p, a));
+            let (d00, d01, d11) = (dot(v0, v0), dot(v0, v1), dot(v1, v1));
+            let denom = d00 * d11 - d01 * d01;
+            if denom.abs() > 1e-12 {
+                let (d20, d21) = (dot(v2, v0), dot(v2, v1));
+                let v = (d11 * d20 - d01 * d21) / denom;
+                let w = (d00 * d21 - d01 * d20) / denom;
+                let u = 1.0 - v - w;
+                let clamped = [u.max(0.0), v.max(0.0), w.max(0.0)];
+                let sum = clamped[0] + clamped[1] + clamped[2];
+                if sum > 1e-9 {
+                    return [clamped[0] / sum, clamped[1] / sum, clamped[2] / sum];
+                }
+            }
+            match t.iter().position(|&x| x as usize == fallback_idx) {
+                Some(0) => [1.0, 0.0, 0.0],
+                Some(1) => [0.0, 1.0, 0.0],
+                Some(_) => [0.0, 0.0, 1.0],
+                None => [1.0 / 3.0; 3],
+            }
+        };
         let clump_seed = self.head.get(0x80..0x84).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) ^ self.seed;
         let mode16 = self.clump_type == 1 && self.guide_tri.len() == self.strands && self.corners.len() == self.strands && self.strands > 0;
         if mode16 {
-            // Mode 16: one strand per thread. Thread m picks guide idx by hash; its clump centre line is
-            // guide idx itself, so the strand starts at C = root(idx) + (1 - p(0)) R T and follows the guide's
-            // shape, pulled back toward it by the profile. The offset axes: A = the surface direction of the
-            // root triangle's u axis (from the corner guides' root UVs), B = A x N. R = the guide's byte 1 (mm).
+            // Mode 16 (`smh_gen_16`): single-guide clump transport. Picks one guide via up to 4
+            // rejection tries against `corners[g][0]` (density byte 0), places the child root on
+            // a unit disk of radius `corners[g][1] * 0.001 * (1 - pull(0))` in the guide root's
+            // tangent plane, and parallel-transports the transverse offset along the guide.
             let total: u32 = self.tri_counts.iter().map(|q| q[1] as u32).sum();
             let n16 = (total as f32 * share).round() as u32;
+            let max_d16 = self.corners.iter().map(|q| q[0]).max().unwrap_or(0) as f32;
             for m in 0..n16 {
                 let mseed = clump_seed ^ m.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15);
                 let mut draws = hairgen::Draws(mseed);
-                let idx = ((draws.next() * self.strands as f32) as usize).min(self.strands - 1);
+                let idx = if max_d16 > 0.0 {
+                    let mut best = 0usize;
+                    let mut best_d = -1.0f32;
+                    let mut picked = None;
+                    for _ in 0..4 {
+                        let cand = ((draws.next() * self.strands as f32) as usize).min(self.strands - 1);
+                        let d = self.corners[cand][0] as f32;
+                        if d > best_d {
+                            best = cand;
+                            best_d = d;
+                        }
+                        if d > 0.0 && draws.next() * max_d16 <= d {
+                            picked = Some(cand);
+                            break;
+                        }
+                    }
+                    picked.unwrap_or(best)
+                } else {
+                    ((draws.next() * self.strands as f32) as usize).min(self.strands - 1)
+                };
                 let Some(&t) = self.roots.get(self.guide_tri[idx] as usize) else { continue };
                 let nr = normal(t);
                 let centre: Vec<[f32; 3]> = self.points[idx * k..idx * k + k].to_vec();
@@ -1587,22 +1687,20 @@ impl Groom {
                 let fa = unit(u_axis.unwrap_or_else(|| in_plane(head)), unit(in_plane(head), [1.0, 0.0, 0.0]));
                 let fb = unit(cross(fa, nr), [0.0, 1.0, 0.0]);
                 let radius = 0.001 * self.corners[idx][1] as f32;
-                let (tx, ty) = ((draws.next() * 2.0 - 1.0) * self.clump_scale[0], (draws.next() * 2.0 - 1.0) * self.clump_scale[1]);
+                let disk_r = draws.next().sqrt();
+                let disk_a = draws.next() * std::f32::consts::TAU;
+                let (tx, ty) = (disk_r * disk_a.cos() * self.clump_scale[0], disk_r * disk_a.sin() * self.clump_scale[1]);
                 let (d_len, d_var) = (draws.next(), draws.next());
                 let len = if self.lengths.len() == self.strands { hairgen::length(self.lengths[idx], d_len, self.length_var) } else { f32::MAX };
-                walk(&mut c.points, &centre, fa, fb, radius, tx, ty, len, nr);
+                walk_transport(&mut c.points, &centre, fa, fb, radius, tx, ty, len, nr);
                 let at = c.points.len() - k;
+                let root_pt = c.points[at];
                 hairgen::apply_style(&mut c.points[at..], &curl, mseed, d_len, fb);
                 // the style frame starts on the root frame's axis, the same for every strand of guide idx (the
                 // generator carries it along from the root frame): the guide's strands curl together into one ringlet
                 style(&mut c.points[at..], nr, d_var, &[(idx, 1.0)], Some(fa));
-                // the strand's guide weights: all on guide idx (its colour, UV and bones)
-                let w = match t.iter().position(|&x| x as usize == idx) {
-                    Some(0) => [1.0, 0.0, 0.0],
-                    Some(1) => [0.0, 1.0, 0.0],
-                    Some(_) => [0.0, 0.0, 1.0],
-                    None => [1.0 / 3.0; 3],
-                };
+                // scalp triangle barycentrics at the child's root (for scalp UV/colour/skin)
+                let w = tri_bary(t, root_pt, idx);
                 c.normals.push(nr);
                 c.guides.push((t, w));
                 c.variants.push(hairgen::variant(d_var, steps(t, w)));
@@ -1613,14 +1711,15 @@ impl Groom {
         let mut acc = 0.0f32;
         let mut clump_id = 0u32;
         for (ti, (&t, q)) in self.roots.iter().zip(&self.tri_counts).enumerate() {
-            let (members, clumps) = (q[1] as u32, q[2].max(1) as u32);
+            let (members, clumps) = (q[1] as u32, if self.clump_type == 2 { 1 } else { q[2].max(1) as u32 });
             if members == 0 {
                 continue;
             }
             let nr = normal(t);
             for ck in 0..clumps {
                 clump_id += 1;
-                let (cseed, b) = hairgen::seed_bary(ti as u32, clump_seed, ck.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995);
+                let (cseed, hashed_b) = hairgen::seed_bary(ti as u32, clump_seed, ck.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995);
+                let b = if self.clump_type == 2 { [1.0 / 3.0; 3] } else { hashed_b };
                 let radius = 0.001 * mix(t, b, &|s| self.corners.get(s).map_or(0.0, |c| c[1] as f32));
                 let centre: Vec<[f32; 3]> = (0..k).map(|j| blend(t, b, j)).collect();
                 // the member frame, fixed for the whole strand: A = the centre line's
@@ -2644,5 +2743,115 @@ mod tests {
         // unmapped skeleton returns None
         assert!(g.guide_skin(0, &std::collections::HashMap::new()).is_none());
         assert!(g.strand_skin([0, 1, 2], [1.0, 0.0, 0.0], &std::collections::HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn mode16_parallel_transports_disk_offset_and_weights_density() {
+        // 3 guides forming a root triangle in XY plane; guide 0 bends 90 degrees (+Z then +X)
+        // with high density (255) and 10mm clump radius; guides 1 and 2 have density 0.
+        let head = vec![0u8; 0xC0];
+        // pull profile at 0x90..0xA0 all 0 => (1 - pull) == 1.0 along full strand
+        let pts = vec![
+            // guide 0: 4 CVs bending from +Z to +X
+            [0.0, 0.0, 0.0], [0.0, 0.0, 0.05], [0.05, 0.0, 0.05], [0.10, 0.0, 0.05],
+            // guide 1
+            [0.1, 0.0, 0.0], [0.1, 0.0, 0.05], [0.15, 0.0, 0.05], [0.20, 0.0, 0.05],
+            // guide 2
+            [0.0, 0.1, 0.0], [0.0, 0.1, 0.05], [0.05, 0.1, 0.05], [0.10, 0.1, 0.05],
+        ];
+        let g = Groom {
+            tint_weight: 1.0,
+            strands: 3,
+            points_per_strand: 4,
+            points: pts,
+            w: vec![0.0; 12],
+            roots: vec![[0, 1, 2]],
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![[0, 60, 1, 0]],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 42,
+            length_var: [0.0, 1.0],
+            head,
+            corners: vec![[255, 10, 0, 0], [0, 10, 0, 0], [0, 10, 0, 0]],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 1,
+            guide_tri: vec![0, 0, 0],
+            twist: vec![],
+            curl: Default::default(),
+            sim: None,
+        };
+        let c = g.coat(1.0);
+        assert_eq!(c.guides.len(), 60);
+        // Density byte 0 rejection puts almost all strands on guide 0 (clump id 1)
+        let on_g0 = c.clumps.iter().filter(|&&id| id == 1).count();
+        assert!(on_g0 >= 50, "expected >=50 strands on dense guide 0, got {on_g0}");
+        // Unit-disk offset stays within 10mm radius at root, and parallel transport preserves
+        // Z-spread perpendicular to the +X tip segment (fixed-axis XY offset would have z == 0.05)
+        let mut max_root_r = 0.0f32;
+        let mut max_tip_dz = 0.0f32;
+        for s in 0..60 {
+            if c.clumps[s] != 1 { continue; }
+            let r0 = c.points[4 * s];
+            let rr = (r0[0] * r0[0] + r0[1] * r0[1]).sqrt();
+            max_root_r = max_root_r.max(rr);
+            let tip = c.points[4 * s + 3];
+            max_tip_dz = max_tip_dz.max((tip[2] - 0.05).abs());
+        }
+        assert!(max_root_r <= 0.0101, "disk offset exceeded 10mm radius: {max_root_r}");
+        assert!(max_tip_dz > 0.004, "parallel transport should carry X offset into Z after 90° bend, got {max_tip_dz}");
+    }
+
+    #[test]
+    fn mode4_places_clump_centre_at_triangle_centroid() {
+        let pts = vec![
+            [0.0, 0.0, 0.0], [0.0, 0.0, 0.1],
+            [0.3, 0.0, 0.0], [0.3, 0.0, 0.1],
+            [0.0, 0.3, 0.0], [0.0, 0.3, 0.1],
+        ];
+        let g = Groom {
+            tint_weight: 1.0,
+            strands: 3,
+            points_per_strand: 2,
+            points: pts,
+            w: vec![0.0; 6],
+            roots: vec![[0, 1, 2]],
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![[0, 10, 4, 0]],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 7,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![[255, 0, 0, 0]; 3],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 2,
+            guide_tri: vec![],
+            twist: vec![],
+            curl: Default::default(),
+            sim: None,
+        };
+        let c = g.coat(1.0);
+        assert_eq!(c.guides.len(), 10);
+        for s in 0..10 {
+            let r = c.points[2 * s];
+            assert!((r[0] - 0.1).abs() < 1e-5 && (r[1] - 0.1).abs() < 1e-5, "not at centroid: {r:?}");
+        }
     }
 }
