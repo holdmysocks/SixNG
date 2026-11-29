@@ -21,11 +21,62 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Shader slot of `speculartex` (`joaat("speculartex")`), whose R/G/B channels
 /// drive Colour Set B wear, curvature Overlay, and Linear Light on
-/// `ped_standard_muv`.
+/// `ped_standard_muv`, and whose A channel carries the garment cutout / alpha
+/// mask on `ped_standard_muv_cutout*` and `ped_standard_muv_alpha*`.
 pub const SPECULAR_PARAM: &str = "c6f46e79";
 /// Shader slot of `speculartex2` (`joaat("speculartex2")`), whose green channel
 /// modulates roughness via pivoted Overlay on `ped_standard_muv`.
 pub const SPECULAR2_PARAM: &str = "739e3d0d";
+/// `joaat("hardalphablend")`: optional cutout edge-sharpening constant (0..1)
+/// on `ped_standard_muv_cutout*`.
+pub const HARD_ALPHA_BLEND_PARAM: &str = "e9437406";
+
+/// `ped_standard_muv_cutout*` shader name hashes: Stage 1 discards on
+/// `speculartex.A < 0.5`, Stage 2 combines `min(speculartex.A, tilematerialmap.A)`
+/// with optional `hardalphablend` sharpening and discards at `< 0.5`.
+pub const PED_MUV_CUTOUT_SHADERS: &[&str] = &[
+    "c78a3e26", // ped_standard_muv_cutout
+    "6f3c7994", // ped_standard_muv_cutout_secmo
+    "6bbcfeda", // ped_standard_lod_muv_cutout
+    "1df84fef", // ped_standard_muv_blendshape_cutout
+];
+
+/// `ped_standard_muv_alpha*` shader name hashes: opacity is
+/// `speculartex.A * tilematerialmap.A`.
+pub const PED_MUV_ALPHA_SHADERS: &[&str] = &[
+    "1c43a65b", // ped_standard_muv_alpha
+    "10cdeb80", // ped_standard_muv_alpha_secmo
+    "9880a0c9", // ped_standard_muv_alpha_blendshape
+    "ff74d1ad", // ped_standard_lod_muv_alpha
+];
+
+pub fn is_muv_cutout(shader_hash: &str) -> bool {
+    PED_MUV_CUTOUT_SHADERS.contains(&shader_hash)
+}
+
+pub fn is_muv_alpha(shader_hash: &str) -> bool {
+    PED_MUV_ALPHA_SHADERS.contains(&shader_hash)
+}
+
+pub fn is_muv_cutout_or_alpha(shader_hash: &str) -> bool {
+    is_muv_cutout(shader_hash) || is_muv_alpha(shader_hash)
+}
+
+/// Apply `ped_standard_muv_cutout`'s `hardalphablend` sharpening around `0.5`:
+/// `eps = max(1e-4, 1 - h)`, `lo = sat(0.5 - eps)`, `hi = sat(0.5 + eps)`,
+/// `lerp(alpha, sat((alpha - lo) / (hi - lo)), h)`. No-op when `h <= 0`.
+pub fn apply_hard_alpha_blend(alpha: f32, hard_alpha_blend: f32) -> f32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let h = hard_alpha_blend.clamp(0.0, 1.0);
+    if h <= 0.0 {
+        return a;
+    }
+    let eps = (1.0 - h).max(1e-4);
+    let lo = (0.5 - eps).clamp(0.0, 1.0);
+    let hi = (0.5 + eps).clamp(0.0, 1.0);
+    let sharp = ((a - lo) / (hi - lo)).clamp(0.0, 1.0);
+    a + (sharp - a) * h
+}
 
 /// One channel of a tiling texture with its mip chain.
 pub struct Tex {
@@ -637,9 +688,15 @@ pub struct Tri {
     /// shares its frame's texture): its texels take `sub` even where the
     /// texture's map has one.
     pub per_vertex: bool,
-    /// Its material is glass: its texels take the tile's material map alpha
-    /// as their alpha (the glass shader's opacity, a0).
+    /// Its material is alpha-blended (`ped_standard_muv_alpha*`): its texels
+    /// take `speculartex.A * tilematerialmap.A` as their alpha.
     pub glass: bool,
+    /// Its material is cutout (`ped_standard_muv_cutout*`): its texels take
+    /// `min(speculartex.A, tilematerialmap.A)` (with optional `hard_alpha`
+    /// sharpening around 0.5) as their alpha.
+    pub cutout: bool,
+    /// `hardalphablend` (`e9437406`, 0..1) when `cutout` is true.
+    pub hard_alpha: f32,
 }
 
 /// A baked garment texture.
@@ -711,8 +768,10 @@ pub fn bake(
     let mut sub = vec![255u8; n];
     // texels whose sub-material is the triangle's part number (`per_vertex`)
     let mut own = vec![false; n];
-    // texels of glass
+    // texels of alpha-blended (`ped_standard_muv_alpha*`) and cutout (`ped_standard_muv_cutout*`)
     let mut clear = vec![false; n];
+    let mut cut = vec![false; n];
+    let mut hard = vec![0f32; n];
     for t in tris {
         let p = t.uv0.map(|q| [q[0] * w as f32, q[1] * h as f32]);
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
@@ -748,6 +807,8 @@ pub fn bake(
                 sub[k] = s;
                 own[k] = t.per_vertex;
                 clear[k] = t.glass;
+                cut[k] = t.cutout;
+                hard[k] = t.hard_alpha;
             }
         }
     }
@@ -766,7 +827,7 @@ pub fn bake(
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let j = ((y + dy).rem_euclid(h as i64) * w as i64 + (x + dx).rem_euclid(w as i64)) as usize;
                     if prev[j] != 255 {
-                        (uv[k], foot[k], sub[k], own[k], clear[k]) = (uv[j], foot[j], prev[j], own[j], clear[j]);
+                        (uv[k], foot[k], sub[k], own[k], clear[k], cut[k], hard[k]) = (uv[j], foot[j], prev[j], own[j], clear[j], cut[j], hard[j]);
                         break;
                     }
                 }
@@ -796,7 +857,7 @@ pub fn bake(
             let s = sub_at(k);
             let flat = main == Some(s);
             let sub_rec = fab.sub_or_first(s);
-            if let Some((spw, sph, spx)) = spec {
+            let spec_a = if let Some((spw, sph, spx)) = spec {
                 let uf = (x as f32 + 0.5) / w as f32;
                 let sp = sample_rgba_bilinear(spw, sph, spx, uf, vf);
                 let want_b = fab.albedo_var > 0.0 && sp[0] > 0.0;
@@ -813,6 +874,7 @@ pub fn bake(
                 for i in 0..3 {
                     row[x * 4 + i] = (srgb(c[i]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
+                sp[3]
             } else {
                 // Fallback without `speculartex`: keep legacy shade G / 125 multiplier
                 let c = if let Some(sr) = sub_rec {
@@ -824,11 +886,19 @@ pub fn bake(
                 for i in 0..3 {
                     row[x * 4 + i] = (srgb(c[i]) * g * 255.0).min(255.0) as u8;
                 }
-            }
-            row[x * 4 + 3] = if clear[k] {
-                // the glass shader's a0 = this x the speculartex alpha (255 on
-                // the lenses looked at; the export does not keep it)
-                fab.cover(s, uv[k], foot[k]).map_or(255, |a| (a * 255.0 + 0.5) as u8)
+                1.0
+            };
+            row[x * 4 + 3] = if cut[k] {
+                // `ped_standard_muv_cutout*`: min(speculartex.A, tilematerialmap.A),
+                // optionally sharpened by `hardalphablend` around 0.5.
+                let tile_a = if sub[k] == 255 { 1.0 } else { fab.cover(s, uv[k], foot[k]).unwrap_or(1.0) };
+                let a = apply_hard_alpha_blend(spec_a.min(tile_a), hard[k]);
+                (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+            } else if clear[k] {
+                // `ped_standard_muv_alpha*`: speculartex.A * tilematerialmap.A
+                let tile_a = if sub[k] == 255 { 1.0 } else { fab.cover(s, uv[k], foot[k]).unwrap_or(1.0) };
+                let a = (spec_a * tile_a).clamp(0.0, 1.0);
+                (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8
             } else if main.is_none() || (flat && sub[k] != 255) {
                 255
             } else {
@@ -872,7 +942,7 @@ mod tests {
     }
 
     fn tri(uv0: [[f32; 2]; 3], sub: u8) -> Tri {
-        Tri { uv0, uv1: uv0, sub, per_vertex: false, glass: false }
+        Tri { uv0, uv1: uv0, sub, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 }
     }
 
     fn full_quad(sub: u8) -> [Tri; 2] {
@@ -1092,5 +1162,87 @@ mod tests {
         let mr2 = &b2.mr_px.as_ref().unwrap()[..4];
         assert!((mr2[1] as i32 - 128).abs() <= 2, "sub2 layer rough mr={mr2:?}");
         assert_eq!(mr2[2], 255, "sub2 layer metal mr={mr2:?}");
+    }
+
+    #[test]
+    fn muv_cutout_and_alpha_shader_hashes_match_joaat() {
+        let cutout_names = [
+            "ped_standard_muv_cutout",
+            "ped_standard_muv_cutout_secmo",
+            "ped_standard_lod_muv_cutout",
+            "ped_standard_muv_blendshape_cutout",
+        ];
+        assert_eq!(cutout_names.len(), PED_MUV_CUTOUT_SHADERS.len());
+        for (&h, &name) in PED_MUV_CUTOUT_SHADERS.iter().zip(&cutout_names) {
+            assert_eq!(format!("{:08x}", crate::meta7a::joaat(name)), h, "{name}");
+            assert!(is_muv_cutout(h));
+            assert!(!is_muv_alpha(h));
+        }
+        let alpha_names = [
+            "ped_standard_muv_alpha",
+            "ped_standard_muv_alpha_secmo",
+            "ped_standard_muv_alpha_blendshape",
+            "ped_standard_lod_muv_alpha",
+        ];
+        assert_eq!(alpha_names.len(), PED_MUV_ALPHA_SHADERS.len());
+        for (&h, &name) in PED_MUV_ALPHA_SHADERS.iter().zip(&alpha_names) {
+            assert_eq!(format!("{:08x}", crate::meta7a::joaat(name)), h, "{name}");
+            assert!(is_muv_alpha(h));
+            assert!(!is_muv_cutout(h));
+        }
+        assert_eq!(format!("{:08x}", crate::meta7a::joaat("hardalphablend")), HARD_ALPHA_BLEND_PARAM);
+    }
+
+    #[test]
+    fn cutout_takes_min_of_spec_alpha_and_tile_cover_while_alpha_multiplies() {
+        let white = [[1.0, 1.0, 1.0]; 3];
+        let fab = Fabric {
+            subs: vec![
+                // Sub 0: tilematerialmap.A = 204 (~0.8)
+                Sub { stops: Some(white), alpha: 1.0, cover: Some(flat(204)), scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, rough_mult: 1.0, rough_blend: 1.0, ..Default::default() },
+                // Sub 1: tilematerialmap.A = 51 (~0.2)
+                Sub { stops: Some(white), alpha: 1.0, cover: Some(flat(51)), scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, rough_mult: 1.0, rough_blend: 1.0, ..Default::default() },
+            ],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+        };
+        // speculartex.A = 102 (~0.4) on left half, 255 (1.0) on right half (4x4 texture)
+        let mut spec = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 4;
+                spec[i..i + 4].copy_from_slice(&[0, 128, 128, if x < 2 { 102 } else { 255 }]);
+            }
+        }
+        // Cutout on sub 0 (tile_a = 0.8): left = min(0.4, 0.8) = 0.4 (~102), right = min(1.0, 0.8) = 0.8 (~204)
+        let mut tris_cut0 = full_quad(0);
+        tris_cut0.iter_mut().for_each(|t| t.cutout = true);
+        let bc0 = bake(4, 4, &spec, Some((4, 4, &spec)), None, &tris_cut0, &fab, &|_, _| None, false, false).unwrap();
+        let alpha_at = |b: &Baked, x: usize, y: usize| b.px[(y * b.w as usize + x) * 4 + 3];
+        assert!((alpha_at(&bc0, 100, 100) as i32 - 102).abs() <= 2, "cut0 left a={}", alpha_at(&bc0, 100, 100));
+        assert!((alpha_at(&bc0, 1900, 100) as i32 - 204).abs() <= 2, "cut0 right a={}", alpha_at(&bc0, 1900, 100));
+
+        // Cutout on sub 1 (tile_a = 0.2): both sides clamped to 0.2 (~51) by tilematerialmap.A
+        let mut tris_cut1 = full_quad(1);
+        tris_cut1.iter_mut().for_each(|t| t.cutout = true);
+        let bc1 = bake(4, 4, &spec, Some((4, 4, &spec)), None, &tris_cut1, &fab, &|_, _| None, false, false).unwrap();
+        assert!((alpha_at(&bc1, 100, 100) as i32 - 51).abs() <= 2, "cut1 left a={}", alpha_at(&bc1, 100, 100));
+        assert!((alpha_at(&bc1, 1900, 100) as i32 - 51).abs() <= 2, "cut1 right a={}", alpha_at(&bc1, 1900, 100));
+
+        // Alpha (`ped_standard_muv_alpha*`) on sub 0 (tile_a = 0.8):
+        // left = 0.4 * 0.8 = 0.32 (~82), right = 1.0 * 0.8 = 0.8 (~204)
+        let mut tris_alpha0 = full_quad(0);
+        tris_alpha0.iter_mut().for_each(|t| t.glass = true);
+        let ba0 = bake(4, 4, &spec, Some((4, 4, &spec)), None, &tris_alpha0, &fab, &|_, _| None, false, false).unwrap();
+        assert!((alpha_at(&ba0, 100, 100) as i32 - 82).abs() <= 2, "alpha0 left a={}", alpha_at(&ba0, 100, 100));
+        assert!((alpha_at(&ba0, 1900, 100) as i32 - 204).abs() <= 2, "alpha0 right a={}", alpha_at(&ba0, 1900, 100));
+
+        // hardalphablend sharpens around 0.5 without moving the 0.5 threshold
+        assert!((apply_hard_alpha_blend(0.4, 0.0) - 0.4).abs() < 1e-6);
+        assert!(apply_hard_alpha_blend(0.4, 0.9) < 0.1);
+        assert!(apply_hard_alpha_blend(0.6, 0.9) > 0.9);
+        assert!((apply_hard_alpha_blend(0.5, 0.9) - 0.5).abs() < 1e-5);
     }
 }

@@ -1030,8 +1030,7 @@ pub struct ModelView {
     pub zoom_after_load: Option<f32>,
     keep_cam_once: bool,
     /// Head bone matrix the hair models were last placed with, and how many.
-    hair_head: Option<Mat4>,
-    hair_head_n: usize,
+    hair_head: HairHeadCache,
     /// Animation clip for the character shown (`anim.rpf`): what is asked
     /// for (`<dictionary>/<clip>`), what is loaded, and the playback state.
     pub ped_clip: PedClip,
@@ -1416,8 +1415,7 @@ impl ModelView {
             shot_acc: (0, Vec::new()),
             zoom_after_load: None,
             keep_cam_once: false,
-            hair_head: None,
-            hair_head_n: 0,
+            hair_head: HairHeadCache::default(),
             ped_clip: PedClip::default(),
             clip_picker: Default::default(),
             ped_pose: PedPose::default(),
@@ -1520,6 +1518,11 @@ impl ModelView {
                         eprintln!("[hair] {note}");
                     }
                     self.hair.gpu = models.iter().map(|m| ren.upload(rs, m, &[])).collect();
+                    // Newly uploaded hair GpuModels start at Mat4::IDENTITY:
+                    // invalidate the cached head-bone transform so the current
+                    // frame re-applies `SKEL_Head * head_shape` even when the
+                    // groom count and head matrix match the previous outfit.
+                    self.hair_head.invalidate();
                     self.hair.status = format!("{} groom(s) shown", models.len());
                     if std::env::var_os("SIXNG_DEBUG_FUR").is_some() {
                         eprintln!("[hair] {} groom(s), {} triangles, selected {:x?}", models.len(), models.iter().map(|m| m.triangles).sum::<usize>(), self.hair.selected);
@@ -1528,6 +1531,7 @@ impl ModelView {
                 Err(e) => {
                     eprintln!("[hair] {e}");
                     self.hair.gpu.clear();
+                    self.hair_head.invalidate();
                     self.hair.status = e;
                 }
             }
@@ -1539,6 +1543,7 @@ impl ModelView {
         self.hair.key = want;
         if self.hair.selected.is_empty() {
             self.hair.gpu.clear();
+            self.hair_head.invalidate();
             self.hair.status.clear();
             return;
         }
@@ -5157,12 +5162,11 @@ impl ModelView {
                 Mat4::from_cols_array(&c)
             });
             let head = shaped.map_or(head, |s| head * s);
-            if self.hair_head != Some(head) || self.hair.gpu.len() != self.hair_head_n {
+            if self.hair_head.needs_apply(head, self.hair.gpu.len()) {
                 for g in self.hair.gpu.iter_mut() {
                     ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
                 }
-                self.hair_head = Some(head);
-                self.hair_head_n = self.hair.gpu.len();
+                self.hair_head.mark_applied(head, self.hair.gpu.len());
             }
         }
         let mut models: Vec<&GpuModel> = self.gpu.iter().collect();
@@ -7147,7 +7151,11 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                 // tinted-glass blend; its texels' alpha becomes the glass
                 // opacity in the bake
                 let mut glass = Vec::new();
-                let lenses: Vec<usize> = by_vertex.iter().copied().filter(|&k| m.materials[k].shader_hash == "1c43a65b" && m.materials[k].alpha_mode == "BLEND").collect();
+                let lenses: Vec<usize> = by_vertex
+                    .iter()
+                    .copied()
+                    .filter(|&k| sixng_core::fabric::is_muv_alpha(&m.materials[k].shader_hash) && m.materials[k].alpha_mode == "BLEND")
+                    .collect();
                 for k in lenses {
                     let mut count = [0usize; 8];
                     for me in m.meshes.iter().filter(|me| me.material == Some(k)) {
@@ -7161,9 +7169,24 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                         glass.push(k);
                     }
                 }
+                // `ped_standard_muv_cutout*` (MASK) takes `min(speculartex.A, tilematerialmap.A)`;
+                // any remaining `ped_standard_muv_alpha*` (BLEND) takes `speculartex.A * tilematerialmap.A`.
+                let cutout: Vec<usize> = mats
+                    .iter()
+                    .copied()
+                    .filter(|&k| sixng_core::fabric::is_muv_cutout(&m.materials[k].shader_hash) || m.materials[k].alpha_mode == "MASK")
+                    .collect();
+                for &k in &mats {
+                    if !cutout.contains(&k)
+                        && !glass.contains(&k)
+                        && (sixng_core::fabric::is_muv_alpha(&m.materials[k].shader_hash) || m.materials[k].alpha_mode == "BLEND")
+                    {
+                        glass.push(k);
+                    }
+                }
                 let spec = speculartex_map(&mat, &[cache, shaped.as_path()]);
                 let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
-                if let Some(main) = crate::fabric::bake(m, &mats, &by_vertex, &glass, i, spec_arg, &fab, &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h), detail) {
+                if let Some(main) = crate::fabric::bake(m, &mats, &by_vertex, &glass, &cutout, i, spec_arg, &fab, &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h), detail) {
                     m.images[i].key = format!("{}#fabric2_{:08x}{}", m.images[i].key, f.preset.unwrap_or(0), if main.is_some() { "d" } else { "" });
                     if let Some((tile, scale, rot)) = main.and_then(|s| fab.detail(s)) {
                         let (w, h, px) = tile.rgba();
@@ -10704,7 +10727,17 @@ fn export_load_shaped(
     // Cached tyres whose shader is the `_lod` tyre variant, from before its
     // placeholder palette (entry 0 pure red) was left unapplied.
     let stale_tyre = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| j.contains("b994d670") && j.contains("GLB COLOR_0 = palette entry"));
-    let stale_cloth = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| j.contains("739e3d0d") && !j.contains("shade_source"));
+    let stale_cloth = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| {
+        (j.contains("739e3d0d") && !j.contains("shade_source"))
+            || ((sixng_core::fabric::PED_MUV_CUTOUT_SHADERS
+                .iter()
+                .chain(sixng_core::fabric::PED_MUV_ALPHA_SHADERS)
+                .any(|h| j.contains(h))
+                || j.contains("\"render_bucket\": \"cutout\"")
+                || j.contains("\"render_bucket\":\"cutout\""))
+                && j.contains("\"shade_source\"")
+                && !j.contains("\"alpha_preserved\""))
+    });
     // Cached character glow layers from before they stopped lighting by their colour map.
     let stale_glow = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| (j.contains("b8916043") || j.contains("2e920e9f")) && j.contains("\"colour_map\""));
     // Cached animal parts from before part skins (eyes, tint-mask coats, fish palettes).
@@ -11308,6 +11341,44 @@ mod tests {
         assert_eq!(m.meshes[0].verts[0].joints[1], 3);
         assert_eq!(m.meshes[1].verts[0].joints[0], 3);
         assert!(m.meshes[0].skinned && m.meshes[1].skinned);
+    }
+
+    #[test]
+    fn hair_head_cache_reapplies_after_gpu_replacement_with_same_count_and_head() {
+        let mut cache = HairHeadCache::default();
+        let head = Mat4::from_translation(Vec3::new(0.0, 0.05, 0.01));
+        assert!(cache.needs_apply(head, 7));
+        cache.mark_applied(head, 7);
+        assert!(!cache.needs_apply(head, 7));
+        // Switching outfits on a shaped character uploads 7 fresh GpuModels at IDENTITY
+        // with the exact same head_shape matrix; invalidation must force re-applying `head`.
+        cache.invalidate();
+        assert!(cache.needs_apply(head, 7));
+    }
+}
+
+/// Tracks the last `SKEL_Head * head_shape` matrix pushed to `hair.gpu` so it
+/// is skipped on idle frames, while invalidating whenever `hair.gpu` is
+/// replaced or cleared (even if the new upload has the same groom count).
+#[derive(Default)]
+struct HairHeadCache {
+    head: Option<Mat4>,
+    count: usize,
+}
+
+impl HairHeadCache {
+    fn invalidate(&mut self) {
+        self.head = None;
+        self.count = 0;
+    }
+
+    fn needs_apply(&self, head: Mat4, gpu_len: usize) -> bool {
+        self.head != Some(head) || self.count != gpu_len
+    }
+
+    fn mark_applied(&mut self, head: Mat4, gpu_len: usize) {
+        self.head = Some(head);
+        self.count = gpu_len;
     }
 }
 

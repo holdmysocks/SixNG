@@ -231,6 +231,13 @@ pub fn untile(raw: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 /// palette row, each texel is that row at the texel's G; without one, G as
 /// grey.
 pub fn bake(shade: &[u8], tint: Option<(&Palette, u8)>) -> Vec<u8> {
+    bake_alpha(shade, tint, false)
+}
+
+/// Like [`bake`], optionally preserving each input texel's alpha channel (for
+/// `ped_standard_muv_cutout*` / `ped_standard_muv_alpha*` when `shade` is
+/// `speculartex`, whose alpha carries the cutout / opacity mask).
+pub fn bake_alpha(shade: &[u8], tint: Option<(&Palette, u8)>, keep_alpha: bool) -> Vec<u8> {
     let mut lut = [[0u8; 3]; 256];
     for (v, c) in lut.iter_mut().enumerate() {
         *c = match tint {
@@ -240,7 +247,7 @@ pub fn bake(shade: &[u8], tint: Option<(&Palette, u8)>) -> Vec<u8> {
     }
     shade.chunks_exact(4).flat_map(|t| {
         let c = lut[t[1] as usize];
-        [c[0], c[1], c[2], 255]
+        [c[0], c[1], c[2], if keep_alpha { t[3] } else { 255 }]
     }).collect()
 }
 
@@ -386,9 +393,12 @@ mod tests {
     #[test]
     fn bake_uses_green_as_shade() {
         let p = palette();
-        let shade = [255u8, 255, 64, 127, 255, 0, 90, 127];
+        let shade = [255u8, 255, 64, 127, 255, 0, 90, 0];
         assert_eq!(bake(&shade, Some((&p, 1))), vec![53, 0, 0, 255, 0, 0, 0, 255]);
         assert_eq!(bake(&shade, None), vec![255, 255, 255, 255, 0, 0, 0, 255]);
+        // Cutout/alpha shaders preserve speculartex.A instead of forcing 255.
+        assert_eq!(bake_alpha(&shade, Some((&p, 1)), true), vec![53, 0, 0, 127, 0, 0, 0, 0]);
+        assert_eq!(bake_alpha(&shade, None, true), vec![255, 255, 255, 127, 0, 0, 0, 0]);
     }
 
     #[test]
