@@ -2717,6 +2717,59 @@ impl ModelView {
         // weapon finishes: the variant presets of the weapon's finish mods, per part type
         let mut finish: Vec<(String, Option<String>)> = Vec::new();
         let mut finish_changed = false;
+        if let Some(builds) = l.info["weapon_builds"].as_array().filter(|a| !a.is_empty()) {
+            let mut sel_sorted = l.selected.clone();
+            sel_sorted.sort_unstable();
+            let build_offs = |b: &serde_json::Value| -> Vec<u64> {
+                b["parts"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).collect()
+            };
+            let build_label = |b: &serde_json::Value| -> String {
+                let pr = b["preset"].as_str().unwrap_or("");
+                let np = b["parts"].as_array().map_or(0, Vec::len);
+                let nf = b["finishes"].as_array().map_or(0, Vec::len);
+                let w = b["weathering"].as_u64().unwrap_or(0);
+                let mut s = format!("{pr} ({np} parts");
+                if nf > 0 {
+                    s.push_str(&format!(", {nf} fin"));
+                }
+                if w > 0 {
+                    s.push_str(&format!(", wear {w}"));
+                }
+                s.push(')');
+                s
+            };
+            let active = builds.iter().find(|b| {
+                let mut bo = build_offs(b);
+                bo.sort_unstable();
+                bo == sel_sorted
+            });
+            ui.horizontal(|ui| {
+                ui.label(format!("Preset ({})", builds.len()));
+                egui::ComboBox::from_id_salt("weapon_build_preset")
+                    .selected_text(active.map(build_label).unwrap_or_else(|| "custom".into()))
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for b in builds {
+                            let on = active.is_some_and(|a| a["preset"] == b["preset"]);
+                            if ui.selectable_label(on, build_label(b)).clicked() && !on {
+                                sel = build_offs(b);
+                                finish = b["finishes"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|pair| {
+                                        let a = pair.as_array()?;
+                                        Some((a.first()?.as_str()?.to_string(), Some(a.get(1)?.as_str()?.to_string())))
+                                    })
+                                    .collect();
+                                changed = true;
+                                finish_changed = true;
+                            }
+                        }
+                    });
+            });
+        }
+        let preset_override_finish = finish_changed;
         if let Some(fs) = l.info["weapon_finishes"].as_array().filter(|a| !a.is_empty()) {
             ui.label(egui::RichText::new("Finishes (the colour variants a weapon's finish mods offer for this part; their names are not recovered, so each is labelled by its colours)").weak());
             let squares = |ui: &mut egui::Ui, o: &serde_json::Value| {
@@ -2752,7 +2805,9 @@ impl ModelView {
                         }
                     });
                     ui.end_row();
-                    finish.push((slot, cur));
+                    if !preset_override_finish {
+                        finish.push((slot, cur));
+                    }
                 }
             });
         }
@@ -6604,6 +6659,12 @@ fn material_presets(ws: &Workspace) -> Option<&'static sixng_core::matlib::Index
     PRESETS.get_or_init(|| sixng_core::matlib::Index::load_or_build(ws).ok()).as_ref()
 }
 
+/// The modular weapon part-set and `8d690ccf` preset catalog, loaded or built once.
+fn weapon_catalog(ws: &Workspace) -> Option<&'static sixng_core::weapon::WeaponCatalog> {
+    static CATALOG: std::sync::OnceLock<Option<sixng_core::weapon::WeaponCatalog>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| sixng_core::weapon::WeaponCatalog::load_or_build(ws)).as_ref()
+}
+
 /// Colour the `weapon` materials of a weapon model from its layered-material
 /// preset (the weapon library names one per model): each sub-material's base
 /// colour, the sub-material of a texel from the material's `materialid`
@@ -8549,8 +8610,18 @@ fn load_query_sel(
     // (receiver, barrel, stock, magazine ...) are separate models that mount
     // on its attach-point bones
     if sixng_core::weapon::is_weapon(name) {
-        let opts = sixng_core::weapon::weapon_options(&ix.entries, name);
+        let wcat = weapon_catalog(ws);
+        let opts = sixng_core::weapon::weapon_options_for(&ix.entries, name, wcat);
         if !opts.is_empty() {
+            let fam = wcat.and_then(|c| c.family(name));
+            let mut model_slot_hex: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+            if let Some(f) = fam {
+                for (sh, mhs) in &f.slots {
+                    for mh in mhs {
+                        model_slot_hex.entry(mh.as_str()).or_insert(sh.as_str());
+                    }
+                }
+            }
             let (selected, parts) = pick(&ix, &opts, &sel);
             let bones = |info: &serde_json::Value| -> Vec<(String, sixng_core::weapon::Mat)> {
                 info["drawable"]["skeleton"]
@@ -8570,10 +8641,18 @@ fn load_query_sel(
             let mut finishes: Vec<serde_json::Value> = Vec::new();
             for p in &parts {
                 let pn = p.name.clone().unwrap_or_default();
+                let pmh = sixng_core::weapon::model_hash(&pn);
+                let cat_slot = model_slot_hex.get(pmh.as_str()).copied();
                 match export_load(&a, p, cache, level) {
                     Ok((mut m, _, pi)) => {
                         let offered = presets.and_then(|ix| Some((ix, ix.weapon_finishes(&pn)?)));
-                        let chosen = offered.and_then(|(_, (slot, list))| finish.get(slot).filter(|pr| list.iter().any(|v| &v.1 == *pr)).map(String::as_str));
+                        let chosen = offered
+                            .and_then(|(ix, (slot, _))| finish.get(slot).filter(|pr| ix.colours(pr).is_some()).map(String::as_str))
+                            .or_else(|| {
+                                let ix = presets?;
+                                let sh = cat_slot?;
+                                finish.get(sh).filter(|pr| ix.colours(pr).is_some()).map(String::as_str)
+                            });
                         if let Some((ix, (slot, list))) = offered {
                             if !finishes.iter().any(|f| f["slot"] == slot) {
                                 let swatch = |pr: &str| -> Vec<String> {
@@ -8591,7 +8670,7 @@ fn load_query_sel(
                                     w.truncate(3);
                                     w.join(" / ")
                                 };
-                                let group = sixng_core::matlib::part_type_name(slot).map(str::to_string).unwrap_or_else(|| sixng_core::weapon::part_slot(name, &pn).unwrap_or_default());
+                                let group = sixng_core::matlib::part_type_name(slot).map(str::to_string).unwrap_or_else(|| sixng_core::weapon::part_slot_any(name, &pn).unwrap_or_default());
                                 finishes.push(serde_json::json!({"slot": slot, "group": group, "part": pn, "selected": chosen,
                                     "options": list.iter().map(|(v, pr)| serde_json::json!({"variant": v, "preset": pr, "colours": swatch(pr), "label": label(pr)})).collect::<Vec<_>>()}));
                             }
@@ -8599,7 +8678,7 @@ fn load_query_sel(
                         if let Some(pr) = presets.and_then(|ix| colour_weapon(&mut m, &pn, ix, cache, chosen)) {
                             coloured.push(format!("{pn}={pr}"));
                         }
-                        got.push((sixng_core::weapon::part_slot(name, &pn).unwrap_or_default(), bones(&pi), m, pn))
+                        got.push((sixng_core::weapon::part_slot_any(name, &pn).unwrap_or_default(), bones(&pi), m, pn))
                     }
                     Err(err) => errs.push(format!("{pn}: {err:#}")),
                 }
@@ -8625,10 +8704,45 @@ fn load_query_sel(
                     None => loose.push(pn),
                 }
             }
+            let opt_by_hash: std::collections::HashMap<String, u64> = opts.iter().map(|o| (sixng_core::weapon::model_hash(&o.name), o.off)).collect();
+            let weapon_builds: Vec<serde_json::Value> = fam
+                .map(|f| {
+                    f.builds
+                        .iter()
+                        .filter_map(|b| {
+                            let mut part_offs: Vec<u64> = Vec::new();
+                            let mut build_finishes: Vec<[&str; 2]> = Vec::new();
+                            for (slot, mh, fin) in &b.parts {
+                                if let Some(&off) = opt_by_hash.get(mh) {
+                                    if !part_offs.contains(&off) {
+                                        part_offs.push(off);
+                                    }
+                                }
+                                if let Some(pr) = fin {
+                                    build_finishes.push([slot.as_str(), pr.as_str()]);
+                                }
+                            }
+                            (!part_offs.is_empty()).then(|| {
+                                serde_json::json!({
+                                    "preset": b.preset,
+                                    "spec": b.spec,
+                                    "weathering": b.weathering,
+                                    "pickup": b.pickup,
+                                    "parts": part_offs,
+                                    "finishes": build_finishes,
+                                })
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut info = info;
             if let Some(o) = info.as_object_mut() {
                 o.insert("assembled_from".into(), serde_json::json!(names));
                 o.insert("parts_without_mount".into(), serde_json::json!(loose));
+                if !weapon_builds.is_empty() {
+                    o.insert("weapon_builds".into(), serde_json::json!(weapon_builds));
+                }
                 if !finishes.is_empty() {
                     o.insert("weapon_finishes".into(), serde_json::json!(finishes));
                     o.insert("weapon_finishes_note".into(), "finishes are the variant presets that the finish mods of a weapon list for the part type of this component (frame, slide, grip, barrel …). No finish mod is a weapon's default mod, so the default is the part's own preset. Variant names are not recovered.".into());
@@ -8637,7 +8751,7 @@ fn load_query_sel(
                     o.insert("weapon_presets".into(), serde_json::json!(coloured));
                     o.insert("weapon_colour_note".into(), "weapon parts take the base colours of their layered-material preset (weapon library of data.rpf), one per sub-material, picked by the part's materialid texture or, without one, per vertex (green byte of the colour stream / 4). The tile texture, the gradient and the tint-mask, dirt and wear layers are not applied.".into());
                 }
-                o.insert("assembly_note".into(), "weapon parts mount on attach-point bones (a part's AAP_<slot> root on the WAP_<slot> bone of the base or of another part). The lowest-numbered variant of each slot is shown: which variant the game gives a weapon by default is not decoded. Parts listed in parts_without_mount found no attach point on this build and are left out.".into());
+                o.insert("assembly_note".into(), "weapon parts mount on attach-point bones (a part's AAP_<slot> root on the WAP_<slot> bone of the base or of another part). Shared attachments (w_at_*) and cross-family parts come from the weapon's 5ad6772f part set; named presets (8d690ccf) evaluate mod-swap conditions (including 349a32ad bundles) and finish overrides. Parts listed in parts_without_mount found no attach point on this build and are left out.".into());
                 if !errs.is_empty() {
                     o.insert("part_errors".into(), serde_json::json!(errs));
                 }
