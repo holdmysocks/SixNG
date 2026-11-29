@@ -5,8 +5,8 @@
 use crate::mapbake::{self, EntRec, LightRec, KIND_NAMES};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 type TileKey = (usize, u32, usize, usize); // layer, z, x, y
@@ -204,14 +204,29 @@ impl MapData {
             ent_grid.add(e.pos[0], e.pos[1], i as u32);
         }
         let sb = std::fs::read(dir.join("strings.json")).unwrap_or_default();
-        let bake_id = fingerprint(&eb) ^ fingerprint(&sb).rotate_left(17);
+        let mut bake_id = fingerprint(&eb) ^ fingerprint(&sb).rotate_left(17);
         let sj: Value = serde_json::from_slice(&sb).unwrap_or_default();
-        let strings: Vec<String> = sj["strings"]
+        let mut strings: Vec<String> = sj["strings"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|s| s.as_str().unwrap_or("").to_string())
             .collect();
+        // Backfill entities whose model_id was missing when entities.bin was
+        // baked (older placements exports missed newly decoded HD drawables and
+        // drawable-dictionary `#member` LOD/SLODs) from `<work>/index/archetype_lod.jsonl`.
+        if let Some(work_dir) = dir.parent() {
+            let t_bf = std::time::Instant::now();
+            let index_path = work_dir.join("index").join("archetype_lod.jsonl");
+            let backfilled = backfill_entities(&mut ents, &mut strings, &index_path);
+            if backfilled > 0 {
+                bake_id ^= (backfilled as u32).wrapping_mul(0x9e37_79b9);
+                eprintln!(
+                    "[map] backfilled {backfilled} unlinked entities from archetype_lod.jsonl in {:.0} ms",
+                    t_bf.elapsed().as_secs_f32() * 1000.0
+                );
+            }
+        }
         // Refresh render-hint proxy bits at load time so newly discovered
         // proxy patterns (e.g. RTGI boxes, shell_proxy SLODs, light blockers)
         // take effect on existing baked maps without requiring a rebake.
@@ -1401,4 +1416,172 @@ fn nice_len(m: f32) -> f32 {
         }
     }
     p
+}
+
+/// Resolve unlinked placements (`model == ""`) at load time against
+/// `<work>/index/archetype_lod.jsonl`, restoring `model`, `name`, conservative
+/// bounding sphere AABB (preserving placement scale), `kind`, and `lod_dist`.
+pub(crate) fn backfill_entities(
+    ents: &mut [EntRec],
+    strings: &mut Vec<String>,
+    index_path: &Path,
+) -> usize {
+    let mut needed: HashSet<u32> = HashSet::new();
+    for e in ents.iter() {
+        if e.arch != 0 && strings.get(e.model as usize).map_or(true, String::is_empty) {
+            needed.insert(e.arch);
+        }
+    }
+    if needed.is_empty() {
+        return 0;
+    }
+    let backfill = mapbake::load_archetype_lod_backfill(index_path, &needed);
+    if backfill.is_empty() {
+        return 0;
+    }
+    let mut str_map: HashMap<String, u32> = strings
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i as u32))
+        .collect();
+    let mut intern = |s: &str, strings: &mut Vec<String>| -> u32 {
+        if let Some(&i) = str_map.get(s) {
+            return i;
+        }
+        let i = strings.len() as u32;
+        strings.push(s.to_string());
+        str_map.insert(s.to_string(), i);
+        i
+    };
+    let inv_sqrt3 = 1.0 / 3.0_f32.sqrt();
+    let mut count = 0usize;
+    for e in ents.iter_mut() {
+        if e.arch == 0 || !strings.get(e.model as usize).map_or(true, String::is_empty) {
+            continue;
+        }
+        let Some(bf) = backfill.get(&e.arch) else {
+            continue;
+        };
+        e.model = intern(&bf.model_id, strings);
+        if !bf.name.is_empty() {
+            e.name = intern(&bf.name, strings);
+        }
+        e.rflags &= !mapbake::RF_PLACEHOLDER;
+        if e.rflags & mapbake::RF_BBOX_UNKNOWN != 0 && bf.bs_radius.is_finite() && bf.bs_radius > 0.01 {
+            let sx = (e.hi[0] - e.lo[0]).abs();
+            let s = if sx > 0.01 && sx < 1000.0 { sx } else { 1.0 };
+            let sz_raw = (e.hi[2] - e.lo[2]).abs();
+            let sz = if sz_raw > 0.01 && sz_raw < 1000.0 { sz_raw } else { 1.0 };
+            let r = bf.bs_radius * inv_sqrt3;
+            let c = bf.bs_centre;
+            e.lo = [(c[0] - r) * s, (c[1] - r) * s, (c[2] - r) * sz];
+            e.hi = [(c[0] + r) * s, (c[1] + r) * s, (c[2] + r) * sz];
+            e.rflags &= !mapbake::RF_BBOX_UNKNOWN;
+        }
+        let nm = strings.get(e.name as usize).map(|s| s.as_str()).unwrap_or("");
+        let bbox = (e.rflags & mapbake::RF_BBOX_UNKNOWN == 0).then_some([
+            e.lo[0], e.lo[1], e.lo[2], e.hi[0], e.hi[1], e.hi[2],
+        ]);
+        e.kind = mapbake::kind_of(nm, e.lod, bbox.as_ref());
+        if e.lod_dist <= 0.0 && bf.lod_dist.is_finite() && bf.lod_dist > 0.0 {
+            e.lod_dist = bf.lod_dist;
+        }
+        count += 1;
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapbake::{RF_BBOX_UNKNOWN, RF_GI_PROXY, RF_PLACEHOLDER};
+
+    fn dummy_ent(arch: u32, lod: u8, name: u32, model: u32, scale_xy: f32, scale_z: f32) -> EntRec {
+        EntRec {
+            pos: [0.0; 3],
+            yaw: 0.0,
+            lo: [-0.5 * scale_xy, -0.5 * scale_xy, 0.0],
+            hi: [0.5 * scale_xy, 0.5 * scale_xy, 1.0 * scale_z],
+            name,
+            model,
+            file: 0,
+            arch,
+            lod,
+            kind: 0,
+            rflags: RF_PLACEHOLDER | RF_BBOX_UNKNOWN,
+            _pad: 0,
+            parent: u32::MAX,
+            lod_dist: -1.0,
+            child_lod_dist: 0.0,
+        }
+    }
+
+    #[test]
+    fn backfill_entities_restores_models_bounds_and_preserves_proxies() {
+        let dir = std::env::temp_dir().join(format!("sixng_bf_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let idx = dir.join("archetype_lod.jsonl");
+        let content = concat!(
+            r#"{"archetype":"c2cc410a","bs_centre":[0.0,0.0,10.0],"bs_radius":56.43,"lod_dist":115.0,"model_id":"levels.rpf@219c8b010","name":"dn_14_structure_05"}"#, "\n",
+            r#"{"archetype":"35be68ae","bs_centre":[0.0,0.0,0.0],"bs_radius":24.0,"lod_dist":220.0,"model_id":"levels.rpf@1d9d8f010#ap_01_blastfence_01_lod","name":"ap_01_blastfence_01_lod"}"#, "\n",
+            r#"{"archetype":"deadbeef","bs_centre":[0.0,0.0,0.0],"bs_radius":10.0,"lod_dist":80.0,"model_id":"levels.rpf@1234000","name":"dn_01_gi_proxy"}"#, "\n",
+            r#"{"archetype":"11111111","bs_centre":[0.0,0.0,0.0],"bs_radius":5.0,"lod_dist":50.0,"model_id":"","name":"still_unlinked"}"#, "\n",
+        );
+        std::fs::write(&idx, content).unwrap();
+
+        let mut strings = vec![
+            String::new(),
+            "c2cc410a".into(),
+            "35be68ae".into(),
+            "deadbeef".into(),
+            "11111111".into(),
+        ];
+        let mut ents = vec![
+            dummy_ent(0xc2cc410a, 0, 1, 0, 1.0, 1.0),
+            dummy_ent(0x35be68ae, 1, 2, 0, 2.0, 2.0),
+            dummy_ent(0xdeadbeef, 0, 3, 0, 1.0, 1.0),
+            dummy_ent(0x11111111, 0, 4, 0, 1.0, 1.0),
+        ];
+
+        let n = backfill_entities(&mut ents, &mut strings, &idx);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(n, 3);
+        // 1. HD skyscraper restored as building with preserved bounding-sphere radius
+        assert_eq!(strings[ents[0].model as usize], "levels.rpf@219c8b010");
+        assert_eq!(strings[ents[0].name as usize], "dn_14_structure_05");
+        assert_eq!(ents[0].rflags & (RF_PLACEHOLDER | RF_BBOX_UNKNOWN), 0);
+        assert_eq!(ents[0].kind, 1);
+        assert!((ents[0].lod_dist - 115.0).abs() < 1e-3);
+        let rad0 = 0.5
+            * ((ents[0].hi[0] - ents[0].lo[0]).powi(2)
+                + (ents[0].hi[1] - ents[0].lo[1]).powi(2)
+                + (ents[0].hi[2] - ents[0].lo[2]).powi(2))
+            .sqrt();
+        assert!((rad0 - 56.43).abs() < 1e-2, "rad0={rad0}");
+
+        // 2. #member LOD1 restored with scale=2 preserved
+        assert_eq!(
+            strings[ents[1].model as usize],
+            "levels.rpf@1d9d8f010#ap_01_blastfence_01_lod"
+        );
+        assert_eq!(ents[1].kind, 4);
+        let rad1 = 0.5
+            * ((ents[1].hi[0] - ents[1].lo[0]).powi(2)
+                + (ents[1].hi[1] - ents[1].lo[1]).powi(2)
+                + (ents[1].hi[2] - ents[1].lo[2]).powi(2))
+            .sqrt();
+        assert!((rad1 - 48.0).abs() < 1e-2, "rad1={rad1}");
+
+        // 3. Newly named proxy gets RF_GI_PROXY once render_hint runs
+        let hint = crate::mapbake::reason_bit(sixng_core::meta7a::render_hint(
+            Some(&strings[ents[2].name as usize]),
+            true,
+        ));
+        assert_eq!(hint, RF_GI_PROXY);
+
+        // 4. Empty model_id entry left untouched
+        assert_eq!(ents[3].model, 0);
+        assert_ne!(ents[3].rflags & RF_PLACEHOLDER, 0);
+    }
 }

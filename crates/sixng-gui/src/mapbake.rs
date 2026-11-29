@@ -15,7 +15,7 @@ use anyhow::{anyhow, Result};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -522,6 +522,90 @@ fn newer_placements(full: PathBuf, out: PathBuf) -> PathBuf {
     }
 }
 
+/// Resolved archetype metadata from `<work>/index/archetype_lod.jsonl`, used
+/// to backfill placements whose `model_id` was missing in older placement
+/// exports (such as drawable-dictionary `#member` LODs and newly resolved HD
+/// models).
+#[derive(Clone, Debug)]
+pub(crate) struct ArchetypeBackfill {
+    pub model_id: String,
+    pub name: String,
+    pub bs_centre: [f32; 3],
+    pub bs_radius: f32,
+    pub lod_dist: f32,
+}
+
+#[derive(Deserialize)]
+struct ArchetypeLodLine {
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    bs_centre: Option<[f32; 3]>,
+    #[serde(default)]
+    bs_radius: Option<f32>,
+    #[serde(default)]
+    lod_dist: Option<f32>,
+}
+
+fn extract_archetype_hex(line: &str) -> Option<u32> {
+    let key = "\"archetype\"";
+    let after = line.get(line.find(key)? + key.len()..)?;
+    let after_colon = after.trim_start().strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    u32::from_str_radix(&rest[..end], 16).ok()
+}
+
+pub(crate) fn load_archetype_lod_backfill(
+    path: &Path,
+    needed: &HashSet<u32>,
+) -> HashMap<u32, ArchetypeBackfill> {
+    let mut out = HashMap::new();
+    if needed.is_empty() {
+        return out;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return out;
+    };
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Some(arch) = extract_archetype_hex(&line) else {
+            continue;
+        };
+        if !needed.contains(&arch) {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<ArchetypeLodLine>(&line) else {
+            continue;
+        };
+        let Some(model_id) = rec.model_id.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        out.insert(
+            arch,
+            ArchetypeBackfill {
+                model_id,
+                name: rec.name.unwrap_or_default(),
+                bs_centre: rec.bs_centre.unwrap_or([0.0; 3]),
+                bs_radius: rec.bs_radius.unwrap_or(0.0),
+                lod_dist: rec.lod_dist.unwrap_or(-1.0),
+            },
+        );
+        if out.len() == needed.len() {
+            break;
+        }
+    }
+    out
+}
+
 pub struct Baker {
     pub work: PathBuf,
     pub out: PathBuf,
@@ -844,6 +928,23 @@ impl Baker {
                 ))
             })
             .collect();
+        let mut needed_archs: HashSet<u32> = HashSet::new();
+        for (_, es) in &parsed {
+            for e in es {
+                if e.model_id.as_deref().map_or(true, str::is_empty) {
+                    if let Some(a) = e.archetype {
+                        if a != 0 {
+                            needed_archs.insert(a as u32);
+                        }
+                    }
+                }
+            }
+        }
+        let backfill = load_archetype_lod_backfill(
+            &self.work.join("index").join("archetype_lod.jsonl"),
+            &needed_archs,
+        );
+        let mut backfilled = 0usize;
         let mut strings = Strings::new();
         let mut file_ids = Vec::new();
         let mut ents = Vec::new();
@@ -855,9 +956,13 @@ impl Baker {
             let parent_file = parent_of.get(&id).cloned();
             file_ids.push(id);
             for e in es {
-                let reason =
-                    sixng_core::meta7a::render_hint(e.name.as_deref(), e.model_id.is_some());
-                let (pi, ld, cld) = e
+                let arch = e.archetype.unwrap_or(0) as u32;
+                let bf = if e.model_id.as_deref().map_or(true, str::is_empty) && arch != 0 {
+                    backfill.get(&arch)
+                } else {
+                    None
+                };
+                let (pi, mut ld, cld) = e
                     .lod
                     .as_ref()
                     .map(|l| {
@@ -871,10 +976,21 @@ impl Baker {
                 if let (Some(pi), Some(pf)) = (pi, &parent_file) {
                     pending.push((ents.len(), pf.clone(), pi));
                 }
+                let model = if let Some(b) = bf {
+                    backfilled += 1;
+                    if ld <= 0.0 && b.lod_dist.is_finite() && b.lod_dist > 0.0 {
+                        ld = b.lod_dist;
+                    }
+                    b.model_id.clone()
+                } else {
+                    e.model_id.unwrap_or_default()
+                };
                 let name = e
                     .name
-                    .unwrap_or_else(|| format!("{:08x}", e.archetype.unwrap_or(0)));
-                let model = e.model_id.unwrap_or_default();
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| bf.filter(|b| !b.name.is_empty()).map(|b| b.name.clone()))
+                    .unwrap_or_else(|| format!("{arch:08x}"));
+                let reason = sixng_core::meta7a::render_hint(Some(&name), !model.is_empty());
                 ents.push(Ent {
                     parent: u32::MAX,
                     lod_dist: ld,
@@ -892,9 +1008,15 @@ impl Baker {
                         .and_then(|l| l.level)
                         .map(|s| lod_level(&s))
                         .unwrap_or(0),
-                    arch: e.archetype.unwrap_or(0) as u32,
+                    arch,
                 });
             }
+        }
+        if backfilled > 0 {
+            log(
+                &self.work,
+                &format!("archetype_lod backfill: {backfilled} placements"),
+            );
         }
         let mut linked = 0usize;
         for (i, pf, pi) in pending {
