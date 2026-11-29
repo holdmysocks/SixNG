@@ -707,8 +707,13 @@ impl Shared {
         });
         let max = device.limits().max_buffer_size;
         let nsz = std::mem::size_of::<Instance>() as u64;
-        // COPY_SRC: `compact` moves models between chunks
-        let g = Pool::new("pool geometry", wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC, 4, G_CHUNK, max);
+        // COPY_SRC: `compact` moves models between chunks; BLAS_INPUT: zero-copy
+        // hardware RT shadow BLAS build directly over pooled vertices/indices.
+        let mut g_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC;
+        if crate::gpu_rt::supported(device) {
+            g_usage |= wgpu::BufferUsages::BLAS_INPUT;
+        }
+        let g = Pool::new("pool geometry", g_usage, 4, G_CHUNK, max);
         let n = Pool::new("pool instances", wgpu::BufferUsages::VERTEX, nsz, N_CHUNK, max);
         // array 0: one white layer, the slot of every missing texture
         let white = device.create_texture(&wgpu::TextureDescriptor {

@@ -19,6 +19,7 @@ mod cells;
 mod fabric;
 mod glb;
 mod gpu_draw;
+mod gpu_rt;
 mod gpu_time;
 mod lights;
 mod livery;
@@ -420,6 +421,34 @@ fn wgpu_options(no_vsync: bool, gpu: Option<String>) -> eframe::egui_wgpu::WgpuC
                     .required_limits
                     .max_binding_array_elements_per_shader_stage
                     .max(adapter.limits().max_binding_array_elements_per_shader_stage.min(crate::gpu_draw::ARRAYS));
+            }
+            // optional hardware ray-traced sun shadows (gpu_rt.rs): requested only
+            // when the adapter advertises EXPERIMENTAL_RAY_QUERY (Vulkan/Metal/DX12-DXC);
+            // non-RT adapters fall back to 4-cascade CSM automatically.
+            let rt_disabled = std::env::var("SIXNG_RT_SHADOWS")
+                .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "FALSE" | "OFF"));
+            if !rt_disabled && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                let al = adapter.limits();
+                d.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+                // SAFETY: EXPERIMENTAL_RAY_QUERY is guarded by adapter.features() above
+                // and used only by opt-in Map 3D shadow ray queries with CSM fallback.
+                d.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+                d.required_limits.max_blas_primitive_count = d
+                    .required_limits
+                    .max_blas_primitive_count
+                    .max(al.max_blas_primitive_count.min(1 << 22));
+                d.required_limits.max_blas_geometry_count = d
+                    .required_limits
+                    .max_blas_geometry_count
+                    .max(al.max_blas_geometry_count.min(1 << 16));
+                d.required_limits.max_tlas_instance_count = d
+                    .required_limits
+                    .max_tlas_instance_count
+                    .max(al.max_tlas_instance_count.min(crate::gpu_rt::MAX_TLAS_INSTANCES));
+                d.required_limits.max_acceleration_structures_per_shader_stage = d
+                    .required_limits
+                    .max_acceleration_structures_per_shader_stage
+                    .max(al.max_acceleration_structures_per_shader_stage.min(4));
             }
             // the mesh shaders read more than wgpu's default 16 textures per stage (sky, shadow cascades, hair
             // lighting tables, materials); ask for what the adapter has, up to 32

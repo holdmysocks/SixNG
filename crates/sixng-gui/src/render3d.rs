@@ -660,6 +660,11 @@ pub struct GpuModel {
     /// Monotonic counter bumped whenever `set_instances_with` updates the
     /// instance buffer (used by the stationary shadow-cascade cache).
     pub inst_ver: u64,
+    /// Stable ID, vertex count, and row-major 3x4 normal-instance transforms
+    /// for hardware RT shadow BLAS/TLAS synchronization (`gpu_rt.rs`).
+    pub rt_id: u64,
+    pub rt_n_verts: u32,
+    pub rt_transforms: Vec<[f32; 12]>,
     pub bbox: [Vec3; 2],
     /// World bounding sphere of the normally drawn instances (centre,
     /// radius), set with the instances; None: unknown (always drawn).
@@ -1051,6 +1056,10 @@ pub struct Renderer3D {
     pipe_shadow_cell: wgpu::RenderPipeline,
     /// Draw sun and moon shadows (3D map).
     pub shadows: bool,
+    /// Hardware ray-traced sun/moon shadows (`gpu_rt.rs`, None on non-RT GPUs or Model Viewer).
+    rt: Option<crate::gpu_rt::RtScene>,
+    /// Use hardware RT shadows when `rt.is_some()` (false falls back to CSM).
+    pub rt_shadows: bool,
     /// Draw calls into the shadow cascades in the last frame.
     pub shadow_draws: u32,
     /// Decal and see-through model draw calls in the last frame (part of `draws`).
@@ -1121,6 +1130,10 @@ pub struct CellGpu {
     pub bytes: u64,
     /// Any placement with a coverage-fallback range (table slot 5).
     pub has_fb: bool,
+    /// Stable ID, cell-local world origin, and vertex count for RT shadow BLAS.
+    pub rt_id: u64,
+    pub origin: [f32; 3],
+    pub n_verts: u32,
 }
 
 /// What a model without stickers binds in their place.
@@ -1387,10 +1400,29 @@ impl Renderer3D {
         let shadow = crate::shadow::ShadowGpu::new(device, hdr, std::mem::size_of::<FrameU>() as u64);
         let atmo = crate::atmo::Atmosphere::new(device, &rs.queue, &shadow);
         let mut shader_src = format!("{}\n{}", include_str!("atmo_common.wgsl"), include_str!("shader.wgsl"));
+        let mut rt = (hdr && crate::gpu_rt::supported(device))
+            .then(|| crate::gpu_rt::RtScene::new(device, &rs.queue));
         if hdr {
             // the map's renderer: no stickers there (see NO_STICKERS)
             let (from, to) = crate::gpu_draw::NO_STICKERS;
             shader_src = shader_src.replace(from, to);
+            if rt.is_some() {
+                if let Some(patched) = crate::gpu_rt::patch_shader(&shader_src) {
+                    shader_src = patched;
+                } else {
+                    rt = None;
+                }
+            }
+        }
+        let rt_shadows = rt.is_some() && crate::gpu_rt::enabled_by_env();
+        if hdr {
+            if rt_shadows {
+                eprintln!("[map3d] hardware RT sun shadows: on (inline ray queries, CSM fallback available)");
+            } else if rt.is_some() {
+                eprintln!("[map3d] hardware RT sun shadows: supported (CSM forced via env)");
+            } else {
+                eprintln!("[map3d] hardware RT sun shadows: off (using 4-cascade CSM)");
+            }
         }
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sixng shader"),
@@ -1518,11 +1550,23 @@ impl Renderer3D {
                 tex_entry(8),
             ],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mesh"),
+        let layout_2 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh (no rt)"),
             bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_mat)],
             immediate_size: 0,
         });
+        let layout = match &rt {
+            Some(r) => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh (rt)"),
+                bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_mat), None, Some(&r.bgl)],
+                immediate_size: 0,
+            }),
+            None => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh"),
+                bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_mat)],
+                immediate_size: 0,
+            }),
+        };
         // the blended draws also read the scene's depth (the water's depth
         // over what lies under it)
         let bgl_scene = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1538,11 +1582,18 @@ impl Renderer3D {
                 count: None,
             }],
         });
-        let layout_blend = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mesh blend"),
-            bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_mat), Some(&bgl_scene)],
-            immediate_size: 0,
-        });
+        let layout_blend = match &rt {
+            Some(r) => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh blend (rt)"),
+                bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_mat), Some(&bgl_scene), Some(&r.bgl)],
+                immediate_size: 0,
+            }),
+            None => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh blend"),
+                bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_mat), Some(&bgl_scene)],
+                immediate_size: 0,
+            }),
+        };
         let layout_frame = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("frame only"),
             bind_group_layouts: &[Some(&bgl_frame)],
@@ -1964,7 +2015,7 @@ impl Renderer3D {
             .collect();
         let pipe_sun_map = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sun shadow"),
-            layout: Some(&layout),
+            layout: Some(&layout_2),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), compilation_options: Default::default(), buffers: &vbufs },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1985,7 +2036,7 @@ impl Renderer3D {
         let depth_frame_bg = frame_bind_group(device, &bgl_frame, &depth_ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &atmo.binds, &hair_luts, &(shadow_tex(1), shadow_sampler.clone(), shadow_tex(1)));
         let pipe_cam_depth = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("camera depth pre-pass"),
-            layout: Some(&layout),
+            layout: Some(&layout_2),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), compilation_options: Default::default(), buffers: &vbufs },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -2005,7 +2056,7 @@ impl Renderer3D {
         let pipe_hair_mask = Some({
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("hair blur mask"),
-                layout: Some(&layout),
+                layout: Some(&layout_2),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), compilation_options: Default::default(), buffers: &vbufs },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -2062,11 +2113,23 @@ impl Renderer3D {
                 },
             ],
         });
-        let layout_cell = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cell"),
+        let layout_cell_2 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cell (no rt)"),
             bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_cell)],
             immediate_size: 0,
         });
+        let layout_cell = match &rt {
+            Some(r) => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("cell (rt)"),
+                bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_cell), None, Some(&r.bgl)],
+                immediate_size: 0,
+            }),
+            None => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("cell"),
+                bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_cell)],
+                immediate_size: 0,
+            }),
+        };
         let cattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float16x2, 2 => Snorm8x4, 3 => Unorm8x4, 4 => Unorm8x4, 5 => Uint16x2];
         let ciattrs = wgpu::vertex_attr_array![8 => Float32x4];
         let cbufs = [
@@ -2169,29 +2232,55 @@ impl Renderer3D {
                 cache: None,
             })
         };
-        let pipe_shadow = shadow_pipe("shadow", &layout, "vs_mesh", "fs_shadow", &vbufs);
-        let pipe_shadow_cell = shadow_pipe("shadow cell", &layout_cell, "vs_cell", "fs_shadow_cell", &cbufs);
+        let pipe_shadow = shadow_pipe("shadow", &layout_2, "vs_mesh", "fs_shadow", &vbufs);
+        let pipe_shadow_cell = shadow_pipe("shadow cell", &layout_cell_2, "vs_cell", "fs_shadow_cell", &cbufs);
         // the map's material table: the same programs reading the shared
         // table and texture arrays (gpu_draw.rs)
         let gd = if hdr { crate::gpu_draw::Shared::new(device, &rs.queue, std::mem::size_of::<MatU>() as u64) } else { None };
-        let gd_src = gd.as_ref().and_then(|_| crate::gpu_draw::shader(include_str!("atmo_common.wgsl"), include_str!("shader.wgsl")));
+        let gd_src = gd.as_ref().and_then(|_| {
+            let s = crate::gpu_draw::shader(include_str!("atmo_common.wgsl"), include_str!("shader.wgsl"))?;
+            if rt.is_some() {
+                crate::gpu_rt::patch_shader(&s)
+            } else {
+                Some(s)
+            }
+        });
         let gd = gd.filter(|_| gd_src.is_some());
         let gd_pipes = gd.as_ref().zip(gd_src).map(|(g, src)| {
             let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("sixng shader (material table)"),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
-            let lay = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mesh (material table)"),
+            let lay_2 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh (material table, no rt)"),
                 bind_group_layouts: &[Some(&bgl_frame), Some(&g.bgl)],
                 immediate_size: 0,
             });
+            let lay = match &rt {
+                Some(r) => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("mesh (material table, rt)"),
+                    bind_group_layouts: &[Some(&bgl_frame), Some(&g.bgl), None, Some(&r.bgl)],
+                    immediate_size: 0,
+                }),
+                None => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("mesh (material table)"),
+                    bind_group_layouts: &[Some(&bgl_frame), Some(&g.bgl)],
+                    immediate_size: 0,
+                }),
+            };
             // see-through surfaces also read the scene's depth (group 2)
-            let lay_blend = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mesh blend (material table)"),
-                bind_group_layouts: &[Some(&bgl_frame), Some(&g.bgl), Some(&bgl_scene)],
-                immediate_size: 0,
-            });
+            let lay_blend = match &rt {
+                Some(r) => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("mesh blend (material table, rt)"),
+                    bind_group_layouts: &[Some(&bgl_frame), Some(&g.bgl), Some(&bgl_scene), Some(&r.bgl)],
+                    immediate_size: 0,
+                }),
+                None => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("mesh blend (material table)"),
+                    bind_group_layouts: &[Some(&bgl_frame), Some(&g.bgl), Some(&bgl_scene)],
+                    immediate_size: 0,
+                }),
+            };
             let mesh = |label: &str,
                         layout: &wgpu::PipelineLayout,
                         fs: &str,
@@ -2235,7 +2324,7 @@ impl Renderer3D {
             };
             let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("shadow (material table)"),
-                layout: Some(&lay),
+                layout: Some(&lay_2),
                 vertex: wgpu::VertexState { module: &m, entry_point: Some(vs_shadow), compilation_options: Default::default(), buffers: &vbufs },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
                 depth_stencil: shadow_ds(),
@@ -2275,6 +2364,8 @@ impl Renderer3D {
             pipe_shadow,
             pipe_shadow_cell,
             shadows: true,
+            rt,
+            rt_shadows,
             shadow_draws: 0,
             late_draws: 0,
             pipe_fb,
@@ -2461,6 +2552,11 @@ impl Uploader {
         c: &crate::cells::CellCpu,
     ) -> CellGpu {
         use crate::cells::{mip_bytes, LAYER_MIPS, LAYER_PX};
+        let rt_flag = if crate::gpu_rt::supported(device) {
+            wgpu::BufferUsages::BLAS_INPUT
+        } else {
+            wgpu::BufferUsages::empty()
+        };
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cell vb"),
             contents: if c.verts.is_empty() {
@@ -2468,7 +2564,7 @@ impl Uploader {
             } else {
                 bytemuck::cast_slice(&c.verts)
             },
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | rt_flag,
         });
         let eb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cell ents"),
@@ -2488,7 +2584,7 @@ impl Uploader {
             } else {
                 bytemuck::cast_slice(&indices)
             },
-            usage: wgpu::BufferUsages::INDEX,
+            usage: wgpu::BufferUsages::INDEX | rt_flag,
         });
         let o = [c.origin[0], c.origin[1], c.origin[2], 0.0f32];
         let inst = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2574,6 +2670,9 @@ impl Uploader {
             groups: c.groups.clone(),
             bytes,
             has_fb: c.ents.iter().any(|e| e[5] > 0.5),
+            rt_id: crate::gpu_rt::next_id(),
+            origin: c.origin,
+            n_verts: c.verts.len() as u32,
         }
     }
 
@@ -2664,6 +2763,11 @@ impl Uploader {
         // creating them is what costs when a model has many parts); sizes
         // rounded up to 4 bytes, as mapped buffers need. A pooled model's
         // are its ranges of the pool's chunks.
+        let rt_flag = if crate::gpu_rt::supported(device) {
+            wgpu::BufferUsages::BLAS_INPUT
+        } else {
+            wgpu::BufferUsages::empty()
+        };
         let (vb, ib) = match &gd {
             Some(h) => (h.buf.clone(), h.buf.clone()),
             None => (
@@ -2671,13 +2775,13 @@ impl Uploader {
                     label: Some("vb"),
                     size: (nv * vsz).max(vsz).next_multiple_of(4),
                     // COPY_DST: morph targets (face expressions) rewrite a mesh's vertices
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | rt_flag,
                     mapped_at_creation: true,
                 }),
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("ib"),
                     size: (ni * 4).max(4),
-                    usage: wgpu::BufferUsages::INDEX,
+                    usage: wgpu::BufferUsages::INDEX | rt_flag,
                     mapped_at_creation: true,
                 }),
             ),
@@ -2814,6 +2918,9 @@ impl Uploader {
             n_fb: 0,
             instance_cap: 1,
             inst_ver: 0,
+            rt_id: crate::gpu_rt::next_id(),
+            rt_n_verts: nv as u32,
+            rt_transforms: vec![crate::gpu_rt::mat4_to_tlas_3x4(&inst[0].m)],
             bbox: [Vec3::from(m.bbox[0]), Vec3::from(m.bbox[1])],
             world: None,
             stencil: 1,
@@ -2983,6 +3090,12 @@ pub fn set_instances_with(
             (m, s)
         }));
     }
+    gm.rt_transforms.clear();
+    gm.rt_transforms.extend(
+        inst.iter()
+            .filter(|i| !i.is_fallback())
+            .map(|i| crate::gpu_rt::mat4_to_tlas_3x4(&i.m)),
+    );
     gm.n_instances = inst.len() as u32;
     gm.n_fb = n_fb as u32;
     gm.inst_ver = gm.inst_ver.wrapping_add(1);
@@ -3911,6 +4024,18 @@ impl Renderer3D {
         h
     }
 
+    /// Whether hardware ray-traced sun/moon shadows should handle this frame.
+    fn rt_shadows_active(&self, look: &Look) -> bool {
+        let light = look.sun_dir.normalize_or_zero();
+        self.hdr
+            && self.shadows
+            && self.rt_shadows
+            && self.rt.is_some()
+            && self.sky.is_some()
+            && look.mode == 0
+            && light.y > 0.02
+    }
+
     fn shadow_plan(
         &self,
         cam: &Camera,
@@ -3918,6 +4043,9 @@ impl Renderer3D {
         aspect: f32,
         scene_hash: u64,
     ) -> Option<([crate::shadow::Cascade; crate::shadow::CASCADES], [bool; crate::shadow::CASCADES])> {
+        if self.rt_shadows_active(look) {
+            return None;
+        }
         let light = look.sun_dir.normalize_or_zero();
         let on = self.hdr && self.shadows && self.sky.is_some() && look.mode == 0 && light.y > 0.02;
         if !on {
@@ -4386,6 +4514,18 @@ impl Renderer3D {
         use crate::shadow::{ShadowU, CASCADES};
         self.shadow_draws = 0;
         SHADOW_TRIS.store(gd.map_or(0, |f| f.tris), std::sync::atomic::Ordering::Relaxed);
+        if self.rt_shadows_active(look) {
+            if let Some(rt) = self.rt.as_mut() {
+                rt.sync(device, enc, models, &self.cells, cam.eye());
+            }
+            self.shadow.drawn = [None; CASCADES];
+            self.shadow.scene_hash = [0; CASCADES];
+            let mut u = ShadowU::default();
+            u.params = [2.0, 1.0, 1.0, 0.0];
+            queue.write_buffer(&self.shadow.ub, 0, bytemuck::bytes_of(&u));
+            self.shadow.frame += 1;
+            return;
+        }
         let Some((cs, due)) = self.shadow_plan(cam, look, aspect, shadow_scene) else {
             self.shadow.drawn = [None; CASCADES];
             self.shadow.scene_hash = [0; CASCADES];
@@ -4845,6 +4985,9 @@ impl Renderer3D {
                 multiview_mask: None,
             });
             crate::gpu_draw::watch::at(0, 5);
+            if let Some(rt) = &self.rt {
+                pass.set_bind_group(3, &rt.bg, &[]);
+            }
             // opaque + mask
             // no render bundles: wgpu 24 never frees a bundle, and with it
             // everything it draws (evicted models stayed in GPU memory)
@@ -4979,6 +5122,9 @@ impl Renderer3D {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some(rt) = &self.rt {
+                pass.set_bind_group(3, &rt.bg, &[]);
+            }
             // blended, back to front by mesh centre
             if look.mode == 0 {
                 late += self.record_late(&mut pass, gdf.as_ref(), &blend_segs, Some(&t.scene_bg), mat_ctx);
