@@ -606,6 +606,7 @@ pub struct PreparedTextures {
     mat_flags_w: Vec<u32>,
     mat_tile: Vec<[f32; 4]>,
     mat_strand: Vec<[f32; 4]>,
+    mat_glass_u: Vec<[[f32; 4]; 4]>,
     slots_of: Vec<Option<(u32, u64)>>,
     /// Total pixel/block bytes of the loaded images.
     pub tex_bytes: usize,
@@ -793,6 +794,7 @@ impl GpuModel {
             u.flags[3] = p.mat_flags_w[k];
             u.tile = p.mat_tile[k];
             u.strand = p.mat_strand[k];
+            u.glass = p.mat_glass_u[k];
             if let Some(h) = &mut self.gd {
                 let (slots, need) = gd_updates[k];
                 h.write_mat_and_slots(k, bytemuck::bytes_of(u), slots, need);
@@ -2853,6 +2855,7 @@ impl Uploader {
         let mut mat_flags_w = Vec::with_capacity(mats.len());
         let mut mat_tile = Vec::with_capacity(mats.len());
         let mut mat_strand = Vec::with_capacity(mats.len());
+        let mut mat_glass_u = Vec::with_capacity(mats.len());
         for m in &mats {
             let u = build_mat_uniform(m, m.base_factor);
             mat_src.push(mat_sources(m));
@@ -2860,6 +2863,7 @@ impl Uploader {
             mat_flags_w.push(u.flags[3]);
             mat_tile.push(u.tile);
             mat_strand.push(u.strand);
+            mat_glass_u.push(u.glass);
         }
         PreparedTextures {
             img_tex,
@@ -2868,6 +2872,7 @@ impl Uploader {
             mat_flags_w,
             mat_tile,
             mat_strand,
+            mat_glass_u,
             slots_of,
             tex_bytes,
             keys,
@@ -3001,6 +3006,8 @@ fn default_material() -> glb::Material {
         ramp: None,
         parts: false,
         occlusion_only: false,
+        verified_rg_pbr: false,
+        multilayer: None,
         skin_spec: None,
         skin_detail: None,
         glass: None,
@@ -3048,6 +3055,9 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         // bit 12: an emissive shader outside the emissive class
         // (a bulb's emissive layer, a neon tube): lit like class 7
         | if mt.lit && mt.class != "emissive" { 0x1000 } else { 0 }
+        // bit 2: verified world RG metallic/roughness in `t_pk` (`speculartex`
+        // or non-vehicle `lyr0materialatex`: metal = R, rough = G, AO = 1)
+        | if mt.verified_rg_pbr { 0x4 } else { 0 }
         // bit 13: the packed map is a vehicle material map, blue = occlusion
         | if mt.occlusion_only { 0x2000 } else { 0 }
         // bit 5: the packed map is ped skin's spec map (green =
@@ -3078,16 +3088,18 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
     MatU {
         base,
         flags: [has, class_id(&mt.class), alpha, gap | mr],
-        // w: 1 = fabric detail tile, 2 = vehicle part ramps (the
-        // palette column map in the tile slot, the rows in the
-        // emissive slot)
-        tile: match (mt.detail, mt.ramp_u.zip(mt.ramp).filter(|_| mt.emissive.is_none()), mt.skin_detail.filter(|_| mt.skin_spec.is_some())) {
-            (Some(d), _, _) => [d.scale, d.rot, d.mean, 1.0],
-            (None, Some(_), _) => [0.0, 0.0, 0.0, 2.0],
-            // ped skin (w stays 0): x occlusion strength, y detail normal
-            // strength, z 1 + translucency bias (0 = no translucency)
-            (None, None, Some(s)) => [s.occlusion, s.strength[1], s.translucency.map_or(0.0, |b| 1.0 + b.clamp(0.0, 1.0)), 0.0],
-            _ => [0.0; 4],
+        // w: 1 = fabric detail tile, 2 = vehicle part ramps, 3 = 2-layer world, 4 = 4-layer ground
+        tile: match mt.multilayer {
+            Some(glb::MultiLayer::Four { .. }) => [0.0, 0.0, 0.0, 4.0],
+            Some(glb::MultiLayer::Two { .. }) => [0.0, 0.0, 0.0, 3.0],
+            None => match (mt.detail, mt.ramp_u.zip(mt.ramp).filter(|_| mt.emissive.is_none()), mt.skin_detail.filter(|_| mt.skin_spec.is_some())) {
+                (Some(d), _, _) => [d.scale, d.rot, d.mean, 1.0],
+                (None, Some(_), _) => [0.0, 0.0, 0.0, 2.0],
+                // ped skin (w stays 0): x occlusion strength, y detail normal
+                // strength, z 1 + translucency bias (0 = no translucency)
+                (None, None, Some(s)) => [s.occlusion, s.strength[1], s.translucency.map_or(0.0, |b| 1.0 + b.clamp(0.0, 1.0)), 0.0],
+                _ => [0.0; 4],
+            },
         },
         emis: [mt.emissive_scale, mt.emissive_tint[0], mt.emissive_tint[1], mt.emissive_tint[2]],
         // ped skin: yz detail UV tiling, w detail colour strength
@@ -3095,19 +3107,33 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
             Some(s) => [1.0, s.uv_scale[0], s.uv_scale[1], s.strength[0]],
             None => [1.0, 0.0, 0.0, 0.0],
         },
-        glass: mt.glass.map_or([[0.0; 4]; 4], |g| {
+        glass: if let Some(g) = mt.glass {
             [
                 [g.absorption[0], g.absorption[1], g.absorption[2], g.absorption_albedo],
                 [g.scattering[0], g.scattering[1], g.scattering[2], g.scattering_albedo],
                 [g.thickness, g.path_cap, g.anisotropy, g.back_front],
                 [g.alpha_divisor, g.opaque_from, g.thickness_mask, 1.0],
             ]
-        }),
+        } else if let Some(ml) = mt.multilayer {
+            ml.params()
+        } else {
+            [[0.0; 4]; 4]
+        },
     }
 }
 
 /// The images a material binds at bindings 1-8 of its group (None: white).
 fn mat_sources(mt: &glb::Material) -> [Option<usize>; 8] {
+    if let Some(ml) = mt.multilayer {
+        return match ml {
+            glb::MultiLayer::Four { lookup, extra, .. } => [
+                mt.base, mt.normal, lookup, extra[0], extra[1], extra[2], extra[3], extra[4],
+            ],
+            glb::MultiLayer::Two { extra, .. } => [
+                mt.base, mt.normal, mt.packed, extra[0], extra[1], extra[2], extra[3], extra[4],
+            ],
+        };
+    }
     [
         mt.base,
         mt.normal,
@@ -5270,5 +5296,42 @@ mod cull_tests {
             assert_eq!(copies[0].2.bytes_per_row, Some(4 * bb));
             assert_eq!(copies[1].2.bytes_per_row, Some(2 * bb));
         }
+    }
+
+    #[test]
+    fn build_mat_uniform_and_sources_for_verified_pbr_and_multilayer() {
+        let mut m = super::default_material();
+        m.base = Some(0);
+        m.normal = Some(1);
+        m.packed = Some(2);
+        m.verified_rg_pbr = true;
+        let u = super::build_mat_uniform(&m, [1.0; 4]);
+        assert_ne!(u.flags[3] & 0x4, 0);
+        assert_eq!(u.flags[3] & 0x2000, 0);
+
+        let p2 = [[0.5, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 2.0, 31.0], [0.0; 4]];
+        m.multilayer = Some(crate::glb::MultiLayer::Two {
+            extra: [Some(3), Some(4), Some(5), Some(6), Some(7)],
+            params: p2,
+        });
+        let u2 = super::build_mat_uniform(&m, [1.0; 4]);
+        assert_eq!(u2.tile[3], 3.0);
+        assert_eq!(u2.glass, p2);
+        assert_eq!(u2.glass[3][3], 0.0);
+        assert_eq!(super::mat_sources(&m), [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7)]);
+
+        let p4 = [[128.0, 128.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 63.0, 0.0]];
+        m.packed = None;
+        m.verified_rg_pbr = false;
+        m.multilayer = Some(crate::glb::MultiLayer::Four {
+            lookup: Some(10),
+            extra: [Some(11), Some(12), Some(13), Some(14), Some(15)],
+            params: p4,
+        });
+        let u4 = super::build_mat_uniform(&m, [1.0; 4]);
+        assert_eq!(u4.tile[3], 4.0);
+        assert_eq!(u4.glass, p4);
+        assert_eq!(u4.glass[3][3], 0.0);
+        assert_eq!(super::mat_sources(&m), [Some(0), Some(1), Some(10), Some(11), Some(12), Some(13), Some(14), Some(15)]);
     }
 }

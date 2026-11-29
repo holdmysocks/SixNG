@@ -237,6 +237,34 @@ pub struct SkinDetail {
     pub translucency: Option<f32>,
 }
 
+/// Multi-layer world material payload mapped into the existing 8 `@group(1)`
+/// texture bindings and `MatU::glass` (with `glass[3][3] = 0.0` so ped-glass
+/// stays disabled).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MultiLayer {
+    /// Two-layer world material (`standard_2lyr*` / `prop_2lyr_batch`, `M.tile.w = 3.0`).
+    /// Extra slots 3..8: `[lyr1_diff, lyr1_nrm, lyr1_mata, control, dirt]`.
+    Two {
+        extra: [Option<usize>; 5],
+        params: [[f32; 4]; 4],
+    },
+    /// Four-layer ground material (`standard_uber_4lyr*`, `M.tile.w = 4.0`).
+    /// Slot 2 = `lookup`, slots 3..8 = `[lyr1_diff, lyr2_diff, lyr3_diff, tint, tint_nrm]`.
+    Four {
+        lookup: Option<usize>,
+        extra: [Option<usize>; 5],
+        params: [[f32; 4]; 4],
+    },
+}
+
+impl MultiLayer {
+    pub fn params(self) -> [[f32; 4]; 4] {
+        match self {
+            MultiLayer::Two { params, .. } | MultiLayer::Four { params, .. } => params,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Material {
     pub name: String,
@@ -288,6 +316,12 @@ pub struct Material {
     /// The packed slot holds a vehicle layer's material map
     /// (`lyr0materialatex`): only its blue channel is used, as occlusion.
     pub occlusion_only: bool,
+    /// The packed slot holds a verified world RG metallic/roughness map
+    /// (`speculartex` `c6f46e79` or non-vehicle `lyr0materialatex` `2bb2ede8`):
+    /// R = metallic, G = roughness, AO = 1.0 (`M.flags.w & 0x4`).
+    pub verified_rg_pbr: bool,
+    /// Two-layer or four-layer world material blending payload (`M.tile.w = 3.0 / 4.0`).
+    pub multilayer: Option<MultiLayer>,
     /// Ped skin (`ped_standard_skin`, `ped_standard_lod_skin`): the packed
     /// slot holds the `speculartex` spec map, whose green is roughness, and
     /// this is the specular factor (`1 + fresnel`; F0 = 0.04 x it).
@@ -550,9 +584,9 @@ fn slot_role(t: &Value) -> String {
     match ph {
         "c8e8c282" => "base_colour".into(),
         "1e77bf4c" | "84c69350" | "58b6e707" => "normal".into(),
-        "739e3d0d" => "packed_rma".into(),
+        "c6f46e79" => "packed_rma".into(),
         "0df47048" => "detail_colour".into(),
-        "c6f46e79" => "detail_normal_or_mask".into(),
+        "739e3d0d" => "detail_normal_or_mask".into(),
         "4d56d7fe" | "2bb2ede8" => "normal_atlas".into(),
         "de84c011" | "4c759bf1" | "27dbd2be" | "7e1f7f44" | "1a016c7e" => "layer_normal".into(),
         "c075f9b6" => "layer_blend_mask".into(),
@@ -886,6 +920,182 @@ fn read_glb_json(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&jbuf)?)
 }
 
+fn is_four_layer_shader(hash: &str, name: &str) -> bool {
+    matches!(
+        hash,
+        "88a32075"
+            | "388f8fb6"
+            | "f8e1f225"
+            | "61fad45c"
+            | "40497278"
+            | "61e09df7"
+            | "0ad54cb9"
+            | "d5bdc029"
+            | "6f968246"
+            | "1ae17fd6"
+            | "5a71e7e1"
+            | "4a579bbf"
+            | "b21f1ba5"
+            | "27e5c49d"
+            | "10098c2c"
+            | "360e396b"
+            | "76fcff28"
+            | "7543cefc"
+    ) || name.starts_with("standard_uber_4lyr")
+}
+
+fn is_two_layer_world_shader(hash: &str, name: &str, parts: bool) -> bool {
+    if parts || name.contains("vehicle") {
+        return false;
+    }
+    matches!(
+        hash,
+        "b217b263" | "1251cae5" | "cd8ceb5e" | "77d8ab27" | "4f0b809b" | "89c8fe07"
+    ) || name.starts_with("standard_2lyr")
+        || name.starts_with("prop_2lyr")
+}
+
+fn json_f32(v: &Value) -> Option<f32> {
+    v.as_f64()
+        .map(|x| x as f32)
+        .filter(|x| x.is_finite())
+}
+
+fn json_f32x4(v: &Value) -> Option<[f32; 4]> {
+    let a = v.as_array()?;
+    if a.len() < 4 {
+        return None;
+    }
+    Some([json_f32(&a[0])?, json_f32(&a[1])?, json_f32(&a[2])?, json_f32(&a[3])?])
+}
+
+fn find_param<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    for &k in keys {
+        if let Some(v) = map.get(k) {
+            return Some(v);
+        }
+    }
+    for (k, v) in map {
+        if keys.iter().any(|&want| k.contains(want)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Pack 4-layer ground uniforms (`M.tile.w = 4.0`, `M.glass[3].w = 0.0`):
+/// - `[0]`: UV0 `[sx, sy, ox, oy]` (`4344d2cc`, default `[128, 128, 0, 0]`)
+/// - `[1]`: UV1 `[sx, sy, ox, oy]` (`9ecaaa1e`, default `[1, 1, 0, 0]`)
+/// - `[2]`: per-layer UV set `[u0, u1, u2, u3]` (`0` = UV0, `1` = UV1, from `724bed95`)
+/// - `[3]`: `[lookup_uv (0/1/2), tint_uv (0/1/2), present_mask_f32, 0.0]`
+fn parse_four_layer_params(
+    ex: &Value,
+    sibling_params: Option<&serde_json::Map<String, Value>>,
+    present_mask: u32,
+) -> [[f32; 4]; 4] {
+    let ml_mat = ex["multilayer"]["params"]["material"].as_object();
+    let ml_per = ex["multilayer"]["params"]["per_layer"].as_array();
+    let get_mat = |keys: &[&str]| {
+        ml_mat
+            .and_then(|m| find_param(m, keys))
+            .or_else(|| sibling_params.and_then(|m| find_param(m, keys)))
+    };
+    let uv0 = get_mat(&["4344d2cc", "uv0scalebias"])
+        .and_then(json_f32x4)
+        .unwrap_or([128.0, 128.0, 0.0, 0.0]);
+    let uv1 = get_mat(&["9ecaaa1e", "uv1scalebias"])
+        .and_then(json_f32x4)
+        .unwrap_or([1.0, 1.0, 0.0, 0.0]);
+    let mut uv_set = [0.0f32; 4];
+    if let Some(per) = ml_per.filter(|a| a.len() >= 4) {
+        for (k, slot) in uv_set.iter_mut().enumerate() {
+            if let Some(v) = per[k]
+                .as_object()
+                .and_then(|m| find_param(m, &["724bed95", "uvset"]))
+                .and_then(json_f32)
+            {
+                *slot = if (v - 1.0).abs() < 0.5 { 0.0 } else { 1.0 };
+            }
+        }
+    } else if let Some(v) = sibling_params
+        .and_then(|m| find_param(m, &["724bed95", "uvset"]))
+        .and_then(json_f32x4)
+    {
+        for k in 0..4 {
+            uv_set[k] = if (v[k] - 1.0).abs() < 0.5 { 0.0 } else { 1.0 };
+        }
+    }
+    let uv_idx = |keys: &[&str]| -> f32 {
+        get_mat(keys)
+            .and_then(json_f32)
+            .map(|v| (v - 1.0).clamp(0.0, 2.0))
+            .unwrap_or(0.0)
+    };
+    let lookup_uv = uv_idx(&["f354f896", "lookupuvset"]);
+    let tint_uv = uv_idx(&["39e5683c", "tinttextureuvset"]);
+    [uv0, uv1, uv_set, [lookup_uv, tint_uv, present_mask as f32, 0.0]]
+}
+
+/// Pack 2-layer world uniforms (`M.tile.w = 3.0`, `M.glass[3].w = 0.0`):
+/// - `[0]`: `[blendsoftness (def 1), blendintensity (def 1), blendoffset (def 0), layer2_alpha (0/1)]`
+/// - `[1]`: `mask_weights` (`[r, g, b, a]` from `59eb15c5`, zeros when no control mask)
+/// - `[2]`: `[mask_invert (0/1), mask_uv (0=UV0, 1=UV1), dirt_uv (def 2), present_mask_f32]`
+/// - `[3]`: `[0, 0, 0, 0]`
+fn parse_two_layer_params(
+    ex: &Value,
+    sibling_params: Option<&serde_json::Map<String, Value>>,
+    has_control: bool,
+    present_mask: u32,
+) -> [[f32; 4]; 4] {
+    let bp = ex["multilayer"]["blend"]["params"].as_object();
+    let get = |keys: &[&str]| {
+        bp.and_then(|m| find_param(m, keys))
+            .or_else(|| sibling_params.and_then(|m| find_param(m, keys)))
+    };
+    let softness = get(&["blendsoftness", "cbc6c5b3"])
+        .and_then(json_f32)
+        .unwrap_or(1.0);
+    let intensity = get(&["blendintensity", "ba3b95db"])
+        .and_then(json_f32)
+        .unwrap_or(1.0);
+    let offset = get(&["blendoffset", "29265d05"])
+        .and_then(json_f32)
+        .unwrap_or(0.0);
+    let layer2_alpha = if get(&["layer2_alpha", "d6de9e14"])
+        .and_then(json_f32)
+        .is_some_and(|x| x != 0.0)
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let mask_weights = if has_control {
+        get(&["mask_weights", "controlfilter", "59eb15c5"])
+            .and_then(json_f32x4)
+            .unwrap_or([1.0, 0.0, 0.0, 0.0])
+    } else {
+        [0.0; 4]
+    };
+    let mask_invert = if get(&["mask_invert", "f208e5ee"])
+        .and_then(json_f32)
+        .is_some_and(|x| x != 0.0)
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let mask_uv = match get(&["mask_uv_pair", "controluvset", "f50070cc"]).and_then(json_f32) {
+        Some(v) if (v - 1.0).abs() < 0.5 => 0.0,
+        _ => 1.0,
+    };
+    [
+        [softness, intensity, offset, layer2_alpha],
+        mask_weights,
+        [mask_invert, mask_uv, 2.0, present_mask as f32],
+        [0.0; 4],
+    ]
+}
+
 fn load_materials_and_images(
     j: &Value,
     dir: &Path,
@@ -1029,7 +1239,10 @@ fn load_materials_and_images(
     };
     // materials
     let mut materials = Vec::new();
-    for m in j["materials"].as_array().cloned().unwrap_or_default() {
+    // Lazily read sibling `model.json` at most once if an older cached GLB has
+    // 2-layer / 4-layer materials without an embedded `extras.multilayer` block.
+    let mut sibling_json: Option<Option<Value>> = None;
+    for (mat_idx, m) in j["materials"].as_array().cloned().unwrap_or_default().into_iter().enumerate() {
         let ex = &m["extras"];
         let class = ex["classification"]["class"]
             .as_str()
@@ -1053,6 +1266,10 @@ fn load_materials_and_images(
                 })
                 .flatten()
         };
+        let is_tiny_entry = |t: &Value| {
+            t["width"].as_u64().is_some_and(|w| w <= 8)
+                && t["height"].as_u64().is_some_and(|h| h <= 8)
+        };
         let tiny: std::collections::HashSet<String> =
             tex_list.iter().filter_map(|t| tiny_png(t)).collect();
         let is_tiny = |p: &Path| {
@@ -1062,15 +1279,40 @@ fn load_materials_and_images(
         let with_png: Vec<&Value> = tex_list.iter().filter(|t| t["png"].is_string()).collect();
         let placeholder_only =
             !with_png.is_empty() && with_png.iter().all(|t| tiny_png(t).is_some());
-        let base = uri_of(&m["pbrMetallicRoughness"]["baseColorTexture"])
+        let mut base = uri_of(&m["pbrMetallicRoughness"]["baseColorTexture"])
             .and_then(|p| add_img(p, true, false, &mut images));
         let base_uv = m["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"].as_u64().unwrap_or(0) as u32;
-        let normal = uri_of(&m["normalTexture"])
+        let mut normal = uri_of(&m["normalTexture"])
             .filter(|p| !opts.base_only && !is_tiny(p))
             .and_then(|p| add_img(p, false, true, &mut images));
         let mut slots = Vec::new();
         let mut packed = None;
         let mut occlusion_only = false;
+        let mut verified_rg_pbr = false;
+        let parts = ex["classification"]["stand_in"] == "parts";
+        let shader_hash_str = ex["shader_name_hash"].as_str().unwrap_or("");
+        let shader_name_str = ex["shader_name"].as_str().unwrap_or("");
+        let is_ped = ex["ped_tint"].is_object() || shader_name_str.starts_with("ped_");
+        let is_weapon = shader_hash_str == "e68a4a98";
+        let is_four_layer = is_four_layer_shader(shader_hash_str, shader_name_str);
+        let is_two_layer = is_two_layer_world_shader(shader_hash_str, shader_name_str, parts);
+        // Helper to resolve a texture slot's path from `png`, or synthesize
+        // `textures/ttpf/<hash64>.png` for pre-BCPack exports so `.ttpf` BCn
+        // streaming can still decode it directly.
+        let entry_path = |t: &Value| -> Option<PathBuf> {
+            if is_tiny_entry(t) {
+                return None;
+            }
+            if let Some(p) = t["png"].as_str() {
+                return Some(out_root.join(p));
+            }
+            if opts.bc && ttpf.is_some() {
+                if let Some(h) = t["hash64"].as_str().filter(|s| s.len() == 16 && u64::from_str_radix(s, 16).is_ok()) {
+                    return Some(out_root.join("textures").join("ttpf").join(format!("{h}.png")));
+                }
+            }
+            None
+        };
         // The export names the emissive map when the shader has its own.
         // Emissive shaders sit in any class (a bulb's emissive layer is
         // cutout, a neon tube opaque): those light by the GLB's emissive
@@ -1088,7 +1330,7 @@ fn load_materials_and_images(
         // Ped skin: its spec map (`speculartex`) is the packed map, read as
         // the game's skin program reads it; `speculartex2` (detail strength
         // and region) goes with the engine detail sheets (`skin_detail`).
-        let skin = matches!(ex["shader_name_hash"].as_str(), Some("210fbc6a" | "8d69edab"));
+        let skin = matches!(shader_hash_str, "210fbc6a" | "8d69edab");
         let mut skin_spec = None;
         if skin && !opts.base_only {
             if let Some(t) = tex_list.iter().find(|t| t["param_hash"] == "c6f46e79" && t["png"].is_string() && tiny_png(t).is_none()) {
@@ -1127,22 +1369,34 @@ fn load_materials_and_images(
             let role = slot_role(&t);
             let (status, mip) = slot_status(&t);
             let png = t["png"].as_str().map(|s| s.to_string());
-            if role == "packed_rma" && !skin && packed.is_none() && !opts.base_only && tiny_png(&t).is_none()
-            {
-                if let Some(p) = &png {
-                    packed = add_img(out_root.join(p), false, false, &mut images);
+            let ph = t["param_hash"].as_str().unwrap_or("");
+            if role == "packed_rma" && !skin && packed.is_none() && !opts.base_only && !is_tiny_entry(&t) {
+                let verified_world = ph == "c6f46e79" && !parts && !is_ped && !is_weapon && !is_four_layer;
+                if let Some(p) = entry_path(&t) {
+                    // Verified world RG metallic/roughness ignores B, so native BC5 is safe.
+                    packed = add_img(p, false, verified_world, &mut images);
+                    if packed.is_some() && verified_world {
+                        verified_rg_pbr = true;
+                    }
                 }
             }
-            // A vehicle layer's material map (`lyr0materialatex`): its blue
-            // channel is an occlusion factor on the diffuse and the specular
-            // side (read from the paint shader); red and green blend the
-            // surface's metalness and roughness, which the export has
-            // already done per model. Not in a Metal 4 build, whose renderer
-            // reads a packed map as roughness / metalness.
-            if t["param_hash"] == "2bb2ede8" && packed.is_none() && !opts.base_only && tiny_png(&t).is_none() && status == "ok" && !crate::METAL4_BUILD {
-                if let Some(p) = &png {
-                    packed = add_img(out_root.join(p), false, false, &mut images);
-                    occlusion_only = packed.is_some();
+            // `lyr0materialatex` (`2bb2ede8`):
+            // - On vehicle `parts`: B is occlusion (`occlusion_only`, `0x2000`).
+            // - On non-vehicle world 2-layer meshes: R = metallic, G = roughness
+            //   (B unread, often 0 on BC5) -> verified RG PBR (`0x4`).
+            if ph == "2bb2ede8" && packed.is_none() && !opts.base_only && !is_tiny_entry(&t) && !is_four_layer {
+                if parts {
+                    if status == "ok" && !crate::METAL4_BUILD {
+                        if let Some(p) = &png {
+                            packed = add_img(out_root.join(p), false, false, &mut images);
+                            occlusion_only = packed.is_some();
+                        }
+                    }
+                } else if let Some(p) = entry_path(&t) {
+                    packed = add_img(p, false, true, &mut images);
+                    if packed.is_some() {
+                        verified_rg_pbr = true;
+                    }
                 }
             }
             // The colour map lights only shaders without an emissive map of
@@ -1158,7 +1412,7 @@ fn load_materials_and_images(
             }
             slots.push(Slot {
                 role,
-                param_hash: t["param_hash"].as_str().unwrap_or("").into(),
+                param_hash: ph.into(),
                 hash: t["hash64"].as_str().unwrap_or("").into(),
                 png,
                 status,
@@ -1169,6 +1423,94 @@ fn load_materials_and_images(
                 ],
                 format: t["format"].as_str().unwrap_or("").into(),
             });
+        }
+        // Multi-layer world material slots (`M.tile.w = 3.0` for 2-layer, `4.0` for 4-layer).
+        let mut multilayer = None;
+        if !opts.base_only && !skin && !parts && emissive.is_none() && (is_four_layer || is_two_layer) {
+            let need_sibling = (is_four_layer && ex["multilayer"]["params"].is_null())
+                || (is_two_layer && ex["multilayer"]["blend"]["params"].is_null());
+            let sib_params = if need_sibling {
+                let sj = sibling_json.get_or_insert_with(|| {
+                    std::fs::read(dir.join("model.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                });
+                sj.as_ref()
+                    .and_then(|v| v["materials"].get(mat_idx))
+                    .and_then(|mm| mm["parameters"].as_object())
+            } else {
+                None
+            };
+            let mut load_slot = |param_idx: Option<u64>,
+                             param_hash: &str,
+                             srgb: bool,
+                             allow_bc5: bool,
+                             images: &mut Vec<Image>|
+             -> Option<usize> {
+                let entry = tex_list
+                    .iter()
+                    .find(|t| t["param_hash"].as_str() == Some(param_hash))
+                    .or_else(|| {
+                        param_idx.and_then(|idx| {
+                            tex_list.iter().find(|t| t["param"].as_u64() == Some(idx))
+                        })
+                    })?;
+                let p = entry_path(entry)?;
+                add_img(p, srgb, allow_bc5, images)
+            };
+            if is_four_layer {
+                if base.is_none() {
+                    base = load_slot(Some(14), "3d10f3b7", true, false, &mut images);
+                }
+                if normal.is_none() {
+                    normal = load_slot(Some(15), "4c759bf1", false, true, &mut images);
+                }
+                let lookup = load_slot(Some(2), "c075f9b6", false, false, &mut images);
+                let l1 = load_slot(Some(12), "ce7b968e", true, false, &mut images);
+                let l2 = load_slot(Some(9), "d883aa9e", true, false, &mut images);
+                let l3 = load_slot(Some(13), "3fb7964f", true, false, &mut images);
+                let tint = load_slot(Some(16), "32b9df09", true, false, &mut images);
+                let tint_nrm = load_slot(Some(8), "7e1f7f44", false, true, &mut images);
+                let present = (lookup.is_some() as u32)
+                    | ((l1.is_some() as u32) << 1)
+                    | ((l2.is_some() as u32) << 2)
+                    | ((l3.is_some() as u32) << 3)
+                    | ((tint.is_some() as u32) << 4)
+                    | ((tint_nrm.is_some() as u32) << 5);
+                if present != 0 {
+                    // 4-layer uses slot 2 for lookup rather than single-layer packed PBR.
+                    packed = None;
+                    verified_rg_pbr = false;
+                    multilayer = Some(MultiLayer::Four {
+                        lookup,
+                        extra: [l1, l2, l3, tint, tint_nrm],
+                        params: parse_four_layer_params(ex, sib_params, present),
+                    });
+                }
+            } else if is_two_layer {
+                if base.is_none() {
+                    base = load_slot(None, "346394ea", true, false, &mut images);
+                }
+                if normal.is_none() {
+                    normal = load_slot(None, "84c69350", false, true, &mut images);
+                }
+                let l1_diff = load_slot(None, "7d4f12e2", true, false, &mut images);
+                let l1_nrm = load_slot(None, "58b6e707", false, true, &mut images);
+                let l1_mata = load_slot(None, "4d56d7fe", false, true, &mut images);
+                let control = load_slot(None, "38ebcdb3", false, false, &mut images);
+                let dirt = load_slot(None, "7485dafb", true, false, &mut images);
+                let present = (l1_diff.is_some() as u32)
+                    | ((l1_nrm.is_some() as u32) << 1)
+                    | ((l1_mata.is_some() as u32) << 2)
+                    | ((control.is_some() as u32) << 3)
+                    | ((dirt.is_some() as u32) << 4);
+                if present != 0 {
+                    multilayer = Some(MultiLayer::Two {
+                        extra: [l1_diff, l1_nrm, l1_mata, control, dirt],
+                        params: parse_two_layer_params(ex, sib_params, control.is_some(), present),
+                    });
+                }
+            }
         }
         let gap = if slots.iter().any(|s| s.status == "flat") {
             "flat"
@@ -1215,29 +1557,31 @@ fn load_materials_and_images(
             // ped clothing, whether or not the texture is in the install
             ped_shade: ex["ped_tint"].is_object() || (base.is_none() && ex["shader_name"].as_str().is_some_and(|s| s.starts_with("ped_")) && tex_list.iter().any(|t| t["param_hash"] == "739e3d0d")),
             detail: None,
-            ramp_u: (ex["classification"]["stand_in"] == "parts" && !opts.base_only)
+            ramp_u: (parts && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "346394ea" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
             ramp: None,
-            wear_mask: (ex["classification"]["stand_in"] == "parts" && !opts.base_only)
+            wear_mask: (parts && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "b9f4bdac" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
-            primer_mask: (ex["classification"]["stand_in"] == "parts" && !opts.base_only)
+            primer_mask: (parts && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "640111c6" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
-            dust_mask: (ex["classification"]["stand_in"] == "parts" && !opts.base_only)
+            dust_mask: (parts && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "fb03ae36" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
-            parts: ex["classification"]["stand_in"] == "parts",
+            parts,
             occlusion_only,
+            verified_rg_pbr,
+            multilayer,
             skin_spec,
             skin_detail,
             emissive_scale,
@@ -1245,7 +1589,7 @@ fn load_materials_and_images(
             emissive_tint: emissive_tint(&m),
             slots,
             gap: gap.into(),
-            shader_hash: ex["shader_name_hash"].as_str().unwrap_or("").into(),
+            shader_hash: shader_hash_str.into(),
             decal,
             glass: None,
         });
@@ -1399,7 +1743,7 @@ pub fn load_with_ttpf(
                 v[i].pos = [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]];
                 v[i].col = [255; 4];
                 v[i].tint = [255; 4];
-                v[i].weights = [255, 0, 0, 0];
+                v[i].weights = if skinned { [255, 0, 0, 0] } else { [0, 0, 0, 0] };
                 for k in 0..3 {
                     lo[k] = lo[k].min(v[i].pos[k]);
                     hi[k] = hi[k].max(v[i].pos[k]);
@@ -1473,10 +1817,18 @@ pub fn load_with_ttpf(
                 for i in 0..n {
                     v[i].zone = [v[i].col[0], 0, 1, 0];
                 }
-            } else if let Some(a) = at["_COLOR1"].as_u64() {
+            }
+            if let Some(a) = at["_COLOR1"].as_u64() {
                 let c = d.u8x4(a as usize)?;
                 for i in 0..n.min(c.len()) {
-                    v[i].zone = [c[i][3], 0, 1, 0];
+                    if !col0 {
+                        v[i].zone = [c[i][3], 0, 1, 0];
+                    }
+                    // Unskinned meshes never read skin weights; carry full `_COLOR1.rgba`
+                    // (2-layer & 4-layer blend weights) without growing Vertex.
+                    if !skinned {
+                        v[i].weights = c[i];
+                    }
                 }
             }
             if let Some(a) = at["_REGION"].as_u64() {
@@ -1647,6 +1999,23 @@ pub fn merge(into: &mut Model, other: Model) {
             for x in [&mut d.spec2, &mut d.normal, &mut d.control] {
                 if let Some(i) = x {
                     *i += img0;
+                }
+            }
+        }
+        if let Some(ml) = &mut m.multilayer {
+            match ml {
+                MultiLayer::Two { extra, .. } => {
+                    for x in extra.iter_mut().flatten() {
+                        *x += img0;
+                    }
+                }
+                MultiLayer::Four { lookup, extra, .. } => {
+                    if let Some(i) = lookup {
+                        *i += img0;
+                    }
+                    for x in extra.iter_mut().flatten() {
+                        *x += img0;
+                    }
                 }
             }
         }
@@ -2028,6 +2397,12 @@ mod merge_tests {
             ramp: None,
             parts: false,
             occlusion_only: false,
+            verified_rg_pbr: false,
+            multilayer: Some(MultiLayer::Four {
+                lookup: Some(1),
+                extra: [Some(2), Some(3), Some(4), Some(5), Some(6)],
+                params: [[0.0; 4]; 4],
+            }),
             skin_spec: Some(1.0),
             skin_detail: Some(SkinDetail { spec2: Some(5), normal: Some(6), control: Some(7), uv_scale: [36.0; 2], strength: [0.5; 2], occlusion: 0.0, translucency: None }),
             emissive_scale: 1.0,
@@ -2052,6 +2427,14 @@ mod merge_tests {
         assert_eq!((m.wear_mask, m.primer_mask, m.dust_mask), (Some(5), Some(6), Some(7)));
         let d = m.skin_detail.unwrap();
         assert_eq!((d.spec2, d.normal, d.control), (Some(8), Some(9), Some(10)));
+        assert_eq!(
+            m.multilayer,
+            Some(MultiLayer::Four {
+                lookup: Some(4),
+                extra: [Some(5), Some(6), Some(7), Some(8), Some(9)],
+                params: [[0.0; 4]; 4],
+            })
+        );
         assert_eq!(a.images.len(), 11);
     }
 }
@@ -2205,5 +2588,86 @@ mod slot_status_tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(mt.materials.len(), 1);
         assert_eq!(mt.materials[0].name, "wall");
+    }
+
+    #[test]
+    fn wave2_slot_roles_multilayer_params_and_color1_weights() {
+        assert_eq!(slot_role(&serde_json::json!({"param_hash": "c6f46e79"})), "packed_rma");
+        assert_eq!(slot_role(&serde_json::json!({"param_hash": "739e3d0d"})), "detail_normal_or_mask");
+
+        let ex4 = serde_json::json!({
+            "multilayer": {
+                "params": {
+                    "material": {
+                        "4344d2cc": [64.0, 64.0, 0.25, 0.5],
+                        "9ecaaa1e": [2.0, 4.0, 0.0, 0.0],
+                        "lookupuvset (f354f896)": 3.0,
+                        "tinttextureuvset (39e5683c)": 2.0
+                    },
+                    "per_layer": [
+                        {"724bed95": 1.0},
+                        {"724bed95": 2.0},
+                        {"724bed95": 1.0},
+                        {"724bed95": 2.0}
+                    ]
+                }
+            }
+        });
+        let p4 = parse_four_layer_params(&ex4, None, 0x3F);
+        assert_eq!(p4[0], [64.0, 64.0, 0.25, 0.5]);
+        assert_eq!(p4[1], [2.0, 4.0, 0.0, 0.0]);
+        assert_eq!(p4[2], [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(p4[3], [2.0, 1.0, 63.0, 0.0]);
+
+        let ex2 = serde_json::json!({
+            "multilayer": {
+                "blend": {
+                    "params": {
+                        "blendsoftness": 0.5,
+                        "blendintensity": 1.5,
+                        "blendoffset": -0.1,
+                        "layer2_alpha": 1.0,
+                        "mask_weights": [0.0, 0.0, 1.0, 0.0],
+                        "mask_invert": 1.0,
+                        "mask_uv_pair": 1.0
+                    }
+                }
+            }
+        });
+        let p2 = parse_two_layer_params(&ex2, None, true, 0x1F);
+        assert_eq!(p2[0], [0.5, 1.5, -0.1, 1.0]);
+        assert_eq!(p2[1], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(p2[2], [1.0, 0.0, 2.0, 31.0]);
+        assert_eq!(p2[3], [0.0, 0.0, 0.0, 0.0]);
+
+        // Unskinned mesh carries `_COLOR1.rgba` in `Vertex::weights`.
+        let prim = sixng_core::gltf::TriPrim {
+            name: "terrain".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: Some(vec![[10, 20, 30, 255], [40, 50, 60, 128], [70, 80, 90, 0]]),
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let groups = vec![sixng_core::gltf::NodeGroup { name: "g".into(), prims: vec![prim] }];
+        let bytes = sixng_core::gltf::mesh_glb_with("m", &groups, &[], &[], serde_json::json!({}), &Default::default());
+        let tmp = std::env::temp_dir().join("sixng_color1_weights_test.glb");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let m = load(&tmp, Path::new(".")).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(m.meshes[0].verts[0].weights, [10, 20, 30, 255]);
+        assert_eq!(m.meshes[0].verts[1].weights, [40, 50, 60, 128]);
+        assert_eq!(m.meshes[0].verts[2].weights, [70, 80, 90, 0]);
+        assert_eq!(m.meshes[0].verts[0].zone[0], 255);
     }
 }

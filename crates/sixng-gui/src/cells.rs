@@ -733,6 +733,8 @@ mod tests {
             ramp: None,
             parts: false,
             occlusion_only: false,
+            verified_rg_pbr: false,
+            multilayer: None,
             skin_spec: None,
             skin_detail: None,
             glass: None,
