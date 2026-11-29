@@ -182,6 +182,7 @@ const STRUCT_NAMES: &[&str] = &[
     "CMapData", "CMapTypes", "CEntityDef", "CBaseArchetypeDef", "CMloArchetypeDef", "CMloInstanceDef", "CMloRoomDef", "CMloPortalDef",
     "CMloEntitySet", "CLightAttrDef", "CExtensionDefLightEffect", "rage__fwInstancedMapData", "rage__fwPropInstanceListDef",
     "rage__fwPropInstanceListDef__InstanceData", "rage__fwGrassInstanceListDef", "rage__fwGrassInstanceListDef__InstanceData",
+    "CPathRegion", "CPathNode", "CPathNodeLink", "CNodeAddress", "CPathVirtualJunction", "CSpawnLink",
 ];
 
 /// The type name of a struct hash, when it is one of the resolved ones.
@@ -984,7 +985,9 @@ mod tests {
         assert_eq!(struct_name(0x0b18_11f1), Some("CMloRoomDef"));
         assert_eq!(struct_name(0xf14a_15be), Some("rage__fwInstancedMapData"));
         assert_eq!(struct_name(0xed86_f522), Some("rage__fwGrassInstanceListDef__InstanceData"));
-        assert_eq!(STRUCT_NAMES.len(), 16);
+        assert_eq!(struct_name(0x0fc3_6cb7), Some("CPathRegion"));
+        assert_eq!(struct_name(0x9799_6dff), Some("CPathVirtualJunction"));
+        assert_eq!(STRUCT_NAMES.len(), 22);
         // the vehicle configuration struct does not resolve
         assert_eq!(struct_name(0x5101_9114), None);
     }

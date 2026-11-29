@@ -4584,6 +4584,7 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
     let cfile: std::sync::Mutex<Vec<&Entry>> = Default::default();
     let rnet_file: std::sync::Mutex<Vec<&Entry>> = Default::default();
     let rsta_file: std::sync::Mutex<Vec<&Entry>> = Default::default();
+    let reg_files: std::sync::Mutex<Vec<crate::paths::PathRegion>> = Default::default();
     let found: Vec<(String, Vec<crate::paths::Node>, Vec<Vec<u8>>)> = entries
         .par_iter()
         .filter_map(|e| {
@@ -4593,6 +4594,13 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
             let m = crate::meta7a::Meta::parse(&r)?;
             let has_n = m.structs.contains_key(&crate::paths::NODE);
             let has_l = m.structs.contains_key(&crate::paths::LINK) && !m.objects(crate::paths::LINK).is_empty();
+            if m.structs.contains_key(&crate::paths::REGION) {
+                if let Some(reg) = crate::paths::path_region(&r, e.id.clone()) {
+                    if let Ok(mut x) = reg_files.lock() {
+                        x.push(reg);
+                    }
+                }
+            }
             if !m.objects(crate::paths::JUNCTION).is_empty() {
                 if let Ok(mut x) = jfile.lock() {
                     x.push(*e);
@@ -4650,12 +4658,40 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
         ),
         None => (None, None, crate::paths::RailNetwork::default()),
     };
+    let mut regions = reg_files.into_inner().unwrap_or_default();
+    regions.sort_by(|a, b| a.region_id.cmp(&b.region_id).then_with(|| a.file.cmp(&b.file)));
+    let tunnels = crate::paths::extract_tunnels(&regions);
+    let drawbridges = crate::paths::extract_drawbridges(&regions, 140.0);
+    let regions_summary = serde_json::json!({
+        "regions": regions.len(),
+        "nodes": regions.iter().map(|r| r.nodes.len()).sum::<usize>(),
+        "links": regions.iter().map(|r| r.links.len()).sum::<usize>(),
+        "boundaries": regions.iter().map(|r| r.boundaries.len()).sum::<usize>(),
+        "virtual_junctions": regions.iter().map(|r| r.virtual_junctions.len()).sum::<usize>(),
+        "spawn_links": regions.iter().map(|r| r.spawn_links.len()).sum::<usize>(),
+        "tunnel_regions": regions.iter().filter(|r| r.has_tunnel).count(),
+        "train_track_regions": regions.iter().filter(|r| r.has_train_track).count(),
+        "tunnels": tunnels.len(),
+        "drawbridges": drawbridges.len(),
+    });
     let dir = out.join("paths").join(a.id.trim_end_matches(".rpf"));
     fs::create_dir_all(&dir)?;
+    let regions_file = if !regions.is_empty() {
+        let rdoc = serde_json::json!({
+            "coordinate_system": "RAGE world space, Z-up, metres",
+            "note": "Per-region full-resolution path files (CPathRegion 0fc36cb7): full CPathNode graph (bit 8 marks the subset promoted to global graph.json), CPathNodeLink (32 B, with LaneWidth, CentralReservationWidth, Tilt), road boundaries (36f1da61, BF_ flags), CPathVirtualJunction height-sample grids (97996dff, MinX/MinY in 1/32 m, MinZ/MaxZ in 1/16 m, u8 HeightSamples), and CSpawnLink entries (ba3e78e9).",
+            "summary": regions_summary,
+            "regions": regions,
+        });
+        crate::atomic::write(dir.join("regions.json"), serde_json::to_vec(&rdoc)?)?;
+        Some("regions.json")
+    } else {
+        None
+    };
     let doc = serde_json::json!({
         "node_file": nf, "link_file": lf,
         "coordinate_system": "RAGE world space, Z-up, metres",
-        "note": "GTA V nodes*.ynd equivalent. speed: m/s from a half float (10/30/40/50 mph values). lanes_to/lanes_from per link direction; almost every link has its reverse. street: joaat of a lower-case location key (`sixng annotate` adds street_key, street_label and street_text). Nodes at z = 0.3 are boat paths.",
+        "note": "GTA V nodes*.ynd equivalent (global GPS/LOD graph; full per-region road graph is in regions.json). speed: m/s from a half float (10/30/40/50 mph values). lanes_to/lanes_from per link direction; almost every link has its reverse. street: joaat of a lower-case location key (`sixng annotate` adds street_key, street_label and street_text). Nodes at z = 0.3 are boat paths.",
         "junction_file": jid,
         "junction_note": "junctions: node = junction node index; entrances with their node and turn paths (start/end points, length, target node); phases = traffic-light phases (duration s, lights as u64 hash + boxId). A junction with phases is signalised.",
         "corridor_file": cid,
@@ -4663,7 +4699,11 @@ pub fn export_paths(a: &ArchiveInfo, entries: &[&Entry], out: &Path, progress: P
         "rail_file": rid,
         "rail_stations_file": rsid,
         "rail_note": "rail (79c42c7c + companion a9dd583f): tracks (0bd917c5, walked along RC_TrainTrack class-11 road nodes), junctions (a5db1937, with switch turn rules 4d68fbe6), and stops (f07e2f7d paired 1-to-1 with 27be6fdc platform descriptors).",
-        "flags_note": "Node flag_names come from the PNF_ enum value hashes (38 of 51 recovered); unnamed bits are bitN. Link flag_names: GpsCanGoBothWays, ShortCut, LeadsToDeadEnd, LeadsFromDeadEnd, SingleTrack are the game's PNLF_ names; [no ambient traffic?] (bit 6) and [two-way road] (bit 10) are inferred. Node road_class_name comes from RC_ enum hashes (10 of 14 recovered).",
+        "regions_file": regions_file,
+        "regions_summary": regions_summary,
+        "tunnels": tunnels,
+        "drawbridges": drawbridges,
+        "flags_note": "Node flag_names come from the PNF_ enum value hashes (41 of 51 recovered; bit 8 marks region nodes promoted to the global graph); unnamed bits are bitN. Link flag_names: GpsCanGoBothWays, ShortCut, LeadsToDeadEnd, LeadsFromDeadEnd, SingleTrack are the game's PNLF_ names; [no ambient traffic?] (bit 6) and [two-way road] (bit 10) are inferred. Node kind_name comes from enum 0fe27c12 (8 of 8 grip classes), road_class_name from RC_ enum hashes (13 of 14 recovered), and boundary flag_names from BF_ (5 of 5).",
         "nodes": nodes, "links": links, "junctions": junctions, "corridors": corridors, "rail": rail,
     });
     crate::atomic::write(dir.join("graph.json"), serde_json::to_vec(&doc)?)?;

@@ -21,6 +21,13 @@ use serde::Serialize;
 
 pub const NODE: u32 = 0x0c69_a100;
 pub const LINK: u32 = 0x0f2d_a4c2;
+/// Per-region full-resolution path file (`CPathRegion`, 104 B; 784 files in `levels.rpf`).
+pub const REGION: u32 = 0x0fc3_6cb7;
+pub const REGION_NODE: u32 = 0xa2a1_07f9;
+pub const REGION_LINK: u32 = 0x7177_e247;
+pub const ROAD_BOUNDARY: u32 = 0x36f1_da61;
+pub const VIRTUAL_JUNCTION: u32 = 0x9799_6dff;
+pub const SPAWN_LINK: u32 = 0xba3e_78e9;
 /// Junction list entries (no GTA V `.ynd` equivalent; own file).
 pub const JUNCTION: u32 = 0xeba8_aebb;
 /// Corridor / GPS shortcut chain entries (`527ce554`, 24 B; own file, root `be1b26a5`).
@@ -37,13 +44,15 @@ pub const RAIL_STATION: u32 = 0x27be_6fdc;
 /// Node flag names (bitset `Flags` at +0x0C, enum `0b354003`, 51 bits).
 /// Recovered from the enum's own value hashes (case-sensitive joaat of
 /// `PNF_<CamelCase>`); `None` = hash not recovered.
+/// Note: bit 8 (`fd4f0d11`) is set on the exact 63,806 region nodes promoted
+/// into the global GPS/LOD node file (`0c69a100`).
 pub const NODE_FLAGS: [Option<&str>; 51] = [
     Some("NoGps"), Some("SlipJunction"), Some("SplitJunction"), Some("WaterNode"), Some("Junction"), Some("InTunnel"), Some("GpsOnly"), Some("SlipLane"),
     None, Some("LowBridge"), Some("River"), None, Some("NoThroughGps"), Some("RiverCrossing"), Some("Bridge"), None,
     None, Some("HighwaySlipRoad"), Some("IsInInterior"), Some("TrainStation"), None, Some("BarrierAhead"), Some("HighwayExitRoad"), Some("HasBikeLane"),
-    Some("IsRaceTrack"), Some("AvoidGps"), Some("NoBigVehicles"), Some("SmallWorkVehicles"), Some("GiveWay"), Some("Stop"), Some("Yield"), None,
-    Some("Crossing"), None, None, Some("Roundabout"), None, Some("DrawBridge"), Some("AirportTaxi"), Some("AirportRunway"),
-    Some("StayInLane"), Some("Elevated"), Some("RoadCrossing"), Some("ManualBarrier"), None, None, None, None,
+    Some("IsRaceTrack"), Some("AvoidGps"), Some("NoBigVehicles"), Some("SmallWorkVehicles"), Some("GiveWay"), Some("Stop"), Some("Yield"), Some("FakeJunction"),
+    Some("Crossing"), None, Some("RailwayCrossing"), Some("Roundabout"), None, Some("DrawBridge"), Some("AirportTaxi"), Some("AirportRunway"),
+    Some("StayInLane"), Some("Elevated"), Some("RoadCrossing"), Some("ManualBarrier"), None, None, Some("HideGPS"), None,
     None, None, Some("UndergroundCarPark"),
 ];
 
@@ -58,12 +67,29 @@ pub const LINK_FLAGS: [&str; 11] = [
 /// Road class enum (`391d8bab` at node +0x2B, 14 values). Recovered from
 /// case-sensitive joaat of `RC_<Name>`; `None` = hash not recovered.
 pub const ROAD_CLASSES: [Option<&str>; 14] = [
-    Some("Highway"), Some("Expressway"), None, None, None, Some("Offroad"), Some("Alleyway"),
+    Some("Highway"), Some("Expressway"), Some("A"), Some("B"), Some("C"), Some("Offroad"), Some("Alleyway"),
     Some("Private"), Some("Restricted"), Some("Service"), Some("CarPark"), Some("TrainTrack"), Some("BikeLane"), None,
 ];
 
+/// Node surface-grip / handling enum (`0fe27c12` at node +0x2A, 8 values).
+pub const NODE_GRIPS: [&str; 8] = [
+    "Default", "OnRoadHighGrip", "OnRoadLowGrip", "OffroadHighGrip",
+    "OffroadMediumGrip", "OffroadLowGrip", "OffroadVeryLowGrip", "StuntHighGrip",
+];
+
+/// Road boundary segment flags (enum `6acbab99` on `36f1da61`, 5 bits, `BF_*`).
+pub const BOUNDARY_FLAGS: [&str; 5] = ["Hard", "Soft", "Entrance", "Water", "LowKerb"];
+
 pub fn road_class_name(rc: u8) -> Option<&'static str> {
     ROAD_CLASSES.get(rc as usize).copied().flatten()
+}
+
+pub fn grip_name(kind: u8) -> Option<&'static str> {
+    NODE_GRIPS.get(kind as usize).copied()
+}
+
+pub fn boundary_flag_names(f: u32) -> Vec<String> {
+    (0..5).filter(|b| f >> b & 1 == 1).map(|b| BOUNDARY_FLAGS[b].to_string()).collect()
 }
 
 pub fn link_flag_names(f: u32) -> Vec<String> {
@@ -90,11 +116,14 @@ pub struct Node {
     pub flag_names: Vec<String>,
     /// Spatial {area, index} key at +0x18; junctions refer to nodes by it.
     pub key: [u16; 2],
-    /// Enum at +0x2A (`0fe27c12`, 8 values, value 0 named "Default"): 1 on most roads.
+    /// Enum at +0x2A (`0fe27c12`, 8 values): surface grip / handling class.
     pub kind: u8,
+    /// Named grip class (`0fe27c12`) where valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_name: Option<&'static str>,
     /// Enum at +0x2B (`391d8bab`, 14 values, `RC_*`): 0 Highway, 1 Expressway,
-    /// 5 Offroad, 6 Alleyway, 7 Private, 8 Restricted, 9 Service, 10 CarPark,
-    /// 11 TrainTrack, 12 BikeLane.
+    /// 2 A, 3 B, 4 C, 5 Offroad, 6 Alleyway, 7 Private, 8 Restricted,
+    /// 9 Service, 10 CarPark, 11 TrainTrack, 12 BikeLane.
     pub road_class: u8,
     /// Named road class (`RC_` prefix dropped) where recovered.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,6 +181,7 @@ pub fn nodes(r: &Resource) -> Vec<Node> {
             flag_names: node_flag_names(r.u64(o + 0x0C)),
             key: [r.u16(o + 0x18), r.u16(o + 0x1A)],
             kind: r.sys[o + 0x2A],
+            kind_name: grip_name(r.sys[o + 0x2A]),
             road_class: r.sys[o + 0x2B],
             road_class_name: road_class_name(r.sys[o + 0x2B]),
             num_links: r.sys[o + 0x2C],
@@ -281,6 +311,15 @@ pub fn junctions(r: &Resource, nodes: &[Node]) -> Vec<Junction> {
 /// `t52` array (`type = 82`): `{u64 pool_ref, u16 count, u16 capacity}`.
 fn arr52(m: &Meta, o: usize) -> (usize, usize) {
     let n = m.r.u16(o + 8) as usize;
+    match m.ptr(m.r.u64(o)) {
+        Some((_, p)) if n > 0 => (p, n),
+        _ => (0, 0),
+    }
+}
+
+/// `t56` array (`type = 86`): `{u64 pool_ref, u32 count, u32 capacity}`.
+fn arr56(m: &Meta, o: usize) -> (usize, usize) {
+    let n = m.r.u32(o + 8) as usize;
     match m.ptr(m.r.u64(o)) {
         Some((_, p)) if n > 0 => (p, n),
         _ => (0, 0),
@@ -572,6 +611,457 @@ pub fn rail_network(net: &Resource, stations: Option<&Resource>, nodes: &[Node],
     RailNetwork { tracks, junctions, stops }
 }
 
+/// Full-resolution road node inside a per-region `CPathRegion` (`a2a107f9`, 52 B).
+#[derive(Debug, Clone, Serialize)]
+pub struct RegionNode {
+    /// RAGE world space, Z-up, metres.
+    pub p: [f32; 3],
+    /// Own `{region, index}` address (`Address`, +0x14).
+    pub address: [u16; 2],
+    /// Corridor / junction endpoint addresses (`3374d50e` +0x18, `2522b86a` +0x1C).
+    pub junction_a: [u16; 2],
+    pub junction_b: [u16; 2],
+    /// Street-name hash (`StreetName`, +0x20).
+    pub street: String,
+    /// Speed limit, m/s (`SpeedLimit`, f16 at +0x24).
+    pub speed: f32,
+    pub flags: String,
+    pub flag_names: Vec<String>,
+    /// True when bit 8 (`fd4f0d11`) is set: this node is promoted into the global GPS/LOD file (`0c69a100`).
+    pub in_global_graph: bool,
+    /// Distance along the road corridor in metres (`f10ed01e`, +0x28).
+    pub corridor_dist: u16,
+    /// Surface grip / handling enum (`0fe27c12`, +0x2A).
+    pub kind: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_name: Option<&'static str>,
+    /// Road class enum (`391d8bab`, +0x2B).
+    pub road_class: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub road_class_name: Option<&'static str>,
+    pub num_links: u8,
+    pub density: u8,
+    pub group: u8,
+}
+
+/// Full-resolution road link inside a `CPathRegion` (`CPathNodeLink` `7177e247`, 32 B).
+#[derive(Debug, Clone, Serialize)]
+pub struct RegionLink {
+    /// `SourceNode` (+0x00) and `OtherNode` (+0x04) `{region, index}` addresses.
+    pub from: [u16; 2],
+    pub to: [u16; 2],
+    /// Lane width in metres (`LaneWidth`, +0x08).
+    pub lane_width: f32,
+    /// Median / central-reservation width in metres (`CentralReservationWidth`, +0x0C).
+    pub central_reservation_width: f32,
+    /// Lateral / camber offset (`941373af`, +0x10).
+    pub offset_m: f32,
+    pub flags: u32,
+    pub flag_names: Vec<String>,
+    /// Banking / cross-slope tilt byte (`Tilt`, +0x18).
+    pub tilt: u8,
+    pub lanes_to: u8,
+    pub lanes_from: u8,
+    /// Segment length in metres (`Distance`, +0x1C).
+    pub distance: u8,
+}
+
+/// Road boundary / curb / guardrail / water-edge segment (`36f1da61`, 44 B).
+#[derive(Debug, Clone, Serialize)]
+pub struct RoadBoundary {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub inside_normal: [f32; 3],
+    pub node: [u16; 2],
+    pub flags: u32,
+    pub flag_names: Vec<String>,
+}
+
+/// Virtual junction road-surface heightmap (`CPathVirtualJunction` `97996dff`, 24 B)
+/// paired with its slice of `HeightSamples` (`u8`s linearly mapped to `[min_z, max_z]`).
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualJunction {
+    pub node: [u16; 2],
+    /// Fixed-point world XY origin (`MinX / 32`, `MinY / 32`, metres).
+    pub min_x: f32,
+    pub min_y: f32,
+    /// Fixed-point world Z bounds (`df2cf7ff / 16`, `MaxZ / 16`, metres).
+    pub min_z: f32,
+    pub max_z: f32,
+    pub cols: u8,
+    pub rows: u8,
+    pub sample_offset: u16,
+    pub samples: Vec<u8>,
+}
+
+/// Ambient vehicle spawn link (`CSpawnLink` `ba3e78e9`, 52 B).
+#[derive(Debug, Clone, Serialize)]
+pub struct SpawnLink {
+    pub from: [u16; 2],
+    pub to: [u16; 2],
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    /// Heading in radians (`LinkHeading`, +0x20).
+    pub heading: f32,
+    /// Link length in metres (`LinkLength`, +0x24).
+    pub length: f32,
+    pub num_lanes: u8,
+    pub highway: bool,
+    pub road_class: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub road_class_name: Option<&'static str>,
+}
+
+/// Decoded per-region path file (`CPathRegion` `0fc36cb7`, 104 B).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PathRegion {
+    pub file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region_id: Option<u16>,
+    pub has_tunnel: bool,
+    pub has_train_track: bool,
+    pub nodes: Vec<RegionNode>,
+    pub links: Vec<RegionLink>,
+    pub boundaries: Vec<RoadBoundary>,
+    pub virtual_junctions: Vec<VirtualJunction>,
+    pub spawn_links: Vec<SpawnLink>,
+}
+
+/// Decode one per-region `CPathRegion` (`0fc36cb7`) meta resource.
+pub fn path_region(r: &Resource, file: String) -> Option<PathRegion> {
+    let m = Meta::parse(r)?;
+    let root = m.objects(REGION).into_iter().next()?;
+    if root + 104 > r.sys.len() {
+        return None;
+    }
+    let v3 = |o: usize| [r.f32(o), r.f32(o + 4), r.f32(o + 8)];
+    let addr = |o: usize| [r.u16(o), r.u16(o + 2)];
+
+    let (np, nn) = arr52(&m, root);
+    let nodes: Vec<RegionNode> = (0..nn)
+        .filter_map(|k| {
+            let o = np + 52 * k;
+            if o + 52 > r.sys.len() {
+                return None;
+            }
+            let fl = r.u64(o + 0x0C);
+            let kind = r.sys[o + 0x2A];
+            let rc = r.sys[o + 0x2B];
+            Some(RegionNode {
+                p: v3(o),
+                address: addr(o + 0x14),
+                junction_a: addr(o + 0x18),
+                junction_b: addr(o + 0x1C),
+                street: format!("{:08x}", r.u32(o + 0x20)),
+                speed: f16(r.u16(o + 0x24)),
+                flags: format!("{fl:016x}"),
+                flag_names: node_flag_names(fl),
+                in_global_graph: (fl >> 8) & 1 == 1,
+                corridor_dist: r.u16(o + 0x28),
+                kind,
+                kind_name: grip_name(kind),
+                road_class: rc,
+                road_class_name: road_class_name(rc),
+                num_links: r.sys[o + 0x2C],
+                density: r.sys[o + 0x2D],
+                group: r.sys[o + 0x2F],
+            })
+        })
+        .collect();
+
+    let (lp, ln) = arr52(&m, root + 0x10);
+    let links: Vec<RegionLink> = (0..ln)
+        .filter_map(|k| {
+            let o = lp + 32 * k;
+            if o + 32 > r.sys.len() {
+                return None;
+            }
+            let fl = r.u32(o + 0x14);
+            Some(RegionLink {
+                from: addr(o),
+                to: addr(o + 4),
+                lane_width: r.f32(o + 8),
+                central_reservation_width: r.f32(o + 0x0C),
+                offset_m: r.f32(o + 0x10),
+                flags: fl,
+                flag_names: link_flag_names(fl),
+                tilt: r.sys[o + 0x18],
+                lanes_to: r.sys[o + 0x1A],
+                lanes_from: r.sys[o + 0x1B],
+                distance: r.sys[o + 0x1C],
+            })
+        })
+        .collect();
+
+    let (hsp, hsn) = arr56(&m, root + 0x30);
+    let height_samples = if hsn > 0 && hsp + hsn <= r.sys.len() { &r.sys[hsp..hsp + hsn] } else { &[] };
+
+    let (vp, vn) = arr52(&m, root + 0x20);
+    let virtual_junctions: Vec<VirtualJunction> = (0..vn)
+        .filter_map(|k| {
+            let o = vp + 24 * k;
+            if o + 24 > r.sys.len() {
+                return None;
+            }
+            let max_z = (r.u16(o + 4) as i16) as f32 / 16.0;
+            let min_x = (r.u32(o + 8) as i32) as f32 / 32.0;
+            let min_y = (r.u32(o + 0x0C) as i32) as f32 / 32.0;
+            let min_z = (r.u16(o + 0x10) as i16) as f32 / 16.0;
+            let sample_offset = r.u16(o + 0x12);
+            let cols = r.sys[o + 0x14];
+            let rows = r.sys[o + 0x15];
+            let start = sample_offset as usize;
+            let len = cols as usize * rows as usize;
+            let samples = height_samples.get(start..start.saturating_add(len)).map(|s| s.to_vec()).unwrap_or_default();
+            Some(VirtualJunction { node: addr(o), min_x, min_y, min_z, max_z, cols, rows, sample_offset, samples })
+        })
+        .collect();
+
+    let (bp, bn) = arr52(&m, root + 0x40);
+    let boundaries: Vec<RoadBoundary> = (0..bn)
+        .filter_map(|k| {
+            let o = bp + 44 * k;
+            if o + 44 > r.sys.len() {
+                return None;
+            }
+            let fl = r.u32(o + 0x28);
+            Some(RoadBoundary {
+                start: v3(o),
+                end: v3(o + 0x0C),
+                inside_normal: v3(o + 0x18),
+                node: addr(o + 0x24),
+                flags: fl,
+                flag_names: boundary_flag_names(fl),
+            })
+        })
+        .collect();
+
+    let (sp, sn) = arr52(&m, root + 0x50);
+    let spawn_links: Vec<SpawnLink> = (0..sn)
+        .filter_map(|k| {
+            let o = sp + 52 * k;
+            if o + 52 > r.sys.len() {
+                return None;
+            }
+            let rc = r.sys[o + 0x32];
+            Some(SpawnLink {
+                from: addr(o),
+                to: addr(o + 4),
+                pos: v3(o + 8),
+                dir: v3(o + 0x14),
+                heading: r.f32(o + 0x20),
+                length: r.f32(o + 0x24),
+                num_lanes: r.sys[o + 0x2E],
+                highway: r.sys[o + 0x30] != 0,
+                road_class: rc,
+                road_class_name: road_class_name(rc),
+            })
+        })
+        .collect();
+
+    let region_id = nodes.first().map(|n| n.address[0]);
+    Some(PathRegion {
+        file,
+        region_id,
+        has_tunnel: r.sys[root + 0x60] != 0,
+        has_train_track: r.sys[root + 0x61] != 0,
+        nodes,
+        links,
+        boundaries,
+        virtual_junctions,
+        spawn_links,
+    })
+}
+
+/// Connected tunnel extent extracted from `PNF_InTunnel` (bit 5) nodes across all `CPathRegion`s.
+#[derive(Debug, Clone, Serialize)]
+pub struct TunnelExtent {
+    pub node_count: usize,
+    pub span_m: f32,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub regions: Vec<u16>,
+    pub road_classes: Vec<String>,
+    pub streets: Vec<String>,
+}
+
+/// Extract connected tunnel extents across the stitched per-region road graph.
+pub fn extract_tunnels(regions: &[PathRegion]) -> Vec<TunnelExtent> {
+    let mut tun_nodes: std::collections::HashMap<[u16; 2], &RegionNode> = Default::default();
+    let mut adj: std::collections::HashMap<[u16; 2], Vec<[u16; 2]>> = Default::default();
+    for reg in regions {
+        if !reg.has_tunnel {
+            continue;
+        }
+        for n in &reg.nodes {
+            if n.flag_names.iter().any(|f| f == "InTunnel") {
+                tun_nodes.insert(n.address, n);
+            }
+        }
+    }
+    if tun_nodes.is_empty() {
+        return vec![];
+    }
+    for reg in regions {
+        for lk in &reg.links {
+            if tun_nodes.contains_key(&lk.from) && tun_nodes.contains_key(&lk.to) {
+                adj.entry(lk.from).or_default().push(lk.to);
+                adj.entry(lk.to).or_default().push(lk.from);
+            }
+        }
+    }
+    let mut visited: std::collections::HashSet<[u16; 2]> = Default::default();
+    let mut out = Vec::new();
+    let mut keys: Vec<[u16; 2]> = tun_nodes.keys().copied().collect();
+    keys.sort_unstable();
+    for start in keys {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut comp = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            if let Some(nbrs) = adj.get(&u) {
+                for &v in nbrs {
+                    if visited.insert(v) {
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut reg_set = std::collections::BTreeSet::new();
+        let mut rc_set = std::collections::BTreeSet::new();
+        let mut st_set = std::collections::BTreeSet::new();
+        for addr in &comp {
+            let n = tun_nodes[addr];
+            for c in 0..3 {
+                lo[c] = lo[c].min(n.p[c]);
+                hi[c] = hi[c].max(n.p[c]);
+            }
+            reg_set.insert(addr[0]);
+            rc_set.insert(n.road_class_name.map(|s| s.to_string()).unwrap_or_else(|| format!("class_{}", n.road_class)));
+            if n.street != "00000000" {
+                st_set.insert(n.street.clone());
+            }
+        }
+        let span_m = ((hi[0] - lo[0]).hypot(hi[1] - lo[1]) * 10.0).round() / 10.0;
+        out.push(TunnelExtent {
+            node_count: comp.len(),
+            span_m,
+            bbox_min: lo,
+            bbox_max: hi,
+            regions: reg_set.into_iter().collect(),
+            road_classes: rc_set.into_iter().collect(),
+            streets: st_set.into_iter().collect(),
+        });
+    }
+    out.sort_by(|a, b| b.node_count.cmp(&a.node_count).then_with(|| b.span_m.total_cmp(&a.span_m)));
+    out
+}
+
+/// Drawbridge crossing cluster extracted from `PNF_DrawBridge` (bit 37) road & waterway gate nodes.
+#[derive(Debug, Clone, Serialize)]
+pub struct DrawBridgeExtent {
+    pub road_gate_nodes: usize,
+    pub water_gate_nodes: usize,
+    pub span_m: f32,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deck_z_min: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deck_z_max: Option<f32>,
+    pub regions: Vec<u16>,
+    pub streets: Vec<String>,
+}
+
+/// Cluster `PNF_DrawBridge` gate nodes within `cluster_radius_m` (default 140 m) into
+/// drawbridge crossings pairing elevated road approach gates with `WaterNode` channel gates.
+pub fn extract_drawbridges(regions: &[PathRegion], cluster_radius_m: f32) -> Vec<DrawBridgeExtent> {
+    let mut gates: Vec<&RegionNode> = Vec::new();
+    for reg in regions {
+        for n in &reg.nodes {
+            if n.flag_names.iter().any(|f| f == "DrawBridge") {
+                gates.push(n);
+            }
+        }
+    }
+    if gates.is_empty() {
+        return vec![];
+    }
+    gates.sort_by_key(|n| n.address);
+    let r2 = cluster_radius_m * cluster_radius_m;
+    let mut visited = vec![false; gates.len()];
+    let mut out = Vec::new();
+    for i in 0..gates.len() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut stack = vec![i];
+        let mut comp = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            let pu = gates[u].p;
+            for v in 0..gates.len() {
+                if visited[v] {
+                    continue;
+                }
+                let pv = gates[v].p;
+                let dx = pu[0] - pv[0];
+                let dy = pu[1] - pv[1];
+                if dx * dx + dy * dy <= r2 {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut road_n = 0usize;
+        let mut water_n = 0usize;
+        let mut deck_lo = f32::INFINITY;
+        let mut deck_hi = f32::NEG_INFINITY;
+        let mut reg_set = std::collections::BTreeSet::new();
+        let mut st_set = std::collections::BTreeSet::new();
+        for idx in comp {
+            let n = gates[idx];
+            for c in 0..3 {
+                lo[c] = lo[c].min(n.p[c]);
+                hi[c] = hi[c].max(n.p[c]);
+            }
+            if n.flag_names.iter().any(|f| f == "WaterNode") {
+                water_n += 1;
+            } else {
+                road_n += 1;
+                deck_lo = deck_lo.min(n.p[2]);
+                deck_hi = deck_hi.max(n.p[2]);
+            }
+            reg_set.insert(n.address[0]);
+            if n.street != "00000000" {
+                st_set.insert(n.street.clone());
+            }
+        }
+        let span_m = ((hi[0] - lo[0]).hypot(hi[1] - lo[1]) * 10.0).round() / 10.0;
+        out.push(DrawBridgeExtent {
+            road_gate_nodes: road_n,
+            water_gate_nodes: water_n,
+            span_m,
+            bbox_min: lo,
+            bbox_max: hi,
+            deck_z_min: (road_n > 0).then_some(deck_lo),
+            deck_z_max: (road_n > 0).then_some(deck_hi),
+            regions: reg_set.into_iter().collect(),
+            streets: st_set.into_iter().collect(),
+        });
+    }
+    out.sort_by(|a, b| (b.road_gate_nodes + b.water_gate_nodes).cmp(&(a.road_gate_nodes + a.water_gate_nodes)).then_with(|| b.span_m.total_cmp(&a.span_m)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,23 +1081,31 @@ mod tests {
     #[test]
     fn recovered_flag_and_road_class_hashes_match_game_enums() {
         // Newly recovered PNF_ node flag bits (enum 0b354003)
-        assert_eq!(joaat_cs("PNF_Roundabout"), 0x0d72_a8f3);
-        assert_eq!(joaat_cs("PNF_DrawBridge"), 0xb8f3_b638);
-        assert_eq!(joaat_cs("PNF_StayInLane"), 0x012f_1f5c);
-        assert_eq!(joaat_cs("PNF_ManualBarrier"), 0xa31c_6795);
-        assert_eq!(NODE_FLAGS[35], Some("Roundabout"));
-        assert_eq!(NODE_FLAGS[37], Some("DrawBridge"));
-        assert_eq!(NODE_FLAGS[40], Some("StayInLane"));
-        assert_eq!(NODE_FLAGS[43], Some("ManualBarrier"));
+        let expected_pnf: [(usize, &str, u32); 7] = [
+            (31, "FakeJunction", 0xa8ae_3c99),
+            (34, "RailwayCrossing", 0xa904_98c7),
+            (35, "Roundabout", 0x0d72_a8f3),
+            (37, "DrawBridge", 0xb8f3_b638),
+            (40, "StayInLane", 0x012f_1f5c),
+            (43, "ManualBarrier", 0xa31c_6795),
+            (46, "HideGPS", 0xc4ca_c1ef),
+        ];
+        for (bit, name, hash) in expected_pnf {
+            assert_eq!(NODE_FLAGS[bit], Some(name));
+            assert_eq!(joaat_cs(&format!("PNF_{name}")), hash);
+        }
 
         // Newly recovered PNLF_ link flag bit 5 (enum c2804a82)
         assert_eq!(joaat_cs("PNLF_SingleTrack"), 0x593c_7f2f);
         assert_eq!(LINK_FLAGS[5], "SingleTrack");
 
-        // Recovered RC_ road classes (enum 391d8bab)
-        let expected_rc: [(u8, &str, u32); 10] = [
+        // Recovered RC_ road classes (enum 391d8bab, 13 of 14)
+        let expected_rc: [(u8, &str, u32); 13] = [
             (0, "Highway", 0x5f67_49f0),
             (1, "Expressway", 0x8bcc_3b8b),
+            (2, "A", 0x8511_e9d4),
+            (3, "B", 0x5302_85b6),
+            (4, "C", 0x608d_20cb),
             (5, "Offroad", 0x12a1_cbda),
             (6, "Alleyway", 0xa994_7189),
             (7, "Private", 0x6cfe_9bc2),
@@ -621,6 +1119,43 @@ mod tests {
             assert_eq!(road_class_name(idx), Some(name));
             assert_eq!(joaat_cs(&format!("RC_{name}")), hash);
         }
+
+        // Road boundary BF_ flags (enum 6acbab99, 5 of 5)
+        let expected_bf: [(usize, &str, u32); 5] = [
+            (0, "Hard", 0xeaad_927d),
+            (1, "Soft", 0x807b_4f70),
+            (2, "Entrance", 0x79aa_426f),
+            (3, "Water", 0x7108_ea54),
+            (4, "LowKerb", 0x3eb4_07cc),
+        ];
+        for (bit, name, hash) in expected_bf {
+            assert_eq!(BOUNDARY_FLAGS[bit], name);
+            assert_eq!(joaat_cs(&format!("BF_{name}")), hash);
+        }
+        assert_eq!(boundary_flag_names(0b10101), vec!["Hard", "Entrance", "LowKerb"]);
+
+        // Node grip classes (enum 0fe27c12, 8 of 8)
+        let expected_grip: [(u8, &str, u32); 8] = [
+            (0, "Default", 0x3c5f_e332),
+            (1, "OnRoadHighGrip", 0xbb2c_ad0d),
+            (2, "OnRoadLowGrip", 0x9d53_c622),
+            (3, "OffroadHighGrip", 0xf80b_569e),
+            (4, "OffroadMediumGrip", 0xaae0_89e5),
+            (5, "OffroadLowGrip", 0xd16d_36d8),
+            (6, "OffroadVeryLowGrip", 0x5dd6_8f05),
+            (7, "StuntHighGrip", 0x7e5b_c5b0),
+        ];
+        for (idx, name, hash) in expected_grip {
+            assert_eq!(grip_name(idx), Some(name));
+            assert_eq!(joaat_cs(name), hash);
+        }
+
+        // Recovered CPathRegion / CPathNode / CPathNodeLink / CPathVirtualJunction / CSpawnLink hashes
+        assert_eq!(joaat_cs("CPathRegion"), REGION);
+        assert_eq!(joaat_cs("CPathNode"), REGION_NODE);
+        assert_eq!(joaat_cs("CPathNodeLink"), REGION_LINK);
+        assert_eq!(joaat_cs("CPathVirtualJunction"), VIRTUAL_JUNCTION);
+        assert_eq!(joaat_cs("CSpawnLink"), SPAWN_LINK);
     }
 
     #[test]
@@ -628,6 +1163,72 @@ mod tests {
         // (node_idx << 16) | ((link_slot << 1) | 1)
         assert_eq!(unpack_corridor_ref((1234 << 16) | ((5 << 1) | 1)), (1234, 5));
         assert_eq!(unpack_corridor_ref((63807 << 16) | 1), (63807, 0));
+    }
+
+    #[test]
+    fn extract_tunnels_and_drawbridges_group_correctly() {
+        let mk_rnode = |reg: u16, idx: u16, p: [f32; 3], flags: &[&str]| RegionNode {
+            p,
+            address: [reg, idx],
+            junction_a: [0, 0],
+            junction_b: [0, 0],
+            street: "deadbeef".into(),
+            speed: 20.0,
+            flags: String::new(),
+            flag_names: flags.iter().map(|s| s.to_string()).collect(),
+            in_global_graph: false,
+            corridor_dist: 0,
+            kind: 1,
+            kind_name: Some("OnRoadHighGrip"),
+            road_class: 0,
+            road_class_name: Some("Highway"),
+            num_links: 1,
+            density: 1,
+            group: 0,
+        };
+        let mk_rlink = |from: [u16; 2], to: [u16; 2]| RegionLink {
+            from,
+            to,
+            lane_width: 4.0,
+            central_reservation_width: 0.0,
+            offset_m: 0.0,
+            flags: 0,
+            flag_names: vec![],
+            tilt: 0,
+            lanes_to: 1,
+            lanes_from: 1,
+            distance: 20,
+        };
+        let r1 = PathRegion {
+            file: "reg1".into(),
+            region_id: Some(10),
+            has_tunnel: true,
+            has_train_track: false,
+            nodes: vec![
+                mk_rnode(10, 0, [0.0, 0.0, -10.0], &["InTunnel"]),
+                mk_rnode(10, 1, [100.0, 0.0, -20.0], &["InTunnel"]),
+                mk_rnode(10, 2, [500.0, 500.0, 8.0], &["DrawBridge"]),
+                mk_rnode(10, 3, [560.0, 500.0, 8.5], &["DrawBridge"]),
+                mk_rnode(10, 4, [530.0, 470.0, 0.3], &["DrawBridge", "WaterNode"]),
+            ],
+            links: vec![mk_rlink([10, 0], [10, 1])],
+            boundaries: vec![],
+            virtual_junctions: vec![],
+            spawn_links: vec![],
+        };
+        let tunnels = extract_tunnels(&[r1.clone()]);
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!(tunnels[0].node_count, 2);
+        assert_eq!(tunnels[0].span_m, 100.0);
+        assert_eq!(tunnels[0].bbox_min[2], -20.0);
+        assert_eq!(tunnels[0].bbox_max[2], -10.0);
+
+        let dbs = extract_drawbridges(&[r1], 140.0);
+        assert_eq!(dbs.len(), 1);
+        assert_eq!(dbs[0].road_gate_nodes, 2);
+        assert_eq!(dbs[0].water_gate_nodes, 1);
+        assert_eq!(dbs[0].deck_z_min, Some(8.0));
+        assert_eq!(dbs[0].deck_z_max, Some(8.5));
     }
 
     #[test]
@@ -641,6 +1242,7 @@ mod tests {
             flag_names: vec!["NoGps".into()],
             key: [0, i],
             kind: 1,
+            kind_name: Some("OnRoadHighGrip"),
             road_class: 11,
             road_class_name: Some("TrainTrack"),
             num_links: 2,

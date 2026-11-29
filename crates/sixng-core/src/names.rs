@@ -107,7 +107,11 @@ pub const DERIVED_EXACT: &[&str] = &["fMass", "fInitialDragCoeff", "fDriveBiasFr
     // the game executable's runtime struct descriptors, 2026-11-29
     "AspectRatio", "Indices", "ScaleX", "ScaleY", "SizeCategory", "TranslationX", "TranslationY", "UVSet",
     "backsideAlpha", "materialTextureHash64", "normalTextureHash64", "retroBlue", "retroGreen", "retroRed",
-    "singleSticker", "sizeCategory", "useBaseTexture", "useMaterialTexture", "useNormalTexture"];
+    "singleSticker", "sizeCategory", "useBaseTexture", "useMaterialTexture", "useNormalTexture",
+    // road / path region (CPathRegion 0fc36cb7, CPathNode a2a107f9, CPathNodeLink 7177e247,
+    // CPathVirtualJunction 97996dff, CSpawnLink ba3e78e9) fields: case-sensitive joaat matches, 2026-11-29
+    "HasTrainTrack", "VirtualJunctions", "CentralReservationWidth", "Tilt", "SourceNode", "OtherNode",
+    "Address", "NumLinks", "SpeedLimit", "RoadClass", "Group", "MinX", "MinY", "MaxZ", "LinkHeading", "NumLanes"];
 
 /// Meta field and struct names matched against the executable's parser
 /// table (`names_exe.txt`, case-sensitive joaat; see the file's header).
