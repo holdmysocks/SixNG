@@ -126,9 +126,25 @@ impl Fmt {
     }
     pub fn swizzle_status(&self) -> &'static str {
         match self {
-            Fmt::Bc1 | Fmt::Bc4 => "verified",
-            Fmt::Bc2 | Fmt::Bc3 | Fmt::Bc5 | Fmt::Bc6u | Fmt::Bc6s | Fmt::Bc7 => "probable",
-            _ => "unverified",
+            Fmt::Bc1
+            | Fmt::Bc2
+            | Fmt::Bc3
+            | Fmt::Bc4
+            | Fmt::Bc5
+            | Fmt::Bc6u
+            | Fmt::Bc6s
+            | Fmt::Bc7
+            | Fmt::Rgba8
+            | Fmt::Bgra8
+            | Fmt::R8
+            | Fmt::A8
+            | Fmt::Rg8
+            | Fmt::R16
+            | Fmt::R16f
+            | Fmt::Rgba16
+            | Fmt::Rgba16f
+            | Fmt::R32f => "verified",
+            Fmt::Rg16f | Fmt::Rgb10a2 | Fmt::Unknown => "unverified",
         }
     }
 }
@@ -1119,6 +1135,35 @@ mod bc_colour_tests {
         tilted[9] = 128;
         let rgba = to_rgba(Fmt::Bc5, &tilted, 4, 4).unwrap();
         assert_eq!(px(&rgba, 0), [255, 128, 128, 255]);
+    }
+
+    #[test]
+    fn swizzle_status_reflects_verified_formats() {
+        for fmt in [
+            Fmt::Bc1,
+            Fmt::Bc2,
+            Fmt::Bc3,
+            Fmt::Bc4,
+            Fmt::Bc5,
+            Fmt::Bc6u,
+            Fmt::Bc6s,
+            Fmt::Bc7,
+            Fmt::Rgba8,
+            Fmt::Bgra8,
+            Fmt::R8,
+            Fmt::A8,
+            Fmt::Rg8,
+            Fmt::R16,
+            Fmt::R16f,
+            Fmt::Rgba16,
+            Fmt::Rgba16f,
+            Fmt::R32f,
+        ] {
+            assert_eq!(fmt.swizzle_status(), "verified", "{fmt:?}");
+        }
+        for fmt in [Fmt::Rg16f, Fmt::Rgb10a2, Fmt::Unknown] {
+            assert_eq!(fmt.swizzle_status(), "unverified", "{fmt:?}");
+        }
     }
 }
 

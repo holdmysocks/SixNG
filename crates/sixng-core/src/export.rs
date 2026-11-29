@@ -657,12 +657,12 @@ const TINT_PALETTE: &str = "2c8d7182";
 
 /// Referenced textures that no store or resource of the install holds and
 /// that stand for an engine default: (hash, value, note). `5d7a3a87cc19967d`
-/// is the white vehicle colour slot (body colour = runtime paint);
-/// `1e2c9340e14a7d07` (19 % of all unresolved references) sits in base
-/// colour and other colour slots of every shader family, with and without a
-/// tint palette, so it is taken as white too.
+/// is the engine's built-in 1x1 opaque white `R8G8B8A8_UNORM` default
+/// texture (`g_DefaultTexture`, 85.5 % of non-palette unstored references);
+/// `1e2c9340e14a7d07` sits in base colour and other colour slots of every
+/// shader family, with and without a tint palette, so it is taken as white too.
 const ENGINE_DEFAULTS: &[(&str, [f64; 4], &str)] = &[
-    ("5d7a3a87cc19967d", [255.0, 255.0, 255.0, 255.0], "engine default texture (white; vehicle paint slot)"),
+    ("5d7a3a87cc19967d", [255.0, 255.0, 255.0, 255.0], "engine built-in 1x1 white default texture"),
     ("1e2c9340e14a7d07", [255.0, 255.0, 255.0, 255.0], "engine default texture, assumed white (used in colour slots of every shader family)"),
 ];
 

@@ -24,7 +24,7 @@
 //! Every record is four parameter lists: floats `1652fce8`, textures
 //! `0f208402` (64-bit texture hash), colours `fc24d9c5` (u32 0xAABBGGRR: red in the low byte) and
 //! ints `9f6b5b03`. A parameter is `Name` (joaat of a lower-case name;
-//! 55 of the 99 in use are recovered, see `names::DERIVED`), `Index`
+//! recovered names live in `names::DERIVED`), `Index`
 //! (element of an array parameter, 255 = scalar), `Value` and `aadeb53e`,
 //! the sub-material 0..7 (255 = the whole record).
 //!
@@ -94,14 +94,32 @@ pub const TILE: u32 = 0x8302_1d7a;
 pub const PROFILE: u32 = 0x440c_9ecb;
 /// The colour parameter: 4 entries per sub-material.
 pub const COLOUR: u32 = 0xf574_261b;
-/// Two parameters whose names are not recovered but whose values behave as
-/// a sub-material's metalness and roughness in the weapon library (read
-/// from the data, not from the shader): `0e555ef5` is 0.85 to 1.0 where
-/// present (96 % of gold sub-materials, 78 % of steel-grey ones, 34 % of
-/// wood-brown ones); `83472381` has a median of 0.15 on gold, 0.40 to 0.45
-/// on steel greys and 0.75 on wood browns.
+/// `abrasionmetallic` (`0e555ef5`) and `abrasionroughness` (`83472381`):
+/// packed alongside `abrasionheight` (`c6646f71`, default `0.494118` =
+/// `126/255`) and `abrasioncolor` (`6fdc43f9`) by the weapon material block
+/// builder after `abrasionthreshold` (`42a9cc0c`) and
+/// `abrasionthresholdrange` (`444977ac`).
 pub const METALLIC: u32 = 0x0e55_5ef5;
 pub const ROUGHNESS: u32 = 0x8347_2381;
+/// Weapon abrasion height (`abrasionheight`, default `0.494118` = `126/255`).
+pub const ABRASION_HEIGHT: u32 = 0xc664_6f71;
+/// Clothing `speculartex.R` colour-set A→B variation blend weight
+/// (`albedovariationblendamount`, preset-level, default `0.0`).
+pub const ALBEDO_VARIATION_BLEND: u32 = 0x8dff_d2cd;
+/// Clothing `speculartex.G` curvature S-curve + pivoted Overlay parameters
+/// (`curvatureblendamount` default `0.0`, `curvaturemultiplier` default `1.0`,
+/// preset-level pivot `curvatureblendmidtone` default `0.5`).
+pub const CURVATURE_BLEND: u32 = 0x5864_5355;
+pub const CURVATURE_MULTIPLIER: u32 = 0xfb7f_02d8;
+pub const CURVATURE_MIDTONE: u32 = 0x8d9c_4984;
+/// Clothing `speculartex.B` pivoted Linear Light parameters
+/// (`abrasionmapblendamount` default `0.0`, preset-level pivot
+/// `abrasionmapblendmidtone` default `0.5`).
+pub const ABRASION_MAP_BLEND: u32 = 0x2830_b00c;
+pub const ABRASION_MAP_MIDTONE: u32 = 0x7d57_8005;
+/// Clothing roughness-map blend midtone (`roughnessmapblendmidtone`,
+/// preset-level, default `0.5`).
+pub const ROUGHNESS_MAP_MIDTONE: u32 = 0x913f_3671;
 
 /// Index format version of [`Index`].
 pub const VERSION: u32 = 7;
