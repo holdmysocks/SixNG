@@ -254,6 +254,37 @@ struct Piece {
     id: String,
 }
 
+/// Key identifying a mod element within its owning part: `(asset_or_model, bone)`.
+fn elem_key(e: &Value) -> (u64, u32) {
+    let model = e["asset"]
+        .as_str()
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+        .or_else(|| hex32(&e["model"]).map(u64::from))
+        .unwrap_or(0);
+    (model, hex32(&e["bone"]).unwrap_or(0))
+}
+
+/// Elements controlled by switches, grouped by owning part (`None` = chassis
+/// switches, `Some(part_hash)` = switches owned by that mod part). Elements
+/// listed here are mounted only when their switch selects them, not
+/// unconditionally from the owning part's `elements` array.
+fn switched_elements(switches: &[Value]) -> HashMap<Option<u32>, HashSet<(u64, u32)>> {
+    let mut out: HashMap<Option<u32>, HashSet<(u64, u32)>> = HashMap::new();
+    for s in switches {
+        let owner = hex32(&s["part"]);
+        let set = out.entry(owner).or_default();
+        if s["default"].is_object() {
+            set.insert(elem_key(&s["default"]));
+        }
+        for o in s["options"].as_array().into_iter().flatten() {
+            if o["element"].is_object() {
+                set.insert(elem_key(&o["element"]));
+            }
+        }
+    }
+    out
+}
+
 /// Export `vehicle` (a record of `vehicles.json`) with the parts of its
 /// configuration `config` to `out` (a .glb path; textures go beside it).
 /// `with` adds parts to the configuration's (a part in the same slot is
@@ -327,15 +358,26 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
     // Every part the vehicle has as a mod, by its name or its hash: a part
     // whose name is known (`rhode_outboard`) is a mod like an unnamed one.
     // Rims, tyres, brake discs and calipers are named by model and are not
-    // mods; they go on the wheels, not on a bone.
+    // mods; they go on the wheels, not on a bone. Elements controlled by a
+    // switch owned by the same part (stock chassis alternatives, hideable
+    // plates/bumpers) are left to the switch loop below; unswitched non-base
+    // chassis elements (e.g. `fortune_ext_ceiling`, `coastguard_roof_frame`)
+    // mount unconditionally.
+    let sw_els = switched_elements(vehicle["switches"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
     for p in part_names.iter() {
-        let Some(m) = mods.get(&part_hash(p)) else { continue };
+        let ph = part_hash(p);
+        let Some(m) = mods.get(&ph) else { continue };
         let slot = m["slot"].as_str().unwrap_or("");
         // (brake slots: fitted at the wheels, per axle)
-        if slot == SLOT_CHASSIS || hex32(&m["slot"]).is_some_and(|s| wheels && (BRAKE_SLOTS.contains(&s) || RIM_LIGHT_SLOTS.contains(&s))) {
+        if hex32(&m["slot"]).is_some_and(|s| wheels && (BRAKE_SLOTS.contains(&s) || RIM_LIGHT_SLOTS.contains(&s))) {
             continue;
         }
+        let owner = (slot != SLOT_CHASSIS).then_some(ph);
+        let controlled = sw_els.get(&owner);
         for e in m["elements"].as_array().into_iter().flatten() {
+            if controlled.is_some_and(|set| set.contains(&elem_key(e))) {
+                continue;
+            }
             add(e, slot == SLOT_BODY, format!("part {p}"), &mut fit);
         }
     }
@@ -711,6 +753,37 @@ mod tests {
         assert_eq!(pick(&s, &keys(&[1])).unwrap()["model"], "a");
         assert_eq!(pick(&s, &keys(&[1, 2])).unwrap()["model"], "b");
         assert!(pick(&s, &keys(&[3])).is_none());
+    }
+
+    #[test]
+    fn switched_elements_groups_by_owner() {
+        let switches = vec![
+            json!({
+                "part": null,
+                "default": {"asset": "0000000000000001", "model": "00000001", "bone": "d418625e"},
+                "options": [
+                    {"key": "11111111", "element": {"asset": "0000000000000002", "model": "00000002", "bone": "d418625e"}},
+                    {"key": "22222222", "element": null},
+                ],
+            }),
+            json!({
+                "part": "ffff1dfa",
+                "default": null,
+                "options": [
+                    {"key": "e774e8ba", "element": {"asset": "00000000793db308", "model": "793db308", "bone": "8d48fd33"}},
+                ],
+            }),
+        ];
+        let map = switched_elements(&switches);
+        // Chassis switches control elements 1 & 2, leaving unswitched chassis sub-parts (e.g. 3) free to mount.
+        let ch = &map[&None];
+        assert!(ch.contains(&(1, 0xd418_625e)));
+        assert!(ch.contains(&(2, 0xd418_625e)));
+        assert!(!ch.contains(&(3, 0xd418_625e)));
+        // Non-chassis switch controls only its own part's element, not another part that mounts the same model.
+        let bed = &map[&Some(0xffff_1dfa)];
+        assert!(bed.contains(&(0x793d_b308, 0x8d48_fd33)));
+        assert!(!map.contains_key(&Some(0x28ab_a80a)));
     }
 
     #[test]

@@ -247,7 +247,7 @@ fn argb(hex: &str) -> [u8; 3] {
 /// The game's sticker records, from the viewer's cache or (once, about 20
 /// seconds) from the game files.
 fn read_list(game: &str, work: &str, cache: &Path) -> Result<Vec<GameSticker>, String> {
-    let file = cache.join("sticker_list_v2.json");
+    let file = cache.join("sticker_list_v3.json");
     if let Some(l) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Vec<GameSticker>>(&b).ok()) {
         return Ok(l);
     }
@@ -272,7 +272,7 @@ fn read_list(game: &str, work: &str, cache: &Path) -> Result<Vec<GameSticker>, S
 /// The game's liveries of every vehicle, from the viewer's cache or (once)
 /// from the game files.
 fn read_brands(game: &str, work: &str, cache: &Path) -> Result<Brands, String> {
-    let file = cache.join("vehicle_liveries_f5.json");
+    let file = cache.join("vehicle_liveries_f6.json");
     let mut b = match std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Brands>(&b).ok()) {
         Some(b) => b,
         None => {

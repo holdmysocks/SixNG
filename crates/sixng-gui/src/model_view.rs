@@ -3394,7 +3394,7 @@ impl ModelView {
             if let Some(ix) = ix {
                 // the model's own name, LOD suffix and all ("<id> <name> (+3 parts)")
                 let model = l.source.split_whitespace().nth(1).unwrap_or("");
-                let (_, _, part_names, _) = vehicle_part_options(&ix, model, v);
+                let (_, _, part_names, _, _) = vehicle_part_options(&ix, model, v);
                 // one part per group: a part list also holds the choices
                 // of its option lists, of which the game takes one
                 let mut groups = std::collections::HashSet::new();
@@ -5963,13 +5963,23 @@ pub(crate) fn load_query(
 
 /// A random choice of parts: one option of every group. A group with a
 /// default option always gets one of its options; a group without (an
-/// accessory that starts off) may also get none. `next(n)` gives a number
-/// below `n`.
+/// accessory that starts off) may also get none. Pre-damaged beater variants
+/// (`*_dmg_*`) are skipped unless a group's default is already one.
+/// `next(n)` gives a number below `n`.
 fn random_parts(groups: &std::collections::BTreeMap<&str, Vec<&crate::assemble::PartOpt>>, next: &mut impl FnMut(usize) -> usize) -> Vec<u64> {
     let mut out = Vec::new();
     for opts in groups.values() {
-        let none = if opts.iter().any(|o| o.default) { 0 } else { 1 };
-        if let Some(o) = opts.get(next(opts.len() + none)) {
+        let has_dmg_default = opts.iter().any(|o| o.default && o.name.contains("_dmg_"));
+        let pool: Vec<&crate::assemble::PartOpt> = if has_dmg_default {
+            opts.clone()
+        } else {
+            opts.iter().copied().filter(|o| !o.name.contains("_dmg_")).collect()
+        };
+        if pool.is_empty() {
+            continue;
+        }
+        let none = if pool.iter().any(|o| o.default) { 0 } else { 1 };
+        if let Some(o) = pool.get(next(pool.len() + none)) {
             out.push(o.off);
         }
     }
@@ -8966,7 +8976,7 @@ fn load_query_sel(
     if e.rtype.as_deref() == Some("ft") && (has_chassis || info["wheel_mounts"].as_array().is_some_and(|w| !w.is_empty())) {
         let db = sixng_core::names::work_dir().and_then(|w| crate::vehicle_db::shared(&export::game_root(&a).to_string_lossy(), &w.to_string_lossy()).ok());
         if let Some(v) = db.as_ref().and_then(|db| crate::vehicle_db::find(db, &crate::vehicle_db::model_key(name))) {
-            let (opts, mut kits, part_names, assets) = vehicle_part_options(&ix, name, v);
+            let (opts, mut kits, part_names, assets, chassis_fixed) = vehicle_part_options(&ix, name, v);
             // no choice made yet: the parts of the first configuration
             let chosen: Vec<u64> = sel
                 .clone()
@@ -9015,13 +9025,14 @@ fn load_query_sel(
             }
             // the part names fitted: their colour changes are applied with the look
             info["fitted_parts"] = serde_json::json!(fitted.iter().map(|p| format!("{p:08x}")).collect::<Vec<_>>());
-            let stock: Vec<(u64, u32, Vec<u32>)> = v
-                .switches
-                .iter()
-                .filter(|s| s.part.is_none_or(|p| fitted.contains(&p)))
-                .filter_map(|s| s.pick(&keys))
-                .filter_map(|e| Some((*assets.get(&e.asset)?, e.bone, e.hides.clone())))
-                .collect();
+            let mut stock: Vec<(u64, u32, Vec<u32>)> = chassis_fixed;
+            stock.extend(
+                v.switches
+                    .iter()
+                    .filter(|s| s.part.is_none_or(|p| fitted.contains(&p)))
+                    .filter_map(|s| s.pick(&keys))
+                    .filter_map(|e| Some((*assets.get(&e.asset)?, e.bone, e.hides.clone()))),
+            );
             if !stock.is_empty() {
                 kits.insert(STOCK, stock);
                 chosen.push(STOCK);
@@ -10072,11 +10083,12 @@ fn is_wheel_bone(n: &str) -> bool {
 /// other.
 #[allow(clippy::type_complexity)]
 /// The mod parts of a vehicle that have models here: the options, per
-/// option the models it places (model, bone, stock bones it hides), and per
+/// option the models it places (model, bone, stock bones it hides), per
 /// option the name hashes of its parts (what a configuration's part list
-/// holds; two parts can fit the same model).
+/// holds; two parts can fit the same model), the asset id -> entry offset map
+/// for switch elements, and permanent unswitched non-base chassis sub-parts.
 #[allow(clippy::type_complexity)]
-fn vehicle_part_options(ix: &ArchiveIndex, vehicle: &str, v: &crate::vehicle_db::Vehicle) -> (Vec<crate::assemble::PartOpt>, HashMap<u64, Vec<(u64, u32, Vec<u32>)>>, HashMap<u64, Vec<u32>>, HashMap<u64, u64>) {
+fn vehicle_part_options(ix: &ArchiveIndex, vehicle: &str, v: &crate::vehicle_db::Vehicle) -> (Vec<crate::assemble::PartOpt>, HashMap<u64, Vec<(u64, u32, Vec<u32>)>>, HashMap<u64, Vec<u32>>, HashMap<u64, u64>, Vec<(u64, u32, Vec<u32>)>) {
     let mut part_names: HashMap<u64, Vec<u32>> = HashMap::new();
     let joaat = sixng_core::meta7a::joaat;
     let vl = vehicle.to_ascii_lowercase();
@@ -10112,39 +10124,88 @@ fn vehicle_part_options(ix: &ArchiveIndex, vehicle: &str, v: &crate::vehicle_db:
         }
     }
     let is_body = |stem: &str| ["_pickup", "_flatbed", "_cargobed"].iter().any(|b| stem.ends_with(b));
-    // the slot of the parts that fit a body behind the cab (pickup bed,
-    // flatbed, tow bed ...); its name is not known
+    // `joaat("truckbed")`: the slot of the parts that fit a body behind the
+    // cab (pickup bed, flatbed, tow bed ...); grouped as `"body"` in the UI.
     const BODY_SLOT: u32 = 0x1c9d_d6fe;
     // asset id -> model
     let by_asset: HashMap<u64, (&String, &sixng_core::scan::Entry)> = stems.iter().map(|(stem, e)| (sixng_core::meta7a::asset_id(stem), (stem, *e))).collect();
+    // Elements controlled by a switch, grouped by owning part (`None` = chassis
+    // switches, `Some(part)` = switches owned by that mod part).
+    let mut sw_by_part: HashMap<Option<u32>, std::collections::HashSet<(u64, u32)>> = HashMap::new();
+    for s in &v.switches {
+        let set = sw_by_part.entry(s.part).or_default();
+        for e in s.default.iter().chain(s.options.iter().filter_map(|o| o.2.as_ref())) {
+            set.insert((e.asset, e.bone));
+            set.insert((e.asset as u32 as u64, e.bone));
+        }
+    }
+    let key = crate::vehicle_db::model_key(vehicle);
     let mut opts = Vec::new();
     let mut kits = HashMap::new();
+    let mut chassis_fixed = Vec::new();
     // the parts of the first configuration are on to begin with
     let first_config: std::collections::HashSet<u32> = v.configs.first().map(|c| c.parts.iter().copied().collect()).unwrap_or_default();
     for m in &v.mods {
         if m.elements.is_empty() {
             continue;
         }
+        if m.slot == joaat("chassis") {
+            // Switch-controlled stock alternatives (bonnets, aerials, roof
+            // lights) are handled by `v.switches`; permanent unswitched
+            // non-base chassis sub-parts (e.g. `fortune_ext_ceiling`,
+            // `coastguard_roof_frame`) mount unconditionally on the active
+            // chassis part.
+            if !v.configs.is_empty() && !first_config.contains(&m.name) {
+                continue;
+            }
+            let sw = sw_by_part.get(&None);
+            for (k, h) in m.models.iter().enumerate() {
+                let bone = m.elements[k].0;
+                if bone == 0 {
+                    continue;
+                }
+                let asset = m.assets.get(k).copied().unwrap_or(0);
+                if sw.is_some_and(|set| set.contains(&(asset, bone)) || set.contains(&(*h as u64, bone))) {
+                    continue;
+                }
+                let found = (asset != 0)
+                    .then(|| by_asset.get(&asset))
+                    .flatten()
+                    .or_else(|| by_hash.get(h).and_then(|x| x.iter().find(|x| joaat(x.0) == *h)));
+                if let Some(x) = found {
+                    if *x.0 != key {
+                        chassis_fixed.push((x.1.off, bone, m.elements[k].1.clone()));
+                    }
+                }
+            }
+            continue;
+        }
         // the models its elements name: by asset id in a vehicle's own
         // pack (a pickup's bed and rear bumper, kits), by name hash in the
-        // library (truck beds, shared light bars ...). The chassis part
-        // lists every stock alternative (bonnets, aerials, roof lights), of
-        // which the game takes some by rules that are not decoded: it is
-        // left to its name.
+        // library (truck beds, shared light bars ...).
         let named: Vec<(&(&String, &sixng_core::scan::Entry), usize)> = m
             .models
             .iter()
             .enumerate()
-            .filter(|_| m.slot != joaat("chassis"))
             .filter_map(|(k, h)| {
                 let by_asset = m.assets.get(k).filter(|a| **a != 0).and_then(|a| by_asset.get(a));
                 by_asset.or_else(|| by_hash.get(h).and_then(|x| x.iter().find(|x| joaat(x.0) == *h))).map(|x| (x, k))
             })
             .collect();
+        let own_sw = sw_by_part.get(&Some(m.name));
         let mut ms: Vec<&(&String, &sixng_core::scan::Entry)>;
         let list: Vec<(u64, u32, Vec<u32>)> = if !named.is_empty() {
             ms = named.iter().map(|x| x.0).collect();
-            named.iter().map(|(x, k)| (x.1.off, m.elements[*k].0, m.elements[*k].1.clone())).collect()
+            named
+                .iter()
+                .filter(|(_, k)| {
+                    let bone = m.elements[*k].0;
+                    let asset = m.assets.get(*k).copied().unwrap_or(0);
+                    let h = m.models.get(*k).copied().unwrap_or(0) as u64;
+                    !own_sw.is_some_and(|set| set.contains(&(asset, bone)) || set.contains(&(h, bone)))
+                })
+                .map(|(x, k)| (x.1.off, m.elements[*k].0, m.elements[*k].1.clone()))
+                .collect()
         } else {
             // else the model called like the part itself
             let Some(models) = by_hash.get(&m.name) else { continue };
@@ -10201,7 +10262,6 @@ fn vehicle_part_options(ix: &ArchiveIndex, vehicle: &str, v: &crate::vehicle_db:
     // own, placed at the `mod_bed_attach` bone (where those parts put
     // their models; the vehicle's origin without it), and is on to begin
     // with when the vehicle has configurations.
-    let key = crate::vehicle_db::model_key(vehicle);
     let placed: std::collections::HashSet<u64> = kits.values().flatten().map(|x: &(u64, u32, Vec<u32>)| x.0).collect();
     // no configuration names a body part: the first one is on to begin with
     if !v.configs.is_empty() && !opts.iter().any(|o| o.group == "body" && o.default) {
@@ -10253,7 +10313,7 @@ fn vehicle_part_options(ix: &ArchiveIndex, vehicle: &str, v: &crate::vehicle_db:
             }
         }
     }
-    (opts, kits, part_names, assets)
+    (opts, kits, part_names, assets, chassis_fixed)
 }
 
 /// Move a model's geometry by a rigid transform (weapon parts onto their
@@ -10739,6 +10799,24 @@ mod tests {
         assert_eq!(top, vec![2]);
         let first = super::random_parts(&groups, &mut |_| 0);
         assert_eq!(first, vec![1, 3]);
+    }
+
+    #[test]
+    fn random_parts_skips_pre_damaged_variants() {
+        let opt = |off: u64, name: &str, group: &str, default: bool| crate::assemble::PartOpt { off, id: String::new(), name: name.into(), group: group.into(), label: String::new(), default };
+        let all = [
+            opt(1, "ambulance_dmg_bonnet_01", "bonnet", false),
+            opt(2, "car_bumper_f_01", "bumper_f", false),
+            opt(3, "car_dmg_bumper_f_01", "bumper_f", false),
+            opt(4, "beater_dmg_door_01", "doors", true),
+        ];
+        let mut groups: std::collections::BTreeMap<&str, Vec<&crate::assemble::PartOpt>> = Default::default();
+        for o in &all {
+            groups.entry(o.group.as_str()).or_default().push(o);
+        }
+        // bonnet (only _dmg_, no default) is skipped; bumper_f picks only clean part; beater default _dmg_ is preserved
+        let first = super::random_parts(&groups, &mut |_| 0);
+        assert_eq!(first, vec![2, 4]);
     }
 
     use super::*;

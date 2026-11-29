@@ -50,9 +50,19 @@ const PARENTS: u32 = 0x03ae_1cb0;
 const PART: u32 = 0x0cae_f606;
 const PART_LIST: u32 = 0x61e1_e572;
 const ENTRY: u32 = 0x86cd_f3df;
-const ENTRY_GROUP: u32 = 0xb13f_2c2f;
+/// `preset`: layout group name hash in `data.rpf` (`b0dd20cb.Name`).
+const ENTRY_PRESET: u32 = 0xb13f_2c2f;
+/// Layout `Location` hash (`1903684e`), matching `e2d9c73a.Location` (e.g.
+/// `0xb10dceb2` body livery, `0xd78d6374` van side/rear doors, `0xb0d77743`
+/// random bumper/window sticker packs).
+const ENTRY_LOCATION: u32 = 0x1903_684e;
 /// `singleSticker`: entry bool routing the sticker to the primary single slot.
 const ENTRY_SINGLE_STICKER: u32 = 0xb407_fdaa;
+/// `stickerPack`: sticker pack hash for random multi-sticker entries
+/// (`singleSticker: false`, `sticker: 0`, `layout: 0`).
+const ENTRY_STICKER_PACK: u32 = 0x9887_498b;
+/// Placement probability (`a9eff306`, e.g. `0.25`) for `stickerPack` entries.
+const ENTRY_PROBABILITY: u32 = 0xa9ef_f306;
 const STICKER: u32 = 0xed9c_f5df;
 const STICKER_TEXTURE: u32 = 0x3950_a760;
 /// `colorRed`, `colorGreen`, `colorBlue` (hashed with their capitals): the
@@ -206,8 +216,17 @@ fn layouts(ws: &crate::export::Workspace) -> Result<HashMap<u32, HashMap<u32, Va
     Ok(out)
 }
 
+/// Known layout `Location` names (lowercase joaat).
+pub fn location_name(h: u32) -> Option<&'static str> {
+    match h {
+        0x820d_5550 => Some("body_all"),
+        _ => None,
+    }
+}
+
 fn layout_json(l: &Value) -> Value {
     let f = |h: u32| get(l, h).and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let loc = u(cased(l, "Location"));
     json!({
         "zones": list(get(l, LAYOUT_ZONES)),
         "position": [f(LAYOUT_POS[0]), f(LAYOUT_POS[1])],
@@ -215,7 +234,8 @@ fn layout_json(l: &Value) -> Value {
         "rotation": cased(l, "Rotation").and_then(|x| x.as_f64()).unwrap_or(0.0),
         "uv_mode": u(get(l, LAYOUT_UV)),
         "aspect": u(get(l, LAYOUT_ASPECT)),
-        "location": hex(u(cased(l, "Location"))),
+        "location": hex(loc),
+        "location_name": location_name(loc),
         "other": [u(get(l, LAYOUT_OTHER[0])), u(get(l, LAYOUT_OTHER[1]))],
     })
 }
@@ -256,9 +276,9 @@ pub fn sticker_list(ws: &crate::export::Workspace) -> Result<Vec<Value>> {
                     "sticker": hex(*k),
                     "name": name_of(*k),
                     "texture": get(s, STICKER_TEXTURE).and_then(|x| x.as_str()),
-                    "colours": [hex(u(named(s, "colorRed"))), hex(u(named(s, "colorGreen"))), hex(u(named(s, "colorBlue")))],
+                    "colours": STICKER_COLOURS.iter().map(|h| hex(u(get(s, *h)))).collect::<Vec<_>>(),
                     "mask": get(s, STICKER_MASK).and_then(|x| x.as_bool()).unwrap_or(false),
-                    "aspect": u(named(s, "aspectRatio")),
+                    "aspect": u(cased(s, "aspectRatio")),
                     "record": s,
                 })
             });
@@ -365,7 +385,10 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
                 for (option, (part, probability)) in options.iter().enumerate() {
                     let Some(mods) = r.parts.get(part).or_else(|| lib_parts.get(part).copied()) else { continue };
                     for e in mods.iter().filter_map(|m| r.entries.get(m).or_else(|| lib_entries.get(m).copied())) {
-                        let (sticker, group, layout) = (u(named(e, "sticker")), u(get(e, ENTRY_GROUP)), u(named(e, "layout")));
+                        let (sticker, group, layout) = (u(named(e, "sticker")), u(get(e, ENTRY_PRESET)), u(named(e, "layout")));
+                        let entry_location = u(get(e, ENTRY_LOCATION));
+                        let sticker_pack = u(get(e, ENTRY_STICKER_PACK));
+                        let pack_prob = get(e, ENTRY_PROBABILITY).and_then(|x| x.as_f64()).unwrap_or(0.0);
                         let s = r.stickers.get(&sticker).or_else(|| stickers.get(&sticker).copied());
                         let l = groups.get(&group).and_then(|g| g.get(&layout));
                         let f = |v: Option<&Value>, h: u32| v.and_then(|v| get(v, h)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
@@ -381,6 +404,9 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
                             "options": options.len(),
                             "probability": probability,
                             "single_sticker": get(e, ENTRY_SINGLE_STICKER).and_then(|x| x.as_bool()).unwrap_or(false),
+                            "entry_location": (entry_location != 0).then(|| hex(entry_location)),
+                            "sticker_pack": (sticker_pack != 0).then(|| hex(sticker_pack)),
+                            "pack_probability": (pack_prob > 0.0).then_some(pack_prob),
                             "sticker": hex(sticker),
                             "texture": s.and_then(|s| get(s, STICKER_TEXTURE)).and_then(|x| x.as_str()),
                             "colours": s.map(|s| STICKER_COLOURS.iter().map(|h| hex(u(get(s, *h)))).collect::<Vec<_>>()),
@@ -427,8 +453,8 @@ pub fn build(ws: &crate::export::Workspace, models: &HashMap<u32, String>, out: 
     let n_unplaced = all().flat_map(|b| b["stickers"].as_array().into_iter().flatten()).filter(|s| s["layout"].is_null()).count();
     let stats = json!({"vehicles": vehicles.len(), "brands": n_brands, "stickers": n_stickers, "without_layout": n_unplaced, "layout_groups": n_groups, "layouts": n_layouts, "sticker_records": n_records});
     let doc = json!({
-        "format": 5,
-        "note": "Vehicle liveries. Per vehicle its brands (variation records whose parts place stickers), each with its stickers: the part that carries the entry, its slot, option (its index among the slot's options), options (how many the slot has), probability (percent) and single_sticker; the game fits one option per slot, picked by these weights, so a slot with several options gives the brand variants (the Rhode police brand: six decal sets at 16.7 % each). Then the sticker record: texture (64-bit id in the vehicle texture stores), colours (ARGB as stored: colorRed, colorGreen and colorBlue, the colours of the texture's red, green and blue mask channels; 00000000 where a channel has none), other_colour (backside colour on glass), layer (0..3 draw order: 0 underlay/stripes, 1 normal, 2-3 top), emissive (emissiveRed/Green/Blue), retro (retroRed/Green/Blue retro-reflective strength), glass_alpha and backside_alpha; and the layout: zones (Indices: _COLOR1 byte 3 on body meshes, _COLOR0 byte 0 on vehicle glass and alpha shaders), position (TranslationX/Y), size (ScaleX/Y), rotation in degrees, uv_mode (UVSet k = 1..4 -> mesh UV set k - 1; 3 for most), aspect (AspectRatio), location (Location hash) and other ([80c88a97, SizeCategory]). uv = the game's transform (a, b, c, d, ou, ov): the sticker is drawn where u = U*a + V*b + ou and v = U*c + V*d + ov lie in 0..1, built as translate by position, rotate about (0.5, 0.5), scale about (0.5, 0.5) by size / lerp(minRandomScale, 1, r), the rotation moved by randomRotation * (2r' - 1) degrees; r and r' are per-vehicle random draws, taken as 0.5 here (game packer rva 0x37766a0). mask: the picture is a colour mask. A brand also lists the stickers of its parent variations. How the game picks a brand for a vehicle is not known.",
+        "format": 6,
+        "note": "Vehicle liveries. Per vehicle its brands (variation records whose parts place stickers), each with its stickers: the part that carries the entry, its slot, option (its index among the slot's options), options (how many the slot has), probability (percent), single_sticker, entry_location (1903684e, matching e2d9c73a.Location), and for random multi-sticker packs sticker_pack (stickerPack) + pack_probability (a9eff306); the game fits one option per slot, picked by these weights, so a slot with several options gives the brand variants (the Rhode police brand: six decal sets at 16.7 % each). Then the sticker record: texture (64-bit id in the vehicle texture stores), colours (ARGB as stored: colorRed, colorGreen and colorBlue, the colours of the texture's red, green and blue mask channels; 00000000 where a channel has none), other_colour (backside colour on glass), layer (0..3 draw order: 0 underlay/stripes, 1 normal, 2-3 top), emissive (emissiveRed/Green/Blue), retro (retroRed/Green/Blue retro-reflective strength), glass_alpha and backside_alpha; group (preset, b13f2c2f); and the layout: zones (Indices: _COLOR1 byte 3 on body meshes, _COLOR0 byte 0 on vehicle glass and alpha shaders), position (TranslationX/Y), size (ScaleX/Y), rotation in degrees, uv_mode (UVSet k = 1..4 -> mesh UV set k - 1; 3 for most), aspect (AspectRatio), location (Location hash, e.g. 820d5550 = body_all) and other ([80c88a97, SizeCategory]). uv = the game's transform (a, b, c, d, ou, ov): the sticker is drawn where u = U*a + V*b + ou and v = U*c + V*d + ov lie in 0..1, built as translate by position, rotate about (0.5, 0.5), scale about (0.5, 0.5) by size / lerp(minRandomScale, 1, r), the rotation moved by randomRotation * (2r' - 1) degrees; r and r' are per-vehicle random draws, taken as 0.5 here. mask: the picture is a colour mask. A brand also lists the stickers of its parent variations. How the game picks a brand for a vehicle is not known.",
         "stats": stats,
         "vehicles": vehicles,
     });
@@ -464,6 +490,10 @@ mod tests {
         assert_eq!(j("backsideAlpha"), super::STICKER_BACKSIDE_ALPHA);
         assert_eq!(j("layer"), super::STICKER_LAYER);
         assert_eq!(j("singleSticker"), super::ENTRY_SINGLE_STICKER);
+        assert_eq!(j("preset"), super::ENTRY_PRESET);
+        assert_eq!(j("stickerPack"), super::ENTRY_STICKER_PACK);
+        assert_eq!([j("colorRed"), j("colorGreen"), j("colorBlue")], super::STICKER_COLOURS);
+        assert_eq!(super::location_name(crate::meta7a::joaat("body_all")), Some("body_all"));
     }
 
     #[test]
