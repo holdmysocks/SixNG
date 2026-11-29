@@ -273,7 +273,7 @@ fn read_list(game: &str, work: &str, cache: &Path) -> Result<Vec<GameSticker>, S
 /// The game's liveries of every vehicle, from the viewer's cache or (once)
 /// from the game files.
 fn read_brands(game: &str, work: &str, cache: &Path) -> Result<Brands, String> {
-    let file = cache.join("vehicle_liveries_f6.json");
+    let file = cache.join("vehicle_liveries_f7.json");
     let mut b = match std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Brands>(&b).ok()) {
         Some(b) => b,
         None => {

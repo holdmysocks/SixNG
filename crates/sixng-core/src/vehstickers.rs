@@ -32,10 +32,10 @@
 //! game fits one, so their stickers are alternatives, not layers. The Rhode
 //! police brand inherits a slot of six decal sets at 16.7 % each.
 //!
-//! Not decoded: what layout field `80c88a97` (0..2, packed beside `layer` and
-//! `UVSet` in the 64-byte GPU record) controls in the pixel shader, what
-//! `Location` hash names map to beyond their zone sets, and how the game picks
-//! a brand for a parked or driven vehicle.
+//! Not decoded: what `Location` hash names map to beyond `body_all` and their
+//! zone sets, and which world spawn/scenario tables supply the runtime tag set
+//! checked against `fc1c7000.b6b97572` (`Required` / `Blocked`, e.g. `police`,
+//! `coastguard`) and `51019114.presetTags`.
 
 use crate::meta7a::{self, Meta};
 use crate::resource::Resource;
@@ -65,6 +65,25 @@ const ENTRY_STICKER_PACK: u32 = 0x9887_498b;
 const ENTRY_PROBABILITY: u32 = 0xa9ef_f306;
 const STICKER: u32 = 0xed9c_f5df;
 const STICKER_TEXTURE: u32 = 0x3950_a760;
+/// Material / roughness-metallic-AO texture (64-bit id in the vehicle texture
+/// stores; e.g. `5a4425faa49252f3` is a 4x4 default).
+const STICKER_MAT_TEXTURE: u32 = 0xaa79_df8a;
+/// Tangent-space normal map texture (64-bit id in the vehicle texture stores,
+/// used on embossed vehicle badges).
+const STICKER_NORMAL_TEXTURE: u32 = 0xb35f_9888;
+/// `sizeCategory` (exact camelCase joaat, 0..4, matching layout `SizeCategory`).
+const STICKER_SIZE_CATEGORY: u32 = 0x718a_6bbb;
+/// Sticker surface/finish class (`a0261f91`, 0..2, matching layout `80c88a97`:
+/// 0 = standard paint/vinyl decal, 1 = raised/metallic/emblem badge,
+/// 2 = surface wear/scuff/crack overlay).
+const STICKER_FINISH: u32 = 0xa026_1f91;
+/// Sticker pack definition record (`4ac0906e`): maps a `stickerPack` hash
+/// (`name`) to its pool of `ed9cf5df` sticker hashes (`ca4ad6f8`).
+const STICKER_PACK_REC: u32 = 0x4ac0_906e;
+const STICKER_PACK_ITEMS: u32 = 0xca4a_d6f8;
+/// Variation tag filter (`b6b97572`, struct `afed70fd`: `Required` / `Blocked`
+/// tag hashes such as `police` `79fbb0c5` and `coastguard` `f0e46aee`).
+const VAR_TAGS: u32 = 0xb6b9_7572;
 /// `colorRed`, `colorGreen`, `colorBlue` (hashed with their capitals): the
 /// colours of the texture's red, green and blue mask channels.
 const STICKER_COLOURS: [u32; 3] = [0x9b5d_cd73, 0xb575_2ae0, 0x9e67_9616];
@@ -108,8 +127,10 @@ const STICKER_TURN: u32 = 0x27cf_98d0;
 const LAYOUT_ASPECT: u32 = 0x041e_bd1d;
 /// `UVSet` (1..4 -> mesh UV set k - 1).
 const LAYOUT_UV: u32 = 0x4d76_3aa5;
-/// `80c88a97` (0..2, packed into byte 0 of GPU record +0x00) and
-/// `SizeCategory` (`9f8b8007`, 0..4, matching sticker `sizeCategory`).
+/// `80c88a97` (0..2, packed into byte 0 of GPU record +0x00; pairs with
+/// sticker `a0261f91`: 0 = standard decal, 1 = raised/emblem badge,
+/// 2 = surface wear/scuff/crack overlay) and `SizeCategory` (`9f8b8007`, 0..4,
+/// matching sticker `sizeCategory` `718a6bbb`).
 const LAYOUT_OTHER: [u32; 2] = [0x80c8_8a97, 0x9f8b_8007];
 
 fn get<'v>(v: &'v Value, h: u32) -> Option<&'v Value> {
@@ -143,13 +164,14 @@ fn name_of(h: u32) -> Option<String> {
 }
 
 /// One resource's records: variations, part modifier lists, sticker
-/// entries and sticker records, by name.
+/// entries, sticker records and sticker packs, by name.
 #[derive(Default)]
 struct Records {
     variations: Vec<Value>,
     parts: HashMap<u32, Vec<u32>>,
     entries: HashMap<u32, Value>,
     stickers: HashMap<u32, Value>,
+    sticker_packs: HashMap<u32, Vec<u32>>,
 }
 
 fn records(m: &Meta) -> Records {
@@ -160,6 +182,7 @@ fn records(m: &Meta) -> Records {
         parts: dump(PART, 0).iter().map(|p| (u(named(p, "name")), list(get(p, PART_LIST)))).filter(|(_, l)| !l.is_empty()).collect(),
         entries: by_name(ENTRY),
         stickers: by_name(STICKER),
+        sticker_packs: dump(STICKER_PACK_REC, 0).iter().map(|p| (u(named(p, "name")), list(get(p, STICKER_PACK_ITEMS)))).filter(|(k, l)| *k != 0 && !l.is_empty()).collect(),
     }
 }
 
@@ -174,7 +197,7 @@ fn metas(ws: &crate::export::Workspace, archive: &str) -> Result<Vec<Records>> {
             let r = Resource::load_sys(&a.path, e).ok()?;
             let m = Meta::parse(&r)?;
             let has = |h: u32| m.structs.contains_key(&h);
-            (has(VARIATION) || has(ENTRY) || has(STICKER)).then(|| records(&m))
+            (has(VARIATION) || has(ENTRY) || has(STICKER) || has(STICKER_PACK_REC)).then(|| records(&m))
         })
         .collect())
 }
@@ -337,27 +360,40 @@ pub fn export_stickers(ws: &crate::export::Workspace, out: &std::path::Path, tex
     Ok(stats)
 }
 
-/// Per vehicle its brands, each with the stickers it places (see `build`),
-/// and the counts of layout groups, layouts and sticker records read.
-/// `models`: joaat -> model name; a vehicle not in it is keyed by its
-/// name hash (8 hex digits).
-pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) -> Result<(BTreeMap<String, Vec<Value>>, [usize; 3])> {
-    let library = metas(ws, "data")?;
-    let packs = metas(ws, "packs")?;
-    let groups = layouts(ws)?;
-    // library records by name (parents, shared parts, stickers)
-    let mut lib_var: HashMap<u32, &Value> = HashMap::new();
-    let mut lib_parts: HashMap<u32, &Vec<u32>> = HashMap::new();
-    let mut lib_entries: HashMap<u32, &Value> = HashMap::new();
-    let mut stickers: HashMap<u32, &Value> = HashMap::new();
-    for r in &library {
-        lib_var.extend(r.variations.iter().map(|v| (u(named(v, "name")), v)));
-        lib_parts.extend(r.parts.iter().map(|(k, v)| (*k, v)));
-        lib_entries.extend(r.entries.iter().map(|(k, v)| (*k, v)));
-        stickers.extend(r.stickers.iter().map(|(k, v)| (*k, v)));
+fn nonzero_tex(v: Option<&Value>, h: u32) -> Option<&str> {
+    v.and_then(|s| get(s, h)).and_then(|x| x.as_str()).filter(|t| parse_texture_id(t).is_some_and(|id| id != 0))
+}
+
+fn var_tags_json(v: &Value) -> Option<Value> {
+    let t = get(v, VAR_TAGS)?;
+    let req = list(cased(t, "Required"));
+    let blk = list(cased(t, "Blocked"));
+    if req.is_empty() && blk.is_empty() {
+        return None;
+    }
+    let fmt = |xs: Vec<u32>| -> Vec<Value> { xs.into_iter().map(|h| name_of(h).map_or_else(|| json!(hex(h)), |n| json!(n))).collect() };
+    Some(json!({"required": fmt(req), "blocked": fmt(blk)}))
+}
+
+fn collect_liveries(library: &[Records], packs: &[Records], groups: &HashMap<u32, HashMap<u32, Value>>, models: &HashMap<u32, String>) -> (BTreeMap<String, Vec<Value>>, [usize; 3]) {
+    // Combined fallback tables across both `data.rpf` (`library`) and every
+    // `packs.rpf` meta resource: a variation in one pack frequently references
+    // parent variations, parts, sticker entries, sticker records (`ed9cf5df`),
+    // or sticker packs (`4ac0906e`) defined in a different pack resource.
+    let mut all_var: HashMap<u32, &Value> = HashMap::new();
+    let mut all_parts: HashMap<u32, &Vec<u32>> = HashMap::new();
+    let mut all_entries: HashMap<u32, &Value> = HashMap::new();
+    let mut all_stickers: HashMap<u32, &Value> = HashMap::new();
+    let mut all_packs: HashMap<u32, &Vec<u32>> = HashMap::new();
+    for r in library.iter().chain(packs.iter()) {
+        all_var.extend(r.variations.iter().map(|v| (u(named(v, "name")), v)));
+        all_parts.extend(r.parts.iter().map(|(k, v)| (*k, v)));
+        all_entries.extend(r.entries.iter().map(|(k, v)| (*k, v)));
+        all_stickers.extend(r.stickers.iter().map(|(k, v)| (*k, v)));
+        all_packs.extend(r.sticker_packs.iter().map(|(k, v)| (*k, v)));
     }
     let mut vehicles: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for r in &packs {
+    for r in packs {
         let own: HashMap<u32, &Value> = r.variations.iter().map(|v| (u(named(v, "name")), v)).collect();
         for v in &r.variations {
             let owner = u(get(v, OWNER));
@@ -370,7 +406,7 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
             let mut todo = vec![v];
             while let Some(x) = todo.pop().filter(|_| chain.len() < 16) {
                 chain.push(x);
-                todo.extend(list(get(x, PARENTS)).iter().filter_map(|p| own.get(p).or_else(|| lib_var.get(p)).copied()));
+                todo.extend(list(get(x, PARENTS)).iter().filter_map(|p| own.get(p).or_else(|| all_var.get(p)).copied()));
             }
             // slot -> its options (part, probability in percent)
             let mut slots: BTreeMap<u32, Vec<(u32, f64)>> = BTreeMap::new();
@@ -383,13 +419,14 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
             let mut placed: Vec<Value> = Vec::new();
             for (slot, options) in &slots {
                 for (option, (part, probability)) in options.iter().enumerate() {
-                    let Some(mods) = r.parts.get(part).or_else(|| lib_parts.get(part).copied()) else { continue };
-                    for e in mods.iter().filter_map(|m| r.entries.get(m).or_else(|| lib_entries.get(m).copied())) {
+                    let Some(mods) = r.parts.get(part).or_else(|| all_parts.get(part).copied()) else { continue };
+                    for e in mods.iter().filter_map(|m| r.entries.get(m).or_else(|| all_entries.get(m).copied())) {
                         let (sticker, group, layout) = (u(named(e, "sticker")), u(get(e, ENTRY_PRESET)), u(named(e, "layout")));
                         let entry_location = u(get(e, ENTRY_LOCATION));
                         let sticker_pack = u(get(e, ENTRY_STICKER_PACK));
                         let pack_prob = get(e, ENTRY_PROBABILITY).and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        let s = r.stickers.get(&sticker).or_else(|| stickers.get(&sticker).copied());
+                        let pack_stickers = (sticker_pack != 0).then(|| r.sticker_packs.get(&sticker_pack).or_else(|| all_packs.get(&sticker_pack).copied()).map(|xs| xs.iter().map(|x| hex(*x)).collect::<Vec<_>>())).flatten();
+                        let s = r.stickers.get(&sticker).or_else(|| all_stickers.get(&sticker).copied());
                         let l = groups.get(&group).and_then(|g| g.get(&layout));
                         let f = |v: Option<&Value>, h: u32| v.and_then(|v| get(v, h)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                         let uv = l.map(|l| {
@@ -406,12 +443,18 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
                             "single_sticker": get(e, ENTRY_SINGLE_STICKER).and_then(|x| x.as_bool()).unwrap_or(false),
                             "entry_location": (entry_location != 0).then(|| hex(entry_location)),
                             "sticker_pack": (sticker_pack != 0).then(|| hex(sticker_pack)),
+                            "pack_stickers": pack_stickers,
                             "pack_probability": (pack_prob > 0.0).then_some(pack_prob),
                             "sticker": hex(sticker),
                             "texture": s.and_then(|s| get(s, STICKER_TEXTURE)).and_then(|x| x.as_str()),
+                            "material_texture": nonzero_tex(s, STICKER_MAT_TEXTURE),
+                            "normal_texture": nonzero_tex(s, STICKER_NORMAL_TEXTURE),
                             "colours": s.map(|s| STICKER_COLOURS.iter().map(|h| hex(u(get(s, *h)))).collect::<Vec<_>>()),
                             "other_colour": s.map(|s| hex(u(get(s, STICKER_OTHER_COLOUR)))),
                             "layer": s.and_then(|s| get(s, STICKER_LAYER)).and_then(|x| x.as_u64()).unwrap_or(1),
+                            "finish_type": s.and_then(|s| get(s, STICKER_FINISH)).and_then(|x| x.as_u64()),
+                            "size_category": s.and_then(|s| get(s, STICKER_SIZE_CATEGORY)).and_then(|x| x.as_u64()),
+                            "usage": s.and_then(|s| named(s, "usage")).and_then(|x| x.as_u64()),
                             "emissive": s.map(|s| STICKER_EMISSIVE.iter().map(|h| f(Some(s), *h)).collect::<Vec<_>>()),
                             "retro": s.map(|s| STICKER_RETRO.iter().map(|h| f(Some(s), *h)).collect::<Vec<_>>()),
                             "glass_alpha": s.and_then(|s| get(s, STICKER_GLASS_ALPHA)).and_then(|x| x.as_f64()).unwrap_or(1.0),
@@ -432,14 +475,29 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
             }
             let name = u(named(v, "name"));
             let model = models.get(&owner).cloned().unwrap_or_else(|| hex(owner));
-            vehicles.entry(model).or_default().push(json!({"brand": hex(name), "name": name_of(name), "stickers": placed}));
+            let mut brand = json!({"brand": hex(name), "name": name_of(name), "stickers": placed});
+            if let Some(tags) = var_tags_json(v) {
+                brand["tags"] = tags;
+            }
+            vehicles.entry(model).or_default().push(brand);
         }
     }
     for b in vehicles.values_mut() {
         b.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()).then(a["brand"].as_str().cmp(&b["brand"].as_str())));
         b.dedup_by(|a, b| a["brand"] == b["brand"]);
     }
-    Ok((vehicles, [groups.len(), groups.values().map(|g| g.len()).sum::<usize>(), stickers.len()]))
+    (vehicles, [groups.len(), groups.values().map(|g| g.len()).sum::<usize>(), all_stickers.len()])
+}
+
+/// Per vehicle its brands, each with the stickers it places (see `build`),
+/// and the counts of layout groups, layouts and sticker records read.
+/// `models`: joaat -> model name; a vehicle not in it is keyed by its
+/// name hash (8 hex digits).
+pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) -> Result<(BTreeMap<String, Vec<Value>>, [usize; 3])> {
+    let library = metas(ws, "data")?;
+    let packs = metas(ws, "packs")?;
+    let groups = layouts(ws)?;
+    Ok(collect_liveries(&library, &packs, &groups, models))
 }
 
 /// Write `<out>/vehicles/liveries.json`: per vehicle its brands, each with
@@ -451,10 +509,11 @@ pub fn build(ws: &crate::export::Workspace, models: &HashMap<u32, String>, out: 
     let n_brands = all().count();
     let n_stickers: usize = all().map(|b| b["stickers"].as_array().map_or(0, |s| s.len())).sum();
     let n_unplaced = all().flat_map(|b| b["stickers"].as_array().into_iter().flatten()).filter(|s| s["layout"].is_null()).count();
-    let stats = json!({"vehicles": vehicles.len(), "brands": n_brands, "stickers": n_stickers, "without_layout": n_unplaced, "layout_groups": n_groups, "layouts": n_layouts, "sticker_records": n_records});
+    let n_with_tex = all().flat_map(|b| b["stickers"].as_array().into_iter().flatten()).filter(|s| s["texture"].is_string()).count();
+    let stats = json!({"vehicles": vehicles.len(), "brands": n_brands, "stickers": n_stickers, "with_texture": n_with_tex, "without_layout": n_unplaced, "layout_groups": n_groups, "layouts": n_layouts, "sticker_records": n_records});
     let doc = json!({
-        "format": 6,
-        "note": "Vehicle liveries. Per vehicle its brands (variation records whose parts place stickers), each with its stickers: the part that carries the entry, its slot, option (its index among the slot's options), options (how many the slot has), probability (percent), single_sticker, entry_location (1903684e, matching e2d9c73a.Location), and for random multi-sticker packs sticker_pack (stickerPack) + pack_probability (a9eff306); the game fits one option per slot, picked by these weights, so a slot with several options gives the brand variants (the Rhode police brand: six decal sets at 16.7 % each). Then the sticker record: texture (64-bit id in the vehicle texture stores), colours (ARGB as stored: colorRed, colorGreen and colorBlue, the colours of the texture's red, green and blue mask channels; 00000000 where a channel has none), other_colour (backside colour on glass), layer (0..3 draw order: 0 underlay/stripes, 1 normal, 2-3 top), emissive (emissiveRed/Green/Blue), retro (retroRed/Green/Blue retro-reflective strength), glass_alpha and backside_alpha; group (preset, b13f2c2f); and the layout: zones (Indices: _COLOR1 byte 3 on body meshes, _COLOR0 byte 0 on vehicle glass and alpha shaders), position (TranslationX/Y), size (ScaleX/Y), rotation in degrees, uv_mode (UVSet k = 1..4 -> mesh UV set k - 1; 3 for most), aspect (AspectRatio), location (Location hash, e.g. 820d5550 = body_all) and other ([80c88a97, SizeCategory]). uv = the game's transform (a, b, c, d, ou, ov): the sticker is drawn where u = U*a + V*b + ou and v = U*c + V*d + ov lie in 0..1, built as translate by position, rotate about (0.5, 0.5), scale about (0.5, 0.5) by size / lerp(minRandomScale, 1, r), the rotation moved by randomRotation * (2r' - 1) degrees; r and r' are per-vehicle random draws, taken as 0.5 here. mask: the picture is a colour mask. A brand also lists the stickers of its parent variations. How the game picks a brand for a vehicle is not known.",
+        "format": 7,
+        "note": "Vehicle liveries. Per vehicle its brands (variation records whose parts place stickers, resolved across both data.rpf and all packs.rpf meta resources), with optional variation tag filters (tags: Required/Blocked from fc1c7000.b6b97572, e.g. police, coastguard), each with its stickers: the part that carries the entry, its slot, option (its index among the slot's options), options (how many the slot has), probability (percent), single_sticker, entry_location (1903684e, matching e2d9c73a.Location), and for random multi-sticker packs sticker_pack (stickerPack), pack_stickers (sticker hashes from 4ac0906e.ca4ad6f8), and pack_probability (a9eff306); the game fits one option per slot, picked by these weights, so a slot with several options gives the brand variants (the Rhode police brand: six decal sets at 16.7 % each). Then the sticker record (ed9cf5df): texture (64-bit id in the vehicle texture stores), material_texture (aa79df8a roughness/metallic/AO map), normal_texture (b35f9888 tangent-space normal map on embossed badges), colours (ARGB as stored: colorRed, colorGreen and colorBlue, the colours of the texture's red, green and blue mask channels; 00000000 where a channel has none), other_colour (backside colour on glass), layer (0..3 draw order: 0 underlay/stripes, 1 normal, 2-3 top), finish_type (a0261f91, 0..2: 0 standard decal, 1 raised/emblem badge, 2 wear/scuff/crack overlay), size_category (sizeCategory 0..4), usage (0 decal, 3 scuff/wear, 4 damage/crack), emissive (emissiveRed/Green/Blue), retro (retroRed/Green/Blue retro-reflective strength), glass_alpha and backside_alpha; group (preset, b13f2c2f); and the layout: zones (Indices: _COLOR1 byte 3 on body meshes, _COLOR0 byte 0 on vehicle glass and alpha shaders), position (TranslationX/Y), size (ScaleX/Y), rotation in degrees, uv_mode (UVSet k = 1..4 -> mesh UV set k - 1; 3 for most), aspect (AspectRatio), location (Location hash, e.g. 820d5550 = body_all) and other ([80c88a97, SizeCategory]). uv = the game's transform (a, b, c, d, ou, ov): the sticker is drawn where u = U*a + V*b + ou and v = U*c + V*d + ov lie in 0..1, built as translate by position, rotate about (0.5, 0.5), scale about (0.5, 0.5) by size / lerp(minRandomScale, 1, r), the rotation moved by randomRotation * (2r' - 1) degrees; r and r' are per-vehicle random draws, taken as 0.5 here. mask: the picture is a colour mask. A brand also lists the stickers of its parent variations.",
         "stats": stats,
         "vehicles": vehicles,
     });
@@ -482,6 +541,7 @@ mod tests {
         assert_eq!(j("AspectRatio"), super::LAYOUT_ASPECT);
         assert_eq!(j("UVSet"), super::LAYOUT_UV);
         assert_eq!(j("SizeCategory"), super::LAYOUT_OTHER[1]);
+        assert_eq!(j("sizeCategory"), super::STICKER_SIZE_CATEGORY);
         assert_eq!(j("minRandomScale"), super::STICKER_SCALE_LO);
         assert_eq!(j("randomRotation"), super::STICKER_TURN);
         assert_eq!([j("emissiveRed"), j("emissiveGreen"), j("emissiveBlue")], super::STICKER_EMISSIVE);
@@ -511,5 +571,96 @@ mod tests {
         // the random factor: size / lerp(lo, 1, r); the turn: +-turn
         assert!(near(super::game_uv([0.0, 0.0], [1.0, 1.0], 0.0, 0.5, 0.0, [0.0, 0.5]), [2.0, 0.0, 0.0, 2.0, -0.5, -0.5]));
         assert!(near(super::game_uv([0.0, 0.0], [1.0, 1.0], 0.0, 1.0, 90.0, [0.5, 1.0]), super::game_uv([0.0, 0.0], [1.0, 1.0], 90.0, 1.0, 0.0, [0.5, 0.5])));
+    }
+
+    #[test]
+    fn cross_pack_resolution_and_sticker_packs() {
+        use serde_json::json;
+        use std::collections::HashMap;
+        let fnm = crate::meta7a::field_name;
+        let owner = crate::meta7a::joaat("benson");
+        let brand = 0x1111_2222u32;
+        let parent = 0x3333_4444u32;
+        let part = 0x5555_6666u32;
+        let entry_single = 0x7777_8888u32;
+        let entry_pack = 0x7777_9999u32;
+        let sticker_h = 0x47d3_dd01u32;
+        let pack_h = 0x4bd7_61d6u32;
+        let pack_item = 0x2c1f_8e17u32;
+
+        // Pack A holds only the child variation referencing a parent in Pack B.
+        let mut pack_a = super::Records::default();
+        pack_a.variations.push(json!({
+            fnm(crate::meta7a::joaat("name")): brand,
+            fnm(super::OWNER): owner,
+            fnm(super::PARENTS): [parent],
+            fnm(super::VAR_TAGS): {
+                "Required": [crate::meta7a::joaat("police")],
+                "Blocked": [],
+            },
+        }));
+
+        // Pack B holds the parent variation, part, entries, sticker record, and 4ac0906e pack.
+        let mut pack_b = super::Records::default();
+        pack_b.variations.push(json!({
+            fnm(crate::meta7a::joaat("name")): parent,
+            fnm(crate::meta7a::joaat("slots")): [{
+                fnm(crate::meta7a::joaat("slot")): 0x0000_0001u32,
+                fnm(crate::meta7a::joaat("options")): [{
+                    fnm(crate::meta7a::joaat("mod")): part,
+                    fnm(crate::meta7a::joaat("probability")): 100.0,
+                }],
+            }],
+        }));
+        pack_b.parts.insert(part, vec![entry_single, entry_pack]);
+        pack_b.entries.insert(
+            entry_single,
+            json!({
+                fnm(crate::meta7a::joaat("name")): entry_single,
+                fnm(crate::meta7a::joaat("sticker")): sticker_h,
+                fnm(super::ENTRY_SINGLE_STICKER): true,
+            }),
+        );
+        pack_b.entries.insert(
+            entry_pack,
+            json!({
+                fnm(crate::meta7a::joaat("name")): entry_pack,
+                fnm(crate::meta7a::joaat("sticker")): 0u32,
+                fnm(super::ENTRY_STICKER_PACK): pack_h,
+                fnm(super::ENTRY_PROBABILITY): 0.25,
+            }),
+        );
+        pack_b.stickers.insert(
+            sticker_h,
+            json!({
+                fnm(crate::meta7a::joaat("name")): sticker_h,
+                fnm(super::STICKER_TEXTURE): "d694ad6f31540c43",
+                fnm(super::STICKER_MAT_TEXTURE): "5a4425faa49252f3",
+                fnm(super::STICKER_NORMAL_TEXTURE): "eedda1d17c770591",
+                fnm(super::STICKER_FINISH): 2,
+                fnm(super::STICKER_SIZE_CATEGORY): 3,
+                fnm(crate::meta7a::joaat("usage")): 3,
+                fnm(super::STICKER_MASK): false,
+            }),
+        );
+        pack_b.sticker_packs.insert(pack_h, vec![pack_item]);
+
+        let mut models = HashMap::new();
+        models.insert(owner, "benson".to_string());
+        let (vehs, [_, _, n_rec]) = super::collect_liveries(&[], &[pack_a, pack_b], &HashMap::new(), &models);
+        assert_eq!(n_rec, 1);
+        let brands = &vehs["benson"];
+        assert_eq!(brands.len(), 1);
+        assert!(brands[0]["tags"]["required"].is_array());
+        let st = brands[0]["stickers"].as_array().unwrap();
+        assert_eq!(st.len(), 2);
+        assert_eq!(st[0]["texture"], "d694ad6f31540c43");
+        assert_eq!(st[0]["material_texture"], "5a4425faa49252f3");
+        assert_eq!(st[0]["normal_texture"], "eedda1d17c770591");
+        assert_eq!(st[0]["finish_type"], 2);
+        assert_eq!(st[0]["size_category"], 3);
+        assert_eq!(st[0]["usage"], 3);
+        assert_eq!(st[1]["sticker_pack"], "4bd761d6");
+        assert_eq!(st[1]["pack_stickers"], json!(["2c1f8e17"]));
     }
 }
