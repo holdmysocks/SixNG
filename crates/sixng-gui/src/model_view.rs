@@ -205,13 +205,16 @@ impl PedPose {
     }
 }
 
-/// The skin of an animal as the fur sees it: every skinned vertex with its
-/// joints and weights, and the joint list. Fur strands carry no bone
-/// weights that are decoded, so each fur vertex takes those of the nearest
-/// skin vertex; the fur then moves with the body under it.
+/// The skeleton and skin of an animal as its fur sees them. Fur strands
+/// carry stored root skinning in groom sections A4/A5 (8 bone indices into
+/// `groom.bones` and 8 weights per guide strand), blended across each
+/// generated strand's three corner guides and mapped by bone hash to
+/// `joints`; nearest skin vertex is kept only as a fallback when a groom
+/// lacks A4/A5 or a bone hash is absent from the skeleton.
 pub struct FurRig {
     verts: Vec<([f32; 3], [u16; 4], [u8; 4])>,
     joints: Vec<(String, Option<usize>, [f32; 16], [f32; 16])>,
+    joint_by_hash: HashMap<u32, u16>,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
 }
 
@@ -232,7 +235,13 @@ impl FurRig {
         for (i, v) in verts.iter().enumerate() {
             grid.entry(Self::key(v.0)).or_default().push(i as u32);
         }
-        Some(FurRig { verts, joints: m.joints.iter().map(|j| (j.name.clone(), j.parent, j.local, j.ibm)).collect(), grid })
+        let mut joint_by_hash: HashMap<u32, u16> = HashMap::new();
+        for (i, j) in m.joints.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(i) {
+                joint_by_hash.entry(sixng_core::meta7a::joaat(&j.name)).or_insert(idx);
+            }
+        }
+        Some(FurRig { verts, joints: m.joints.iter().map(|j| (j.name.clone(), j.parent, j.local, j.ibm)).collect(), joint_by_hash, grid })
     }
 
     /// Joints and weights of the skin vertex nearest to `p` (within about 15 cm).
@@ -280,6 +289,72 @@ impl FurRig {
             }
             me.skinned = true;
         }
+        gm.joints = self.joints.iter().map(|j| glb::Joint { name: j.0.clone(), parent: j.1, local: j.2, ibm: j.3 }).collect();
+    }
+
+    /// Bind a groom's display mesh using its stored A4/A5 root skinning
+    /// mapped through `g.bones` to this skeleton's joints; strands without
+    /// mapped weights fall back to the nearest skin vertex.
+    pub fn bind_groom(&self, gm: &mut glb::Model, g: &sixng_core::groom::Groom, coat: Option<&sixng_core::groom::Coat>) {
+        if g.skin_bones.len() != g.strands || g.skin_weights.len() != g.strands || gm.meshes.len() != 1 {
+            self.bind(gm);
+            return;
+        }
+        let me = &mut gm.meshes[0];
+        let (mut exact, mut fallback) = (0usize, 0usize);
+        let handled = match coat {
+            Some(c) if me.verts.len() == c.guides.len() * c.k * 2 && c.k > 0 => {
+                let per = c.k * 2;
+                for (s, &(gd, wt)) in c.guides.iter().enumerate() {
+                    let vs = &mut me.verts[s * per..(s + 1) * per];
+                    if let Some((j, w)) = g.strand_skin(gd, wt, &self.joint_by_hash) {
+                        for v in vs {
+                            v.joints = j;
+                            v.weights = w;
+                        }
+                        exact += 1;
+                    } else {
+                        for v in vs {
+                            let (j, w) = self.nearest(v.pos).unwrap_or(([0; 4], [255, 0, 0, 0]));
+                            v.joints = j;
+                            v.weights = w;
+                        }
+                        fallback += 1;
+                    }
+                }
+                true
+            }
+            None if me.verts.len() == g.strands * g.points_per_strand * 4 && g.points_per_strand > 0 => {
+                let per = g.points_per_strand * 4;
+                for s in 0..g.strands {
+                    let vs = &mut me.verts[s * per..(s + 1) * per];
+                    if let Some((j, w)) = g.guide_skin(s, &self.joint_by_hash) {
+                        for v in vs {
+                            v.joints = j;
+                            v.weights = w;
+                        }
+                        exact += 1;
+                    } else {
+                        for v in vs {
+                            let (j, w) = self.nearest(v.pos).unwrap_or(([0; 4], [255, 0, 0, 0]));
+                            v.joints = j;
+                            v.weights = w;
+                        }
+                        fallback += 1;
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+        if !handled {
+            self.bind(gm);
+            return;
+        }
+        if std::env::var_os("SIXNG_DEBUG_RIG").is_some() {
+            eprintln!("[rig] groom skin: {exact} exact A4/A5 strands, {fallback} nearest-skin fallback");
+        }
+        me.skinned = true;
         gm.joints = self.joints.iter().map(|j| glb::Joint { name: j.0.clone(), parent: j.1, local: j.2, ibm: j.3 }).collect();
     }
 }
@@ -1143,7 +1218,7 @@ impl Hair {
         tones.sort();
         let mut own: Vec<(u64, [u32; 3])> = self.groom_colours().iter().map(|(g, c)| (*g, c.0.map(f32::to_bits))).collect();
         own.sort();
-        format!("{tones:?}|{own:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}", self.selected, self.width_mm, self.colour, self.skin_colour && !self.skin.is_empty(), self.full_coat, self.density, self.hat.as_ref().map(|h| h.id), self.collide.as_ref().map(|c| c.id), self.rig.as_ref().map(|r| (r.verts.len(), r.joints.len())))
+        format!("{tones:?}|{own:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}", self.selected, self.fur_pick, self.width_mm, self.colour, self.skin_colour && !self.skin.is_empty(), self.full_coat, self.density, self.hat.as_ref().map(|h| h.id), self.collide.as_ref().map(|c| c.id), self.rig.as_ref().map(|r| (r.verts.len(), r.joints.len())))
     }
     pub fn settled(&self) -> bool {
         !self.loading && !self.listing && !self.exporting && self.key == self.want_key()
@@ -1435,6 +1510,19 @@ impl ModelView {
             self.hair.colour,
         );
         let skin = if self.hair.skin_colour { self.hair.skin.clone() } else { Default::default() };
+        // for an animal's chosen fur variants, map each groom offset to its
+        // fur variant placeholder name so we can resolve its colour & parameter
+        // sets from the game's asset registries (`hairsets`) automatically
+        let mut fur_variant_of: HashMap<u64, String> = HashMap::new();
+        if let Some(fl) = &self.hair.fur {
+            for pick in &self.hair.fur_pick {
+                if let Some(v) = fl.variants.iter().find(|v| v.name == *pick) {
+                    for &g in &v.grooms {
+                        fur_variant_of.entry(g).or_insert_with(|| v.name.clone());
+                    }
+                }
+            }
+        }
         // the coat: automatic fur (coloured from the skin) and hand-picked
         // grooms (one colour)
         let coat_on = self.hair.full_coat;
@@ -1484,6 +1572,25 @@ impl ModelView {
                 };
                 let strand_data: Option<Arc<sixng_core::hairtone::StrandData>> = env_data.as_ref().or(game_tables.as_ref()).map(|v| Arc::new(sixng_core::hairtone::StrandData::from_json(v)));
                 let lod_presets: Option<serde_json::Value> = env_lod.clone().or_else(|| game_tables.as_ref().map(|v| v["lod_presets"].clone()));
+                // automatic animal fur colour & parameter sets from the game's asset registries (`hairsets`)
+                let fur_asset_sets = (!fur_variant_of.is_empty() && fur_sets.is_none()).then(|| sixng_core::hairsets::get(&ws.work, &a, &ix.entries));
+                let fur_preset_guids: HashMap<String, u64> = if fur_asset_sets.is_some() {
+                    sixng_core::partskin::get(&ws.game)
+                        .ok()
+                        .map(|ps| ps.sets.iter().flat_map(|s| &s.presets).filter(|p| p.guid != 0).filter_map(|p| p.own.as_ref().map(|o| (o.to_ascii_lowercase(), p.guid))).collect())
+                        .unwrap_or_default()
+                } else {
+                    HashMap::new()
+                };
+                let fur_sets_for = |off: u64| -> Option<(u32, u32)> {
+                    if let Some(f) = fur_sets {
+                        return Some(f);
+                    }
+                    let sets = fur_asset_sets?;
+                    let vname = fur_variant_of.get(&off)?;
+                    let s = sets.of(sixng_core::meta7a::asset_id(vname)).or_else(|| fur_preset_guids.get(&vname.to_ascii_lowercase()).and_then(|&g| sets.of(g)))?;
+                    Some((s.colour, s.param))
+                };
                 if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("strand tables: {:?}, LOD presets {}", strand_data.as_ref().map(|d| d.counts()), lod_presets.as_ref().and_then(|v| v.as_object()).map_or(0, |m| m.len())); }
                 // research: SIXNG_NO_STRANDS=1 draws no strand pieces (to see the skin under them)
                 let grooms: Vec<(u64, sixng_core::groom::Groom)> = sel.iter().filter(|_| std::env::var("SIXNG_NO_STRANDS").is_err()).map(|&off| sixng_core::groom::load(&a, &ix.entries, off).map(|g| (off, g))).collect::<anyhow::Result<_>>()?;
@@ -1513,6 +1620,7 @@ impl ModelView {
                         skin.iter().min_by(|a, b| d(&a.0).total_cmp(&d(&b.0))).map_or([255; 3], |x| x.1)
                     };
                     let mut lod: Option<glb::StrandLod> = None;
+                    let mut built_coat: Option<sixng_core::groom::Coat> = None;
                     let glb_bytes = if coat_on && g.stored_strands() > 0 {
                         let k = g.points_per_strand.max(1);
                         let one = lin.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
@@ -1551,7 +1659,7 @@ impl ModelView {
                         };
                         let name = format!("coat_{off:x}");
                         lod = None;
-                        match (tones.get(&off), strand_data.as_deref()) {
+                        let bytes = match (tones.get(&off), strand_data.as_deref()) {
                             // a character's hair with the game's tables: the colour set its item names
                             // (or the forced one) and the parameter set named for its slot
                             (Some(t), Some(d)) if d.colour_set(force_colour.unwrap_or(t.set)).is_some() => {
@@ -1571,15 +1679,12 @@ impl ModelView {
                             }
                             // a character's hair without them: the appearance preset of each strand's variant
                             (Some(t), _) => g.coat_glb_with(&name, &coat, w, &|s, f| t.rgb(coat.variants.get(s).copied().unwrap_or(0), f), serde_json::json!({})),
-                            // an animal's strands with the game's tables: the ramp of the variant times
-                            // the colour of the skin under the root. The game's strand resolve does this: colour = mix(C, C x T, w), T read
-                            // at the strand's root UV from the first texture of one of the ped's own components (with that
-                            // component's palette rows when it has them): wiring read from the game's code, and the animal's fur items name
-                            // that body component (item tag 2f9afe84 = the component's category). Here the body's displayed
-                            // (already tinted) colour stands in for texture and palette; the coat variant's own rows are not
-                            // selected for the fur. w is the groom's stored tint weight (the texture's alpha taken as 1).
-                            (None, Some(d)) if fur_sets.is_some_and(|f| d.colour_set(f.0).is_some() || d.param_set(f.1).is_some()) => {
-                                let (cn, pn) = fur_sets.unwrap();
+                            // an animal's strands with the game's tables: the colour and parameter sets the fur asset
+                            // names (`hairsets`, or `SIXNG_FUR_SETS` override), mixed with the body skin under the root:
+                            // colour = mix(C, C x T, tint_weight) as the game's strand resolve does (item tag 2f9afe84
+                            // names the body component; tint_weight is groom system +0x12C).
+                            (None, Some(d)) if fur_sets_for(off).is_some_and(|f| d.colour_set(f.0).is_some() || d.param_set(f.1).is_some()) => {
+                                let (cn, pn) = fur_sets_for(off).unwrap();
                                 let (cs, ps) = (d.colour_set(cn), d.param_set(pn));
                                 let thick = 0.0;
                                 // an animal's fur: the preset Animal
@@ -1587,11 +1692,15 @@ impl ModelView {
                                     lod = strand_lod(&lp["Animal"], &ps[0], &coat);
                                 }
                                 let lit = d.param_flags(pn).filter(|_| !force_hair_sum).map_or(1.0, |(std, fs)| if std { 2.0 + fs } else { 1.0 });
+                                if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: animal fur sets colour={cn:08x} ({}) param={pn:08x} ({}) lighting flag {lit} skin={}", cs.is_some(), ps.is_some(), !skin.is_empty()); }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
-                                g.coat_glb_ramped(&name, &coat, w, &|s, f| match cs { Some(cs) => lin8(cs[var(s)].at(f), blend(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8)), None => { let c = blend(s); [c[0], c[1], c[2], 255] } }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
+                                let tint_mul = |s: usize| if skin.is_empty() { [255u8; 3] } else { blend(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8) };
+                                g.coat_glb_ramped(&name, &coat, w, &|s, f| match cs { Some(cs) => lin8(cs[var(s)].at(f), tint_mul(s)), None => { let c = blend(s); [c[0], c[1], c[2], 255] } }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
                             }
                             (None, _) => g.coat_glb(&name, &coat, w, &cols, serde_json::json!({})),
-                        }
+                        };
+                        built_coat = Some(coat);
+                        bytes
                     } else if let Some(t) = tones.get(&off) {
                         g.ribbon_glb_coloured(&format!("groom_{off:x}"), hw, &t.strands(&g), serde_json::json!({}))
                     } else if skin.is_empty() {
@@ -1626,7 +1735,7 @@ impl ModelView {
                         gm.meshes[0].strand_lod = Some(l);
                     }
                     if let Some(r) = &rig {
-                        r.bind(&mut gm);
+                        r.bind_groom(&mut gm, &g, built_coat.as_ref());
                     }
                     out.push(gm);
                 }
@@ -1911,7 +2020,7 @@ impl ModelView {
                     ui.checkbox(&mut self.hair.stored_colours, "stored hair colours").on_hover_text("Each hair, brow, lash and beard piece takes the two colours of the hair preset its item names, mixed per strand by the preset's noise texture (how the game mixes them is not decoded). Shown brighter than stored: the game's hair shader scatters light and the viewer's does not. Off: the one colour above.");
                 }
                 if !self.hair.skin.is_empty() {
-                    ui.checkbox(&mut self.hair.skin_colour, "colour from the skin").on_hover_text("Each strand takes the colour of the skin texture under its root. A display choice: the game colours fur with its own textures and tints.");
+                    ui.checkbox(&mut self.hair.skin_colour, "colour from the skin").on_hover_text("Tint each fur strand with the body skin colour under its root using the groom's tint weight (mix(C, C x T, w), where C is the fur asset's root-to-tip colour ramp). Off: show the fur asset's colour ramp alone.");
                 }
                 if ui.button("Clear").clicked() {
                     self.hair.selected.clear();
@@ -10272,6 +10381,96 @@ mod tests {
         for (level, index) in [(0, 0), (2, 0), (3, 1), (4, 1), (5, 2), (7, 2)] {
             assert_eq!(lod_index(&lods, level), index);
         }
+    }
+
+    #[test]
+    fn fur_rig_uses_stored_groom_skin_weights() {
+        let id = Mat4::IDENTITY.to_cols_array();
+        let blank_mesh = |verts: Vec<glb::Vertex>, skinned: bool| glb::Mesh {
+            name: String::new(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let blank_model = |meshes: Vec<glb::Mesh>, joints: Vec<glb::Joint>| glb::Model {
+            path: PathBuf::new(),
+            meshes,
+            materials: Vec::new(),
+            joints,
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        // Skin vertex at origin belongs to joint 0 ("SKEL_Root"); joint 1 ("SKEL_Head") is where the groom's A4/A5 points.
+        let mut skin_v = glb::Vertex::default();
+        skin_v.joints = [0, 0, 0, 0];
+        skin_v.weights = [255, 0, 0, 0];
+        let skin_m = blank_model(
+            vec![blank_mesh(vec![skin_v], true)],
+            vec![
+                glb::Joint { name: "SKEL_Root".into(), parent: None, local: id, ibm: id },
+                glb::Joint { name: "SKEL_Head".into(), parent: Some(0), local: id, ibm: id },
+            ],
+        );
+        let rig = FurRig::of(&skin_m).unwrap();
+        let mut g = sixng_core::groom::Groom {
+            tint_weight: 1.0,
+            strands: 3,
+            points_per_strand: 2,
+            points: vec![[0.0; 3]; 6],
+            w: vec![0.0; 6],
+            roots: vec![[0, 1, 2]],
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![sixng_core::meta7a::joaat("skel_head"), sixng_core::meta7a::joaat("skel_root")],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0]; 3],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]; 3],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 0,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 0,
+            guide_tri: vec![],
+            twist: vec![],
+            curl: Default::default(),
+            sim: None,
+        };
+        let coat = sixng_core::groom::Coat {
+            k: 2,
+            points: vec![[0.0; 3]; 2],
+            guides: vec![([0, 1, 2], [1.0, 0.0, 0.0])],
+            normals: vec![[0.0, 0.0, 1.0]],
+            variants: vec![0],
+            clumps: vec![0],
+            stored: 1,
+        };
+        let mut gm = blank_model(vec![blank_mesh(vec![glb::Vertex::default(); 4], false)], Vec::new());
+        rig.bind_groom(&mut gm, &g, Some(&coat));
+        assert!(gm.meshes[0].skinned);
+        // stored A4/A5 selects joint 1 (SKEL_Head), not joint 0 from the nearest skin vertex
+        assert!(gm.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+        // without A4/A5, falls back to nearest skin vertex (joint 0)
+        g.skin_bones.clear();
+        g.skin_weights.clear();
+        rig.bind_groom(&mut gm, &g, Some(&coat));
+        assert!(gm.meshes[0].verts.iter().all(|v| v.joints == [0, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
     }
 }
 

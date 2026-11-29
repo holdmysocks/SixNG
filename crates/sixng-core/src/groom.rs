@@ -12,10 +12,10 @@
 //! (x, y, z, w), strand-major, model space, Z-up metres; B4 = T x 3 u16
 //! strand indices (triangles between strand roots); B0 = S x f16 strand
 //! length; A2 = S x 2 f16, the strand's root UV (inferred: in 0..1 and
-//! following the root position). The point w is about 0.5 mm along the
-//! strand and larger at the root (about 3 mm): a width (inferred). The
-//! other sections (A0/A1/A3-A7, B1-B3, B6, B7, Q0-Q3, the tail weights) are
-//! not decoded.
+//! following the root position); A4 = S x 8 u8 bone indices (into `bones`)
+//! and A5 = S x 8 u8 weights (summing to ~255, normalized by sum), root
+//! skinning per guide strand. The point w is rest length / 10 (simulation).
+//! The other sections (A6-A7, B7, Q0-Q3, the tail weights) are not decoded.
 //!
 //! Which grooms belong to a hair asset is stored through name ids (the
 //! asset's placeholder name, the piece table, the file ids of the table of
@@ -42,6 +42,13 @@ pub struct Groom {
     /// Root UV per strand (A2; inferred), empty when absent.
     pub root_uv: Vec<[f32; 2]>,
     pub bones: Vec<u32>,
+    /// A4 (`gfx +0x10`): 8 bone indices per guide strand into `bones`
+    /// (verified across all 20,010 grooms: 0 out-of-bounds indices with
+    /// non-zero weight). Empty when absent.
+    pub skin_bones: Vec<[u8; 8]>,
+    /// A5 (`gfx +0x14`): 8 skinning weights per guide strand summing to ~255
+    /// (normalized by sum). Empty when absent.
+    pub skin_weights: Vec<[u8; 8]>,
     pub root_box: [[f32; 3]; 2],
     /// Second box (None when empty); equal across one groom's LODs.
     pub group_box: Option<[[f32; 3]; 2]>,
@@ -1060,6 +1067,15 @@ pub fn parse(r: &Resource) -> Result<Groom> {
         Some(p) if a3 > 0 => p.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect(),
         _ => Vec::new(),
     };
+    let a4 = gu32(0x10) as usize;
+    let a5 = gu32(0x14) as usize;
+    let (skin_bones, skin_weights) = match (g.get(a4..a4 + s * 8), g.get(a5..a5 + s * 8)) {
+        (Some(bi), Some(bw)) if a4 > 0 && a5 > 0 => (
+            bi.chunks_exact(8).map(|c| c.try_into().unwrap()).collect(),
+            bw.chunks_exact(8).map(|c| c.try_into().unwrap()).collect(),
+        ),
+        _ => (Vec::new(), Vec::new()),
+    };
     // style frame angles: 4 bytes per guide
     let tw = gu32(0x24) as usize;
     let twist: Vec<[u8; 4]> = if tw > 0 { g.get(tw..tw + s * 4).map_or(Vec::new(), |b| b.chunks_exact(4).map(|q| [q[0], q[1], q[2], q[3]]).collect()) } else { Vec::new() };
@@ -1089,7 +1105,7 @@ pub fn parse(r: &Resource) -> Result<Groom> {
         }
         _ => None,
     };
-    Ok(Groom { tint_weight: r.sys.get(0x12C).map_or(1.0, |b| *b as f32 / 255.0), strands: s, points_per_strand: k, points, w, roots, lengths, root_uv, bones, root_box, group_box, tri_counts, width, taper, pick_steps, seed: gu32(0x7C), length_var: [f16(gu16(0x60)), f16(gu16(0x62))], head: g.get(..0xC0).map_or(Vec::new(), |h| h.to_vec()), corners, clump_scale: [0x12A, 0x12B].map(|o| r.sys.get(o).map_or(1.0, |b| *b as f32 / 255.0)), styles, clump_type: r.sys.get(0x12D).copied().unwrap_or(0), guide_tri, twist, curl: style, sim })
+    Ok(Groom { tint_weight: r.sys.get(0x12C).map_or(1.0, |b| *b as f32 / 255.0), strands: s, points_per_strand: k, points, w, roots, lengths, root_uv, bones, skin_bones, skin_weights, root_box, group_box, tri_counts, width, taper, pick_steps, seed: gu32(0x7C), length_var: [f16(gu16(0x60)), f16(gu16(0x62))], head: g.get(..0xC0).map_or(Vec::new(), |h| h.to_vec()), corners, clump_scale: [0x12A, 0x12B].map(|o| r.sys.get(o).map_or(1.0, |b| *b as f32 / 255.0)), styles, clump_type: r.sys.get(0x12D).copied().unwrap_or(0), guide_tri, twist, curl: style, sim })
 }
 
 impl Groom {
@@ -1827,6 +1843,115 @@ impl Groom {
             .count();
         n as f32 / self.strands.max(1) as f32
     }
+
+    /// Quantise up to 24 accumulated `(joint, weight)` influences into the top
+    /// four glTF/GPU skinning slots summing to 255. Returns `None` when total
+    /// weight is zero.
+    fn pack_skin(acc: &mut [(u16, f32)], len: usize) -> Option<([u16; 4], [u8; 4])> {
+        if len == 0 {
+            return None;
+        }
+        let active = &mut acc[..len];
+        active.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let n = active.len().min(4);
+        let sum: f32 = active[..n].iter().map(|x| x.1).sum();
+        if sum <= 0.0 {
+            return None;
+        }
+        let mut joints = [0u16; 4];
+        let mut weights = [0u8; 4];
+        let mut exact = [0.0f32; 4];
+        let mut rem = 255u32;
+        for i in 0..n {
+            joints[i] = active[i].0;
+            exact[i] = active[i].1 / sum * 255.0;
+            let f = exact[i].floor() as u32;
+            weights[i] = f as u8;
+            rem -= f;
+        }
+        // distribute rounding remainder to the largest fractional parts
+        let mut order: [usize; 4] = [0, 1, 2, 3];
+        order[..n].sort_by(|&a, &b| (exact[b] - weights[b] as f32).total_cmp(&(exact[a] - weights[a] as f32)));
+        for &i in &order[..n] {
+            if rem == 0 {
+                break;
+            }
+            if weights[i] < 255 {
+                weights[i] += 1;
+                rem -= 1;
+            }
+        }
+        // zero out joint index on any slot whose rounded weight dropped to 0
+        for i in 0..4 {
+            if weights[i] == 0 {
+                joints[i] = 0;
+            }
+        }
+        Some((joints, weights))
+    }
+
+    /// Stored root skinning (A4/A5) of guide strand `guide`, mapped through
+    /// `self.bones` to `joint_by_hash` (joaat of lower-case skeleton joint name
+    /// -> joint index). Keeps the top four influences normalised to 255.
+    pub fn guide_skin(&self, guide: usize, joint_by_hash: &std::collections::HashMap<u32, u16>) -> Option<([u16; 4], [u8; 4])> {
+        let (bi, bw) = (self.skin_bones.get(guide)?, self.skin_weights.get(guide)?);
+        let mut acc = [(0u16, 0.0f32); 8];
+        let mut len = 0usize;
+        for k in 0..8 {
+            let w = bw[k] as f32;
+            if w <= 0.0 {
+                continue;
+            }
+            let Some(&bh) = self.bones.get(bi[k] as usize) else { continue };
+            let Some(&j) = joint_by_hash.get(&bh) else { continue };
+            if let Some(slot) = acc[..len].iter_mut().find(|x| x.0 == j) {
+                slot.1 += w;
+            } else {
+                acc[len] = (j, w);
+                len += 1;
+            }
+        }
+        Self::pack_skin(&mut acc, len)
+    }
+
+    /// Stored root skinning (A4/A5) of a generated strand blended from its
+    /// three corner `guides` with barycentric weights `bary`, mapped to
+    /// `joint_by_hash`. Keeps the top four influences normalised to 255.
+    pub fn strand_skin(&self, guides: [u32; 3], bary: [f32; 3], joint_by_hash: &std::collections::HashMap<u32, u16>) -> Option<([u16; 4], [u8; 4])> {
+        if self.skin_bones.is_empty() || self.skin_weights.is_empty() {
+            return None;
+        }
+        let mut acc = [(0u16, 0.0f32); 24];
+        let mut len = 0usize;
+        for c in 0..3 {
+            let bc = bary[c];
+            if bc <= 0.0 {
+                continue;
+            }
+            let g = guides[c] as usize;
+            let (Some(bi), Some(bw)) = (self.skin_bones.get(g), self.skin_weights.get(g)) else { continue };
+            let gsum: f32 = bw.iter().map(|&w| w as f32).sum();
+            if gsum <= 0.0 {
+                continue;
+            }
+            let scale = bc / gsum;
+            for k in 0..8 {
+                let w = bw[k] as f32 * scale;
+                if w <= 0.0 {
+                    continue;
+                }
+                let Some(&bh) = self.bones.get(bi[k] as usize) else { continue };
+                let Some(&j) = joint_by_hash.get(&bh) else { continue };
+                if let Some(slot) = acc[..len].iter_mut().find(|x| x.0 == j) {
+                    slot.1 += w;
+                } else if len < acc.len() {
+                    acc[len] = (j, w);
+                    len += 1;
+                }
+            }
+        }
+        Self::pack_skin(&mut acc, len)
+    }
 }
 
 /// Bone names (joaat of the lower-case name -> name) from the skeletons
@@ -2071,7 +2196,7 @@ mod tests {
         let rest: Vec<f32> = (0..k).map(|j| if j == 0 { l * (k - 1) as f32 } else { l }).collect();
         let w: Vec<f32> = rest.iter().map(|r| r / 10.0).collect();
         let cs: Vec<f32> = (0..k).map(|j| if j == 0 { 0.0 } else { c }).collect();
-        Groom { tint_weight: 1.0, strands: 1, points_per_strand: k, points, w, roots: vec![], lengths: vec![], root_uv: vec![], bones: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: Some(SimData { c: cs, bend: vec![bend; k], bend_on, rest, damping: 0.0, leash: vec![], leash_e: 0 }) }
+        Groom { tint_weight: 1.0, strands: 1, points_per_strand: k, points, w, roots: vec![], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: Some(SimData { c: cs, bend: vec![bend; k], bend_on, rest, damping: 0.0, leash: vec![], leash_e: 0 }) }
     }
 
     fn seg(g: &Groom, j: usize) -> f32 {
@@ -2229,6 +2354,8 @@ mod tests {
             lengths: vec![1.0; 3],
             root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
             root_box: [[0.0; 3]; 2],
             group_box: None,
             tri_counts: vec![[5, 2, 1, 0]],
@@ -2424,7 +2551,7 @@ mod tests {
     }
     #[test]
     fn segments() {
-        let g = Groom { tint_weight: 1.0, strands: 2, points_per_strand: 3, points: vec![[0.0; 3]; 6], w: vec![0.0; 6], roots: vec![[0, 1, 1]], lengths: vec![], root_uv: vec![], bones: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 2, points_per_strand: 3, points: vec![[0.0; 3]; 6], w: vec![0.0; 6], roots: vec![[0, 1, 1]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
         assert_eq!(g.segments(), vec![0, 1, 1, 2, 3, 4, 4, 5]);
         assert_eq!(g.root_indices(), vec![0, 3, 3]);
     }
@@ -2432,7 +2559,7 @@ mod tests {
     fn coat_from_strand_counts() {
         // one root triangle of three 2-point guides, 40 + 10 stored strands
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 1.0, 0.0], [0.0, 1.0, 0.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![], bones: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 1, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 1, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
         assert_eq!(g.stored_strands(), 50);
         let c = g.coat(1.0);
         assert_eq!((c.guides.len(), c.points.len(), c.stored), (50, 100, 50));
@@ -2465,7 +2592,7 @@ mod tests {
             }
         }
         let roots: Vec<[u32; 3]> = (0..20u32).map(|i| [2 * i, 2 * i + 2, 2 * i + 1]).collect();
-        let g = Groom { tint_weight: 1.0, strands: 42, points_per_strand: 2, points: pts, w: vec![0.0; 84], roots, lengths: vec![], root_uv: vec![], bones: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[0, 20, 2, 0]; 20], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 42, points_per_strand: 2, points: pts, w: vec![0.0; 84], roots, lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[0, 20, 2, 0]; 20], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
         let c = g.coat(1.0);
         assert_eq!(c.guides.len(), 400);
         // the first fifth (the share drawn at a distance) is spread over the strip: in the grown order it held
@@ -2482,5 +2609,40 @@ mod tests {
             assert!((x - c.points[2 * s][0]).abs() < 1e-4);
         }
         assert_eq!(g.coat(1.0).points, c.points);
+    }
+
+    #[test]
+    fn stored_skin_weights_map_and_blend_top_four() {
+        let mut g = hanging(2, 0.0, 0.0, false);
+        g.strands = 3;
+        g.bones = vec![0x10, 0x20, 0x30, 0x40, 0x50];
+        // guide 0: 5 active bones + 1 zero-weight OOB sentinel (0xFF)
+        // guide 1: bone 1 (100%)
+        // guide 2: bone 2 (50%) + bone 0 (50%)
+        g.skin_bones = vec![
+            [0, 1, 2, 3, 4, 255, 0, 0],
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        g.skin_weights = vec![
+            [100, 60, 50, 30, 15, 0, 0, 0],
+            [255, 0, 0, 0, 0, 0, 0, 0],
+            [128, 127, 0, 0, 0, 0, 0, 0],
+        ];
+        let map: std::collections::HashMap<u32, u16> = [(0x10, 10), (0x20, 20), (0x30, 30), (0x40, 40), (0x50, 50)].into();
+        // guide 0 keeps top 4 (joints 10, 20, 30, 40) and drops the 5th (50), summing to 255
+        let (j, w) = g.guide_skin(0, &map).unwrap();
+        assert_eq!(j, [10, 20, 30, 40]);
+        assert_eq!(w.iter().map(|&x| x as u32).sum::<u32>(), 255);
+        assert!(w[0] > w[1] && w[1] > w[2] && w[2] > w[3]);
+        // barycentric blend [0, 0.5, 0.5]: guide 1 (bone 20 = 0.5) + guide 2 (bone 30 = 0.25, bone 10 = 0.25)
+        let (j, w) = g.strand_skin([0, 1, 2], [0.0, 0.5, 0.5], &map).unwrap();
+        assert_eq!(j[0], 20);
+        assert_eq!(w.iter().map(|&x| x as u32).sum::<u32>(), 255);
+        assert!((w[0] as i32 - 128).abs() <= 1, "{w:?}");
+        assert_eq!(w[3], 0);
+        // unmapped skeleton returns None
+        assert!(g.guide_skin(0, &std::collections::HashMap::new()).is_none());
+        assert!(g.strand_skin([0, 1, 2], [1.0, 0.0, 0.0], &std::collections::HashMap::new()).is_none());
     }
 }
