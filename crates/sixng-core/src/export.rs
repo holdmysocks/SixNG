@@ -1661,7 +1661,7 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
             }
             crate::atomic::write(dir.join("sys.bin"), &r.sys)?;
             item.files.push(rel(&o.out, &dir.join("sys.bin")));
-            let BuiltDrawable { lod_groups, part_groups, materials: mats, joints, mesh_meta, shader_tex, part_looks, head } = build_drawable(a, e, &r, &info, &dir, requested_member.is_some(), o, &mut item);
+            let BuiltDrawable { lod_groups, part_groups, materials: mats, joints, mesh_meta, shader_tex, part_looks, head, garment_rigs } = build_drawable(a, e, &r, &info, &dir, requested_member.is_some(), o, &mut item);
             let available_lods: Vec<usize> = lod_exports(&lod_groups).into_iter().map(|(l, _)| l).collect();
             let (lods, lod_warns) = select_lod_exports(&lod_groups, &o.lod);
             item.warnings.extend(lod_warns);
@@ -1883,6 +1883,9 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                 j["sliding_doors"] = serde_json::json!(sliding);
                 j["sliding_doors_note"] = "Door bones that slide instead of turning: their bone flags allow a limited translation (0x80) and no limited rotation (0x08 clear), where a hinged door has 0x7f. The track is the bone's own Y axis (the bone is turned about the vertical so that the door moves out as it moves back). How far a door slides is not stored in the model.".into();
             }
+            if !garment_rigs.is_empty() {
+                j["garment_rigs"] = serde_json::json!(garment_rigs);
+            }
             if let Some((_, rec)) = head.as_ref().filter(|h| !h.1["preset"].is_null()) {
                 j["part_skin"] = rec.clone();
                 j["part_skin_note"] = "Animal parts: the colour texture comes from the part's material preset (packs.rpf meta, struct f795e8ba) when the drawable's own one is in no store or is a linear tint mask. Ready-painted sRGB presets are linked directly; tint-mask presets are baked through their animal_tint_* palette using the ped_standard_animal formula (col = palette(G, r0), lerp toward palette(G, r1) by R, lerp toward palette(G, r2) by B at direct u = G). preset: name hash of the preset used; slot_presets: how many presets (variations) the part has; replaced: the texture the drawable binds.".into();
@@ -1971,6 +1974,8 @@ pub(crate) struct BuiltDrawable {
     pub(crate) part_looks: serde_json::Value,
     /// Head skin shaders and the model.json record, for heads.
     head: Option<(Vec<crate::drawable::Shader>, serde_json::Value)>,
+    /// Garment/accessory shaping rigs applied to this drawable's helper bones.
+    pub garment_rigs: Vec<String>,
 }
 
 /// Decode a drawable's geometry, skin and materials. Texture URIs are
@@ -2363,7 +2368,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         let coat = serde_json::json!({"paint": of("paint_coat"), "paint_by_look": of("paint_coats"), "by_look": of("coats"), "records": of("coat_records"), "note": "the coat (paint layers) of each part id. records: the library's coat records the looks use (name = record name hash; clear coat, flakes, film, sheen and anisotropy values as stored, see vehcolour::Coat). by_look: per look 256 x 2 hex digits, the index into records of each part id (ff = none). paint_by_look: per look the index of the record of the primary-paint parts (null = none). paint: that record for the look in the GLB, weighted by vertices. A configuration's paint type part gives the body paint its coat. What the game's shader does with each value is not decoded."});
         o.insert("coat".into(), coat);
     }
-    BuiltDrawable { lod_groups, part_groups, materials: mats, joints: skin.joints, mesh_meta, shader_tex, part_looks, head }
+    BuiltDrawable { lod_groups, part_groups, materials: mats, joints: skin.joints, mesh_meta, shader_tex, part_looks, head, garment_rigs: skin.garment_rigs }
 }
 
 /// Joint list of a drawable's GLB skin, and for ped clothing the joint
@@ -2372,6 +2377,7 @@ struct SkinSetup {
     joints: Vec<crate::gltf::Joint>,
     /// geometry index -> (vertex joint index -> joint list index; u16::MAX = none)
     geometry_map: std::collections::HashMap<usize, Vec<u16>>,
+    garment_rigs: Vec<String>,
 }
 
 /// Bake an outfit's decorations (tattoos, makeup, body marks; `peddeco`)
@@ -2965,7 +2971,7 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
     };
     let own_ok = skeleton.iter().all(|b| b.bind_matrix.is_some());
     let own: Vec<Joint> = if own_ok { skeleton.iter().map(|b| joint(b, 0)).collect() } else { Vec::new() };
-    let mut out = SkinSetup { joints: own, geometry_map: Default::default() };
+    let mut out = SkinSetup { joints: own, geometry_map: Default::default(), garment_rigs: Vec::new() };
     let mut own_hash: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for (i, b) in skeleton.iter().enumerate() {
         own_hash.entry(crate::meta7a::joaat(&b.name)).or_insert(i);
@@ -3016,18 +3022,33 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
         if child && !o.body_shape.is_empty() && animal.is_none() {
             item.warnings.push("body shape: kid and infant bodies have no body-shape rig; neutral body exported".into());
         }
-        // Clothing helper bones posed by the garment surface rig (index into
-        // `skeleton`); the others follow their parent rigidly.
+        // Clothing / accessory helper bones posed by the drawable's rig-set
+        // chain (`GarmentSurface*` -> `Garment_Shapes*` / `Accessory_Shapes*`),
+        // falling back to the generic garment surface rig if the drawable has
+        // no `rigsets` registry entry.
         let mut garment: Vec<Option<[f32; 16]>> = Vec::new();
         if !o.body_shape.is_empty() && animal.is_none() && !child {
-            match crate::bodyshape::get(&game_root(a), female) {
-                Ok(rig) => match crate::bodyshape::pose(&p.bones, rig, &crate::bodyshape::input_values(&o.body_shape)) {
+            let root = game_root(a);
+            let inputs = crate::bodyshape::input_values(&o.body_shape);
+            match crate::bodyshape::get(&root, female) {
+                Ok(rig) => match crate::bodyshape::pose(&p.bones, rig, &inputs) {
                     Some(posed) => {
                         j.iter_mut().zip(&posed.matrices).for_each(|(j, m)| j.pose = Some(*m));
                         if skeleton.iter().any(|b| b.parent.is_none() && b.parent_hash.is_some()) {
-                            match crate::bodyshape::get_garment(&game_root(a), female) {
-                                Ok(g) => garment = posed.garment(g, skeleton),
-                                Err(err) => item.warnings.push(format!("body shape: {err}; clothing helper bones follow the body rigidly")),
+                            let dname = e.name.as_deref().unwrap_or("");
+                            match crate::bodyshape::garment_rigs_for(&root, dname) {
+                                Ok(rigs) if !rigs.is_empty() => {
+                                    let refs: Vec<&crate::bodyshape::Rig> = rigs.iter().map(|(_, r)| *r).collect();
+                                    garment = posed.garment_chain(&refs, &inputs, skeleton);
+                                    out.garment_rigs = rigs.into_iter().map(|(p, _)| p).collect();
+                                }
+                                _ => match crate::bodyshape::get_garment(&root, female) {
+                                    Ok(g) => {
+                                        garment = posed.garment_chain(&[g], &inputs, skeleton);
+                                        out.garment_rigs.push(crate::bodyshape::garment_rig_path(female).to_string());
+                                    }
+                                    Err(err) => item.warnings.push(format!("body shape: {err}; clothing helper bones follow the body rigidly")),
+                                },
                             }
                         }
                     }

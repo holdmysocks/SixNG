@@ -596,6 +596,16 @@ fn registry(archive: &Path, all: &[crate::scan::Entry]) -> HashMap<u64, Vec<u32>
 /// a key with a list of name hashes). An asset lacking a property has no
 /// entry for it.
 pub(crate) fn registry_props(archive: &Path, all: &[crate::scan::Entry], keys: &[u32]) -> HashMap<u64, HashMap<u32, Vec<u32>>> {
+    registry_props_filtered(archive, all, Some(TYPE_HAIR), keys)
+}
+
+/// Of every asset in the registries (PSO files, record struct `20e0f6ed`,
+/// any asset type): the values of the asked properties.
+pub(crate) fn registry_props_any(archive: &Path, all: &[crate::scan::Entry], keys: &[u32]) -> HashMap<u64, HashMap<u32, Vec<u32>>> {
+    registry_props_filtered(archive, all, None, keys)
+}
+
+fn registry_props_filtered(archive: &Path, all: &[crate::scan::Entry], kind: Option<i64>, keys: &[u32]) -> HashMap<u64, HashMap<u32, Vec<u32>>> {
     let found: Vec<Vec<(u64, HashMap<u32, Vec<u32>>)>> = all
         .par_iter()
         .filter(|e| e.kind == Kind::Pso)
@@ -610,8 +620,13 @@ pub(crate) fn registry_props(archive: &Path, all: &[crate::scan::Entry], keys: &
                 for o in objs.as_array().into_iter().flatten() {
                     for rec in o.as_object().into_iter().flat_map(|m| m.values()).filter_map(|v| v.as_array()).flatten() {
                         let (Some(key), Some(item)) = (fld(rec, "Key").and_then(|k| k.as_str()), fld(rec, "Item")) else { continue };
-                        if item.get("_struct").and_then(|s| s.as_str()) != Some("20e0f6ed") || fld_h(item, FIELD_TYPE).and_then(|t| t.as_i64()) != Some(TYPE_HAIR) {
+                        if item.get("_struct").and_then(|s| s.as_str()) != Some("20e0f6ed") {
                             continue;
+                        }
+                        if let Some(want) = kind {
+                            if fld_h(item, FIELD_TYPE).and_then(|t| t.as_i64()) != Some(want) {
+                                continue;
+                            }
                         }
                         let Ok(guid) = u64::from_str_radix(key, 16) else { continue };
                         let mut props: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -619,7 +634,9 @@ pub(crate) fn registry_props(archive: &Path, all: &[crate::scan::Entry], keys: &
                             let Some(k) = fld(p, "Key").and_then(|k| k.as_u64()).map(|k| k as u32).filter(|k| keys.contains(k)) else { continue };
                             props.entry(k).or_default().extend(fld(p, "Item").and_then(|i| i.as_array()).into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)));
                         }
-                        out.push((guid, props));
+                        if !props.is_empty() || kind.is_some() {
+                            out.push((guid, props));
+                        }
                     }
                 }
             }

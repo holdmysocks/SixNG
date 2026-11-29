@@ -1168,7 +1168,11 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
         }
         let verts: usize = prims.iter().map(|p| p.positions.len()).sum();
         let skinned = prims.iter().any(|p| p.joints.is_some()) && !b.joints.is_empty();
-        reports.push(serde_json::json!({"name": pname, "id": chosen.id, "lod": actual_lod, "available_lods": avail, "source_lod": source_lod, "vertices": verts, "triangles": prims.iter().map(|p| p.indices.len() / 3).sum::<usize>(), "joints": b.joints.len(), "skinned": skinned, "hidden_triangles": hidden_tris, "warnings": item.warnings}));
+        let mut rep = serde_json::json!({"name": pname, "id": chosen.id, "lod": actual_lod, "available_lods": avail, "source_lod": source_lod, "vertices": verts, "triangles": prims.iter().map(|p| p.indices.len() / 3).sum::<usize>(), "joints": b.joints.len(), "skinned": skinned, "hidden_triangles": hidden_tris, "warnings": item.warnings});
+        if !b.garment_rigs.is_empty() {
+            rep["garment_rigs"] = serde_json::json!(b.garment_rigs);
+        }
+        reports.push(rep);
         warnings.extend(item.warnings.iter().map(|w| format!("{pname}: {w}")));
         materials.extend(b.materials.drain(..).map(|mut m| {
             m.name = format!("{pname}/{}", m.name);

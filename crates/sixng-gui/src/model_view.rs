@@ -6075,28 +6075,31 @@ fn load_parts(
     // the shaped skin (`keep_layer_order`)
     let mut unshaped: HashMap<usize, Vec<[f32; 3]>> = HashMap::new();
     let levels = garment_levels(parts.iter().map(|e| e.off), fx);
-    // Body shape: the skin and head are posed by the game's rig; clothes
-    // and accessories follow the skin under them (`Wrap`).
+    // Body shape: the skin, head and clothes are posed by the game's
+    // body-shape and garment rigs (`rig_sets.zmt` + `anim.rigdict`);
+    // unskinned accessories fall back to following the skin under them (`Wrap`).
     let shape = if fx.is_empty() { NEUTRAL_BODY } else { *BODY_SHAPE.lock().unwrap() };
     let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
     let mut field: Vec<([f32; 3], [f32; 3])> = Vec::new();
-    // how the shape moves BM_Head (head scale): head accessories and the
-    // strand hair follow it, not the skin offsets around them
+    // how the shape moves BM_Head (head scale): head accessories without
+    // their own head-scale rig and the strand hair follow it
     let mut head_shape: Option<glam::Mat4> = None;
     if shape != NEUTRAL_BODY {
         for e in parts {
-            let Some(f) = fx.get(&e.off).filter(|f| f.skeletal) else { continue };
+            let Some(f) = fx.get(&e.off) else { continue };
             let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (f.decorations.as_slice(), f.skin_tone), shape);
-            if let Ok((m, _, _)) = &mut r {
-                if f.head || head_shape.is_none() {
-                    if let Some(s) = joint_skin(m, "BM_Head").filter(|s| !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5)) {
-                        head_shape = Some(s);
+            if f.skeletal {
+                if let Ok((m, _, _)) = &mut r {
+                    if f.head || head_shape.is_none() {
+                        if let Some(s) = joint_skin(m, "BM_Head").filter(|s| !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5)) {
+                            head_shape = Some(s);
+                        }
                     }
-                }
-                let before: Vec<[f32; 3]> = m.meshes.iter().flat_map(|me| me.verts.iter().map(|v| v.pos)).collect();
-                apply_pose(m);
-                if f.body || f.head {
-                    field.extend(before.iter().zip(m.meshes.iter().flat_map(|me| me.verts.iter())).map(|(b, v)| (*b, [v.pos[0] - b[0], v.pos[1] - b[1], v.pos[2] - b[2]])));
+                    let before: Vec<[f32; 3]> = m.meshes.iter().flat_map(|me| me.verts.iter().map(|v| v.pos)).collect();
+                    apply_pose(m);
+                    if f.body || f.head {
+                        field.extend(before.iter().zip(m.meshes.iter().flat_map(|me| me.verts.iter())).map(|(b, v)| (*b, [v.pos[0] - b[0], v.pos[1] - b[1], v.pos[2] - b[2]])));
+                    }
                 }
             }
             posed.insert(e.off, r);
@@ -6104,7 +6107,7 @@ fn load_parts(
         if field.is_empty() {
             notes.push("Body shape: no skin mesh to shape in this outfit, so it is shown neutral.".to_string());
         } else {
-            notes.push("Body shape: the skin and head follow the game's body-shape rig. Clothes follow the skin under them (each point moves with the nearest skin), because the game's own data for shaping clothes is not decoded.".to_string());
+            notes.push("Body shape: the skin, head and clothes follow the game's body-shape and garment rigs (rig_sets.zmt + anim.rigdict). Unskinned accessories fall back to following the nearest skin.".to_string());
         }
     }
     let wrap = (!field.is_empty()).then(|| Wrap::new(field));
@@ -6124,11 +6127,27 @@ fn load_parts(
                 if let Some(f) = f {
                     if !f.skeletal {
                         attached = place_attached(&mut m);
-                        if let Some(s) = head_shape.filter(|_| on_head(&m) || attached.is_some_and(|at| under_head(&m, at))) {
-                            transform_part(&mut m, s);
-                        } else if let Some(w) = &wrap {
-                            pre = Some(m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect()).collect());
-                            w.apply(&mut m);
+                        if shape != NEUTRAL_BODY {
+                            if let Some(at) = attached {
+                                let s = joint_skin_at(&m, at);
+                                if !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5) {
+                                    transform_part(&mut m, s);
+                                } else if let Some(hs) = head_shape.filter(|_| under_head(&m, at)) {
+                                    transform_part(&mut m, hs);
+                                }
+                            } else if m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty() {
+                                pre = Some(m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect()).collect());
+                                let head_only = on_head(&m);
+                                let moved = apply_pose(&mut m);
+                                if !moved {
+                                    if let Some(hs) = head_shape.filter(|_| head_only) {
+                                        transform_part(&mut m, hs);
+                                    }
+                                }
+                            } else if let Some(w) = &wrap {
+                                pre = Some(m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect()).collect());
+                                w.apply(&mut m);
+                            }
                         }
                     }
                     if colour_part(&mut m, f, game, cache) {
@@ -8056,11 +8075,12 @@ impl Wrap {
 /// Skin a part's vertices to the pose its GLB stores (the body shape: the
 /// joints' node transforms against their inverse bind matrices), so the
 /// merged, unskinned model shows it. Uses the first four influences.
-fn apply_pose(m: &mut glb::Model) {
+/// Returns true if any vertex used a joint with a non-identity skin matrix.
+fn apply_pose(m: &mut glb::Model) -> bool {
     use glam::{Mat4, Vec3};
     let n = m.joints.len();
     if n == 0 {
-        return;
+        return false;
     }
     let mut world: Vec<Option<Mat4>> = vec![None; n];
     fn w(i: usize, js: &[glb::Joint], out: &mut Vec<Option<glam::Mat4>>, depth: usize) -> glam::Mat4 {
@@ -8077,8 +8097,10 @@ fn apply_pose(m: &mut glb::Model) {
     }
     let skin: Vec<Mat4> = (0..n).map(|i| w(i, &m.joints, &mut world, 0) * Mat4::from_cols_array(&m.joints[i].ibm)).collect();
     if skin.iter().all(|s| s.abs_diff_eq(Mat4::IDENTITY, 1e-5)) {
-        return;
+        return false;
     }
+    let non_id: Vec<bool> = skin.iter().map(|s| !s.abs_diff_eq(Mat4::IDENTITY, 1e-5)).collect();
+    let mut moved = false;
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     for me in m.meshes.iter_mut().filter(|me| me.skinned) {
         let mut sum = Vec3::ZERO;
@@ -8090,7 +8112,9 @@ fn apply_pose(m: &mut glb::Model) {
             let (p0, n0) = (Vec3::from(v.pos), Vec3::from(v.nrm));
             let (mut p, mut nr) = (Vec3::ZERO, Vec3::ZERO);
             for k in 0..4 {
-                let Some(s) = skin.get(v.joints[k] as usize).filter(|_| v.weights[k] > 0) else { continue };
+                let idx = v.joints[k] as usize;
+                let Some(s) = skin.get(idx).filter(|_| v.weights[k] > 0) else { continue };
+                moved |= non_id[idx];
                 let wt = v.weights[k] as f32 / tot;
                 p += s.transform_point3(p0) * wt;
                 nr += s.transform_vector3(n0) * wt;
@@ -8108,21 +8132,28 @@ fn apply_pose(m: &mut glb::Model) {
     if lo.x <= hi.x {
         m.bbox = [lo.to_array(), hi.to_array()];
     }
+    moved
 }
 
-/// Skin matrix (posed world * inverse bind) of a joint by name: how the
-/// pose a part's GLB stores moves that bone. `None` without that joint.
-fn joint_skin(m: &glb::Model, name: &str) -> Option<glam::Mat4> {
+/// Skin matrix (posed world * inverse bind) of joint `i`.
+fn joint_skin_at(m: &glb::Model, i: usize) -> glam::Mat4 {
     use glam::Mat4;
-    let i = m.joints.iter().position(|j| j.name == name)?;
-    let mut w = Mat4::from_cols_array(&m.joints[i].local);
+    let Some(j) = m.joints.get(i) else { return Mat4::IDENTITY };
+    let mut w = Mat4::from_cols_array(&j.local);
     let (mut k, mut depth) = (i, 0);
     while let Some(p) = m.joints[k].parent.filter(|&p| p < m.joints.len() && p != k && depth < 256) {
         w = Mat4::from_cols_array(&m.joints[p].local) * w;
         k = p;
         depth += 1;
     }
-    Some(w * Mat4::from_cols_array(&m.joints[i].ibm))
+    w * Mat4::from_cols_array(&m.joints[i].ibm)
+}
+
+/// Skin matrix (posed world * inverse bind) of a joint by name: how the
+/// pose a part's GLB stores moves that bone. `None` without that joint.
+fn joint_skin(m: &glb::Model, name: &str) -> Option<glam::Mat4> {
+    let i = m.joints.iter().position(|j| j.name == name)?;
+    Some(joint_skin_at(m, i))
 }
 
 /// Whether joint `i` is SKEL_Head or hangs under it.

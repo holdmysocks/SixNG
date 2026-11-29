@@ -20,11 +20,12 @@
 //! The block semantics are those of the game's evaluator (rva 0x5141100);
 //! see FORMATS.md §3.20.
 use crate::drawable::{affine_inverse, Bone};
-use crate::meta7a::joaat;
+use crate::meta7a::{asset_id, joaat};
 use crate::resource::Resource;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// A bone channel of a rig's input or output list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,10 +68,10 @@ const SEC_INPUTS: u32 = 0x2316833f;
 const SEC_OUTPUTS: u32 = 0x7224f987;
 const SEC_PROGRAM: u32 = 0xb00f0959;
 
-/// Block types the evaluator here runs. Others (24, 25, 57, 80) occur only
-/// in cull-volume and accessory rigs and are not decoded.
+/// Block types the evaluator here runs. Others (57, 80) occur only in
+/// cull-volume rigs and are not decoded.
 const KNOWN_BLOCKS: &[u8] = &[
-    0x20, 0x21, 0x22, 0x40, 0x41, 0x42, 0x43, 0x45, 0x46, 0x48, 0x4b, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x60, 0x61, 0x62, 0x70, 0x71, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86,
+    0x20, 0x21, 0x22, 0x24, 0x25, 0x40, 0x41, 0x42, 0x43, 0x45, 0x46, 0x48, 0x4b, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x60, 0x61, 0x62, 0x70, 0x71, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86,
 ];
 
 /// Parse a RIG0 blob (starts with "RIG0").
@@ -213,6 +214,14 @@ impl Rig {
                 0x20 => r.p(h(o), &[f(o + 2)]),
                 0x21 => r.p(h(o), &[f(o + 2), f(o + 6), f(o + 10)]),
                 0x22 => r.p(h(o), &[f(o + 2), f(o + 6), f(o + 10), f(o + 14)]),
+                0x24 => {
+                    let v: [f32; 3] = r.g(h(o));
+                    r.p(h(o + 2), &v);
+                }
+                0x25 => {
+                    let q: Quat = r.g(h(o));
+                    r.p(h(o + 2), &q);
+                }
                 0x85 => {
                     let (first, n) = (h(o), h(o + 2) as usize);
                     let v: Vec<f32> = (0..n).map(|i| f(o + 4 + 4 * i)).collect();
@@ -897,35 +906,74 @@ pub fn pose(bones: &[Bone], rig: &Rig, inputs: &HashMap<u32, f32>) -> Option<Pos
 }
 
 impl Posed {
-    /// Pose clothing helper bones with a garment surface rig: the rig reads
-    /// the shaped body bones' locals and the helper bones' stored locals and
-    /// writes the helper bones' new locals. Returns, per bone of `own` (the
-    /// clothing drawable's own skeleton), its model matrix when the rig
-    /// moved it; `None` for bones it leaves (they follow their parent
-    /// rigidly). Only root bones that name their parent in the shared
-    /// skeleton (`Bone::parent_hash`) are posed, which is how helper bones
-    /// are stored.
+    /// Pose clothing helper bones with a garment surface rig (single rig, zero
+    /// float inputs). See `garment_chain` for the full per-garment rig chain.
     pub fn garment(&self, rig: &Rig, own: &[Bone]) -> Vec<Option<[f32; 16]>> {
+        self.garment_chain(&[rig], &HashMap::new(), own)
+    }
+
+    /// Pose clothing or accessory helper bones through a priority-ordered chain
+    /// of garment rigs (`GarmentSurface*` -> `Garment_Shapes*` /
+    /// `Accessory_Shapes*`): each rig reads the current bone locals (starting
+    /// from the shaped shared skeleton plus `own`'s stored locals) and the
+    /// body-shape float `inputs`, and writes its bone outputs back into the
+    /// local map for subsequent rigs.
+    ///
+    /// Returns, per bone of `own`, its posed model-space matrix when any rig
+    /// moved it or one of its `own` ancestors; `None` for bones left untouched
+    /// (which follow their shared-skeleton parent rigidly).
+    pub fn garment_chain(&self, rigs: &[&Rig], inputs: &HashMap<u32, f32>, own: &[Bone]) -> Vec<Option<[f32; 16]>> {
+        if rigs.is_empty() || own.is_empty() {
+            return vec![None; own.len()];
+        }
         let stored = |b: &Bone| -> Trs { (b.translation, b.rotation, b.scale) };
-        let mut input: HashMap<u32, Trs> = self.by_hash.iter().map(|(&h, &i)| (h, self.locals[i])).collect();
-        for b in own {
-            input.entry(joaat(&b.name)).or_insert_with(|| stored(b));
+        let own_hashes: Vec<u32> = own.iter().map(|b| joaat(&b.name)).collect();
+        let own_by_hash: HashMap<u32, usize> = own_hashes.iter().enumerate().map(|(i, &h)| (h, i)).collect();
+        let mut locals: HashMap<u32, Trs> = self.by_hash.iter().map(|(&h, &i)| (h, self.locals[i])).collect();
+        for (i, b) in own.iter().enumerate() {
+            locals.entry(own_hashes[i]).or_insert_with(|| stored(b));
         }
-        let mut outs: HashMap<u32, Vec<(Channel, [f32; 4])>> = HashMap::new();
-        for (c, v) in rig.run(&input, &HashMap::new()) {
-            outs.entry(c.hash).or_default().push((c, v));
-        }
-        own.iter()
-            .map(|b| {
-                let pi = *b.parent_hash.filter(|_| b.parent.is_none()).and_then(|h| self.by_hash.get(&h))?;
-                let o = outs.get(&joaat(&b.name))?;
-                let mut local = stored(b);
-                for (c, v) in o {
-                    apply(&mut local, c, v);
+        let mut touched = vec![false; own.len()];
+        for rig in rigs {
+            let outs = rig.run(&locals, inputs);
+            for (c, v) in outs {
+                if let Some(&k) = own_by_hash.get(&c.hash) {
+                    let cur = locals.entry(c.hash).or_insert_with(|| stored(&own[k]));
+                    if apply(cur, &c, &v) {
+                        touched[k] = true;
+                    }
+                } else if let Some(cur) = locals.get_mut(&c.hash) {
+                    // intermediate virtual/surface bone read by later rigs in the chain
+                    apply(cur, &c, &v);
+                } else {
+                    let mut cur = ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+                    apply(&mut cur, &c, &v);
+                    locals.insert(c.hash, cur);
                 }
-                let (t, q, s) = compose(self.model[pi], local);
-                Some(from_trs(t, q, s))
-            })
+            }
+        }
+        let mut own_model: Vec<Option<Trs>> = vec![None; own.len()];
+        let mut moved = vec![false; own.len()];
+        for (k, b) in own.iter().enumerate() {
+            let local = locals.get(&own_hashes[k]).copied().unwrap_or_else(|| stored(b));
+            let (parent_model, parent_moved) = match b.parent.map(|p| p as usize) {
+                None => match b.parent_hash.and_then(|h| self.by_hash.get(&h).copied()) {
+                    Some(pi) => (self.model[pi], false),
+                    None => continue,
+                },
+                Some(p) if p < k => match own_model[p] {
+                    Some(pm) => (pm, moved[p]),
+                    None => continue,
+                },
+                Some(_) => continue,
+            };
+            own_model[k] = Some(compose(parent_model, local));
+            moved[k] = touched[k] || parent_moved;
+        }
+        own_model
+            .into_iter()
+            .zip(moved)
+            .map(|(m, mv)| m.filter(|_| mv).map(|(t, q, s)| from_trs(t, q, s)))
             .collect()
     }
 }
@@ -1116,6 +1164,226 @@ pub fn get_face_shapes(game_root: &Path, female: bool) -> Result<&'static Rig, S
     cell.get_or_init(|| load_face(game_root, face_shapes_rig_path(female))).as_ref().map_err(|e| e.clone())
 }
 
+/// Asset-registry property (`20e0f6ed` / wardrobe tag `12f85293`):
+/// `joaat("rigsets")` = list of `joaat("anim/rigset/...")` rig-set keys owned
+/// by a garment or accessory asset.
+pub const PROP_RIGSETS: u32 = 0xa2c6_e7b9;
+
+/// One rig entry inside a `RigSet` of `anim/rig_sets/rig_sets.zmt`
+/// (`rage__crRigSetManager`, RBF0 in `anim.rpf`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RigSetEntry {
+    pub dictionary: String,
+    pub rig: String,
+    pub group: String,
+    pub priority: i32,
+}
+
+/// Parse decoded `rage__crRigSetManager` XML (`rig_sets.zmt`) into
+/// `joaat(rigset_key) -> entries`.
+pub fn parse_rig_sets_xml(xml: &str) -> HashMap<u32, Vec<RigSetEntry>> {
+    let mut out: HashMap<u32, Vec<RigSetEntry>> = HashMap::new();
+    let tag_val = |block: &str, tag: &str| -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let a = block.find(&open)? + open.len();
+        let b = block[a..].find(&close)?;
+        Some(block[a..a + b].trim().to_string())
+    };
+    let val_attr = |block: &str, tag: &str| -> Option<i32> {
+        let open = format!("<{tag} value=\"");
+        let a = block.find(&open)? + open.len();
+        let b = block[a..].find('"')?;
+        block[a..a + b].trim().parse::<i32>().ok()
+    };
+    for chunk in xml.split("<Item key=\"").skip(1) {
+        let Some((key, rest)) = chunk.split_once('"') else { continue };
+        let Some(entries_start) = rest.find("<Entries>") else { continue };
+        let rest = &rest[entries_start + "<Entries>".len()..];
+        let entries_block = &rest[..rest.find("</Entries>").unwrap_or(rest.len())];
+        let mut entries = Vec::new();
+        for item in entries_block.split("<Item>").skip(1) {
+            let item = &item[..item.find("</Item>").unwrap_or(item.len())];
+            let (Some(dictionary), Some(rig), Some(group)) = (tag_val(item, "Dictionary"), tag_val(item, "Rig"), tag_val(item, "Group")) else { continue };
+            let priority = val_attr(item, "Priority").unwrap_or(0);
+            entries.push(RigSetEntry { dictionary, rig, group, priority });
+        }
+        if !entries.is_empty() {
+            out.insert(joaat(key.trim()), entries);
+        }
+    }
+    out
+}
+
+/// The `rage__crRigSetManager` table from `anim.rpf` (`anim/rig_sets/rig_sets.zmt`,
+/// RBF0; cached once).
+pub fn rig_sets(game_root: &Path) -> Result<&'static HashMap<u32, Vec<RigSetEntry>>, String> {
+    static R: OnceLock<Result<HashMap<u32, Vec<RigSetEntry>>, String>> = OnceLock::new();
+    R.get_or_init(|| {
+        let work = crate::names::work_dir().ok_or("no work directory")?;
+        let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
+        let ix = crate::scan::load_index(&ixp).map_err(|e| format!("anim.rpf index ({}): {e}; index anim.rpf first", ixp.display()))?;
+        let arch = game_root.join("anim.rpf");
+        for e in ix.entries.iter().filter(|e| e.kind == crate::classify::Kind::Rbf) {
+            let Ok(b) = crate::scan::read_entry(&arch, e) else { continue };
+            if !b.windows(21).any(|w| w == b"rage__crRigSetManager") {
+                continue;
+            }
+            let (xml, _) = crate::rbf::to_xml(&b).map_err(|err| format!("rig_sets.zmt ({}): {err}", e.id))?;
+            let m = parse_rig_sets_xml(&xml);
+            if !m.is_empty() {
+                return Ok(m);
+            }
+        }
+        Err("rig_sets.zmt (rage__crRigSetManager) not found in anim.rpf".into())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+const RIGSETS_CACHE_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AssetRigSetsCache {
+    version: u32,
+    /// Asset GUID (16 hex digits) -> `PROP_RIGSETS` (`0xa2c6e7b9`) rig-set hashes.
+    sets: BTreeMap<String, Vec<u32>>,
+}
+
+/// Asset GUID -> `PROP_RIGSETS` (`0xa2c6e7b9`) rig-set hashes from `packs.rpf`'s
+/// `20e0f6ed` asset registries (built once and cached in
+/// `<work>/index/garment_rigsets.json`).
+fn asset_rigsets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, String> {
+    static T: OnceLock<Result<HashMap<u64, Vec<u32>>, String>> = OnceLock::new();
+    T.get_or_init(|| {
+        let work = crate::names::work_dir().ok_or("no work directory")?;
+        let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
+        let cache = work.join("index").join("garment_rigsets.json");
+        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Ok(b) = std::fs::read(&cache) {
+            if let Ok(c) = serde_json::from_slice::<AssetRigSetsCache>(&b) {
+                if c.version == RIGSETS_CACHE_VERSION && stamp(&cache) >= stamp(&ixp) {
+                    let m = c.sets.into_iter().filter_map(|(k, v)| Some((u64::from_str_radix(&k, 16).ok()?, v))).collect();
+                    return Ok(m);
+                }
+            }
+        }
+        let ix = crate::scan::load_index(&ixp).map_err(|e| format!("packs.rpf index ({}): {e}; index packs.rpf first", ixp.display()))?;
+        let arch = game_root.join("packs.rpf");
+        let props = crate::hairlink::registry_props_any(&arch, &ix.entries, &[PROP_RIGSETS]);
+        let mut out: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut saved: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for (g, mut p) in props {
+            if let Some(mut v) = p.remove(&PROP_RIGSETS) {
+                let mut seen = HashSet::new();
+                v.retain(|x| seen.insert(*x));
+                if !v.is_empty() {
+                    saved.insert(format!("{g:016x}"), v.clone());
+                    out.insert(g, v);
+                }
+            }
+        }
+        if !saved.is_empty() {
+            let c = AssetRigSetsCache { version: RIGSETS_CACHE_VERSION, sets: saved };
+            if let Ok(b) = serde_json::to_vec(&c) {
+                let _ = crate::atomic::write(&cache, b);
+            }
+        }
+        Ok(out)
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+/// Select the bind-pose shaping rigs (`generated@source`) for a list of
+/// rig-set hashes, sorted by `(priority, rig)` ascending and deduplicated.
+///
+/// Uses every `Group == "identity"` entry (excluding `Body_Shapes` rigs, which
+/// already ran on the shared ped skeleton). For rig sets that place an
+/// `Accessory_Shapes` or `MuffinDrape` rig only in `deformation*` (e.g.
+/// bracelets, watches, masks, straps, holsters), includes those too so body
+/// sliders deform them in bind pose.
+pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_hashes: &[u32]) -> Vec<String> {
+    let mut picks: Vec<(i32, String)> = Vec::new();
+    for &h in rigset_hashes {
+        let Some(entries) = table.get(&h) else { continue };
+        let mut has_id_acc = false;
+        for e in entries {
+            if e.dictionary != "generated@source" {
+                continue;
+            }
+            if e.group == "identity" {
+                if e.rig.contains("Body_Shapes") {
+                    continue;
+                }
+                if e.rig.contains("Accessory_Shapes") {
+                    has_id_acc = true;
+                }
+                picks.push((e.priority, e.rig.clone()));
+            }
+        }
+        for e in entries {
+            if e.dictionary != "generated@source" || !matches!(e.group.as_str(), "deformation" | "deformation[1]" | "deformation[2]") {
+                continue;
+            }
+            let acc_only = !has_id_acc && e.rig.contains("Accessory_Shapes") && !e.rig.contains("LOD2_");
+            let muffin = e.rig.contains("MuffinDrape");
+            if (acc_only || muffin) && !e.rig.contains("Bounds") && !e.rig.contains("Cull") && !e.rig.contains("PoseDeformation") {
+                picks.push((e.priority, e.rig.clone()));
+            }
+        }
+    }
+    picks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen = HashSet::new();
+    picks.into_iter().map(|(_, r)| r).filter(|r| seen.insert(r.clone())).collect()
+}
+
+/// Load and cache any rig in `anim.rigdict` by its full path.
+pub fn get_rig_by_path(game_root: &Path, path: &str) -> Result<&'static Rig, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static Rig>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&r) = map.lock().unwrap().get(path) {
+        return Ok(r);
+    }
+    let rig = load(game_root, path)?;
+    let leaked: &'static Rig = Box::leak(Box::new(rig));
+    let mut g = map.lock().unwrap();
+    Ok(*g.entry(path.to_string()).or_insert(leaked))
+}
+
+/// Resolve the garment / accessory shaping rigs for a drawable name from
+/// `packs.rpf`'s `20e0f6ed` asset registries (`PROP_RIGSETS`) and
+/// `anim/rig_sets/rig_sets.zmt`. Falls back to the `_full` twin if a `_cull_NN`
+/// drawable has no registry entry of its own. Returns `(rig_path, rig)` pairs
+/// in execution priority order.
+pub fn garment_rigs_for(game_root: &Path, drawable_name: &str) -> Result<Vec<(String, &'static Rig)>, String> {
+    if drawable_name.is_empty() {
+        return Ok(Vec::new());
+    }
+    let assets = asset_rigsets(game_root)?;
+    let mut hashes = assets.get(&asset_id(drawable_name)).cloned().unwrap_or_default();
+    if hashes.is_empty() {
+        if let Some((prefix, _)) = drawable_name.split_once("_cull_") {
+            let full = format!("{prefix}_full");
+            if let Some(v) = assets.get(&asset_id(&full)) {
+                hashes = v.clone();
+            }
+        }
+    }
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let table = rig_sets(game_root)?;
+    let paths = select_garment_rig_paths(table, &hashes);
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Ok(r) = get_rig_by_path(game_root, &p) {
+            out.push((p, r));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,5 +1570,114 @@ mod tests {
         assert_eq!(out.len(), 1);
         let v = out[0].1;
         assert!((v[0] - 1.05).abs() < 1e-5 && (v[1] - 2.0).abs() < 1e-5 && (v[2] - 2.9).abs() < 1e-5, "{v:?}");
+    }
+
+    #[test]
+    fn prop_rigsets_matches_joaat() {
+        assert_eq!(PROP_RIGSETS, joaat("rigsets"));
+    }
+
+    #[test]
+    fn parse_rig_sets_xml_and_select() {
+        let xml = r#"<rage__crRigSetManager>
+  <RigSets>
+    <Item key="anim/rigset/garment/tops/test_tank">
+      <Entries>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/body/LOD0_Body_Shapes_Female</Rig><Group>identity</Group><Priority value="1500"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/garment/shapes/Tank_Garment_Shapes_Female</Rig><Group>identity</Group><Priority value="2500"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/garment/surface/ChestFront_Upper_GarmentSurface_Female</Rig><Group>identity</Group><Priority value="2001"/></Item>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/ped/human/female/garment/Heels_Low</Rig><Group>identity</Group><Priority value="1700"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/garment/features/MuffinDrape_Features_Garment_Shapes_Female</Rig><Group>deformation[2]</Group><Priority value="2540"/></Item>
+      </Entries>
+    </Item>
+    <Item key="anim/rigset/accessory/watches/test_watch">
+      <Entries>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/accessory/watches/Left_Watches_Accessory_Shapes_Male</Rig><Group>deformation[2]</Group><Priority value="2500"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/accessory/neckwear/secMoBounds/SecMoBounds_Neckwear_Accessory_Shapes_Male</Rig><Group>deformation.secmotion.bound</Group><Priority value="1000"/></Item>
+      </Entries>
+    </Item>
+  </RigSets>
+</rage__crRigSetManager>"#;
+        let table = parse_rig_sets_xml(xml);
+        let k1 = joaat("anim/rigset/garment/tops/test_tank");
+        let k2 = joaat("anim/rigset/accessory/watches/test_watch");
+        assert_eq!(table.len(), 2);
+        let p1 = select_garment_rig_paths(&table, &[k1, k1]);
+        assert_eq!(
+            p1,
+            vec![
+                "anim/rig/generated/source/ped/human/female/garment/surface/ChestFront_Upper_GarmentSurface_Female",
+                "anim/rig/generated/source/ped/human/female/garment/shapes/Tank_Garment_Shapes_Female",
+                "anim/rig/generated/source/ped/human/female/garment/features/MuffinDrape_Features_Garment_Shapes_Female",
+            ]
+        );
+        let p2 = select_garment_rig_paths(&table, &[k2]);
+        assert_eq!(p2, vec!["anim/rig/generated/source/ped/human/male/accessory/watches/Left_Watches_Accessory_Shapes_Male"]);
+    }
+
+    #[test]
+    fn opcodes_0x24_and_0x25_register_copies() {
+        // 0x24: copy vec3 from reg 0 to reg 3; 0x25: copy quat from reg 6 to reg 10
+        let mut prog = Vec::new();
+        for x in [0u16, 3, 6, 10] {
+            prog.extend(x.to_le_bytes());
+        }
+        let h_in = joaat("SRC_BONE");
+        let h_out = joaat("DST_BONE");
+        let rig = Rig {
+            registers: 14,
+            inputs: HashMap::new(),
+            bone_in: vec![Channel { t: 0, reg: 0, hash: h_in }, Channel { t: 1, reg: 6, hash: h_in }],
+            bone_out: vec![Channel { t: 0, reg: 3, hash: h_out }, Channel { t: 1, reg: 10, hash: h_out }],
+            blocks: vec![(0x24, 0, 4), (0x25, 4, 8)],
+            prog,
+        };
+        let q = [0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+        let locals = HashMap::from([(h_in, ([1.5, -2.5, 3.5], q, [1.0; 3]))]);
+        let out = rig.run(&locals, &HashMap::new());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1, [1.5, -2.5, 3.5, 0.0]);
+        assert_eq!(out[1].1, q);
+    }
+
+    #[test]
+    fn garment_chain_feeds_surface_into_shapes_and_children() {
+        let bone = |i: u16, name: &str, parent: Option<u16>, z: f32| {
+            let mut b: Bone = serde_json::from_value(serde_json::json!({"index": i, "name": name, "parent": parent, "next_sibling": null, "flags": 0, "hash16": 0, "rotation": [0.0, 0.0, 0.0, 1.0], "translation": [0.0, 0.0, z], "scale": [1.0, 1.0, 1.0]})).unwrap();
+            b.bind_matrix = Some(from_trs([0.0, 0.0, z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+            b
+        };
+        let ped = vec![bone(0, "root", None, 0.0), bone(1, "SKEL_Spine3", Some(0), 1.0)];
+        let id_rig = Rig { registers: 0, inputs: HashMap::new(), bone_in: vec![], bone_out: vec![], blocks: vec![], prog: vec![] };
+        let posed = pose(&ped, &id_rig, &HashMap::new()).unwrap();
+
+        // Garment skeleton: GM_Chest (parent_hash = SKEL_Spine3, local z=0.1) -> GM_Chest_Child (parent = Some(0), local z=0.2)
+        let mut gm0 = bone(0, "GM_Chest", None, 0.1);
+        gm0.parent_hash = Some(joaat("SKEL_Spine3"));
+        let gm1 = bone(1, "GM_Chest_Child", Some(0), 0.2);
+        let own = vec![gm0, gm1];
+
+        // Rig 1 (GarmentSurface): writes GM_Chest.translation += input(7) * (0, 0.05, 0)
+        let make_add = |in_hash: u32, bone_name: &str, dv: [f32; 3]| {
+            let mut prog = Vec::new();
+            for x in [0u16, 1, 0, 0, 1, 0, 0] {
+                prog.extend(x.to_le_bytes());
+            }
+            for x in dv {
+                prog.extend(x.to_le_bytes());
+            }
+            let ch = Channel { t: 0, reg: 1, hash: joaat(bone_name) };
+            Rig { registers: 4, inputs: HashMap::from([(in_hash, 0)]), bone_in: vec![ch], bone_out: vec![ch], blocks: vec![(0x86, 0, prog.len())], prog }
+        };
+        let rig1 = make_add(7, "GM_Chest", [0.0, 0.05, 0.0]);
+        // Rig 2 (Garment_Shapes): reads GM_Chest.translation from rig1 and adds input(7) * (0, 0.10, 0)
+        let rig2 = make_add(7, "GM_Chest", [0.0, 0.10, 0.0]);
+        let mats = posed.garment_chain(&[&rig1, &rig2], &HashMap::from([(7, 1.0)]), &own);
+        // GM_Chest moved by 0.05 + 0.10 = 0.15 in Y, at Z = 1.0 + 0.1 = 1.1
+        let m0 = mats[0].expect("GM_Chest moved");
+        assert!((m0[13] - 0.15).abs() < 1e-5 && (m0[14] - 1.1).abs() < 1e-5);
+        // GM_Chest_Child inherited Y = 0.15 and sits at Z = 1.1 + 0.2 = 1.3
+        let m1 = mats[1].expect("GM_Chest_Child inherited movement");
+        assert!((m1[13] - 0.15).abs() < 1e-5 && (m1[14] - 1.3).abs() < 1e-5);
     }
 }
