@@ -239,6 +239,14 @@ pub fn band_unit(e: &EntRec, rad: f32, d: &Detail, own_only: bool) -> (f32, f32)
             let hi = if e.lod_dist > 0.0 {
                 if own_only {
                     e.lod_dist.min(rn[0])
+                } else if e.kind <= 1 || rad >= 8.0 {
+                    // RAGE authors road/highway/building lod_dist relative to the
+                    // bounding sphere surface (e.g. 86 m on a 60 m-radius bridge deck).
+                    // Adding surface radius and flooring above NATIVE_LO[1] eliminates
+                    // the 99..158 m HD<->LOD1 highway disappearance gap.
+                    (e.lod_dist + rad.min(120.0))
+                        .max(NATIVE_LO[1] * 1.20)
+                        .min(rmax_unit)
                 } else {
                     e.lod_dist.min(rmax_unit)
                 }
@@ -247,11 +255,19 @@ pub fn band_unit(e: &EntRec, rad: f32, d: &Detail, own_only: bool) -> (f32, f32)
             };
             return (0.0, hi);
         }
-        let lo = if e.child_lod_dist > 0.0 {
-            e.child_lod_dist
+        let lo = if l == 1 {
+            (if e.child_lod_dist > 0.0 {
+                e.child_lod_dist.min(165.0)
+            } else {
+                NATIVE_LO[1]
+            }) * 0.85
         } else {
-            NATIVE_LO[l]
-        } * 0.92;
+            (if e.child_lod_dist > 0.0 {
+                e.child_lod_dist
+            } else {
+                NATIVE_LO[l]
+            }) * 0.92
+        };
         let hi = if e.lod_dist > 0.0 {
             e.lod_dist
         } else {
@@ -499,6 +515,7 @@ pub struct Map3D {
     pub tri_budget: usize,
     pub draw_budget: usize,
     size_boost: f32,
+    govern_at: Option<Instant>,
     /// Quality preset index (see QUALITY).
     pub quality: usize,
     /// Camera velocity (RAGE, m/s, smoothed), for loading ahead.
@@ -535,9 +552,9 @@ const LOOKAHEAD_S: f32 = 2.0;
 const LOOKAHEAD_MAX: f32 = 800.0;
 /// Eviction time slice per frame (ms).
 const EVICT_MS: f32 = 3.0;
-/// Maximum off-screen / cell-replaced models kept resident as an LRU hot cache
-/// for quick look-around even when memory pressure is 0.
-const IDLE_MODEL_CAP: usize = 160;
+/// Minimum off-range hot-cache models kept resident when memory pressure is 0
+/// (scales up to half of `budget.models` so turning 180° never reloads the world).
+const IDLE_MODEL_CAP_MIN: usize = 1200;
 /// Growth of shared (system) GPU memory that signals the card is spilling to RAM.
 const SPILL: u64 = 1024 << 20;
 /// Consecutive 500 ms memory checks of sustained spill required before lowering `gpu_cap`.
@@ -796,6 +813,7 @@ impl Map3D {
             tri_budget: 20_000_000,
             draw_budget: 8000,
             size_boost: 1.0,
+            govern_at: None,
             quality: 2,
             vel: Vec3::ZERO,
             vel_at: None,
@@ -1240,6 +1258,11 @@ impl Map3D {
             .iter()
             .filter_map(|(&model, slot)| matches!(slot, Slot::Ready { .. }).then_some(model))
             .collect();
+        let failed_models: HashSet<u32> = self
+            .cache
+            .iter()
+            .filter_map(|(&model, slot)| matches!(slot, Slot::Failed(_)).then_some(model))
+            .collect();
         #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
         let ready_models: HashSet<u32> =
             ready_models
@@ -1248,7 +1271,16 @@ impl Map3D {
                     matches!(slot, Slot4::Ready { .. }).then_some(model)
                 }))
                 .collect();
+        #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
+        let failed_models: HashSet<u32> =
+            failed_models
+                .into_iter()
+                .chain(self.cache4.iter().filter_map(|(&model, slot)| {
+                    matches!(slot, Slot4::Failed(_)).then_some(model)
+                }))
+                .collect();
         let ready = |model: u32| ready_models.contains(&model);
+        let failed = |model: u32| failed_models.contains(&model);
         let (cs, cl) = (&self.children_start, &self.children_list);
         // frustum (widened so turning a little shows loaded models at once)
         let aspect = self.size[0] as f32 / self.size[1].max(1) as f32;
@@ -1293,7 +1325,9 @@ impl Map3D {
         let by_cell = |i: u32| {
             matches!(
                 cells.use_of(i),
-                crate::map_cells::USE_CELL | crate::map_cells::USE_HANDOVER
+                crate::map_cells::USE_CELL
+                    | crate::map_cells::USE_HANDOVER
+                    | crate::map_cells::USE_PRELOAD
             )
         };
         let min_size = d.min_size * self.size_boost;
@@ -1473,10 +1507,20 @@ impl Map3D {
                 return;
             }
             if cu == crate::map_cells::USE_HANDOVER {
-                // the cell still draws it while its model loads
+                // the cell still draws it while its model loads; failed models do not
+                // stall handover forever.
                 draw = false;
-                if !ready(e.model) {
+                if !ready(e.model) && !failed(e.model) {
                     *acc.pend.entry(cells.cell_of(i)).or_insert(0) += 1;
+                }
+            } else if cu == crate::map_cells::USE_PRELOAD {
+                // Cell is still outside the near-ring handover line: keep drawing the
+                // cell while pre-loading structural models (roads/bridges/buildings) in
+                // the background so approaching them never drops into a handover hole.
+                acc.in_cells += 1;
+                draw = false;
+                if kind > 1 && rad < 10.0 && !ready(e.model) {
+                    return;
                 }
             }
             let wc = gl(wc_rage);
@@ -1488,19 +1532,20 @@ impl Map3D {
             let tex_d = if l >= 2 { (dd - rad).max(0.0) } else { dd };
             let nd = acc.near.entry(e.model).or_insert(f32::MAX);
             *nd = nd.min(tex_d);
-            // load order: nearest surface first (size only breaks near-ties,
-            // so a big building far off does not beat a prop next to the
-            // camera), on screen before off screen, what lies ahead between
+            // load order: prioritize roads, bridges, ground tiles, and buildings (4x)
+            // ahead of tiny props so highways never lag behind; on screen before off screen.
             let surf = (dd - rad.min(200.0)).max(1.0);
+            let struct_mult = if kind <= 1 || rad >= 12.0 { 0.25 } else { 1.0 };
             let p = acc.prio.entry(e.model).or_insert(f32::MAX);
             *p = p.min(
                 surf / rad.clamp(1.0, 400.0).powf(0.25)
+                    * struct_mult
                     * if seen {
                         1.0
                     } else if draw {
-                        3.0
-                    } else {
                         2.0
+                    } else {
+                        1.5
                     },
             );
             if !seen {
@@ -1782,7 +1827,14 @@ impl Map3D {
                         inst_total += v.len();
                         tris += *t * v.len();
                     }
-                    None => gm.n_instances = 0,
+                    None => {
+                        gm.n_instances = 0;
+                        // Keep 360°-ring models behind the camera fresh in LRU so turning
+                        // 180° and back never ages or evicts high-res resident models.
+                        if self.keep.contains(m) {
+                            *used = self.frame;
+                        }
+                    }
                 }
             }
         }
@@ -1807,7 +1859,12 @@ impl Map3D {
                         instances += values.len();
                         triangles += *tris * values.len();
                     }
-                    None => gm.n_instances = 0,
+                    None => {
+                        gm.n_instances = 0;
+                        if self.keep.contains(&model) {
+                            *used = self.frame;
+                        }
+                    }
                 }
             }
         }
@@ -2219,7 +2276,9 @@ impl Map3D {
         let idle_cap = if self.pressure > 0 {
             0
         } else {
-            IDLE_MODEL_CAP.min(self.budget.models)
+            (self.budget.models / 2)
+                .max(IDLE_MODEL_CAP_MIN)
+                .min(self.budget.models)
         };
         let mut off: Vec<(u64, u32)> = self
             .cache
@@ -2286,7 +2345,9 @@ impl Map3D {
         let idle_cap = if self.pressure > 0 {
             0
         } else {
-            IDLE_MODEL_CAP.min(self.budget.models)
+            (self.budget.models / 2)
+                .max(IDLE_MODEL_CAP_MIN)
+                .min(self.budget.models)
         };
         let mut candidates: Vec<(u64, u32)> = self
             .cache4
@@ -2529,21 +2590,31 @@ impl Map3D {
                 return;
             }
             let want_shade = d2 < shade_r2 && l.range >= 1.0;
-            let want_glow = (d2 < glow_near2 || l.intensity >= 50.0) && (d2 < SMALL_GLOW_R2 || l.range >= 3.0);
+            // Suppress bright placed-light billboard coronas during full daylight (8..18 h)
+            // so 100,000-intensity beacons/floodlights never bloom into blinding white squares.
+            let daylight = (8..18).contains(&hour);
+            let want_glow = !daylight
+                && (d2 < glow_near2 || l.intensity >= 50.0)
+                && (d2 < SMALL_GLOW_R2 || l.range >= 3.0);
             if !want_shade && !want_glow {
                 return;
             }
             let p = gl(l.pos);
             let col = [lut[l.rgb_type[0] as usize], lut[l.rgb_type[1] as usize], lut[l.rgb_type[2] as usize]];
             if want_shade {
+                let shade_int = l.intensity.min(250.0);
                 shade.push(crate::lights::GpuLight {
                     pos_range: [p.x, p.y, p.z, l.range.min(60.0)],
-                    col_fe: [col[0] * l.intensity, col[1] * l.intensity, col[2] * l.intensity, l.falloff_exp],
+                    col_fe: [col[0] * shade_int, col[1] * shade_int, col[2] * shade_int, l.falloff_exp],
                 });
             }
-            // small decorative lights (range under 3 m) glow only near
+            // small decorative lights (range under 3 m) glow only near; clamp extreme
+            // beacon intensities so night coronas stay clean without whiteout bloom squares.
             if want_glow {
-                glows.push(crate::lights::Glow { pos: [p.x, p.y, p.z, l.intensity], col: [col[0], col[1], col[2], 0.0] });
+                glows.push(crate::lights::Glow {
+                    pos: [p.x, p.y, p.z, l.intensity.min(120.0)],
+                    col: [col[0], col[1], col[2], 0.0],
+                });
             }
         });
         let (lights, grid) = crate::lights::pack(eye, &shade);
@@ -2813,12 +2884,17 @@ impl Map3D {
         {
             self.dirty = true;
         }
-        // entities on their grace time: look again when it may have run out
-        if !self.retire.is_empty()
-            && self
-                .last_update
-                .is_some_and(|t| t.elapsed().as_secs_f32() > 0.5)
+        // entities on their grace time: only refresh once a grace clock actually expires
+        if self
+            .retire
+            .values()
+            .any(|t| t.elapsed().as_secs_f32() > RETIRE_GRACE_S)
         {
+            self.dirty = true;
+        }
+        // freshly loaded models finish active cell handovers immediately instead of
+        // waiting until the camera moves or a timeout fires
+        if got && (self.cells.has_handover() || !self.retire.is_empty()) {
             self.dirty = true;
         }
         let moved = (eye - self.last_eye).length();
@@ -3323,15 +3399,23 @@ impl Map3D {
     /// Keep the drawn triangles near the budget by raising or lowering the
     /// screen-size cut.
     fn govern(&mut self) {
-        // triangles and draw calls, whichever is further over its budget
+        // triangles and draw calls, whichever is further over its budget; use
+        // wide hysteresis + a 1 s cooldown so stationary views never oscillate.
+        if self
+            .govern_at
+            .is_some_and(|t| t.elapsed().as_secs_f32() < 1.0)
+        {
+            return;
+        }
         let t = (self.stats.tris as f32 / self.tri_budget.max(1) as f32)
             .max(self.stats.draws as f32 / self.draw_budget.max(1) as f32);
-        let b = 1.0;
-        if t > b && self.size_boost < 16.0 {
-            self.size_boost = (self.size_boost * 1.25).min(16.0);
+        if t > 1.05 && self.size_boost < 16.0 {
+            self.size_boost = (self.size_boost * 1.12).min(16.0);
+            self.govern_at = Some(Instant::now());
             self.dirty = true;
-        } else if t < 0.6 * b && self.size_boost > 1.0 {
-            self.size_boost = (self.size_boost / 1.15).max(1.0);
+        } else if t < 0.50 && self.size_boost > 1.0 {
+            self.size_boost = (self.size_boost / 1.08).max(1.0);
+            self.govern_at = Some(Instant::now());
             self.dirty = true;
         }
     }
@@ -4975,7 +5059,7 @@ mod tests {
     fn native_lod_bands_honor_gta_ranges_and_skip_lod1_fallback_flood() {
         let d = Detail::from_level(0.4); // medium: k = 1.0
         assert!(!d.hd_fallback);
-        let mk = |lod: u8, ld: f32, cld: f32| EntRec {
+        let mk = |lod: u8, kind: u8, ld: f32, cld: f32| EntRec {
             pos: [0.0; 3],
             yaw: 0.0,
             lo: [-20.0; 3],
@@ -4985,22 +5069,27 @@ mod tests {
             file: 0,
             arch: 1,
             lod,
-            kind: 1,
+            kind,
             rflags: 0,
             _pad: 0,
             parent: u32::MAX,
             lod_dist: ld,
             child_lod_dist: cld,
         };
-        // HD honors own lod_dist (e.g. 171 m building, 60 m prop)
-        assert_eq!(band_unit(&mk(0, 171.0, 0.0), 30.0, &d, false), (0.0, 171.0));
-        assert_eq!(band_unit(&mk(0, 60.0, 0.0), 1.0, &d, false), (0.0, 60.0));
-        // LOD1 uses [child_lod_dist * 0.92, lod_dist] and does NOT flood 0..120 m as fallback
-        let (lo1, hi1) = band_unit(&mk(1, 450.0, 130.0), 45.0, &d, false);
-        assert!((lo1 - 119.6).abs() < 0.1 && (hi1 - 450.0).abs() < 0.1);
+        // HD structural tiles add surface radius and floor above NATIVE_LO[1] so large
+        // road/highway decks (e.g. ld=86, rad=60.8) overlap cleanly with LOD1; small
+        // props keep their exact authored lod_dist (60 m).
+        assert_eq!(band_unit(&mk(0, 1, 171.0, 0.0), 30.0, &d, false), (0.0, 201.0));
+        assert_eq!(band_unit(&mk(0, 0, 86.0, 0.0), 60.8, &d, false), (0.0, 156.0));
+        assert_eq!(band_unit(&mk(0, 2, 60.0, 0.0), 1.0, &d, false), (0.0, 60.0));
+        // LOD1 overlaps HD cleanly ([child_lod_dist.min(165) * 0.85, lod_dist]) and
+        // does NOT flood 0..110 m as individual per-placement fallbacks
+        let (lo1, hi1) = band_unit(&mk(1, 4, 450.0, 130.0), 45.0, &d, false);
+        assert!((lo1 - 110.5).abs() < 0.1 && (hi1 - 450.0).abs() < 0.1);
+        assert!(lo1 < 156.0, "LOD1 must overlap HD road decks with zero gap");
         assert_eq!(fb_floor_unit(&d, 1), None);
         // SLOD1..SLOD4 chain seamlessly up to 23+ km and SLOD2..4 are exempt from min_size culling
-        let (lo5, hi5) = band_unit(&mk(5, 20044.0, 6787.0), 150.0, &d, false);
+        let (lo5, hi5) = band_unit(&mk(5, 4, 20044.0, 6787.0), 150.0, &d, false);
         assert!((lo5 - 6787.0 * 0.92).abs() < 1.0 && (hi5 - 20044.0).abs() < 1.0);
         assert_eq!(lod_min_size(0.0084, 3), 0.0);
         assert_eq!(lod_min_size(0.0084, 4), 0.0);

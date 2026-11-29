@@ -42,8 +42,13 @@ fn near_ring() -> f32 {
 }
 /// GPU bytes of loaded cells kept before the least recently drawn go.
 const GPU_CAP: u64 = 2560 << 20;
-/// Longest a cell keeps drawing after the camera came close (s).
-const HANDOVER_S: f32 = 6.0;
+/// Pre-load ring multiplier around `near`: cells inside `near * PRELOAD_MULT`
+/// keep drawing while `map3d` quietly pre-loads their individual near-ring
+/// models ahead of handover so approaching roads/buildings never pop out.
+const PRELOAD_MULT: f32 = 1.65;
+/// Safety backstop for a handover cell (s); normal completion happens the instant
+/// every drawable non-failed placement is loaded, never dropping into a hole.
+const HANDOVER_S: f32 = 60.0;
 
 /// What a cell means for one of its placements in a visibility pass.
 pub const USE_NONE: u8 = 0;
@@ -55,6 +60,9 @@ pub const USE_HANDOVER: u8 = 2;
 /// resident placement model, but do not queue fresh individual model loads
 /// that the cell is about to replace in milliseconds.
 pub const USE_CELL_LOADING: u8 = 3;
+/// Drawn by its cell while inside the pre-load ring (`near .. near * PRELOAD_MULT`):
+/// keep drawing the cell and pre-load individual near-ring models in the background.
+pub const USE_PRELOAD: u8 = 4;
 
 struct Info {
     key: CellKey,
@@ -213,7 +221,14 @@ fn static_range(
             // the large HD placements stand in for this level
             return None;
         }
-        fb = map3d::fb_floor_unit(d, e.lod.min(5) as usize);
+        // In native LOD mode, merged LOD1 cells act as a cheap stencil==0 coverage
+        // fallback down to 40 m (zero extra per-placement loads) so any streaming
+        // HD road or building tile is covered seamlessly without a hole.
+        fb = if !d.hd_fallback && e.lod == 1 {
+            Some(40.0)
+        } else {
+            map3d::fb_floor_unit(d, e.lod.min(5) as usize)
+        };
         (lo, hi)
     };
     // screen-size cut (SLOD2..SLOD4 are never screen-size culled)
@@ -753,18 +768,31 @@ impl Cells {
             let was = prev.contains(&ci) || self.handover.contains_key(&ci);
             let far = dmin > if was { near * 0.85 } else { near };
             let ready = matches!(self.slots.get(&ci), Some(Slot::Ready { .. }));
+            // Protect all loaded cells in a 360° ring around the camera from LRU eviction
+            // so turning 180° and back never reloads cells that were right behind you.
+            if ready && dmin <= near * 2.5 {
+                if let Some(Slot::Ready { used, .. }) = self.slots.get_mut(&ci) {
+                    *used = now;
+                }
+            }
             if far {
                 self.handover.remove(&ci);
                 if ready {
                     self.drawn.insert(ci);
-                    self.state[ci as usize] = USE_CELL;
+                    self.state[ci as usize] = if dmin <= near * PRELOAD_MULT {
+                        USE_PRELOAD
+                    } else {
+                        USE_CELL
+                    };
                     if let Some(Slot::Ready { used, .. }) = self.slots.get_mut(&ci) {
                         *used = now;
                     }
                 } else {
-                    // SLOD1 primary range changed for hd_fallback without invalidating
-                    // the 11k+ cached HD/SLOD2..4 cells: version only level-2 files.
-                    let fname = if c.key.level == 2 && d.hd_fallback {
+                    // Version level-1 (native LOD1 40 m coverage fallback) and level-2
+                    // (hd_fallback SLOD1) filenames without invalidating 11k+ HD cells.
+                    let fname = if c.key.level == 1 && !d.hd_fallback {
+                        format!("1b_{}_{}.cell", c.key.cx, c.key.cy)
+                    } else if c.key.level == 2 && d.hd_fallback {
                         format!("2b_{}_{}.cell", c.key.cx, c.key.cy)
                     } else {
                         c.key.file_name()
@@ -846,6 +874,11 @@ impl Cells {
             }
         }
         any
+    }
+
+    /// True while any cell is waiting for its near-ring replacements to finish loading.
+    pub fn has_handover(&self) -> bool {
+        !self.handover.is_empty()
     }
 
     /// Book in loaded cells (and a finished background cell index build).
