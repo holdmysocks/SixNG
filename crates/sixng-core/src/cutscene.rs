@@ -87,7 +87,7 @@ pub fn mission_ids<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> 
     v
 }
 /// Bumped when the cached catalog's layout or contents change.
-pub const CATALOG_VERSION: u32 = 9;
+pub const CATALOG_VERSION: u32 = 10;
 
 /// Struct and member hashes of the scene files.
 pub mod hashes {
@@ -177,6 +177,10 @@ pub mod hashes {
     pub const SECTION_EVENTS: u32 = 0xdb01_2f3b;
     pub const EVENT_LIST: u32 = 0xeed7_e46f;
     pub const EVENT_LIST_EVENTS: u32 = 0xdb01_2f3b;
+    /// Child `fwAnimSceneEventListData` pointer on event structs (e.g.
+    /// conditional/group wrappers `9c569608`); child event times are relative
+    /// to the parent event's `startTime`.
+    pub const EVENT_CHILDREN: u32 = 0x8809_5688;
 }
 
 /// A subtitle event of a scene file.
@@ -195,32 +199,58 @@ pub struct SubtitleEvent {
     pub sections: Vec<u32>,
 }
 
-/// The objects a section's event list points to: (struct hash, offset).
-fn section_events(m: &Meta, sec: usize) -> Vec<(u32, usize)> {
+/// Recursively collect `(offset, accumulated_start_offset)` for every event
+/// reached from an `EVENT_LIST` at `list_off`, following child event lists
+/// (`EVENT_CHILDREN`, whose child event times are relative to the parent
+/// event's `startTime`).
+fn walk_event_list(m: &Meta, list_off: usize, arr: usize, depth: usize, time_offset: f32, out: &mut Vec<(usize, f32)>) {
+    use hashes::*;
+    if depth >= 16 {
+        return;
+    }
+    let a = list_off + arr;
+    let n = m.r.u32(a) as usize;
+    let Some((_, base)) = m.ptr(m.r.u64(a + 8)).filter(|_| n < 100_000) else { return };
+    for i in 0..n {
+        let Some((eh, eo)) = m.ptr(m.r.u64(base + 8 * i)) else { continue };
+        out.push((eo, time_offset));
+        if let Some((ch_off, 0x07)) = member_off(m, eh, EVENT_CHILDREN) {
+            if let Some((lh, lo)) = m.ptr(m.r.u64(eo + ch_off)).filter(|(lh, _)| *lh == EVENT_LIST || *lh == 0) {
+                let _ = lh;
+                let parent_start = member_off(m, eh, EVENT_START).map_or(0.0, |(st_off, _)| m.r.f32(eo + st_off));
+                walk_event_list(m, lo, arr, depth + 1, time_offset + parent_start, out);
+            }
+        }
+    }
+}
+
+/// The events a section's event list (and nested child lists) points to:
+/// `(event offset, time offset from section start)`.
+fn section_events(m: &Meta, sec: usize) -> Vec<(usize, f32)> {
     use hashes::*;
     let Some((list_off, _)) = member_off(m, SECTION, SECTION_EVENTS) else { return Vec::new() };
     let Some(arr) = m.structs.get(&EVENT_LIST).and_then(|sd| sd.members.iter().find(|x| x.hash == EVENT_LIST_EVENTS && x.ty == 0x5c)).map(|x| x.off as usize) else { return Vec::new() };
-    let a = sec + list_off + arr;
-    let n = m.r.u32(a) as usize;
-    let Some((_, base)) = m.ptr(m.r.u64(a + 8)).filter(|_| n < 100_000) else { return Vec::new() };
-    (0..n).filter_map(|i| m.ptr(m.r.u64(base + 8 * i))).collect()
+    let mut out = Vec::new();
+    walk_event_list(m, sec + list_off, arr, 0, 0.0, &mut out);
+    out
 }
 
-/// Event offset -> the id-map keys it plays under: the section whose event
-/// list holds it and every composite that lists that section.
-fn event_sections(m: &Meta) -> HashMap<usize, Vec<u32>> {
+/// Event offset -> `(time_offset, id-map keys it plays under)`: the section
+/// whose event list (or nested child list) holds it and every composite that
+/// lists that section.
+fn event_sections(m: &Meta) -> HashMap<usize, (f32, Vec<u32>)> {
     use hashes::*;
     let entries = map_entries(m);
-    let mut by_section: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut by_section: HashMap<u32, Vec<(usize, f32)>> = HashMap::new();
     for &(key, h, p) in &entries {
         if h == SECTION {
-            by_section.entry(key).or_insert_with(|| section_events(m, p).into_iter().map(|x| x.1).collect());
+            by_section.entry(key).or_insert_with(|| section_events(m, p));
         }
     }
-    let mut out: HashMap<usize, Vec<u32>> = HashMap::new();
+    let mut out: HashMap<usize, (f32, Vec<u32>)> = HashMap::new();
     for (key, evs) in &by_section {
-        for &o in evs {
-            out.entry(o).or_default().push(*key);
+        for &(o, dt) in evs {
+            out.entry(o).or_insert_with(|| (dt, Vec::new())).1.push(*key);
         }
     }
     for &(key, h, p) in &entries {
@@ -229,12 +259,12 @@ fn event_sections(m: &Meta) -> HashMap<usize, Vec<u32>> {
         }
         let Some(serde_json::Value::Array(a)) = m.member_value(h, p, COMPOSITE_SECTIONS) else { continue };
         for sec in a.iter().filter_map(|v| v.as_u64()).map(|x| x as u32) {
-            for &o in by_section.get(&sec).into_iter().flatten() {
-                out.entry(o).or_default().push(key);
+            for &(o, dt) in by_section.get(&sec).into_iter().flatten() {
+                out.entry(o).or_insert_with(|| (dt, Vec::new())).1.push(key);
             }
         }
     }
-    for v in out.values_mut() {
+    for (_, v) in out.values_mut() {
         v.sort_unstable();
         v.dedup();
     }
@@ -253,7 +283,8 @@ pub fn subtitle_events(m: &Meta) -> Vec<SubtitleEvent> {
         .into_iter()
         .filter_map(|o| {
             let label = m.member_value(SUBTITLE, o, SUBTITLE_LABEL)?.as_str().filter(|x| !x.is_empty())?.to_string();
-            Some(SubtitleEvent { label, speaker: m.r.u32(o + sp.0), start: m.r.f32(o + st.0), end: m.r.f32(o + en.0), sections: secs.get(&o).cloned().unwrap_or_default() })
+            let (dt, sections) = secs.get(&o).cloned().unwrap_or_default();
+            Some(SubtitleEvent { label, speaker: m.r.u32(o + sp.0), start: m.r.f32(o + st.0) + dt, end: m.r.f32(o + en.0) + dt, sections })
         })
         .collect();
     out.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.label.cmp(&b.label)));
@@ -1217,8 +1248,11 @@ pub struct BankTime {
 #[derive(Clone, Debug, Serialize)]
 pub struct SceneSubtitle {
     pub label: String,
-    /// Speaker: the dialogue links' name for the hash, else the hash (hex).
+    /// Speaker: the dialogue links' name or scene cast handle for the hash, else the hash (hex).
     pub speaker: String,
+    /// Native speaker hash from the subtitle event (`Speaker`, 0 for none).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub speaker_hash: u32,
     /// Seconds into the scene.
     pub start: f32,
     pub end: f32,
@@ -1233,6 +1267,81 @@ pub struct SceneSubtitle {
     /// hash); none when they give no speaker hash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_agrees: Option<bool>,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+/// The main multichannel (`music`) stream address of a cutscene audio bank.
+pub fn bank_stream_address(bank_audio: &SceneAudio, ix: &crate::audio::AudioIndex) -> Option<crate::audio::StreamAddress> {
+    if bank_audio.archive != ix.archive {
+        return None;
+    }
+    let bank_offset = u64::from_str_radix(&bank_audio.bank, 16).ok()?;
+    let bank = ix.banks.iter().find(|b| b.off == bank_offset)?;
+    let (stream_index, stream) = bank.streams.iter().enumerate().find(|(_, s)| s.layout == "music")?;
+    let data_offset = bank.off.checked_add(u64::from(stream.data.0))?;
+    let addr = crate::audio::StreamAddress {
+        archive: ix.archive.clone(),
+        bank_offset: bank.off,
+        stream_index,
+        stream_id: stream.id,
+        data_offset,
+        data_size: stream.data.1,
+    };
+    addr.matches_bank(bank, ix.archive_size).then_some(addr)
+}
+
+/// Preferred voice sub-stream id of a cutscene audio bank: the center (`c`)
+/// dialogue stem when present, else left (`l`), else the first channel.
+pub fn voice_channel_id(bank_audio: &SceneAudio) -> Option<u32> {
+    let ch = bank_audio
+        .channels
+        .iter()
+        .find(|c| c.channel == "c")
+        .or_else(|| bank_audio.channels.iter().find(|c| c.channel == "l"))
+        .or_else(|| bank_audio.channels.first())?;
+    u32::from_str_radix(&ch.stream, 16).ok()
+}
+
+/// Build the validated stream address and 48 kHz voice-stem excerpt window for
+/// a subtitle placed at `bank_time` (seconds) for `duration` seconds on
+/// `bank_audio`.
+pub fn subtitle_stem(bank_audio: &SceneAudio, ix: &crate::audio::AudioIndex, bank_time: f32, duration: f32) -> Option<(crate::audio::StreamAddress, crate::audio::StemWindow)> {
+    if !bank_time.is_finite() || !duration.is_finite() || bank_time < 0.0 || duration <= 0.0 {
+        return None;
+    }
+    let address = bank_stream_address(bank_audio, ix)?;
+    let channel_id = voice_channel_id(bank_audio)?;
+    let bank = ix.banks.iter().find(|b| b.off == address.bank_offset)?;
+    let max_frames = bank.streams.get(address.stream_index)?.samples;
+    if max_frames == 0 {
+        return None;
+    }
+    let start_frame = (f64::from(bank_time) * 48_000.0).round() as u32;
+    let end_frame = ((f64::from(bank_time) + f64::from(duration)) * 48_000.0).round().min(f64::from(max_frames)) as u32;
+    if start_frame >= end_frame {
+        return None;
+    }
+    Some((address, crate::audio::StemWindow { channel_id, start_frame, end_frame }))
+}
+
+impl Scene {
+    /// The validated stream address and voice-stem excerpt window of one of
+    /// this scene's subtitle lines, from the first master bank clock placement
+    /// whose bank is in `ix`.
+    pub fn subtitle_audio(&self, sub: &SceneSubtitle, ix: &crate::audio::AudioIndex) -> Option<(crate::audio::StreamAddress, crate::audio::StemWindow)> {
+        let duration = sub.end - sub.start;
+        for bt in &sub.bank_times {
+            if let Some(bank) = self.master_audio.get(&bt.master) {
+                if let Some(hit) = subtitle_stem(bank, ix, bt.time, duration) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Build the scene list of a catalog.
@@ -1261,10 +1370,20 @@ pub fn scenes(c: &Catalog, models: &Models) -> Vec<Scene> {
     // some handles are model names themselves (generic bodies such as
     // `zz_male_182cm`): candidates for the ids, not props
     let mut by_id: HashMap<u64, String> = HashMap::new();
+    // unambiguous lower-case clip handles by joaat, for naming subtitle speakers
+    let mut handle_names: HashMap<u32, Option<String>> = HashMap::new();
     for d in &c.dicts {
         for cl in &d.clips {
             let h = split_clip_name(cl).0.to_ascii_lowercase();
-            by_id.entry(asset_id(&h)).or_insert(h);
+            by_id.entry(asset_id(&h)).or_insert_with(|| h.clone());
+            handle_names
+                .entry(joaat(&h))
+                .and_modify(|slot| {
+                    if slot.as_deref() != Some(h.as_str()) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(h));
         }
     }
     let model_name = |id: u64| models.name(id).map(|s| s.to_string()).or_else(|| by_id.get(&id).cloned());
@@ -1363,6 +1482,42 @@ pub fn scenes(c: &Catalog, models: &Models) -> Vec<Scene> {
         }
         set_models.sort();
         set_models.dedup();
+        let subtitles = {
+            let pl: &[Placement] = placed.get(&joaat(scene)).map_or(&[], |v| v.as_slice());
+            let own_cast: HashMap<u32, &str> = cast.iter().map(|o| (joaat(&o.handle), o.handle.as_str())).collect();
+            let mut v: Vec<SceneSubtitle> = files
+                .iter()
+                .filter(|f| f.timeline.is_empty())
+                .flat_map(|f| &f.subtitles)
+                .map(|e| {
+                    let bank_times = pl
+                        .iter()
+                        .filter(|p| u32::from_str_radix(&p.section, 16).is_ok_and(|x| e.sections.contains(&x)))
+                        .map(|p| BankTime { master: p.master.clone(), time: p.bank_time + e.start })
+                        .collect();
+                    let speaker = own_cast
+                        .get(&e.speaker)
+                        .map(|s| s.to_string())
+                        .or_else(|| handle_names.get(&e.speaker).and_then(|s| s.clone()))
+                        .unwrap_or_else(|| format!("{:08x}", e.speaker));
+                    SceneSubtitle { label: e.label.clone(), speaker, speaker_hash: e.speaker, start: e.start, end: e.end, bank_times, text: None, speaker_agrees: None }
+                })
+                .collect();
+            v.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.label.cmp(&b.label)));
+            // the same line in two files (a scene and its variant): one line, all its times
+            v.dedup_by(|a, b| {
+                let same = a.label == b.label && a.start == b.start;
+                if same {
+                    b.bank_times.append(&mut a.bank_times);
+                }
+                same
+            });
+            for x in &mut v {
+                x.bank_times.sort_by(|a, b| a.master.cmp(&b.master).then(a.time.total_cmp(&b.time)));
+                x.bank_times.dedup();
+            }
+            v
+        };
         out.push(Scene {
             name: scene.to_string(),
             variant_of: (parent != scene).then(|| parent.to_string()),
@@ -1380,36 +1535,7 @@ pub fn scenes(c: &Catalog, models: &Models) -> Vec<Scene> {
             set_models,
             set_models_unresolved: set_unres,
             audio: None,
-            subtitles: {
-                let pl: &[Placement] = placed.get(&joaat(scene)).map_or(&[], |v| v.as_slice());
-                let mut v: Vec<SceneSubtitle> = files
-                    .iter()
-                    .filter(|f| f.timeline.is_empty())
-                    .flat_map(|f| &f.subtitles)
-                    .map(|e| {
-                        let bank_times = pl
-                            .iter()
-                            .filter(|p| u32::from_str_radix(&p.section, 16).is_ok_and(|x| e.sections.contains(&x)))
-                            .map(|p| BankTime { master: p.master.clone(), time: p.bank_time + e.start })
-                            .collect();
-                        SceneSubtitle { label: e.label.clone(), speaker: format!("{:08x}", e.speaker), start: e.start, end: e.end, bank_times, text: None, speaker_agrees: None }
-                    })
-                    .collect();
-                v.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.label.cmp(&b.label)));
-                // the same line in two files (a scene and its variant): one line, all its times
-                v.dedup_by(|a, b| {
-                    let same = a.label == b.label && a.start == b.start;
-                    if same {
-                        b.bank_times.append(&mut a.bank_times);
-                    }
-                    same
-                });
-                for x in &mut v {
-                    x.bank_times.sort_by(|a, b| a.master.cmp(&b.master).then(a.time.total_cmp(&b.time)));
-                    x.bank_times.dedup();
-                }
-                v
-            },
+            subtitles,
             placements: placed.get(&joaat(scene)).cloned().unwrap_or_default(),
             master_audio: BTreeMap::new(),
         });
@@ -1467,7 +1593,7 @@ pub fn attach_dialogue(all: &mut [Scene], links: &crate::dialogue::DialogueLinks
     }
     for s in all.iter_mut() {
         for sub in &mut s.subtitles {
-            let hash = u32::from_str_radix(&sub.speaker, 16).ok();
+            let hash = (sub.speaker_hash != 0).then_some(sub.speaker_hash).or_else(|| u32::from_str_radix(&sub.speaker, 16).ok());
             let l = by.get(&joaat(&sub.label)).and_then(|v| v.first());
             sub.text = l.and_then(|l| l.text.clone());
             sub.speaker_agrees = l.and_then(|l| l.speaker.as_ref()?.hash).zip(hash).map(|(a, b)| a == b);
@@ -2060,5 +2186,44 @@ mod tests {
         // no scene file: the handle that is this model in other scenes
         let p = model_clips(&c, "other_scene_p1_t01", "cs_boss").unwrap();
         assert_eq!(p.iter().map(|(d, cl)| (d.id.as_str(), cl.as_str())).collect::<Vec<_>>(), vec![("a.rpf@30", "boss")]);
+    }
+
+    #[test]
+    fn subtitle_stem_and_cast_speaker_naming() {
+        let id = audio_stream_id;
+        // Build a multichannel ("music") cutscene bank like retail story000 banks:
+        // stream 0 holds the interleaved Opus data, streams 1..N are channel id entries.
+        let bank = crate::audio::Bank {
+            off: 0x2000,
+            size: 4096,
+            flags: 0,
+            streams: vec![
+                crate::audio::Stream { id: 0, chunks: vec![], data: (256, 3072), samples: 48_000 * 30, rate: 48000, codec: 11, channels: 3, layout: "music".into() },
+                crate::audio::Stream { id: id("test_master", "l"), chunks: vec![], data: (0, 0), samples: 0, rate: 0, codec: 0, channels: 0, layout: "none".into() },
+                crate::audio::Stream { id: id("test_master", "c"), chunks: vec![], data: (0, 0), samples: 0, rate: 0, codec: 0, channels: 0, layout: "none".into() },
+                crate::audio::Stream { id: id("test_master", "r"), chunks: vec![], data: (0, 0), samples: 0, rate: 0, codec: 0, channels: 0, layout: "none".into() },
+            ],
+            names: Default::default(),
+        };
+        let ix = crate::audio::AudioIndex { version: 3, archive: "a.rpf".into(), archive_size: 0x10_000, banks: vec![bank], note: String::new() };
+        let banks = AudioBanks::new(&ix);
+        let c = catalog();
+        let mut all = scenes(&c, &Models::default());
+        // Cast handles name speakers even without dialogue_links.json
+        assert_eq!(all[0].subtitles[0].speaker, "boss");
+        assert_eq!(all[0].subtitles[0].speaker_hash, joaat("boss"));
+        assert_eq!(all[0].subtitles[1].speaker, "lucia");
+        assert_eq!(all[1].subtitles[1].speaker, "00001234");
+        attach_audio(&mut all, &c, &banks);
+        // Bank address resolves stream 0 of the multichannel bank
+        let bank_addr = bank_stream_address(all[1].audio.as_ref().unwrap(), &ix).unwrap();
+        assert_eq!((bank_addr.bank_offset, bank_addr.stream_index, bank_addr.stream_id, bank_addr.data_offset, bank_addr.data_size), (0x2000, 0, 0, 0x2100, 3072));
+        // Placed subtitle OTHER_1 (start 0.5..1.5, bank_time 10.5) resolves the `c` stem window
+        let (addr, stem) = all[1].subtitle_audio(&all[1].subtitles[1], &ix).unwrap();
+        assert_eq!(addr.bank_offset, 0x2000);
+        assert_eq!(stem.channel_id, id("test_master", "c"));
+        assert_eq!((stem.start_frame, stem.end_frame), (504_000, 552_000));
+        // Unplaced subtitle OTHER_2 gets no stem
+        assert!(all[1].subtitle_audio(&all[1].subtitles[0], &ix).is_none());
     }
 }

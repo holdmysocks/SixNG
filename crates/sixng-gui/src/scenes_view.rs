@@ -60,12 +60,40 @@ pub fn scene_clip(game: &Path, work: &Path, dict: &str, clip: &str, model: &str)
     Ok((cutscene::load_dictionary(&ws, &c, sd)?, cl))
 }
 
-/// The scene list with model names resolved, as `sixng cutscenes` builds it.
-fn load_scenes(ws: &Workspace, progress: Progress) -> anyhow::Result<Vec<Scene>> {
+/// The scene list with model names, audio banks, dialogue links, and resolved
+/// audio addresses attached.
+struct SceneBundle {
+    scenes: Vec<Scene>,
+    dialogue: Result<DialogueRows, String>,
+    bank_audio: BTreeMap<String, SceneAudio>,
+}
+
+fn load_scenes(ws: &Workspace, progress: Progress) -> anyhow::Result<SceneBundle> {
     let c = catalog(ws, progress.clone())?;
     progress("model names", 0, 1);
     let models = Models::of_workspace(ws);
-    Ok(cutscene::scenes(&c, &models))
+    let mut scenes = cutscene::scenes(&c, &models);
+    progress("audio index", 0, 1);
+    let audio_ix = sixng_core::audio::index_path(&ws.work, &c.archive)
+        .is_file()
+        .then(|| sixng_core::audio::load_index(&ws.work, &c.archive).ok())
+        .flatten();
+    if let Some(ix) = &audio_ix {
+        cutscene::attach_audio(&mut scenes, &c, &cutscene::AudioBanks::new(ix));
+    }
+    let links_res = sixng_core::dialogue::load(&ws.work);
+    if let Ok(Some(links)) = &links_res {
+        cutscene::attach_dialogue(&mut scenes, links);
+    }
+    let bank_audio = audio_ix
+        .as_ref()
+        .map(|ix| bank_addresses_from_scenes(&scenes, ix))
+        .unwrap_or_default();
+    let dialogue = match links_res {
+        Ok(links) => load_dialogue_with_scenes(&ws.work, &scenes, audio_ix.as_ref(), links.as_ref()).map_err(|e| format!("{e:#}")),
+        Err(e) => Err(format!("{e:#}")),
+    };
+    Ok(SceneBundle { scenes, dialogue, bank_audio })
 }
 
 /// Search terms: words split at spaces and commas, lower case.
@@ -160,8 +188,14 @@ pub enum Action {
 struct DialogueRow {
     speaker: String,
     speaker_hash: u32,
+    #[serde(default)]
+    subtitle_label: Option<String>,
     subtitle_key: u32,
     text: String,
+    #[serde(default)]
+    time: Option<(f32, f32)>,
+    #[serde(default)]
+    bank_time: Option<f32>,
     audio: Option<SceneAudio>,
     /// Speaker or audio filled from `dialogue_links.json`.
     #[serde(skip)]
@@ -182,14 +216,63 @@ fn parse_dialogue(bytes: &[u8]) -> anyhow::Result<DialogueRows> {
     Ok(file.scenes)
 }
 
-fn load_dialogue(work: &Path) -> anyhow::Result<DialogueRows> {
+fn rows_from_scenes(scenes: &[Scene], audio_ix: Option<&sixng_core::audio::AudioIndex>) -> DialogueRows {
+    let mut out = DialogueRows::new();
+    for s in scenes {
+        if s.subtitles.is_empty() {
+            continue;
+        }
+        let rows: Vec<DialogueRow> = s
+            .subtitles
+            .iter()
+            .map(|sub| {
+                let audio = audio_ix
+                    .and_then(|ix| s.subtitle_audio(sub, ix))
+                    .map(|(address, stem)| SceneAudio { address, stem: Some(stem) });
+                DialogueRow {
+                    speaker: sub.speaker.clone(),
+                    speaker_hash: sub.speaker_hash,
+                    subtitle_label: Some(sub.label.clone()),
+                    subtitle_key: sixng_core::meta7a::joaat(&sub.label),
+                    text: sub.text.as_deref().map(sixng_core::text::plain).unwrap_or_default(),
+                    time: Some((sub.start, sub.end)),
+                    bank_time: sub.bank_times.first().map(|bt| bt.time),
+                    audio,
+                    linked: false,
+                }
+            })
+            .collect();
+        out.insert(s.name.clone(), rows);
+    }
+    out
+}
+
+fn bank_addresses_from_scenes(scenes: &[Scene], audio_ix: &sixng_core::audio::AudioIndex) -> BTreeMap<String, SceneAudio> {
+    let mut out = BTreeMap::new();
+    for s in scenes {
+        if let Some(address) = s.audio.as_ref().and_then(|a| cutscene::bank_stream_address(a, audio_ix)) {
+            out.insert(s.name.clone(), SceneAudio { address, stem: None });
+        }
+    }
+    out
+}
+
+fn load_dialogue_with_scenes(
+    work: &Path,
+    scenes: &[Scene],
+    audio_ix: Option<&sixng_core::audio::AudioIndex>,
+    links: Option<&sixng_core::dialogue::DialogueLinks>,
+) -> anyhow::Result<DialogueRows> {
     let mut rows = match std::fs::read(work.join("scene_dialogue.json")) {
         Ok(bytes) => parse_dialogue(&bytes)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e.into()),
     };
-    if let Some(links) = sixng_core::dialogue::load(work)? {
-        merge_links(&mut rows, &links);
+    for (scene_name, scene_rows) in rows_from_scenes(scenes, audio_ix) {
+        rows.entry(scene_name).or_insert(scene_rows);
+    }
+    if let Some(links) = links {
+        merge_links(&mut rows, links);
     }
     Ok(rows)
 }
@@ -220,8 +303,11 @@ fn merge_links(rows: &mut DialogueRows, links: &sixng_core::dialogue::DialogueLi
         list.push(DialogueRow {
             speaker: l.speaker.as_ref().map(|s| s.label.clone()).unwrap_or_default(),
             speaker_hash: l.speaker.as_ref().and_then(|s| s.hash).unwrap_or(0),
+            subtitle_label: None,
             subtitle_key: l.subtitle_key,
             text: l.text.as_deref().map(sixng_core::text::plain).unwrap_or_default(),
+            time: None,
+            bank_time: None,
             audio: l.audio.as_ref().map(scene_audio),
             linked: true,
         });
@@ -231,6 +317,7 @@ fn merge_links(rows: &mut DialogueRows, links: &sixng_core::dialogue::DialogueLi
 struct LoadedScenes {
     scenes: Arc<Vec<Scene>>,
     dialogue: Result<DialogueRows, String>,
+    bank_audio: BTreeMap<String, SceneAudio>,
     names: Result<Names, String>,
 }
 
@@ -244,6 +331,7 @@ pub struct ScenesView {
     progress: Arc<Mutex<(String, u64, u64)>>,
     scenes: Option<Arc<Vec<Scene>>>,
     dialogue: Result<DialogueRows, String>,
+    bank_audio: BTreeMap<String, SceneAudio>,
     /// Arc and mission names, or why there are none.
     names: Result<Names, String>,
     /// Each scene's story label in lower case, for the name search.
@@ -269,6 +357,7 @@ impl ScenesView {
             progress: Default::default(),
             scenes: None,
             dialogue: Ok(BTreeMap::new()),
+            bank_audio: BTreeMap::new(),
             names: Ok(Names::default()),
             labels: Vec::new(),
             error: None,
@@ -310,12 +399,13 @@ impl ScenesView {
                 c2.request_repaint();
             });
             let r = load_scenes(&ws, p.clone())
-                .map(|scenes| {
+                .map(|bundle| {
                     p("mission names", 0, 1);
                     LoadedScenes {
-                        names: load_names(&ws, &scenes).map_err(|e| format!("{e:#}")),
-                        scenes: Arc::new(scenes),
-                        dialogue: load_dialogue(&ws.work).map_err(|e| format!("{e:#}")),
+                        names: load_names(&ws, &bundle.scenes).map_err(|e| format!("{e:#}")),
+                        scenes: Arc::new(bundle.scenes),
+                        dialogue: bundle.dialogue,
+                        bank_audio: bundle.bank_audio,
                     }
                 })
                 .map_err(|e| format!("{e:#}"));
@@ -337,6 +427,7 @@ impl ScenesView {
                     };
                     self.scenes = Some(loaded.scenes);
                     self.dialogue = loaded.dialogue;
+                    self.bank_audio = loaded.bank_audio;
                     self.names = loaded.names;
                 }
                 Err(e) => self.error = Some(e),
@@ -449,15 +540,16 @@ impl ScenesView {
             let dialogue = self.dialogue.as_ref().map(|rows| {
                 rows.get(&s.name).map(Vec::as_slice).unwrap_or_default()
             });
+            let bank_audio = self.bank_audio.get(&s.name);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                act = scene_ui(ui, s, self.names.as_ref().ok(), dialogue.map_err(String::as_str));
+                act = scene_ui(ui, s, self.names.as_ref().ok(), dialogue.map_err(String::as_str), bank_audio);
             });
         });
         act
     }
 }
 
-fn scene_ui(ui: &mut egui::Ui, s: &Scene, names: Option<&Names>, dialogue: Result<&[DialogueRow], &str>) -> Option<Action> {
+fn scene_ui(ui: &mut egui::Ui, s: &Scene, names: Option<&Names>, dialogue: Result<&[DialogueRow], &str>, bank_audio: Option<&SceneAudio>) -> Option<Action> {
     let mut act = None;
     ui.heading(&s.name);
     egui::Grid::new("scene_facts").num_columns(2).show(ui, |ui| {
@@ -491,6 +583,20 @@ fn scene_ui(ui: &mut egui::Ui, s: &Scene, names: Option<&Names>, dialogue: Resul
         ui.label("Scene files");
         ui.label(s.scene_files.len().to_string());
         ui.end_row();
+        if let Some(bank) = &s.audio {
+            ui.label("Audio bank");
+            ui.horizontal(|ui| {
+                let chans: Vec<&str> = bank.channels.iter().map(|c| c.channel).collect();
+                ui.label(format!("{} ({})", bank.name, chans.join(", ")))
+                    .on_hover_text(format!("{} bank {} (matched by {})", bank.archive, bank.bank, bank.source));
+                if let Some(addr) = bank_audio {
+                    if ui.small_button("🔊 Open bank in Audio").clicked() {
+                        act = Some(Action::OpenAudio(addr.clone()));
+                    }
+                }
+            });
+            ui.end_row();
+        }
     });
     ui.add_space(6.0);
     ui.heading(format!("Cast ({})", s.cast.len()));
@@ -531,32 +637,56 @@ fn scene_ui(ui: &mut egui::Ui, s: &Scene, names: Option<&Names>, dialogue: Resul
     ui.add_space(6.0);
     match dialogue {
         Ok(rows) if !rows.is_empty() => {
+            let has_times = rows.iter().any(|r| r.time.is_some());
             egui::CollapsingHeader::new(format!("Dialogue ({})", rows.len()))
                 .default_open(true)
                 .show(ui, |ui| {
                     egui::Grid::new("scene_dialogue").striped(true).show(ui, |ui| {
+                        if has_times {
+                            ui.strong("Time");
+                        }
                         ui.strong("Speaker");
-                        ui.strong("Subtitle key");
+                        ui.strong("Subtitle");
                         ui.strong("Dialogue");
                         ui.strong("Audio");
                         ui.end_row();
                         for row in rows {
+                            if has_times {
+                                match row.time {
+                                    Some((start, end)) => {
+                                        let r = ui.label(egui::RichText::new(format!("{start:.1}–{end:.1} s")).monospace().weak());
+                                        if let Some(bt) = row.bank_time {
+                                            r.on_hover_text(format!("Master bank clock: {bt:.2} s"));
+                                        }
+                                    }
+                                    None => {
+                                        ui.weak("—");
+                                    }
+                                }
+                            }
                             let hover = if row.speaker_hash == 0 { "Speaker hash not known".to_string() } else { format!("Native speaker hash {:08x}", row.speaker_hash) };
                             let hover = if row.linked { format!("{hover}. Linked from dialogue_links.json") } else { hover };
                             ui.label(&row.speaker).on_hover_text(hover);
-                            ui.monospace(format!("{:08x}", row.subtitle_key));
+                            if let Some(lbl) = &row.subtitle_label {
+                                ui.monospace(lbl).on_hover_text(format!("Subtitle key {:08x}", row.subtitle_key));
+                            } else {
+                                ui.monospace(format!("{:08x}", row.subtitle_key));
+                            }
                             if row.text.is_empty() {
                                 ui.weak("(text not in the selected tables)");
                             } else {
                                 ui.add(egui::Label::new(&row.text).wrap());
                             }
                             if let Some(address) = &row.audio {
-                                let label = if address.stem.is_some() { "Open voice excerpt" } else { "Open in Audio" };
+                                let label = if address.stem.is_some() { "▶ Open voice excerpt" } else { "Open in Audio" };
                                 if ui.button(label).clicked() {
                                     act = Some(Action::OpenAudio(address.clone()));
                                 }
                             } else {
-                                ui.weak("Unresolved");
+                                let w = ui.weak("Unresolved");
+                                if s.audio.is_some() {
+                                    w.on_hover_text("No master bank-clock placement or single conversation stream for this line. Use Open bank in Audio above for the scene bank.");
+                                }
                             }
                             ui.end_row();
                         }
@@ -658,6 +788,71 @@ mod tests {
         assert_eq!(scene[2].audio.as_ref().unwrap().address.stream_index, 0);
         assert_eq!(rows["other_scene"][0].speaker_hash, 0);
         assert!(rows["other_scene"][0].text.is_empty());
+    }
+
+    #[test]
+    fn cutscene_subtitles_build_dialogue_rows_with_voice_excerpts_and_bank_links() {
+        let ch_c = cutscene::audio_stream_id("test_master", "c");
+        let bank = sixng_core::audio::Bank {
+            off: 0x4000,
+            size: 8192,
+            flags: 0,
+            streams: vec![
+                sixng_core::audio::Stream { id: 0, chunks: vec![], data: (512, 4096), samples: 48_000 * 60, rate: 48000, codec: 11, channels: 2, layout: "music".into() },
+                sixng_core::audio::Stream { id: ch_c, chunks: vec![], data: (0, 0), samples: 0, rate: 0, codec: 0, channels: 0, layout: "none".into() },
+            ],
+            names: Default::default(),
+        };
+        let ix = sixng_core::audio::AudioIndex { version: 3, archive: "story.rpf".into(), archive_size: 0x20_000, banks: vec![bank], note: String::new() };
+        let bank_info = cutscene::SceneAudio {
+            name: "test_master".into(),
+            source: "master timeline",
+            archive: "story.rpf".into(),
+            bank: "4000".into(),
+            channels: vec![cutscene::AudioChannel { channel: "c", stream: format!("{ch_c:08x}"), seconds: 60.0 }],
+        };
+        let mut s = scene("test_scene", vec![]);
+        s.audio = Some(bank_info.clone());
+        s.master_audio.insert("story.rpf@100".into(), bank_info);
+        s.subtitles = vec![
+            cutscene::SceneSubtitle {
+                label: "TEST_LINE_1".into(),
+                speaker: "lucia".into(),
+                speaker_hash: sixng_core::meta7a::joaat("lucia"),
+                start: 1.0,
+                end: 3.0,
+                bank_times: vec![cutscene::BankTime { master: "story.rpf@100".into(), time: 11.0 }],
+                text: Some("~sl:0:1.0~Hey there.~n~Wait up.".into()),
+                speaker_agrees: Some(true),
+            },
+            cutscene::SceneSubtitle {
+                label: "TEST_LINE_2".into(),
+                speaker: "jason".into(),
+                speaker_hash: sixng_core::meta7a::joaat("jason"),
+                start: 4.0,
+                end: 5.5,
+                bank_times: vec![],
+                text: None,
+                speaker_agrees: None,
+            },
+        ];
+        let rows = rows_from_scenes(&[s.clone()], Some(&ix));
+        let r = &rows["test_scene"];
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].speaker, "lucia");
+        assert_eq!(r[0].subtitle_label.as_deref(), Some("TEST_LINE_1"));
+        assert_eq!(r[0].subtitle_key, sixng_core::meta7a::joaat("TEST_LINE_1"));
+        assert_eq!(r[0].text, "Hey there. Wait up.");
+        assert_eq!(r[0].time, Some((1.0, 3.0)));
+        assert_eq!(r[0].bank_time, Some(11.0));
+        let a = r[0].audio.as_ref().unwrap();
+        assert_eq!(a.address.bank_offset, 0x4000);
+        let stem = a.stem.unwrap();
+        assert_eq!((stem.channel_id, stem.start_frame, stem.end_frame), (ch_c, 528_000, 624_000));
+        assert!(r[1].audio.is_none());
+        let banks = bank_addresses_from_scenes(&[s], &ix);
+        assert_eq!(banks["test_scene"].address.bank_offset, 0x4000);
+        assert!(banks["test_scene"].stem.is_none());
     }
     use sixng_core::cutscene::SceneObject;
 

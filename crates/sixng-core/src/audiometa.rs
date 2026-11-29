@@ -542,10 +542,11 @@ pub type Voices = std::collections::BTreeMap<u32, std::collections::BTreeMap<u32
 /// The voices of a speech file (schema 18). A voice object is named after
 /// the voice (`jason`, `lucia`: the game's character names) and holds a u32
 /// count, then count x `{u32 context hash, u16 bank ref, u16 takes}` sorted
-/// by hash. A bank ref `r` names the 5-byte class-2 object whose name hash
+/// by hash, followed by a trailing u32 (0 across all 3,459 retail voices). A
+/// bank ref `r` names the 5-byte class-2 object whose name hash
 /// is `r` (these objects are named by number), which holds the container
 /// hash after its class byte. In
-/// `story000.rpf`: 2,186 voices, 176,212 contexts, every bank ref resolves;
+/// `story000.rpf`: 2,422 voices, every bank ref resolves;
 /// for the 241 lines `dialogue-links` placed by a speaker's single-bank
 /// lines, the speaker's voice gives the same bank in 241. Other objects
 /// that read this way by chance are not voices: every entry's ref must
