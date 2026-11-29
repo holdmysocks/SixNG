@@ -28,9 +28,9 @@ use std::time::Instant;
 /// placements they hold and how finely they are simplified.
 pub const NEAR: f32 = 0.6;
 /// Near ring the cells draw outside of: placements closer than this are
-/// drawn one by one. Smaller than `NEAR`: a cell drawn nearer than it was
-/// built for showed no visible change downtown and halves the draws.
-pub const NEAR_DRAW: f32 = 0.3;
+/// drawn one by one with full PBR (normal, roughness/metallic, emissive,
+/// multi-layer blend, native BC7/BC5 textures).
+pub const NEAR_DRAW: f32 = 0.45;
 
 /// `NEAR_DRAW`, or `SIXNG_CELLS_NEAR` (a fraction of the HD band, for
 /// measuring).
@@ -503,6 +503,9 @@ impl Cells {
                 }
             }
         });
+        // Warm the global `.ttpf` index once so cell workers stream native BCn
+        // mips directly without PNG decode overhead.
+        let _ = sixng_core::ttpf::global(Path::new(game));
         let idx = Arc::new(Mutex::new(HashMap::new()));
         let offs: map3d::OffMaps = Arc::new(Mutex::new(HashMap::new()));
         let arcs: map3d::ArcCache = Arc::new(Mutex::new(HashMap::new()));
@@ -516,7 +519,7 @@ impl Cells {
                 let ws = Workspace::new(&game, &work);
                 let cache = Path::new(&work).join(crate::GUI_CACHE);
                 let opts = glb::LoadOpts {
-                    max_tex: 64,
+                    max_tex: cells::LAYER_PX,
                     skip_keys: None,
                     no_textures: false,
                     hide_placeholders: true,

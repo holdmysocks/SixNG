@@ -117,8 +117,8 @@ impl Budget {
         let total = total.max(4 * GB);
         let gb = total / GB;
         // Keep system RAM lean even on 64 GB workstations: the streamer should
-        // park assets in dedicated GPU VRAM instead of hoarding 10+ GB of RAM.
-        let soft = ((total as f64 * 0.14) as u64).clamp(2 * GB, 6 * GB);
+        // park assets in dedicated GPU VRAM instead of hoarding 12+ GB of RAM.
+        let soft = ((total as f64 * 0.16) as u64).clamp(3 * GB, 8 * GB);
         let hard = ((soft as f64 * 1.45) as u64).min((total as f64 * 0.25) as u64);
         let textures = match vram_total {
             Some(vram) => ((vram as f64 * 0.40) as u64).clamp(GB / 2, 8 * GB),
@@ -386,7 +386,7 @@ mod budget_tests {
     fn budget_decouples_ram_from_vram() {
         const GB: u64 = 1 << 30;
         let b = Budget::for_system(64 * GB, Some(16 * GB));
-        assert_eq!(b.soft, 6 * GB);
+        assert_eq!(b.soft, 8 * GB);
         assert!(b.textures >= 6 * GB && b.textures <= 8 * GB);
         assert_eq!(b.vram_soft, Some(12 * GB));
         assert!(b.models <= 3200);

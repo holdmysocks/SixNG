@@ -77,6 +77,9 @@ struct Req {
     model: u32,
     id: String,
     prio: f32,
+    /// True when the model is already resident and only its textures need
+    /// upgrading in place (skips binary geometry read and VB/IB upload).
+    upgrade: bool,
 }
 
 struct Shared {
@@ -94,12 +97,18 @@ struct Shared {
     bc: AtomicBool,
 }
 
+enum RawLoad {
+    Model(glb::Model),
+    Textures(glb::ModelTextures),
+}
+
 /// (model, texture size cap used, result)
 type LoadResult = (u32, u32, Result<WorkerResult, String>);
-type RawLoadResult = (u32, u32, Result<glb::Model, String>);
+type RawLoadResult = (u32, u32, Result<RawLoad, String>);
 
 enum WorkerResult {
     Wgpu(Loaded),
+    WgpuTex(crate::render3d::PreparedTextures),
     Cpu(glb::Model),
 }
 
@@ -160,13 +169,36 @@ impl Detail {
     pub fn from_level(d: f32) -> Self {
         let d = d.clamp(0.0, 1.0);
         let hd = 150.0 + 450.0 * d;
+        const GB: u64 = 1 << 30;
+        let vram = mem::gpu_vram_total().unwrap_or(0);
+        let max_tex = if vram >= 12 * GB {
+            if d > 0.7 {
+                2048
+            } else if d >= 0.3 {
+                1024
+            } else {
+                512
+            }
+        } else if vram >= 8 * GB {
+            if d > 0.7 {
+                1024
+            } else if d >= 0.3 {
+                512
+            } else {
+                256
+            }
+        } else if d > 0.7 {
+            512
+        } else {
+            256
+        };
         Detail {
             radii: [hd, hd * 3.5, hd * 8.0, hd * 14.0, hd * 20.0, hd * 28.0],
             prop_density: 0.25 + 0.75 * d,
             veg_density: 0.15 + 0.85 * d,
             min_size: 0.012 - 0.009 * d,
             drawable_lod: 0,
-            max_tex: if d > 0.7 { 512 } else { 256 },
+            max_tex,
             textures: true,
             hd_fallback: true,
         }
@@ -309,6 +341,9 @@ pub struct Map3D {
     tex_refs: HashMap<String, (u32, usize)>,
     /// Model -> texture keys it uses.
     model_texs: HashMap<u32, Vec<String>>,
+    /// Models whose in-place texture upgrade fell back (e.g. non-array texture
+    /// or material count mismatch); upgraded via full reload instead.
+    no_inplace_upgrade: HashSet<u32>,
     #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
     tex_refs4: HashMap<String, (u32, usize)>,
     #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
@@ -605,6 +640,7 @@ impl Map3D {
             tex_bytes: 0,
             tex_refs: HashMap::new(),
             model_texs: HashMap::new(),
+            no_inplace_upgrade: HashSet::new(),
             #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
             tex_refs4: HashMap::new(),
             #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
@@ -710,6 +746,9 @@ impl Map3D {
             return;
         }
         self.workers_started = true;
+        // Warm the global `.ttpf` index once so all workers stream native GPU
+        // BC1/BC3/BC5/BC7 mips directly without PNG decode or CPU BC re-encode.
+        let _ = sixng_core::ttpf::global(Path::new(&self.game));
         if gpu.is_some() {
             let (dtx, drx) = mpsc::channel::<GpuModel>();
             std::thread::spawn(move || {
@@ -733,56 +772,63 @@ impl Map3D {
                     if crate::gpu_lost() {
                         return;
                     }
-                    let res = res.map(|model| {
-                        let tu = Instant::now();
-                        let gm =
-                            gpu.up
-                                .upload_with(&gpu.device, &gpu.queue, &model, &[], &mut |i| {
-                                    if let Some(t) = tex_cache.lock().unwrap().get(&i.key) {
-                                        return Some(t.clone());
-                                    }
-                                    if !crate::render3d::has_pixels(i) {
-                                        return None;
-                                    }
-                                    let t = gpu.up.tex(&gpu.device, &gpu.queue, i);
-                                    Some(
-                                        tex_cache
-                                            .lock()
-                                            .unwrap()
-                                            .entry(i.key.clone())
-                                            .or_insert(t)
-                                            .clone(),
-                                    )
-                                });
-                        Loaded {
-                            gm,
-                            keys: model
-                                .images
-                                .iter()
-                                .map(|i| (i.key.clone(), i.bytes()))
-                                .collect(),
-                            tris: model.triangles,
-                            vb: model
-                                .meshes
-                                .iter()
-                                .map(|me| {
-                                    me.verts.len() * std::mem::size_of::<glb::Vertex>()
-                                        + me.indices.len() * 4
-                                })
-                                .sum(),
-                            tb: model.images.iter().map(|i| i.bytes()).sum(),
-                            nm: (
-                                model.meshes.len(),
-                                model.materials.len(),
-                                model.images.len(),
-                            ),
-                            up_ms: tu.elapsed().as_secs_f32() * 1000.0,
+                    let mut get_tex = |i: &glb::Image| -> Option<crate::render3d::Tex> {
+                        if let Some(t) = tex_cache.lock().unwrap().get(&i.key) {
+                            return Some(t.clone());
+                        }
+                        if !crate::render3d::has_pixels(i) {
+                            return None;
+                        }
+                        let t = gpu.up.tex(&gpu.device, &gpu.queue, i);
+                        Some(
+                            tex_cache
+                                .lock()
+                                .unwrap()
+                                .entry(i.key.clone())
+                                .or_insert(t)
+                                .clone(),
+                        )
+                    };
+                    let res = res.map(|raw| match raw {
+                        RawLoad::Model(model) => {
+                            let tu = Instant::now();
+                            let gm = gpu.up.upload_with(
+                                &gpu.device,
+                                &gpu.queue,
+                                &model,
+                                &[],
+                                &mut get_tex,
+                            );
+                            WorkerResult::Wgpu(Loaded {
+                                gm,
+                                keys: model
+                                    .images
+                                    .iter()
+                                    .map(|i| (i.key.clone(), i.bytes()))
+                                    .collect(),
+                                tris: model.triangles,
+                                vb: model
+                                    .meshes
+                                    .iter()
+                                    .map(|me| {
+                                        me.verts.len() * std::mem::size_of::<glb::Vertex>()
+                                            + me.indices.len() * 4
+                                    })
+                                    .sum(),
+                                tb: model.images.iter().map(|i| i.bytes()).sum(),
+                                nm: (
+                                    model.meshes.len(),
+                                    model.materials.len(),
+                                    model.images.len(),
+                                ),
+                                up_ms: tu.elapsed().as_secs_f32() * 1000.0,
+                            })
+                        }
+                        RawLoad::Textures(mt) => {
+                            WorkerResult::WgpuTex(gpu.up.prepare_textures(&mt, &mut get_tex))
                         }
                     });
-                    if main_tx
-                        .send((m, used, res.map(WorkerResult::Wgpu)))
-                        .is_err()
-                    {
+                    if main_tx.send((m, used, res)).is_err() {
                         return;
                     }
                 }
@@ -790,7 +836,13 @@ impl Map3D {
         } else {
             std::thread::spawn(move || {
                 for (m, used, res) in up_rx {
-                    if main_tx.send((m, used, res.map(WorkerResult::Cpu))).is_err() {
+                    let res = res.and_then(|raw| match raw {
+                        RawLoad::Model(model) => Ok(WorkerResult::Cpu(model)),
+                        RawLoad::Textures(_) => {
+                            Err("in-place texture upgrade unsupported on CPU upload path".into())
+                        }
+                    });
+                    if main_tx.send((m, used, res)).is_err() {
                         return;
                     }
                 }
@@ -896,17 +948,14 @@ impl Map3D {
                         base_only: max_tex <= FIRST_TEX,
                         bc: sh.bc.load(Ordering::Relaxed),
                     };
-                    let res = load_model(
-                        &ws,
-                        &Path::new(&work).join(crate::GUI_CACHE),
-                        &id,
-                        lod,
-                        &opts,
-                        &idx,
-                        &offs,
-                        &arcs,
-                    )
-                    .map(merge_meshes);
+                    let cache_dir = Path::new(&work).join(crate::GUI_CACHE);
+                    let res = if req.upgrade {
+                        load_model_textures(&ws, &cache_dir, &id, lod, &opts, &idx, &offs, &arcs)
+                            .map(RawLoad::Textures)
+                    } else {
+                        load_model(&ws, &cache_dir, &id, lod, &opts, &idx, &offs, &arcs)
+                            .map(|m| RawLoad::Model(merge_meshes(m)))
+                    };
                     sh.unread.fetch_add(1, Ordering::SeqCst);
                     sh.inflight.lock().unwrap().remove(&req.model);
                     let used = if textures { max_tex } else { u32::MAX };
@@ -966,12 +1015,16 @@ impl Map3D {
             };
             let dist = if linked {
                 usize::MAX
-            } else if e.lod_dist > 0.0 {
+            } else if level == 0 && e.lod_dist > 0.0 && own_lod_only(data.name(e.name)) {
                 DIST_CLASSES
                     .iter()
                     .position(|&u| e.lod_dist <= u)
                     .unwrap_or(DIST_CLASSES.len() - 1)
             } else {
+                // Unlinked placements use `band(e, rad)` (never `e.lod_dist`),
+                // so bucketing by `e.lod_dist` clipped buildings/ground tiles
+                // in the `lod_dist .. radii[0]*1.75` ring whenever their cell
+                // was not loaded yet.
                 DIST_CLASSES.len()
             };
             groups
@@ -1485,16 +1538,26 @@ impl Map3D {
                         }
                     });
                 if let Some(tex) = cached_texture {
-                    let want_t = tex_for(near.get(&m).copied().unwrap_or(0.0));
+                    let dist = near.get(&m).copied().unwrap_or(0.0);
+                    let want_t = tex_for(dist);
                     if tex != u32::MAX
                         && want_t >= tex.saturating_mul(2)
                         && !inflight.contains(&m)
                         && self.pressure == 0
                     {
+                        let inplace =
+                            self.renderer.is_some() && !self.no_inplace_upgrade.contains(&m);
                         upgrades.push(Req {
                             model: m,
                             id: format!("{}|{}|{}|{}", data.name(m), d.drawable_lod, want_t, tx_on),
-                            prio: p * 3.0 + 1.0,
+                            // Near foreground hero buildings sharpen promptly alongside
+                            // distant loads instead of stalling behind 1000+ far props.
+                            prio: if dist < 250.0 {
+                                p * 2.0 + 35.0
+                            } else {
+                                p * 3.0 + 1.0
+                            },
+                            upgrade: inplace,
                         });
                     }
                 }
@@ -1534,6 +1597,7 @@ impl Map3D {
                     tx_on
                 ),
                 prio: p,
+                upgrade: false,
             })
             .collect();
         // never ask for more models than the count cap holds: past it each
@@ -1571,12 +1635,14 @@ impl Map3D {
         // at the cap with nothing left that may load: as complete as the
         // view gets (frames_ok)
         self.stats.capped = capped && reqs.is_empty() && inflight.is_empty();
-        // sharper reloads wait until every wanted model has its first load:
-        // a complete view first, then detail (full-size decodes are ~10x the
-        // cost of a first load)
+        // Far texture reloads wait behind initial loads, while near-camera
+        // (< 250 m) in-place upgrades interleave immediately so hero buildings
+        // get full PBR/BC7/BC5 sharpness without stalling behind distant props.
         if !reqs.is_empty() {
             for u in &mut upgrades {
-                u.prio += 1.0e9;
+                if near.get(&u.model).copied().unwrap_or(f32::MAX) >= 250.0 {
+                    u.prio += 1.0e6;
+                }
             }
         }
         reqs.extend(upgrades);
@@ -1748,6 +1814,56 @@ impl Map3D {
                         self.slow_uploads.truncate(5);
                     }
                 }
+                Ok(WorkerResult::WgpuTex(mut prep)) => {
+                    let keys = std::mem::take(&mut prep.keys);
+                    let applied = if let Some(Slot::Ready {
+                        gm,
+                        used,
+                        tex: slot_tex,
+                        ..
+                    }) = self.cache.get_mut(&m)
+                    {
+                        if gm.apply_textures(prep) {
+                            *used = self.frame;
+                            *slot_tex = tex;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if applied {
+                        crate::gpu_draw::watch::at(2, 26);
+                        let _done = Watch(2, 27);
+                        let mut k = self.tex_keys.lock().unwrap();
+                        let mut cache = self.tex_cache.lock().unwrap();
+                        let mut names = Vec::with_capacity(keys.len());
+                        for (key, bytes) in keys {
+                            let r = self.tex_refs.entry(key.clone()).or_insert((0, 0));
+                            r.0 += 1;
+                            if bytes > 0 && r.1 == 0 {
+                                r.1 = bytes;
+                                self.tex_bytes += bytes;
+                                k.insert(key.clone());
+                            }
+                            names.push(key);
+                        }
+                        if let Some(old) = self.model_texs.insert(m, names) {
+                            Self::release_keys(
+                                &mut self.tex_refs,
+                                &mut cache,
+                                &mut k,
+                                &mut self.tex_bytes,
+                                old,
+                            );
+                        }
+                    } else if self.cache.contains_key(&m) {
+                        // Fallback to a full upload for non-array textures or material mismatch.
+                        self.no_inplace_upgrade.insert(m);
+                        self.dirty = true;
+                    }
+                }
                 Ok(WorkerResult::Cpu(_)) => {
                     let error = "CPU model result received by the WGPU upload path".to_string();
                     eprintln!("[map3d] model {m}: {error}");
@@ -1865,7 +1981,7 @@ impl Map3D {
                         }
                     }
                 }
-                Ok(WorkerResult::Wgpu(_)) => {
+                Ok(WorkerResult::Wgpu(_) | WorkerResult::WgpuTex(_)) => {
                     let error = "WGPU model result received by the MTL4 upload path".to_string();
                     eprintln!("[map3d] model {model_id}: {error}");
                     self.cache4.insert(model_id, Slot4::Failed(error));
@@ -2141,7 +2257,15 @@ impl Map3D {
         // plus GPU data, x1.6 as measured downtown), capped by the process
         // figure; the low-free-RAM guard still uses the real numbers.
         let base = *self.base_ram.get_or_insert(self.mem.process);
-        let est = base + (self.gpu_bytes() as f64 * 1.6) as u64;
+        // On discrete GPUs dedicated VRAM lives on the card rather than in
+        // system RAM (only driver host mirrors/staging cost RAM); unified
+        // memory shares physical RAM directly.
+        let gpu_ram_mult = if cfg!(windows) && mem::gpu_vram_total().is_some() {
+            1.0
+        } else {
+            1.4
+        };
+        let est = base + (self.gpu_bytes() as f64 * gpu_ram_mult) as u64;
         self.mem_est = est.min(self.mem.process);
         self.perf.peak_ram = self.perf.peak_ram.max(self.mem.process);
         self.perf.peak_est = self.perf.peak_est.max(self.mem_est);
@@ -2625,6 +2749,7 @@ impl Map3D {
                     self.tex_bytes = 0;
                     self.tex_refs.clear();
                     self.model_texs.clear();
+                    self.no_inplace_upgrade.clear();
                     self.tex_keys.lock().unwrap().clear();
                 } else {
                     #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
@@ -4069,7 +4194,7 @@ impl Map3D {
         let er = rage(self.cam.eye());
         let ws = self.world.stats.clone();
         let line = format!(
-            "[map3d] {what} | map est {:.2} GB (peak {:.2}, process peak {:.2}) | GPU real {:.2} + {:.2} shared GB (peak {:.2}, spill peak {:.2}, budget {}) | coarse {} (near 250 m {}) | terrain {} tiles ({} ground, level <= {}, {} resident, {} queued, {:.1} M tris) | t {:.1} s (data {:.1} s, first view {}) | eye ({:.0}, {:.0}, {:.0}) | RAM {:.2} GB | GPU est {:.2} GB (textures {:.2}, far field {:.2}) | models {} | inst {} | {:.1} M tris | update {:.1} ms ({} tested) | draws {} | render cpu {:.1} ms | stream {:.1} ms | terrain {:.1} ms | windows {:.1} ms | ui total {:.1} ms | size cut x{:.2} | loads {}: lookup {:.0} ms, export {} x {:.0} ms, glb {:.0} ms avg | textures: {} small hits, {} full decodes ({:.0} ms avg, {:.2} Mpx avg), image step {:.0} ms per model",
+            "[map3d] {what} | map est {:.2} GB (peak {:.2}, process peak {:.2}) | GPU real {:.2} + {:.2} shared GB (peak {:.2}, spill peak {:.2}, budget {}) | coarse {} (near 250 m {}) | terrain {} tiles ({} ground, level <= {}, {} resident, {} queued, {:.1} M tris) | t {:.1} s (data {:.1} s, first view {}) | eye ({:.0}, {:.0}, {:.0}) | RAM {:.2} GB | GPU est {:.2} GB (textures {:.2}, far field {:.2}) | models {} | inst {} | {:.1} M tris | update {:.1} ms ({} tested) | draws {} | render cpu {:.1} ms | stream {:.1} ms | terrain {:.1} ms | windows {:.1} ms | ui total {:.1} ms | size cut x{:.2} | loads {}: lookup {:.0} ms, export {} x {:.0} ms, glb {:.0} ms avg | textures: {} small hits ({} ttpf bc), {} full decodes ({:.0} ms avg, {:.2} Mpx avg), image step {:.0} ms per model",
             mem::gb(self.mem_est),
             mem::gb(self.perf.peak_est),
             mem::gb(self.perf.peak_ram),
@@ -4096,6 +4221,7 @@ impl Map3D {
             LOAD_T[1].load(Ordering::Relaxed) as f32 / 1000.0 / LOAD_T[4].load(Ordering::Relaxed).max(1) as f32,
             LOAD_T[2].load(Ordering::Relaxed) as f32 / 1000.0 / LOAD_T[3].load(Ordering::Relaxed).max(1) as f32,
             glb::TEX_T[0].load(Ordering::Relaxed),
+            glb::TEX_TTPF_BC.load(Ordering::Relaxed),
             glb::TEX_T[1].load(Ordering::Relaxed),
             glb::TEX_T[2].load(Ordering::Relaxed) as f32 / 1000.0 / glb::TEX_T[1].load(Ordering::Relaxed).max(1) as f32,
             glb::TEX_T[3].load(Ordering::Relaxed) as f32 / 1024.0 / glb::TEX_T[1].load(Ordering::Relaxed).max(1) as f32,
@@ -4450,16 +4576,16 @@ fn merge_meshes(mut m: glb::Model) -> glb::Model {
     m
 }
 
-pub(crate) fn load_model(
+fn resolve_glb_path(
     ws: &Workspace,
     cache: &Path,
     id: &str,
     lod: usize,
-    opts: &glb::LoadOpts,
+    no_textures: bool,
     idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
     offs: &OffMaps,
     arcs: &ArcCache,
-) -> anyhow::Result<glb::Model> {
+) -> anyhow::Result<PathBuf> {
     let t0 = Instant::now();
     let add = |k: usize, t: Instant| {
         LOAD_T[k].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed)
@@ -4501,7 +4627,7 @@ pub(crate) fn load_model(
         let t1 = Instant::now();
         let eo = ExportOptions {
             out: cache.to_path_buf(),
-            png: !opts.no_textures,
+            png: !no_textures,
             dds: false,
             raw: false,
             force: false,
@@ -4522,9 +4648,42 @@ pub(crate) fn load_model(
     if lods.is_empty() {
         anyhow::bail!("{id} has no model.glb");
     }
+    Ok(lods[model_view::lod_index(&lods, lod)].clone())
+}
+
+pub(crate) fn load_model(
+    ws: &Workspace,
+    cache: &Path,
+    id: &str,
+    lod: usize,
+    opts: &glb::LoadOpts,
+    idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
+    offs: &OffMaps,
+    arcs: &ArcCache,
+) -> anyhow::Result<glb::Model> {
+    let path = resolve_glb_path(ws, cache, id, lod, opts.no_textures, idx, offs, arcs)?;
     let t2 = Instant::now();
-    let r = glb::load_with(&lods[model_view::lod_index(&lods, lod)], cache, opts);
-    add(2, t2);
+    let r = glb::load_with(&path, cache, opts);
+    LOAD_T[2].fetch_add(t2.elapsed().as_micros() as u64, Ordering::Relaxed);
+    LOAD_T[3].fetch_add(1, Ordering::Relaxed);
+    r
+}
+
+fn load_model_textures(
+    ws: &Workspace,
+    cache: &Path,
+    id: &str,
+    lod: usize,
+    opts: &glb::LoadOpts,
+    idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
+    offs: &OffMaps,
+    arcs: &ArcCache,
+) -> anyhow::Result<glb::ModelTextures> {
+    let path = resolve_glb_path(ws, cache, id, lod, opts.no_textures, idx, offs, arcs)?;
+    let t2 = Instant::now();
+    let ttpf = sixng_core::ttpf::try_global();
+    let r = glb::load_textures(&path, cache, opts, ttpf.as_deref());
+    LOAD_T[2].fetch_add(t2.elapsed().as_micros() as u64, Ordering::Relaxed);
     LOAD_T[3].fetch_add(1, Ordering::Relaxed);
     r
 }
