@@ -285,6 +285,33 @@ fn switched_elements(switches: &[Value]) -> HashMap<Option<u32>, HashSet<(u64, u
     out
 }
 
+/// Register a fitted part's skeleton bones into `bind` (and inherit its
+/// parent vehicle joint for skinning). A `body` (`truckbed`) overrides
+/// chassis bones of the same name (a pickup bed's `bumper_r`, `boot`);
+/// other parts only add bones not already present on the vehicle (e.g.
+/// `fortune_mast2` on a boat mast so its frame/ladder sub-parts can mount).
+fn propagate_part_bones(
+    bind: &mut HashMap<u32, Mat>,
+    joint_of: &mut HashMap<u32, usize>,
+    part_xform: &Mat,
+    parent_joint: Option<usize>,
+    is_body: bool,
+    part_joints: &[crate::gltf::Joint],
+) {
+    for j in part_joints {
+        let h = joaat(&j.name.to_ascii_lowercase());
+        let world = mul(part_xform, &j.bind);
+        if is_body {
+            bind.insert(h, world);
+        } else {
+            bind.entry(h).or_insert(world);
+        }
+        if let Some(pj) = parent_joint {
+            joint_of.entry(h).or_insert(pj);
+        }
+    }
+}
+
 /// Export `vehicle` (a record of `vehicles.json`) with the parts of its
 /// configuration `config` to `out` (a .glb path; textures go beside it).
 /// `with` adds parts to the configuration's (a part in the same slot is
@@ -419,7 +446,7 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
     // the vehicle itself
     let (mut piece, base_materials) = build(base, base_ilod)?;
     let joints = std::mem::take(&mut piece.joints);
-    let joint_of: HashMap<u32, usize> = joints.iter().enumerate().map(|(i, j)| (joaat(&j.name.to_ascii_lowercase()), i)).collect();
+    let mut joint_of: HashMap<u32, usize> = joints.iter().enumerate().map(|(i, j)| (joaat(&j.name.to_ascii_lowercase()), i)).collect();
     let mut bind: HashMap<u32, Mat> = joints.iter().map(|j| (joaat(&j.name.to_ascii_lowercase()), j.bind)).collect();
     // the look of this configuration: the colour of each part id
     let mut look: Option<Vec<[u8; 4]>> = cfg["parts_key"]
@@ -508,31 +535,47 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
     let (discs, pivots) = (std::mem::take(&mut piece.discs), std::mem::take(&mut piece.pivots));
     push(piece.name.clone(), &piece.id, "vehicle", std::mem::take(&mut piece.prims), Ok(base_materials), &mut groups, &mut materials, &mut reports);
 
+    // Fixed-point multi-pass mounting so parts attached to bones introduced
+    // by another fitted part (e.g. a pickup bed's rear bumper or a boat mast's
+    // frame/ladder mounted on `fortune_mast2`) resolve regardless of mod order.
     let mut skipped: Vec<String> = Vec::new();
-    for (e, ilod, bone, _, body, what) in &fit {
-        let pn = e.name.clone().unwrap_or_else(|| e.id.clone());
-        if *bone != 0 && !bind.contains_key(bone) && !body {
-            skipped.push(format!("{pn} ({what}): the vehicle has no bone {bone:08x}"));
-            continue;
-        }
-        let (mut p, mats) = match build(e, *ilod) {
-            Ok(x) => x,
-            Err(err) => {
-                warnings.push(format!("{pn}: {err:#}"));
+    let mut pending: Vec<usize> = (0..fit.len()).collect();
+    for _ in 0..4 {
+        let mut mounted_any = false;
+        let mut next_pending = Vec::new();
+        for idx in pending {
+            let (e, ilod, bone, _, body, what) = &fit[idx];
+            if *bone != 0 && !bind.contains_key(bone) && !body {
+                next_pending.push(idx);
                 continue;
             }
-        };
-        let t = bind.get(bone).copied().unwrap_or(IDENTITY);
-        if *body {
-            for j in &p.joints {
-                bind.insert(joaat(&j.name.to_ascii_lowercase()), mul(&t, &j.bind));
-            }
+            let pn = e.name.clone().unwrap_or_else(|| e.id.clone());
+            let (mut p, mats) = match build(e, *ilod) {
+                Ok(x) => x,
+                Err(err) => {
+                    warnings.push(format!("{pn}: {err:#}"));
+                    continue;
+                }
+            };
+            let t = bind.get(bone).copied().unwrap_or(IDENTITY);
+            let parent_joint = joint_of.get(bone).copied();
+            propagate_part_bones(&mut bind, &mut joint_of, &t, parent_joint, *body, &p.joints);
+            transform(&mut p.prims, &t, false);
+            pin(&mut p.prims, parent_joint);
+            recolour(&mut p.prims, &p.parts_materials);
+            warnings.extend(p.warnings.iter().map(|w| format!("{pn}: {w}")));
+            push(pn, &p.id, what, p.prims, Ok(mats), &mut groups, &mut materials, &mut reports);
+            mounted_any = true;
         }
-        transform(&mut p.prims, &t, false);
-        pin(&mut p.prims, joint_of.get(bone).copied());
-        recolour(&mut p.prims, &p.parts_materials);
-        warnings.extend(p.warnings.iter().map(|w| format!("{pn}: {w}")));
-        push(pn, &p.id, what, p.prims, Ok(mats), &mut groups, &mut materials, &mut reports);
+        pending = next_pending;
+        if pending.is_empty() || !mounted_any {
+            break;
+        }
+    }
+    for idx in pending {
+        let (e, _, bone, _, _, what) = &fit[idx];
+        let pn = e.name.clone().unwrap_or_else(|| e.id.clone());
+        skipped.push(format!("{pn} ({what}): the vehicle has no bone {bone:08x}"));
     }
 
     // What the configuration's parts change on the wheels (a widebody kit,
@@ -883,5 +926,21 @@ mod tests {
         // Single plain entry passes the requested internal LOD straight through
         let plain = StemLods { hi: None, mid: None, low: Some(&low) };
         assert_eq!(plain.pick(2).map(|(e, l)| (e.off, l)), Some((low.off, 2)));
+    }
+
+    #[test]
+    fn propagate_part_bones_adds_nested_bones_without_clobbering_chassis() {
+        let trans = |x: f32| -> Mat { [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, 0.0, 0.0, 1.0] };
+        let j = |name: &str, x: f32| crate::gltf::Joint { name: name.into(), parent: None, bind: trans(x), pose: None };
+        let mut bind: HashMap<u32, Mat> = [(joaat("chassis"), trans(0.0)), (joaat("bumper_r"), trans(1.0))].into();
+        let mut joint_of: HashMap<u32, usize> = [(joaat("chassis"), 0), (joaat("bumper_r"), 1)].into();
+        // Non-body part mounted at x=2 (joint 0) brings `chassis` (must not overwrite) and new `fortune_mast2` at local x=3 -> world x=5.
+        propagate_part_bones(&mut bind, &mut joint_of, &trans(2.0), Some(0), false, &[j("chassis", 9.0), j("fortune_mast2", 3.0)]);
+        assert_eq!(bind[&joaat("chassis")][12], 0.0);
+        assert_eq!(bind[&joaat("fortune_mast2")][12], 5.0);
+        assert_eq!(joint_of.get(&joaat("fortune_mast2")), Some(&0));
+        // Body part overrides existing `bumper_r` with its own world matrix (x=4 + x=1 = 5).
+        propagate_part_bones(&mut bind, &mut joint_of, &trans(4.0), Some(0), true, &[j("bumper_r", 1.0)]);
+        assert_eq!(bind[&joaat("bumper_r")][12], 5.0);
     }
 }

@@ -936,6 +936,8 @@ pub struct ModelView {
     has_lamps: bool,
     /// The siren sound on loop (the user's choice among the game's).
     pub siren_sound: crate::siren_sound::SirenSound,
+    /// On-demand per-vehicle horn sound resolved from `audio.rpf` (`cls=113`).
+    pub horn_sound: crate::siren_sound::HornSound,
     /// The siren pattern playing: 0 off, n the nth of `sirens`.
     pub siren: usize,
     /// The siren patterns of the loaded vehicle that reach its bones.
@@ -1349,6 +1351,7 @@ impl ModelView {
             lamps: Lamps::default(),
             has_lamps: false,
             siren_sound: Default::default(),
+            horn_sound: Default::default(),
             siren: 0,
             sirens: Vec::new(),
             light_anims: Arc::new(Mutex::new(HashMap::new())),
@@ -4900,6 +4903,8 @@ impl ModelView {
             if self.sirens.is_empty() {
                 self.siren_sound.want = 0;
             }
+            let veh_key = self.loaded.as_ref().map(|l| crate::vehicle_db::model_key(&l.source)).unwrap_or_default();
+            self.horn_sound.set_model(&veh_key);
             // kept while nothing is known yet (a pattern asked for on the command line)
             if !self.sirens.is_empty() {
                 self.siren = self.siren.min(self.sirens.len());
@@ -5630,13 +5635,38 @@ impl ModelView {
                                 }
                             })
                             .response
-                            .on_hover_text("Loops one of the game's siren sounds, found by its name in the sound definitions of audio.rpf (RESIDENT_VEHICLES_SIREN_WAIL_01 ..., _QUICK_01 ..., _FIRETRUCK_WAIL_01). Which vehicle plays which is not read from the files, so the choice is yours. Needs audio.rpf's banks scanned (open the Audio page once).");
+                            .on_hover_text("Loops one of the game's resident siren waves from audio.rpf (RESIDENT_VEHICLES_SIREN_WAIL_01 ..., _QUICK_01 ..., _FIRETRUCK_WAIL_01). Per-vehicle chassis sirens (cls=112) synthesize their primary tones in real time via ModularSynth, so the wave choice is yours. Needs audio.rpf's banks scanned (open the Audio page once).");
                         if s.update(&self.game, &self.work) {
                             ui.spinner();
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                         }
                     });
                     if let Some(e) = &s.error {
+                        ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
+                    }
+                }
+                if (self.has_lamps || !self.sirens.is_empty() || caps.mounts) && !self.game.is_empty() {
+                    let h = &mut self.horn_sound;
+                    let n = h.variant_count();
+                    ui.horizontal(|ui| {
+                        let btn = if h.playing { "stop horn" } else { "horn" };
+                        if ui.button(btn).on_hover_text("Plays this vehicle's own horn sound from audio.rpf (GameObjects cls=168['horn'] -> cls=113 -> Sounds wave). Needs audio.rpf's banks scanned (open the Audio page once).").clicked() {
+                            if h.playing {
+                                h.stop();
+                            } else {
+                                h.trigger(&self.game, &self.work);
+                            }
+                        }
+                        if n > 1 && ui.button(format!("variant {}/{}", (h.variant % n) + 1, n)).clicked() {
+                            h.variant = (h.variant + 1) % n;
+                            h.trigger(&self.game, &self.work);
+                        }
+                        if h.update() {
+                            ui.spinner();
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                    });
+                    if let Some(e) = &h.error {
                         ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
                     }
                 }
@@ -9078,6 +9108,7 @@ fn load_query_sel(
                         .unwrap_or_default()
                 };
                 let mut bind = binds(&info);
+                let mut joint_of: HashMap<u32, usize> = model.joints.iter().enumerate().map(|(i, j)| (joaat(&j.name), i)).collect();
                 let (mut names, mut errs) = (Vec::new(), Vec::new());
                 // bodies first: the parts that mount on a bed's bones (its
                 // rear bumper, its tailgate) need the bed in place
@@ -9086,39 +9117,58 @@ fn load_query_sel(
                 order.extend(chosen.iter().filter(|o| !is_body(o)));
                 // a model two chosen parts fit on the same bone goes on once
                 // (a pickup's rear bumper: of its bed part and of the part
-                // in the rear bumper slot)
+                // in the rear bumper slot). Fixed-point multi-pass mounting
+                // lets sub-parts mount on bones introduced by another fitted
+                // part (e.g. a boat mast's frame/ladder on `fortune_mast2`).
                 let mut once: std::collections::HashSet<(u64, u32)> = std::collections::HashSet::new();
+                let mut pending: Vec<(u64, u32, bool)> = Vec::new();
                 for o in order {
-                    // the pickup bed is attached by name: it may sit at the origin
                     let by_name = is_body(o);
                     for (off, bone, _) in &kits[o] {
+                        if once.insert((*off, *bone)) {
+                            pending.push((*off, *bone, by_name));
+                        }
+                    }
+                }
+                for _ in 0..4 {
+                    let mut mounted_any = false;
+                    let mut next_pending = Vec::new();
+                    for (off, bone, by_name) in pending {
                         // A part lists a model per mounting bone (side
                         // guards in short, mid and long for the chassis
                         // lengths): only the ones whose bone this vehicle
-                        // has are fitted. Bone 0 is the vehicle itself.
-                        if *bone != 0 && !bind.contains_key(bone) && !by_name {
+                        // (or a fitted part) has are fitted. Bone 0 is the
+                        // vehicle itself.
+                        if bone != 0 && !bind.contains_key(&bone) && !by_name {
+                            next_pending.push((off, bone, by_name));
                             continue;
                         }
-                        if !once.insert((*off, *bone)) {
-                            continue;
-                        }
-                        let Some(pe) = ix.entries.iter().find(|x| x.off == *off) else { continue };
+                        let Some(pe) = ix.entries.iter().find(|x| x.off == off) else { continue };
                         let pn = pe.name.clone().unwrap_or_default();
                         match export_load(&a, pe, cache, level) {
                             Ok((mut m, _, part_info)) => {
                                 // the part is modelled around its bone: put it at the bone's bind pose
-                                let t = bind.get(bone).copied().unwrap_or(sixng_core::weapon::IDENTITY);
-                                // A body brings bones of its own (the bed's
-                                // bumper_r, boot ...). A part on a bone of
-                                // that name belongs on the body's, not on
-                                // the chassis's bone of the same name.
-                                if by_name {
-                                    for (h, b) in binds(&part_info) {
-                                        bind.insert(h, (Mat4::from_cols_array(&t) * Mat4::from_cols_array(&b)).to_cols_array());
+                                let t = bind.get(&bone).copied().unwrap_or(sixng_core::weapon::IDENTITY);
+                                let parent_joint = joint_of.get(&bone).copied();
+                                // A body overrides chassis bones of the same
+                                // name (a bed's bumper_r, boot ...); other
+                                // fitted parts only add bones not already on
+                                // the vehicle so child sub-parts can mount on
+                                // them and follow the parent joint.
+                                let t_mat = Mat4::from_cols_array(&t);
+                                for (h, b) in binds(&part_info) {
+                                    let world = (t_mat * Mat4::from_cols_array(&b)).to_cols_array();
+                                    if by_name {
+                                        bind.insert(h, world);
+                                    } else {
+                                        bind.entry(h).or_insert(world);
+                                    }
+                                    if let Some(pj) = parent_joint {
+                                        joint_of.entry(h).or_insert(pj);
                                     }
                                 }
                                 let c = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-                                transform_model(&mut m, c * Mat4::from_cols_array(&t) * c.inverse());
+                                transform_model(&mut m, c * t_mat * c.inverse());
                                 let first = model.meshes.len();
                                 glb::merge(&mut model, m);
                                 // sticker zones are numbered per model: mark
@@ -9129,7 +9179,7 @@ fn load_query_sel(
                                     v.zone[1] = slot;
                                 }
                                 // and follows that bone (an opened bonnet takes its replacement with it)
-                                if let Some(j) = model.joints.iter().position(|j| joaat(&j.name) == *bone) {
+                                if let Some(j) = parent_joint {
                                     for me in &mut model.meshes[first..] {
                                         me.skinned = true;
                                         for v in &mut me.verts {
@@ -9139,9 +9189,14 @@ fn load_query_sel(
                                     }
                                 }
                                 names.push(pn);
+                                mounted_any = true;
                             }
                             Err(err) => errs.push(format!("{pn}: {err:#}")),
                         }
+                    }
+                    pending = next_pending;
+                    if pending.is_empty() || !mounted_any {
+                        break;
                     }
                 }
                 let mut info = info;

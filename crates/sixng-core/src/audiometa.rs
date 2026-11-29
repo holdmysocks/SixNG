@@ -176,6 +176,9 @@ pub struct Wave {
 
 /// Schema id of the sound files.
 pub const SCHEMA_SOUNDS: u32 = 166;
+/// Schema id of the game-object metadata files (`GameObjects`, e.g. vehicle
+/// audio graphs with `cls=168` component maps, `cls=113` horns, `cls=112` sirens).
+pub const SCHEMA_GAME_OBJECTS: u32 = 581;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioMeta {
@@ -830,6 +833,283 @@ pub fn export(a: &crate::game::ArchiveInfo, entries: &[&crate::scan::Entry], ban
 /// short, joins it with the next entry, the skipped chunks filled with zeros,
 /// but only when the skipped bytes lie past the object data (in the hash
 /// tables, of which only the lengths are read), so every object is intact.
+/// Horn and siren sound references resolved from a `GameObjects` (`schema 581`)
+/// metadata file for one vehicle model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct VehicleAudio {
+    /// `cls=113` (`VehicleHornAudioSettings`) object hash, if present.
+    pub horn_settings: Option<u32>,
+    /// `Sounds` (`schema 166`) hashes referenced by the vehicle's horn settings
+    /// (variant list first, excluding the null synth sentinel `0xd956c703`).
+    pub horn_sounds: Vec<u32>,
+    /// `cls=112` (`VehicleSirenAudioSettings`) object hash, if present on the
+    /// chassis (`ambulance`, `ambulance2`, `firetruk2`, `riot`).
+    pub siren_settings: Option<u32>,
+    /// `Sounds` (`schema 166`) hashes referenced by the vehicle's siren settings
+    /// (modular-synth tones plus optional airhorn/warning waves).
+    pub siren_sounds: Vec<u32>,
+}
+
+/// External reference table kind: another `GameObjects` (`schema 581`) object.
+const EXT_GAME_OBJECTS: u32 = 1;
+/// External reference table kind: a `Sounds` (`schema 166`) object.
+const EXT_SOUNDS: u32 = 2;
+/// Null/empty `cls=49` placeholder sound hash commonly stored at `cls=113 +0x0c`.
+const NULL_HORN_SOUND: u32 = 0xd956_c703;
+
+/// Parse the external reference table and external relocation data-offsets of
+/// a `GameObjects` (`schema 581`) audio metadata file.
+///
+/// After the hash-sorted `ObjIndex`, schema 581 stores:
+/// - `Sec0`: `u32 count` + `count * 12` bytes (per-object metadata)
+/// - `Sec1`, `Sec2`: `u32 count` + `count * 4` bytes each
+/// - `Sec3`: `u32 count` + `count * 4` bytes (internal relocation file offsets)
+/// - `Sec4`: `u32 count` + `count * 8` bytes (`(hash, kind)` external table)
+/// - `Sec5`: `u32 count` + `count * 4` bytes (external relocation file offsets)
+///
+/// Returns `(ext_table, rel_data_offsets)` where each offset in
+/// `rel_data_offsets` is relative to the start of the object data block (`+8`).
+pub fn parse_external_refs(b: &[u8]) -> Option<(Vec<(u32, u32)>, std::collections::HashSet<u32>)> {
+    if !is_audio_meta(b) {
+        return None;
+    }
+    let u = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?)) };
+    if u(0)? != SCHEMA_GAME_OBJECTS {
+        return None;
+    }
+    let data_len = u(4)? as usize;
+    let mut p = 8usize.checked_add(data_len)?;
+    for _ in 0..2 {
+        let len = u(p)? as usize;
+        if len < 4 {
+            return None;
+        }
+        p = p.checked_add(4)?.checked_add(len)?;
+    }
+    let obj_n = u(p)? as usize;
+    p = p.checked_add(4)?.checked_add(obj_n.checked_mul(8)?)?;
+    // Sec0 (12 B/entry), Sec1 (4 B), Sec2 (4 B), Sec3 internal relocs (4 B)
+    for stride in [12usize, 4, 4, 4] {
+        let c = u(p)? as usize;
+        p = p.checked_add(4)?.checked_add(c.checked_mul(stride)?)?;
+    }
+    let ext_n = u(p)? as usize;
+    p = p.checked_add(4)?;
+    let ext_end = p.checked_add(ext_n.checked_mul(8)?)?;
+    if ext_end > b.len() {
+        return None;
+    }
+    let mut ext = Vec::with_capacity(ext_n);
+    for i in 0..ext_n {
+        ext.push((u(p + i * 8)?, u(p + i * 8 + 4)?));
+    }
+    p = ext_end;
+    let rel_n = u(p)? as usize;
+    p = p.checked_add(4)?;
+    let rel_end = p.checked_add(rel_n.checked_mul(4)?)?;
+    if rel_end > b.len() {
+        return None;
+    }
+    let mut rel = std::collections::HashSet::with_capacity(rel_n);
+    for i in 0..rel_n {
+        let foff = u(p + i * 4)?;
+        if let Some(doff) = foff.checked_sub(8) {
+            if (doff as usize) + 4 <= data_len {
+                rel.insert(doff);
+            }
+        }
+    }
+    Some((ext, rel))
+}
+
+/// Resolve per-vehicle horn (`cls=113`) and chassis siren (`cls=174 -> cls=112`)
+/// sound hashes from one `GameObjects` (`schema 581`) metadata blob.
+pub fn vehicle_audio_from_bytes(b: &[u8], models: &[u32]) -> std::collections::HashMap<u32, VehicleAudio> {
+    let Ok(m) = parse(b) else { return Default::default() };
+    let Some((ext, rel)) = parse_external_refs(b) else { return Default::default() };
+    let data = &b[8..8 + m.data_len as usize];
+    let by_hash: std::collections::HashMap<u32, usize> = m
+        .objects
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| Some((u32::from_str_radix(&o.hash, 16).ok()?, i)))
+        .collect();
+    let u32_at = |off: usize| -> Option<u32> { Some(u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?)) };
+    let ext_at = |off: usize| -> Option<(u32, u32)> {
+        if !rel.contains(&(off as u32)) {
+            return None;
+        }
+        ext.get(u32_at(off)? as usize).copied()
+    };
+    let collect_sounds = |oi: usize, prefer_from: usize, skip_null: bool| -> Vec<u32> {
+        let o = &m.objects[oi];
+        let (s, e) = (o.offset as usize, (o.offset + o.size) as usize);
+        let mut primary = Vec::new();
+        let mut fallback = Vec::new();
+        for off in (s..e.saturating_sub(3)).step_by(4) {
+            if let Some((h, EXT_SOUNDS)) = ext_at(off) {
+                if skip_null && h == NULL_HORN_SOUND {
+                    continue;
+                }
+                if off - s >= prefer_from {
+                    if !primary.contains(&h) {
+                        primary.push(h);
+                    }
+                } else if !fallback.contains(&h) {
+                    fallback.push(h);
+                }
+            }
+        }
+        for h in fallback {
+            if !primary.contains(&h) {
+                primary.push(h);
+            }
+        }
+        primary
+    };
+    let horn_key = crate::meta7a::joaat("horn");
+    let siren_key = crate::meta7a::joaat("siren");
+    let mut out = std::collections::HashMap::new();
+    for &mh in models {
+        let Some(&oi) = by_hash.get(&mh) else { continue };
+        // The vehicle's 53-key `cls=168` component map follows right after its
+        // root (`cls=9/14/21/66/72/73/218`) and auxiliary settings objects.
+        let mut c168 = None;
+        for j in (oi + 1)..(oi + 10).min(m.objects.len()) {
+            let cls = m.objects[j].class;
+            if cls == 168 {
+                c168 = Some(j);
+                break;
+            }
+            if matches!(cls, 9 | 14 | 21 | 66 | 72 | 73 | 218) {
+                break;
+            }
+        }
+        let Some(c168) = c168 else { continue };
+        let mo = &m.objects[c168];
+        let (ms, me) = (mo.offset as usize, (mo.offset + mo.size) as usize);
+        let find_key = |key: u32| -> Option<usize> {
+            for off in (ms..me.saturating_sub(7)).step_by(4) {
+                if u32_at(off) == Some(key) {
+                    if let Some((h, EXT_GAME_OBJECTS)) = ext_at(off + 4) {
+                        return by_hash.get(&h).copied();
+                    }
+                }
+            }
+            None
+        };
+        let mut va = VehicleAudio::default();
+        if let Some(hi) = find_key(horn_key) {
+            if m.objects[hi].class == 113 {
+                va.horn_settings = u32::from_str_radix(&m.objects[hi].hash, 16).ok();
+                va.horn_sounds = collect_sounds(hi, 0x28, true);
+            }
+        }
+        if let Some(si) = find_key(siren_key) {
+            let s112 = if m.objects[si].class == 112 {
+                Some(si)
+            } else if m.objects[si].class == 174 {
+                let so = &m.objects[si];
+                let (ss, se) = (so.offset as usize, (so.offset + so.size) as usize);
+                (ss..se.saturating_sub(3))
+                    .step_by(4)
+                    .filter_map(|off| match ext_at(off) {
+                        Some((h, EXT_GAME_OBJECTS)) => by_hash.get(&h).copied().filter(|&k| m.objects[k].class == 112),
+                        _ => None,
+                    })
+                    .next()
+            } else {
+                None
+            };
+            if let Some(k) = s112 {
+                va.siren_settings = u32::from_str_radix(&m.objects[k].hash, 16).ok();
+                va.siren_sounds = collect_sounds(k, 0, false);
+            }
+        }
+        if va.horn_settings.is_some() || va.siren_settings.is_some() {
+            out.insert(mh, va);
+        }
+    }
+    out
+}
+
+/// Resolve per-vehicle horn and siren audio references across all `GameObjects`
+/// (`schema 581`) entries in `archive`.
+pub fn vehicle_audio(archive: &std::path::Path, entries: &[&crate::scan::Entry], models: &[u32]) -> std::collections::HashMap<u32, VehicleAudio> {
+    let mut out = std::collections::HashMap::new();
+    for e in entries {
+        let Ok(b) = crate::scan::read_entry(archive, e) else { continue };
+        if !is_audio_meta(&b) || u32::from_le_bytes(b[0..4].try_into().unwrap()) != SCHEMA_GAME_OBJECTS {
+            continue;
+        }
+        for (k, v) in vehicle_audio_from_bytes(&b, models) {
+            out.entry(k).or_insert(v);
+        }
+    }
+    out
+}
+
+/// Collect all reachable `(container, stream)` leaf waves under each requested
+/// root sound hash in `want`, traversing `children` in `m` (`schema 166`).
+pub fn sound_tree_waves_in(m: &AudioMeta, want: &[u32]) -> std::collections::HashMap<u32, Vec<(u32, u32)>> {
+    let by_hash: std::collections::HashMap<u32, &Object> = m
+        .objects
+        .iter()
+        .filter_map(|o| Some((u32::from_str_radix(&o.hash, 16).ok()?, o)))
+        .collect();
+    let mut out = std::collections::HashMap::new();
+    for &root in want {
+        if !by_hash.contains_key(&root) {
+            continue;
+        }
+        let mut waves: Vec<(u32, u32)> = Vec::new();
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut stack: Vec<(u32, usize)> = vec![(root, 0)];
+        while let Some((h, depth)) = stack.pop() {
+            if depth > 10 || !seen.insert(h) {
+                continue;
+            }
+            let Some(o) = by_hash.get(&h) else { continue };
+            if let Some(w) = &o.wave {
+                if let (Ok(c), Ok(s)) = (u32::from_str_radix(&w.container, 16), u32::from_str_radix(&w.stream, 16)) {
+                    if !waves.contains(&(c, s)) {
+                        waves.push((c, s));
+                    }
+                }
+            }
+            for ch in o.children.iter().rev() {
+                if let Ok(ch_h) = u32::from_str_radix(ch, 16) {
+                    stack.push((ch_h, depth + 1));
+                }
+            }
+        }
+        if !waves.is_empty() {
+            out.insert(root, waves);
+        }
+    }
+    out
+}
+
+/// Like [`sound_waves`], but traverses sound-graph wrappers (`children`) down
+/// to leaf simple sounds (`cls=12`), returning every reachable `(container,
+/// stream)` wave for each sound hash in `want`.
+pub fn sound_tree_waves(archive: &std::path::Path, entries: &[&crate::scan::Entry], want: &[u32]) -> std::collections::HashMap<u32, Vec<(u32, u32)>> {
+    let mut by_off: Vec<&crate::scan::Entry> = entries.to_vec();
+    by_off.sort_by_key(|e| e.off);
+    let mut out = std::collections::HashMap::new();
+    for e in entries {
+        let Ok(b) = crate::scan::read_entry(archive, e) else { continue };
+        if !is_audio_meta(&b) || u32::from_le_bytes(b[0..4].try_into().unwrap()) != SCHEMA_SOUNDS {
+            continue;
+        }
+        let Some(m) = parse(&b).ok().or_else(|| stitch(archive, e, &b, &by_off).and_then(|(full, _)| parse(&full).ok())) else { continue };
+        for (k, v) in sound_tree_waves_in(&m, want) {
+            out.entry(k).or_insert(v);
+        }
+    }
+    out
+}
+
 /// The wave of each simple sound named in `want` (name hashes): container
 /// name hash and stream id, from the sound files (schema 166) among
 /// `entries`. A sound file split over two entries is read whole.
@@ -1048,5 +1328,105 @@ mod tests {
         let banks = vec![(0x100u64, [0x11u32, 0x22].into_iter().collect())];
         assert_eq!(super::link(&mut m, &banks), (2, 2));
         assert_eq!(m.objects[1].streams, vec![("100".to_string(), "00000011".to_string()), ("100".to_string(), "00000022".to_string())]);
+        // sound_tree_waves_in walks through the randomized parent to both leaf waves
+        let tree = super::sound_tree_waves_in(&m, &[0xb]);
+        assert_eq!(tree.get(&0xb), Some(&vec![(0xc0, 0x11), (0xc0, 0x22)]));
+    }
+
+    #[test]
+    fn game_objects_vehicle_audio_resolves_horn_and_siren() {
+        use super::*;
+        let veh_h = crate::meta7a::joaat("firetruk2");
+        let map_h = 0x1111_0001u32;
+        let horn_h = 0x2222_0002u32;
+        let siren_wrap_h = 0x3333_0003u32;
+        let siren_h = 0x4444_0004u32;
+        let horn_snd_a = 0xaaaa_0001u32;
+        let horn_snd_b = 0xaaaa_0002u32;
+        let siren_snd = 0xbbbb_0001u32;
+        // Build object data block starting with MAGIC
+        let mut d: Vec<u8> = MAGIC.to_le_bytes().to_vec();
+        let mut rel_file_offs: Vec<u32> = Vec::new();
+        let mut push_ext = |d: &mut Vec<u8>, idx: u32| {
+            rel_file_offs.push(8 + d.len() as u32);
+            d.extend_from_slice(&idx.to_le_bytes());
+        };
+        // obj 1: vehicle root (cls=9, 8 bytes)
+        let veh_off = d.len() as u32;
+        d.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
+        // obj 2: cls=168 component map with horn -> ext[0] (horn_h) and siren -> ext[1] (siren_wrap_h)
+        let map_off = d.len() as u32;
+        d.extend_from_slice(&[168, 0, 0, 0, 0, 0, 0, 0]);
+        d.extend_from_slice(&crate::meta7a::joaat("horn").to_le_bytes());
+        push_ext(&mut d, 0);
+        d.extend_from_slice(&crate::meta7a::joaat("siren").to_le_bytes());
+        push_ext(&mut d, 1);
+        // obj 3: cls=113 horn settings (null placeholder at +0x0c, two real sounds at +0x28 and +0x30)
+        let horn_off = d.len() as u32;
+        d.extend_from_slice(&[113, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        push_ext(&mut d, 2); // +0x0c: NULL_HORN_SOUND
+        d.resize(horn_off as usize + 0x28, 0);
+        push_ext(&mut d, 3); // +0x28: horn_snd_a
+        d.extend_from_slice(&0u32.to_le_bytes());
+        push_ext(&mut d, 4); // +0x30: horn_snd_b
+        // obj 4: cls=174 siren wrapper pointing to ext[5] (siren_h)
+        let swrap_off = d.len() as u32;
+        d.extend_from_slice(&[174, 0, 0, 0, 0, 0, 0, 0]);
+        push_ext(&mut d, 5);
+        // obj 5: cls=112 siren settings pointing to ext[6] (siren_snd)
+        let siren_off = d.len() as u32;
+        d.extend_from_slice(&[112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        push_ext(&mut d, 6);
+
+        let ext_table: [(u32, u32); 7] = [
+            (horn_h, EXT_GAME_OBJECTS),
+            (siren_wrap_h, EXT_GAME_OBJECTS),
+            (NULL_HORN_SOUND, EXT_SOUNDS),
+            (horn_snd_a, EXT_SOUNDS),
+            (horn_snd_b, EXT_SOUNDS),
+            (siren_h, EXT_GAME_OBJECTS),
+            (siren_snd, EXT_SOUNDS),
+        ];
+        let mut b = Vec::new();
+        b.extend_from_slice(&SCHEMA_GAME_OBJECTS.to_le_bytes());
+        b.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        b.extend_from_slice(&d);
+        // Two empty length-prefixed tables
+        for v in [4u32, 0, 4, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        // ObjIndex (6 entries incl. magic word at offset 0)
+        let idx = [(0u32, 0u32), (veh_h, veh_off), (map_h, map_off), (horn_h, horn_off), (siren_wrap_h, swrap_off), (siren_h, siren_off)];
+        b.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+        for (h, o) in idx {
+            b.extend_from_slice(&h.to_le_bytes());
+            b.extend_from_slice(&o.to_le_bytes());
+        }
+        // Sec0..Sec3: empty
+        for _ in 0..4 {
+            b.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // Sec4: external table
+        b.extend_from_slice(&(ext_table.len() as u32).to_le_bytes());
+        for (h, k) in ext_table {
+            b.extend_from_slice(&h.to_le_bytes());
+            b.extend_from_slice(&k.to_le_bytes());
+        }
+        // Sec5: external reloc file offsets
+        b.extend_from_slice(&(rel_file_offs.len() as u32).to_le_bytes());
+        for ro in rel_file_offs {
+            b.extend_from_slice(&ro.to_le_bytes());
+        }
+
+        let got = vehicle_audio_from_bytes(&b, &[veh_h]);
+        assert_eq!(
+            got.get(&veh_h),
+            Some(&VehicleAudio {
+                horn_settings: Some(horn_h),
+                horn_sounds: vec![horn_snd_a, horn_snd_b],
+                siren_settings: Some(siren_h),
+                siren_sounds: vec![siren_snd],
+            })
+        );
     }
 }
