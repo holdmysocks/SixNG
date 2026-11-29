@@ -164,7 +164,14 @@ fn static_range(
     };
     let band = |e: &crate::mapbake::EntRec, rad: f32| -> (f32, f32) {
         let l = e.lod.min(5) as usize;
-        let lo = if l == 0 { 0.0 } else { rn[l - 1] * 0.92 };
+        let lo = if l == 0 {
+            0.0
+        } else if l == 2 && d.hd_fallback {
+            // Keep in sync with map3d.rs: start primary SLOD1 where hd_fallback HD ends.
+            rn[1].min(rn[0] * 1.75) * 0.92
+        } else {
+            rn[l - 1] * 0.92
+        };
         let hi = if l == 0 && e.lod_dist > 0.0 && map3d::own_lod_only(data.name(e.name)) {
             e.lod_dist.min(rn[0])
         } else if l == 0 && d.hd_fallback && rad >= 10.0 {
@@ -771,7 +778,14 @@ impl Cells {
                         *used = now;
                     }
                 } else {
-                    let path = dir.join(c.key.file_name());
+                    // SLOD1 primary range changed for hd_fallback without invalidating
+                    // the 11k+ cached HD/SLOD2..4 cells: version only level-2 files.
+                    let fname = if c.key.level == 2 && d.hd_fallback {
+                        format!("2b_{}_{}.cell", c.key.cx, c.key.cy)
+                    } else {
+                        c.key.file_name()
+                    };
+                    let path = dir.join(fname);
                     let on_disk = present
                         .as_ref()
                         .map_or_else(|| path.exists(), |p| p.contains(&path));

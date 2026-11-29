@@ -416,10 +416,12 @@ pub struct Map3D {
     evict_more: bool,
     /// The over-the-hard-cap shedding ran since the last memory check.
     shed_done: bool,
-    /// GPU memory: shared use at open, learned VRAM budget, last (dedicated, shared).
+    /// GPU memory: shared use at open, learned VRAM budget, last (dedicated, shared),
+    /// and consecutive checks showing real VRAM spill into system RAM.
     gpu_shared0: Option<u64>,
     gpu_cap: Option<u64>,
     gpu_real: (u64, u64),
+    gpu_spill_streak: u8,
     /// Slowest single uploads: (ms, upload ms, replace+drop ms, geometry bytes, texture bytes, meshes, materials, images).
     slow_uploads: Vec<(f32, f32, f32, usize, usize, usize, usize, usize)>,
     /// Placements beyond the near ring, merged per area (map_cells).
@@ -439,8 +441,10 @@ const EVICT_MS: f32 = 3.0;
 /// Maximum off-screen / cell-replaced models kept resident as an LRU hot cache
 /// for quick look-around even when memory pressure is 0.
 const IDLE_MODEL_CAP: usize = 160;
-/// Growth of shared (system) GPU memory that means the card is full.
-const SPILL: u64 = 384 << 20;
+/// Growth of shared (system) GPU memory that signals the card is spilling to RAM.
+const SPILL: u64 = 1024 << 20;
+/// Consecutive 500 ms memory checks of sustained spill required before lowering `gpu_cap`.
+const GPU_SPILL_STREAK_REQ: u8 = 3;
 /// Longest time an entity stays after leaving its band (s).
 const RETIRE_GRACE_S: f32 = 2.5;
 
@@ -707,6 +711,7 @@ impl Map3D {
             gpu_shared0: None,
             gpu_cap: budget.vram_soft,
             gpu_real: (0, 0),
+            gpu_spill_streak: 0,
             cells: crate::map_cells::Cells::new(),
             children_arc: Arc::new((Vec::new(), Vec::new())),
         };
@@ -1124,7 +1129,16 @@ impl Map3D {
         // band limits for placements without usable LOD links
         let band = |e: &EntRec, rad: f32| -> (f32, f32) {
             let l = e.lod.min(5) as usize;
-            let lo_r = if l == 0 { 0.0 } else { d.radii[l - 1] * 0.92 };
+            let lo_r = if l == 0 {
+                0.0
+            } else if l == 2 && d.hd_fallback {
+                // LOD1 is skipped when hd_fallback is on and large HD stops at
+                // radii[0] * 1.75; start SLOD1 as primary right there so the
+                // 1.75x..3.22x ring is not stuck in the stencil == 0 fallback pass.
+                d.radii[1].min(d.radii[0] * 1.75) * 0.92
+            } else {
+                d.radii[l - 1] * 0.92
+            };
             let hi_r = if l == 0 && e.lod_dist > 0.0 && own_lod_only(data.name(e.name)) {
                 (e.lod_dist * k).min(d.radii[0])
             } else if l == 0 && d.hd_fallback && rad >= 10.0 {
@@ -2273,9 +2287,8 @@ impl Map3D {
             process: self.mem_est,
             ..self.mem
         });
-        // GPU memory: once the card is full (our shared, system-memory use
-        // grows by more than SPILL), what we held just before is the VRAM
-        // budget from then on; stay below it.
+        // GPU memory: guard against transient Vulkan/WGPU staging or resize
+        // shared-memory spikes falsely clamping a large GPU down to ~3 GB.
         let mut p_gpu = 0u8;
         if let Some((ded, shr)) = mem::gpu_process() {
             let shr0 = *self.gpu_shared0.get_or_insert(shr);
@@ -2283,23 +2296,24 @@ impl Map3D {
             self.gpu_real = (ded, shr);
             self.perf.peak_gpu = self.perf.peak_gpu.max(total);
             self.perf.peak_gpu_shared = self.perf.peak_gpu_shared.max(shr.saturating_sub(shr0));
-            if shr > shr0 + SPILL {
-                let cap = (total as f64 * 0.85) as u64;
-                if self.gpu_cap.map_or(true, |cur| cap < cur) {
-                    eprintln!("[map3d] GPU memory full ({:.1} GB dedicated, {:.1} GB spilled): GPU budget {:.1} GB", mem::gb(ded), mem::gb(shr - shr0), mem::gb(cap));
-                    self.gpu_cap = Some(cap);
-                }
+            let (pg, lowered_cap) = eval_gpu_pressure(
+                ded,
+                shr,
+                shr0,
+                mem::gpu_vram_total(),
+                self.pressure,
+                &mut self.gpu_cap,
+                &mut self.gpu_spill_streak,
+            );
+            if let Some(cap) = lowered_cap {
+                eprintln!(
+                    "[map3d] GPU memory full ({:.1} GB dedicated, {:.1} GB spilled): GPU budget {:.1} GB",
+                    mem::gb(ded),
+                    mem::gb(shr.saturating_sub(shr0)),
+                    mem::gb(cap)
+                );
             }
-            if let Some(cap) = self.gpu_cap {
-                let hold = if self.pressure > 0 { 0.92 } else { 1.0 }; // hysteresis
-                p_gpu = if total as f64 > cap as f64 * 1.15 {
-                    2
-                } else if total as f64 > cap as f64 * hold {
-                    1
-                } else {
-                    0
-                };
-            }
+            p_gpu = pg;
         }
         let p = p_ram.max(p_gpu);
         self.shed_done = false;
@@ -4693,4 +4707,173 @@ enum WaterMaps {
     Idle,
     Loading(Arc<Mutex<Option<anyhow::Result<sixng_core::water::ViewMaps>>>>),
     Done,
+}
+
+/// Update learned VRAM budget and compute GPU memory pressure (`0..=2`).
+///
+/// Guards against transient Vulkan/WGPU staging or swapchain-resize shared-memory
+/// spikes falsely clamping a large GPU down to a few gigabytes and causing a
+/// permanent `pressure 2` eviction loop:
+/// - Requires `shr - shr0 > SPILL` (1 GB) sustained for `GPU_SPILL_STREAK_REQ`
+///   consecutive checks (1.5 s), AND on GPUs with known dedicated VRAM either
+///   dedicated usage >= 60% of `vram_total` or spill > 2 * `SPILL`.
+/// - Clamps any lowered cap to at least 50% of `vram_total` when known.
+/// - On discrete GPUs, charges dedicated VRAM (plus active overflow beyond
+///   `SPILL`) against `gpu_cap` rather than baseline/transient staging memory.
+fn eval_gpu_pressure(
+    ded: u64,
+    shr: u64,
+    shr0: u64,
+    vram_total: Option<u64>,
+    cur_pressure: u8,
+    gpu_cap: &mut Option<u64>,
+    spill_streak: &mut u8,
+) -> (u8, Option<u64>) {
+    let spilled = shr.saturating_sub(shr0);
+    let vram_high = vram_total.map_or(true, |v| ded >= (v as f64 * 0.60) as u64);
+    let real_spill = (spilled > SPILL && vram_high) || spilled > SPILL * 2;
+    let mut lowered_cap = None;
+    if real_spill {
+        *spill_streak = spill_streak.saturating_add(1);
+        if *spill_streak >= GPU_SPILL_STREAK_REQ {
+            let raw_cap = ((ded + shr) as f64 * 0.85) as u64;
+            let floor = vram_total.map_or(0, |v| (v as f64 * 0.50) as u64);
+            let cap = raw_cap.max(floor);
+            if gpu_cap.map_or(true, |cur| cap < cur) {
+                *gpu_cap = Some(cap);
+                lowered_cap = Some(cap);
+            }
+        }
+    } else {
+        *spill_streak = 0;
+    }
+    let used = if vram_total.is_some() {
+        ded + if spilled > SPILL { spilled } else { 0 }
+    } else {
+        ded + shr
+    };
+    let p_gpu = if let Some(cap) = *gpu_cap {
+        let hold = if cur_pressure > 0 { 0.92 } else { 1.0 }; // hysteresis
+        if used as f64 > cap as f64 * 1.15 {
+            2
+        } else if used as f64 > cap as f64 * hold {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    (p_gpu, lowered_cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn transient_staging_spike_does_not_clamp_vram_budget() {
+        let vram = Some(16 * GB);
+        let mut cap = Some(12 * GB);
+        let mut streak = 0;
+        // Repro of the v0.18.0 ultrawide bug: 3.5 GB dedicated + 0.5 GB staging spill
+        for _ in 0..5 {
+            let (p, lowered) = eval_gpu_pressure(
+                (3.5 * GB as f64) as u64,
+                (0.6 * GB as f64) as u64,
+                (0.1 * GB as f64) as u64,
+                vram,
+                0,
+                &mut cap,
+                &mut streak,
+            );
+            assert_eq!(p, 0);
+            assert_eq!(lowered, None);
+            assert_eq!(cap, Some(12 * GB));
+            assert_eq!(streak, 0);
+        }
+    }
+
+    #[test]
+    fn single_tick_large_spill_does_not_lower_cap() {
+        let vram = Some(16 * GB);
+        let mut cap = Some(12 * GB);
+        let mut streak = 0;
+        let (_, lowered1) = eval_gpu_pressure(
+            11 * GB,
+            (1.6 * GB as f64) as u64,
+            (0.1 * GB as f64) as u64,
+            vram,
+            0,
+            &mut cap,
+            &mut streak,
+        );
+        assert_eq!(lowered1, None);
+        assert_eq!(streak, 1);
+        // Recovers on next tick -> streak resets
+        let (_, lowered2) = eval_gpu_pressure(
+            11 * GB,
+            (0.5 * GB as f64) as u64,
+            (0.1 * GB as f64) as u64,
+            vram,
+            0,
+            &mut cap,
+            &mut streak,
+        );
+        assert_eq!(lowered2, None);
+        assert_eq!(streak, 0);
+        assert_eq!(cap, Some(12 * GB));
+    }
+
+    #[test]
+    fn sustained_real_spill_lowers_cap_with_floor() {
+        let vram = Some(16 * GB);
+        let mut cap = Some(12 * GB);
+        let mut streak = 0;
+        let mut lowered = None;
+        for _ in 0..GPU_SPILL_STREAK_REQ {
+            let (_, l) = eval_gpu_pressure(
+                10 * GB,
+                (1.6 * GB as f64) as u64,
+                (0.1 * GB as f64) as u64,
+                vram,
+                0,
+                &mut cap,
+                &mut streak,
+            );
+            lowered = l;
+        }
+        assert!(lowered.is_some());
+        let new_cap = cap.unwrap();
+        assert!(new_cap >= 8 * GB && new_cap < 12 * GB);
+    }
+
+    #[test]
+    fn dedicated_vram_pressure_triggers_without_spill() {
+        let vram = Some(16 * GB);
+        let mut cap = Some(12 * GB);
+        let mut streak = 0;
+        let (p1, _) = eval_gpu_pressure(
+            (12.2 * GB as f64) as u64,
+            (0.2 * GB as f64) as u64,
+            (0.1 * GB as f64) as u64,
+            vram,
+            0,
+            &mut cap,
+            &mut streak,
+        );
+        assert_eq!(p1, 1);
+        let (p2, _) = eval_gpu_pressure(
+            14 * GB,
+            (0.2 * GB as f64) as u64,
+            (0.1 * GB as f64) as u64,
+            vram,
+            1,
+            &mut cap,
+            &mut streak,
+        );
+        assert_eq!(p2, 2);
+    }
 }

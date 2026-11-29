@@ -5,14 +5,14 @@
 //! near the camera.
 //!
 //! * Heights come from the baked top collision surface at 8 m
-//!   (`heights_8m.bin`, already in memory with the map data), as two
-//!   pyramids: **roof** (max per cell: buildings and bridges stay as blocks,
-//!   used in the distance) and **ground** (a morphological opening removes
-//!   buildings; used under the streamed models near the camera).
+//!   (`heights_8m.bin`, already in memory with the map data), filtered with a
+//!   ~100 m morphological opening (**ground**) so natural hills, ridges, and
+//!   coastlines stay intact while buildings and bridges are removed. Every
+//!   node draws in the coverage-fallback pass (`stencil == 0`) sunk slightly
+//!   under the surface so real streamed models and SLOD streets always win the
+//!   depth test and terrain only fills genuine voids and the far horizon.
 //! * Node (l, x, y) spans 32768 m / 2^l from the map's north-west corner.
-//!   Levels 0-6 have 64 x 64 cells (8 m cells at level 6); levels 7 and 8
-//!   split the 8 m data into smaller nodes so the roof/ground switch follows
-//!   the model range closely.
+//!   Levels 0-6 have 64 x 64 cells (8 m cells at level 6).
 //! * Cells with no collision (left as sea by the bake, e.g. outside a
 //!   `--bbox` collision export) take their height from the game's own
 //!   whole-world height map (`common.rpf`, 9.77 m) where that map has land,
@@ -39,14 +39,12 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
 /// Root node size (m): level 0 covers the whole map.
 pub const ROOT: f32 = 32768.0;
-pub const MAX_LEVEL: u8 = 8;
 /// Level whose cells are the 8 m source cells.
 const DATA_LEVEL: u8 = 6;
 const N: usize = 64;
-/// Heights sit this far under the surface so placed models win the depth test.
+/// Heights sit this far under the surface so placed models and SLOD streets win
+/// the depth test while the terrain fills only genuine voids and the far horizon.
 const SINK: f32 = 1.5;
-/// Ground nodes (coverage pass only) sit this far above the ground estimate.
-const GROUND_LIFT: f32 = 2.0;
 const WATER_Z: f32 = -2.0;
 /// Height (m) below which a terrain cell counts as sea: the beaches and
 /// dunes reach down to about -4 m, the open sea lies deeper.
@@ -381,11 +379,12 @@ fn node_model(
             let raw = lvl.get(c, r);
             inside.push(raw.is_finite() || raw.is_nan());
             from_hm.push(raw.is_finite() && fl.get_clamped(c, r) > 0.5);
-            // ground nodes are lifted by GROUND_LIFT when drawn; water stays under the sea plane
+            // land sits SINK below real surfaces so primary models and SLOD
+            // streets win depth; water stays safely under the sea plane.
             let z = if raw.is_finite() {
                 raw - SINK
             } else {
-                WATER_Z - SINK - if k.ground { GROUND_LIFT } else { 0.0 }
+                WATER_Z - SINK
             };
             let hz = |dc: i64, dr: i64| {
                 let v = lvl.get_clamped(c + dc, r + dr);
@@ -726,7 +725,7 @@ impl World {
             #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
             ocean4: None,
             frame: 0,
-            max_nodes: 700,
+            max_nodes: 2000,
             stats: Stats::default(),
             started: false,
             tiles: map_dir.join("tiles").join("terrain"),
@@ -836,19 +835,16 @@ impl World {
                             );
                             gm.stencil = 0; // far field: coverage fallbacks may draw over it
                             if k.ground {
-                                // Near the camera the ground only fills what the streamed
-                                // models leave open: it draws in the coverage pass (pixels no
-                                // real surface covers), lifted a little above its estimate
-                                // so it also covers ground-level coarse slabs there.
+                                // Draw in the coverage-fallback pass (stencil == 0) at identity
+                                // transform so the mesh remains sunk by SINK (-1.5 m) under real
+                                // geometry: primary models win via stencil and SLOD streets/roads
+                                // (stencil == 0 at 0 m) win the reversed-Z depth test while true
+                                // void holes and the far horizon are filled seamlessly.
                                 crate::render3d::set_instances_with(
                                     &up.device,
                                     &up.queue,
                                     &mut gm,
-                                    &[Instance::new(
-                                        glam::Mat4::from_translation(Vec3::Y * (SINK + GROUND_LIFT)),
-                                        false,
-                                    )
-                                    .fallback()],
+                                    &[Instance::new(glam::Mat4::IDENTITY, false).fallback()],
                                 );
                             }
                             let has_tex = !tex.is_empty() && tex_cache.contains_key(&tex);
@@ -1140,20 +1136,15 @@ impl World {
             let dy = (r[1] - er[1]).max(er[1] - r[3]).max(0.0);
             let dz = (zmin - er[2]).max(er[2] - zmax).max(0.0);
             let near = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
-            let fx = (r[0] - er[0]).abs().max((r[2] - er[0]).abs());
-            let fy = (r[1] - er[1]).abs().max((r[3] - er[1]).abs());
-            let far = (fx * fx + fy * fy).sqrt();
             let err_px = k.cell() / near * k_px;
-            // the ground/roof boundary is followed closely only where a node
-            // is still large on screen (a long boundary far away would need
-            // more nodes than the budget)
-            let straddles = near < v.ground_r && far > v.ground_r && k.span() / near * k_px > 48.0;
-            // below the data level only the ground/roof boundary splits further
-            let split =
-                (k.l < DATA_LEVEL && err_px > v.tau) || (k.l < MAX_LEVEL && straddles && k.l >= 4);
+            // Always use the smooth ground pyramid (100 m morphological opening,
+            // drawn in the stencil == 0 coverage-fallback pass) and never the
+            // melted 8 m roof pyramid, so flying / loading / ultrawide resizes
+            // never flash coarse roof cones over real streamed geometry.
+            let _ = (v.ground_r, v.ground_ok);
+            let split = k.l < DATA_LEVEL && err_px > v.tau;
             let prio = near / k.span();
-            let ground = far <= v.ground_r && (v.ground_ok)(r);
-            let me = k.with(ground);
+            let me = k.with(true);
             if split {
                 let mut kids = [k; 4];
                 let mut nkids = 0usize;
@@ -1164,36 +1155,25 @@ impl World {
                     }
                 }
                 let kids = &kids[..nkids];
-                // children replace this node only when all are loaded (either variant)
-                let all = kids.iter().all(|c| {
-                    self.node_loaded(c.with(false), mtl4) || self.node_loaded(c.with(true), mtl4)
-                });
+                // children replace this node only when all are loaded
+                let all = kids.iter().all(|c| self.node_loaded(c.with(true), mtl4));
                 if all {
                     stack.extend_from_slice(kids);
                     continue;
                 }
                 for c in kids {
-                    if !self.node_loaded(c.with(false), mtl4)
-                        && !self.node_loaded(c.with(true), mtl4)
-                    {
-                        want.push((c.with(false), prio * 0.5));
+                    let ck = c.with(true);
+                    if !self.node_loaded(ck, mtl4) {
+                        want.push((ck, prio * 0.5));
                     }
                 }
             }
-            // draw this node: the wanted variant if loaded, else the other
-            let pick = if self.node_loaded(me, mtl4) {
-                Some(me)
+            if self.node_loaded(me, mtl4) {
+                ground_n += 1;
+                max_level = max_level.max(me.l);
+                out.push(me);
             } else {
                 want.push((me, prio));
-                let other = me.with(!ground);
-                self.node_loaded(other, mtl4).then_some(other)
-            };
-            if let Some(p) = pick {
-                if p.ground {
-                    ground_n += 1;
-                }
-                max_level = max_level.max(p.l);
-                out.push(p);
             }
         }
         for k in &out {
@@ -1209,7 +1189,7 @@ impl World {
         if !want.is_empty() || self.stats.queued > 0 {
             if !want.is_empty() {
                 let inflight = self.shared.inflight.lock().unwrap();
-                want.retain(|(k, _)| !inflight.contains(k) && !self.nodes.contains_key(k));
+                want.retain(|(k, _)| !inflight.contains(k) && !self.node_loaded(*k, mtl4));
                 drop(inflight);
                 want.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
                 want.dedup_by_key(|w| w.0);
