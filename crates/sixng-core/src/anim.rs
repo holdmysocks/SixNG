@@ -106,14 +106,98 @@ pub mod track {
     pub const ROTATION: u32 = 0x98e1750c;
     /// `bonetranslation`
     pub const TRANSLATION: u32 = 0xf791a95f;
+    /// `bonescale`
+    pub const SCALE: u32 = 0x7aaa9f60;
     /// `moverabsolutetranslation`: the mover's position over the clip's
     /// animation (metres, RAGE space; a walk runs along +Y).
     pub const MOVER_TRANSLATION: u32 = 0x7e58c0a0;
     /// `moverabsoluterotation`: the mover's rotation (a turn about Z).
     pub const MOVER_ROTATION: u32 = 0x103ca38a;
+    /// `moverabsolutescale`: the mover's absolute scale.
+    pub const MOVER_SCALE: u32 = 0x39d10d6a;
+    /// `moverdeltatranslation`: per-frame mover translation delta.
+    pub const MOVER_DELTA_TRANSLATION: u32 = 0x70977dd5;
+    /// `moverdeltarotation`: per-frame mover rotation delta.
+    pub const MOVER_DELTA_ROTATION: u32 = 0x70d27729;
+    /// `moverrotationfrominitialorientation`: mover rotation relative to frame 0
+    /// (`inv(q0) * q(t)`), quaternion on bone 0.
+    pub const MOVER_ROTATION_FROM_INITIAL: u32 = 0xbd8d191d;
+    /// `movertranslationtofinalposition`: remaining mover translation vector from
+    /// the current frame to the clip's final position, Vector3 on bone 0.
+    pub const MOVER_TRANSLATION_TO_FINAL: u32 = 0x765c7d5f;
+    /// `moverrotationtofinalorientation`: remaining mover rotation quaternion from
+    /// the current frame to the clip's final orientation, Quaternion on bone 0.
+    pub const MOVER_ROTATION_TO_FINAL: u32 = 0xa8219307;
+    /// `movertranslationtogoalposition`: optional goal-position override for
+    /// `MOVER_TRANSLATION_TO_FINAL`, Vector3 on bone 0.
+    pub const MOVER_TRANSLATION_TO_GOAL: u32 = 0xabe4a2d7;
+    /// `moverrotationtogoalorientation`: optional goal-orientation override for
+    /// `MOVER_ROTATION_TO_FINAL`, Quaternion on bone 0.
+    pub const MOVER_ROTATION_TO_GOAL: u32 = 0x4b331413;
+    /// `footcyclephase`: cyclic locomotion gait phase `[0, 1)` encoded as a
+    /// Z-axis unit quaternion `(0, 0, sin(pi * p), cos(pi * p))` on bone 0 so
+    /// SLERP wraps across `0 / 1` without a seam.
+    pub const FOOT_CYCLE_PHASE: u32 = 0xaf65ca97;
+    /// `firstpersoncameraweight`: scalar first-person camera blend weight on bone 0.
+    pub const FIRST_PERSON_CAMERA_WEIGHT: u32 = 0x60d0644c;
+    /// `anchordistance`: remaining foot anchor displacement (Vector3 on `SKEL_L_FOOT` / `SKEL_R_FOOT`).
+    pub const ANCHOR_DISTANCE: u32 = 0xa03d21a2;
+    /// `facialcontrol`: 1-D scalar facial control.
+    pub const FACIAL_CONTROL: u32 = 0x578d15d8;
+    /// `facialtranslation`: 2-D (`Vector2`) facial control (`[axis0, axis1]`).
+    pub const FACIAL_TRANSLATION: u32 = 0x364d3bdb;
+    /// `facialrotation`: facial rotation control.
+    pub const FACIAL_ROTATION: u32 = 0xac5b95d8;
+    /// `facialscale`: facial scale control.
+    pub const FACIAL_SCALE: u32 = 0xd813b616;
+    /// `cameratranslation`: animated camera translation.
+    pub const CAMERA_TRANSLATION: u32 = 0x6ddef121;
+    /// `camerarotation`: animated camera rotation.
+    pub const CAMERA_ROTATION: u32 = 0xd9ad1a74;
+    /// `generictranslation`: generic Vector3 auxiliary track.
+    pub const GENERIC_TRANSLATION: u32 = 0xf5c3a5b6;
+    /// `genericrotation`: generic Quaternion auxiliary track.
+    pub const GENERIC_ROTATION: u32 = 0xd1e00769;
+    /// `genericcontrol`: generic Float auxiliary track.
+    pub const GENERIC_CONTROL: u32 = 0x2deefadd;
+
+    /// Known track type names (`(hash, name)`).
+    pub const KNOWN: &[(u32, &str)] = &[
+        (ROTATION, "bonerotation"),
+        (TRANSLATION, "bonetranslation"),
+        (SCALE, "bonescale"),
+        (MOVER_TRANSLATION, "moverabsolutetranslation"),
+        (MOVER_ROTATION, "moverabsoluterotation"),
+        (MOVER_SCALE, "moverabsolutescale"),
+        (MOVER_DELTA_TRANSLATION, "moverdeltatranslation"),
+        (MOVER_DELTA_ROTATION, "moverdeltarotation"),
+        (MOVER_ROTATION_FROM_INITIAL, "moverrotationfrominitialorientation"),
+        (MOVER_TRANSLATION_TO_FINAL, "movertranslationtofinalposition"),
+        (MOVER_ROTATION_TO_FINAL, "moverrotationtofinalorientation"),
+        (MOVER_TRANSLATION_TO_GOAL, "movertranslationtogoalposition"),
+        (MOVER_ROTATION_TO_GOAL, "moverrotationtogoalorientation"),
+        (FOOT_CYCLE_PHASE, "footcyclephase"),
+        (FIRST_PERSON_CAMERA_WEIGHT, "firstpersoncameraweight"),
+        (ANCHOR_DISTANCE, "anchordistance"),
+        (FACIAL_CONTROL, "facialcontrol"),
+        (FACIAL_TRANSLATION, "facialtranslation"),
+        (FACIAL_ROTATION, "facialrotation"),
+        (FACIAL_SCALE, "facialscale"),
+        (CAMERA_TRANSLATION, "cameratranslation"),
+        (CAMERA_ROTATION, "camerarotation"),
+        (GENERIC_TRANSLATION, "generictranslation"),
+        (GENERIC_ROTATION, "genericrotation"),
+        (GENERIC_CONTROL, "genericcontrol"),
+    ];
+
+    /// Resolve a known track type hash to its lowercase RAGE track name.
+    pub fn name(kind: u32) -> Option<&'static str> {
+        KNOWN.iter().find(|&&(h, _)| h == kind).map(|&(_, n)| n)
+    }
+
     /// joaat("bonescale").
     pub fn scale() -> u32 {
-        crate::meta7a::joaat("bonescale")
+        SCALE
     }
 }
 
@@ -803,7 +887,18 @@ pub fn clip_mover(d: &ClipDictionary, c: &Clip) -> Vec<ClipTrack> {
         }
         let a = &d.animations[bd.animation];
         let keys = window_keys(a, bd, c.duration);
-        let movers: Vec<&Track> = a.tracks.iter().filter(|t| t.bone == 0 && (t.kind == track::MOVER_TRANSLATION || t.kind == track::MOVER_ROTATION) && t.frames.len() >= a.frames).collect();
+        let has_abs_rot = a.tracks.iter().any(|t| t.bone == 0 && t.kind == track::MOVER_ROTATION && t.frames.len() >= a.frames);
+        let movers: Vec<&Track> = a
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.bone == 0
+                    && (t.kind == track::MOVER_TRANSLATION
+                        || t.kind == track::MOVER_ROTATION
+                        || (!has_abs_rot && t.kind == track::MOVER_ROTATION_FROM_INITIAL))
+                    && t.frames.len() >= a.frames
+            })
+            .collect();
         if keys.is_empty() || movers.is_empty() {
             continue;
         }
@@ -868,7 +963,7 @@ pub fn mover_at(mover: &[ClipTrack], t: f32) -> ([f32; 3], [f32; 4]) {
         [r[0], r[1], r[2]]
     }
     let tr = mover.iter().find(|m| m.kind == track::MOVER_TRANSLATION);
-    let ro = mover.iter().find(|m| m.kind == track::MOVER_ROTATION);
+    let ro = mover.iter().find(|m| m.kind == track::MOVER_ROTATION).or_else(|| mover.iter().find(|m| m.kind == track::MOVER_ROTATION_FROM_INITIAL));
     let (p0, p1) = tr.map_or(([0.0; 4], [0.0; 4]), |m| (sample(m, 0.0, false), sample(m, t, false)));
     let (q0, q1) = ro.map_or(([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]), |m| (norm(sample(m, 0.0, true)), norm(sample(m, t, true))));
     let inv0 = [-q0[0], -q0[1], -q0[2], q0[3]];
@@ -1271,6 +1366,11 @@ mod tests {
         assert!((p[0]).abs() < 1e-5 && (p[1] - 1.5).abs() < 1e-5 && p[2].abs() < 1e-5, "{p:?}");
         assert!(q[2].abs() < 1e-5 && (q[3] - 1.0).abs() < 1e-5, "{q:?}");
         assert_eq!(mover_at(&[], 1.0), ([0.0; 3], [0.0, 0.0, 0.0, 1.0]));
+        // fallback to moverrotationfrominitialorientation when moverabsoluterotation is absent
+        let rel = vec![ClipTrack { bone: 0, kind: track::MOVER_ROTATION_FROM_INITIAL, times: vec![0.0, 1.0], values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, h, h]] }];
+        let (p2, q2) = mover_at(&rel, 1.0);
+        assert_eq!(p2, [0.0; 3]);
+        assert!((q2[2] - h).abs() < 1e-5 && (q2[3] - h).abs() < 1e-5, "{q2:?}");
     }
 
     /// An animation of `frames` frames over `duration` s with one rotation
@@ -1370,8 +1470,12 @@ mod tests {
 
     #[test]
     fn track_hashes() {
-        assert_eq!(crate::meta7a::joaat("bonerotation"), track::ROTATION);
-        assert_eq!(crate::meta7a::joaat("bonetranslation"), track::TRANSLATION);
+        for &(hash, name) in track::KNOWN {
+            assert_eq!(crate::meta7a::joaat(name), hash, "track hash mismatch for {name}");
+            assert_eq!(track::name(hash), Some(name));
+        }
+        assert_eq!(track::scale(), track::SCALE);
+        assert_eq!(track::name(0xdead_beef), None);
         assert_eq!(crate::meta7a::joaat("skel_root"), 0x6686685c);
     }
 
