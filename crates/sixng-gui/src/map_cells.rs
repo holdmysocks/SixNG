@@ -51,6 +51,10 @@ pub const USE_NONE: u8 = 0;
 pub const USE_CELL: u8 = 1;
 /// Its cell is handing over to the per-placement pass: load, do not draw.
 pub const USE_HANDOVER: u8 = 2;
+/// Far cell already cached on disk and currently loading: draw any already
+/// resident placement model, but do not queue fresh individual model loads
+/// that the cell is about to replace in milliseconds.
+pub const USE_CELL_LOADING: u8 = 3;
 
 struct Info {
     key: CellKey,
@@ -111,6 +115,9 @@ pub struct Cells {
     slots: HashMap<u32, Slot>,
     /// Per cell for this pass: USE_*.
     state: Vec<u8>,
+    /// World XY rects `[x0, y0, x1, y1]` of `USE_CELL_LOADING` cells so
+    /// `world3d` keeps 3D fallback blocks up until those cells finish reading.
+    loading_rects: Vec<[f32; 4]>,
     /// Cells drawn (far, loaded) and handing over (since when).
     drawn: HashSet<u32>,
     handover: HashMap<u32, Instant>,
@@ -397,6 +404,7 @@ impl Cells {
             gen: 0,
             slots: HashMap::new(),
             state: Vec::new(),
+            loading_rects: Vec::new(),
             drawn: HashSet::new(),
             handover: HashMap::new(),
             done_handover: HashSet::new(),
@@ -539,6 +547,12 @@ impl Cells {
                                 sh.taken.lock().unwrap().insert(j.cell);
                                 break j;
                             }
+                            // Release temporary CPU model cache when idle so
+                            // sleeping cell workers do not pin hundreds of MB of RAM.
+                            if !models.is_empty() {
+                                models.clear();
+                                model_bytes = 0;
+                            }
                             q = sh.cv.wait(q).unwrap();
                         }
                     };
@@ -549,7 +563,7 @@ impl Cells {
                         }
                         None => {
                             let t = Instant::now();
-                            if model_bytes > 384 << 20 {
+                            if model_bytes > 128 << 20 {
                                 models.clear();
                                 model_bytes = 0;
                             }
@@ -594,6 +608,52 @@ impl Cells {
         }
     }
 
+    /// True while cells are enabled and the initial cell index is still being
+    /// built on the background thread (~200 ms at startup).
+    pub fn is_indexing(&self) -> bool {
+        self.on && self.index.is_none()
+    }
+
+    /// Near-ring radius (metres) inside which placements are always drawn
+    /// individually rather than via cells.
+    pub fn near_cutoff(&self, d: &Detail) -> f32 {
+        near_ring() * d.radii[0]
+    }
+
+    /// True if cells are still indexing or reading on-disk cached cells that
+    /// are waiting to take over placements in the current view.
+    pub fn has_loading_cached(&self) -> bool {
+        self.is_indexing() || !self.loading_rects.is_empty()
+    }
+
+    /// True if any currently loading cached cell overlaps the world XY rect
+    /// `[x0, y0, x1, y1]`.
+    pub fn has_loading_in_rect(&self, r: [f32; 4]) -> bool {
+        self.loading_rects
+            .iter()
+            .any(|lr| lr[0] < r[2] && lr[2] > r[0] && lr[1] < r[3] && lr[3] > r[1])
+    }
+
+    /// Poll a finished background cell index build and install it immediately.
+    /// Returns true when a new index became ready.
+    fn poll_index(&mut self, expected_tag: Option<&str>) -> bool {
+        let Some((t, rx)) = &self.building else {
+            return false;
+        };
+        let Ok(ix) = rx.try_recv() else {
+            return false;
+        };
+        let ok = expected_tag.map_or(true, |tag| t == tag);
+        self.building = None;
+        if ok {
+            self.reset();
+            self.n_index = ix.cells.len();
+            self.index = Some(Arc::new(ix));
+            return true;
+        }
+        false
+    }
+
     /// Make sure the index matches the detail setting (built on a thread).
     fn ensure_index(
         &mut self,
@@ -602,17 +662,7 @@ impl Cells {
         d: &Detail,
     ) -> bool {
         let tag = tag_of(d, data.bake_id);
-        if let Some((t, rx)) = &self.building {
-            if let Ok(ix) = rx.try_recv() {
-                let ok = *t == tag;
-                self.building = None;
-                if ok {
-                    self.reset();
-                    self.n_index = ix.cells.len();
-                    self.index = Some(Arc::new(ix));
-                }
-            }
-        }
+        self.poll_index(Some(&tag));
         if self.index.as_ref().is_some_and(|ix| ix.tag == tag) {
             return true;
         }
@@ -639,6 +689,7 @@ impl Cells {
         self.handover.clear();
         self.done_handover.clear();
         self.state.clear();
+        self.loading_rects.clear();
         self.bytes = 0;
         self.shared.queue.lock().unwrap().clear();
     }
@@ -656,10 +707,12 @@ impl Cells {
         work: &str,
         eye: [f32; 3],
         moving: bool,
+        gpu_cap: u64,
         seen: &dyn Fn([f32; 4]) -> bool,
     ) {
         if !self.on || !self.ensure_index(data, cs, d) {
             self.state.clear();
+            self.loading_rects.clear();
             self.drawn.clear();
             self.handover.clear();
             return;
@@ -682,6 +735,7 @@ impl Cells {
         let prev = std::mem::take(&mut self.drawn);
         self.state.clear();
         self.state.resize(ix.cells.len(), USE_NONE);
+        self.loading_rects.clear();
         let mut jobs = Vec::new();
         // loading marks are set again below for what is still wanted
         self.slots.retain(|_, s| !matches!(s, Slot::Loading));
@@ -714,7 +768,17 @@ impl Cells {
                         *used = now;
                     }
                 } else {
-                    // not loaded yet: the per-placement pass draws (and loads) its placements meanwhile
+                    let path = dir.join(c.key.file_name());
+                    let on_disk = present
+                        .as_ref()
+                        .map_or_else(|| path.exists(), |p| p.contains(&path));
+                    let failed = matches!(self.slots.get(&ci), Some(Slot::Failed));
+                    if on_disk && !failed {
+                        // Cached on disk: loads in milliseconds, so avoid
+                        // flooding individual model loads for its placements.
+                        self.state[ci as usize] = USE_CELL_LOADING;
+                        self.loading_rects.push(r);
+                    }
                     if !self.slots.contains_key(&ci) {
                         self.slots.insert(ci, Slot::Loading);
                     }
@@ -722,8 +786,6 @@ impl Cells {
                         let lvl = c.key.level as f32;
                         let prio =
                             (dmin + 1.0) / (1.0 + 0.5 * lvl) * if seen(r) { 1.0 } else { 3.0 };
-                        let path = dir.join(c.key.file_name());
-                        let on_disk = present.as_ref().is_some_and(|p| p.contains(&path));
                         if c.key.level == 0 && moving && !on_disk {
                             self.slots.remove(&ci);
                             continue;
@@ -760,7 +822,7 @@ impl Cells {
             q.extend(jobs);
         }
         self.shared.cv.notify_all();
-        self.evict();
+        self.evict(gpu_cap);
     }
 
     /// What a visibility pass needs (shareable between its threads).
@@ -785,10 +847,11 @@ impl Cells {
         any
     }
 
-    /// Book in loaded cells. Returns true if any arrived.
+    /// Book in loaded cells (and a finished background cell index build).
+    /// Returns true if anything changed and a visibility pass should re-run.
     pub fn poll(&mut self) -> bool {
-        let Some(rx) = &self.rx else { return false };
-        let mut any = false;
+        let mut any = self.poll_index(None);
+        let Some(rx) = &self.rx else { return any };
         let t0 = Instant::now();
         while t0.elapsed().as_millis() < 3 {
             let Ok((gen, cell, g)) = rx.try_recv() else {
@@ -822,8 +885,9 @@ impl Cells {
         self.shared.queue.lock().unwrap().len() + self.shared.taken.lock().unwrap().len()
     }
 
-    fn evict(&mut self) {
-        if self.bytes <= GPU_CAP {
+    fn evict(&mut self, gpu_cap: u64) {
+        let cap = gpu_cap.max(256 << 20).min(GPU_CAP);
+        if self.bytes <= cap {
             return;
         }
         let mut ready: Vec<(Instant, u32, u64)> = self
@@ -840,7 +904,7 @@ impl Cells {
             .collect();
         ready.sort_by_key(|r| r.0);
         for (_, c, b) in ready {
-            if self.bytes <= GPU_CAP * 4 / 5 {
+            if self.bytes <= cap * 4 / 5 {
                 break;
             }
             self.slots.remove(&c);

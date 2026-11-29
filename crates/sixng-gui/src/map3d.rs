@@ -401,6 +401,9 @@ const LOOKAHEAD_S: f32 = 2.0;
 const LOOKAHEAD_MAX: f32 = 800.0;
 /// Eviction time slice per frame (ms).
 const EVICT_MS: f32 = 3.0;
+/// Maximum off-screen / cell-replaced models kept resident as an LRU hot cache
+/// for quick look-around even when memory pressure is 0.
+const IDLE_MODEL_CAP: usize = 160;
 /// Growth of shared (system) GPU memory that means the card is full.
 const SPILL: u64 = 384 << 20;
 /// Longest time an entity stays after leaving its band (s).
@@ -532,6 +535,17 @@ impl Map3D {
         cam.yaw = 0.0;
         cam.pitch = 0.35;
         let detail_level = 0.5;
+        let mem_now = mem::query();
+        let budget = mem::Budget::for_total(mem_now.total);
+        if let Some(vram) = mem::gpu_vram_total() {
+            eprintln!(
+                "[map3d] dedicated VRAM: {:.1} GB (GPU budget {:.1} GB, tex budget {:.1} GB, RAM soft {:.1} GB)",
+                mem::gb(vram),
+                budget.vram_soft.map_or(0.0, mem::gb),
+                mem::gb(budget.textures),
+                mem::gb(budget.soft),
+            );
+        }
         let mut m = Map3D {
             game: game.into(),
             work: work.into(),
@@ -596,9 +610,9 @@ impl Map3D {
             #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
             model_texs4: HashMap::new(),
             near_dist: HashMap::new(),
-            budget: mem::Budget::for_total(mem::query().total),
+            budget,
             ram_cap_gb: None,
-            mem: mem::query(),
+            mem: mem_now,
             base_ram: None,
             mem_est: 0,
             pressure: 0,
@@ -655,7 +669,7 @@ impl Map3D {
             evict_more: false,
             shed_done: false,
             gpu_shared0: None,
-            gpu_cap: None,
+            gpu_cap: budget.vram_soft,
             gpu_real: (0, 0),
             cells: crate::map_cells::Cells::new(),
             children_arc: Arc::new((Vec::new(), Vec::new())),
@@ -1114,9 +1128,19 @@ impl Map3D {
             };
             let cs = self.children_arc.clone();
             let moving = self.vel.length() > 15.0;
-            self.cells
-                .update(&data_arc, &cs, d, &self.work, eye, moving, &seen);
+            self.cells.update(
+                &data_arc,
+                &cs,
+                d,
+                &self.work,
+                eye,
+                moving,
+                self.budget.cell_gpu_cap(),
+                &seen,
+            );
         }
+        let cells_indexing = self.cells.is_indexing();
+        let cells_near = self.cells.near_cutoff(d) * 1.15;
         let cells = self.cells.view();
         // drawn by its cell (counts as loaded for the LOD hand-off)
         let by_cell = |i: u32| {
@@ -1246,6 +1270,17 @@ impl Map3D {
                 + (wc_rage[1] - eye[1]).powi(2)
                 + (wc_rage[2] - eye[2]).powi(2))
             .sqrt();
+            if cu == crate::map_cells::USE_CELL_LOADING && !ready(e.model) {
+                // Cached cell is reading from disk and will cover this
+                // placement shortly: avoid queueing a throwaway model load.
+                acc.in_cells += 1;
+                return;
+            }
+            if cells_indexing && dist > cells_near && !ready(e.model) {
+                // Wait ~200 ms for the initial cell index build instead of
+                // flooding worker threads with far-ring individual models.
+                return;
+            }
             let mut draw = true;
             let mut dd = dist;
             let mut fb = false;
@@ -1967,17 +2002,24 @@ impl Map3D {
         } else {
             self.budget.models
         };
-        if ready > cap {
-            let mut off: Vec<(u64, u32)> = self
-                .cache
-                .iter()
-                .filter_map(|(m, s)| match s {
-                    Slot::Ready { used, .. } if !self.keep.contains(m) => Some((*used, *m)),
-                    _ => None,
-                })
-                .collect();
-            off.sort();
-            let n = (ready - cap).min(off.len());
+        let idle_cap = if self.pressure > 0 {
+            0
+        } else {
+            IDLE_MODEL_CAP.min(self.budget.models)
+        };
+        let mut off: Vec<(u64, u32)> = self
+            .cache
+            .iter()
+            .filter_map(|(m, s)| match s {
+                Slot::Ready { used, .. } if !self.keep.contains(m) => Some((*used, *m)),
+                _ => None,
+            })
+            .collect();
+        let drop_total = ready.saturating_sub(cap);
+        let drop_idle = off.len().saturating_sub(idle_cap);
+        let n = drop_total.max(drop_idle).min(off.len());
+        if n > 0 {
+            off.sort_unstable();
             for (_, m) in off.into_iter().take(n) {
                 if out_of_time(&t0) {
                     self.evict_more = true;
@@ -2027,6 +2069,11 @@ impl Map3D {
         } else {
             self.budget.models
         };
+        let idle_cap = if self.pressure > 0 {
+            0
+        } else {
+            IDLE_MODEL_CAP.min(self.budget.models)
+        };
         let mut candidates: Vec<(u64, u32)> = self
             .cache4
             .iter()
@@ -2036,9 +2083,12 @@ impl Map3D {
             })
             .collect();
         candidates.sort_unstable();
+        let drop_n = ready_count
+            .saturating_sub(cap)
+            .max(candidates.len().saturating_sub(idle_cap));
         let mut to_remove: Vec<u32> = candidates
             .into_iter()
-            .take(ready_count.saturating_sub(cap))
+            .take(drop_n)
             .map(|(_, model)| model)
             .collect();
         if self.pressure >= 2 && !self.shed_done {
@@ -2109,10 +2159,12 @@ impl Map3D {
             self.gpu_real = (ded, shr);
             self.perf.peak_gpu = self.perf.peak_gpu.max(total);
             self.perf.peak_gpu_shared = self.perf.peak_gpu_shared.max(shr.saturating_sub(shr0));
-            if self.gpu_cap.is_none() && shr > shr0 + SPILL {
+            if shr > shr0 + SPILL {
                 let cap = (total as f64 * 0.85) as u64;
-                eprintln!("[map3d] GPU memory full ({:.1} GB dedicated, {:.1} GB spilled): GPU budget {:.1} GB", mem::gb(ded), mem::gb(shr - shr0), mem::gb(cap));
-                self.gpu_cap = Some(cap);
+                if self.gpu_cap.map_or(true, |cur| cap < cur) {
+                    eprintln!("[map3d] GPU memory full ({:.1} GB dedicated, {:.1} GB spilled): GPU budget {:.1} GB", mem::gb(ded), mem::gb(shr - shr0), mem::gb(cap));
+                    self.gpu_cap = Some(cap);
+                }
             }
             if let Some(cap) = self.gpu_cap {
                 let hold = if self.pressure > 0 { 0.92 } else { 1.0 }; // hysteresis
@@ -2776,7 +2828,11 @@ impl Map3D {
         if self.show_terrain {
             self.cam.far = 150_000.0;
             let ready = &self.bld_ready;
+            let cells_ref = &self.cells;
             let ok = |r: [f32; 4]| -> bool {
+                if cells_ref.has_loading_in_rect(r) {
+                    return false;
+                }
                 let c0 = ((r[0] - crate::mapbake::X0) / 128.0).floor() as i32;
                 let c1 = ((r[2] - crate::mapbake::X0) / 128.0).ceil() as i32;
                 let r0 = ((crate::mapbake::Y1 - r[3]) / 128.0).floor() as i32;
@@ -3704,6 +3760,7 @@ impl Map3D {
             let started = *self.auto.started.get_or_insert_with(Instant::now);
             let idle = self.stats.queued == 0
                 && self.stats.inflight == 0
+                && !self.cells.has_loading_cached()
                 && self.rx.as_ref().map_or(true, |_| true);
             if idle && self.frame > 5 {
                 self.auto.quiet_frames += 1;

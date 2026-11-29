@@ -87,7 +87,8 @@ pub fn query() -> MemInfo {
     }
 }
 
-/// Memory limits for the 3D map, derived from the installed RAM.
+/// Memory limits for the 3D map, derived from installed RAM and dedicated GPU
+/// VRAM (when available).
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
     /// Above this the streamer stops loading, shrinks new textures and evicts
@@ -101,19 +102,45 @@ pub struct Budget {
     pub models: usize,
     /// Keep at least this much RAM free for the rest of the system.
     pub keep_free: u64,
+    /// Proactive dedicated-VRAM soft cap derived from the GPU adapter (bytes),
+    /// if detected; avoids spilling into slow shared system memory.
+    pub vram_soft: Option<u64>,
 }
 
 impl Budget {
     pub fn for_total(total: u64) -> Budget {
+        Self::for_system(total, gpu_vram_total())
+    }
+
+    pub fn for_system(total: u64, vram_total: Option<u64>) -> Budget {
         const GB: u64 = 1 << 30;
         let total = total.max(4 * GB);
         let gb = total / GB;
+        // Keep system RAM lean even on 64 GB workstations: the streamer should
+        // park assets in dedicated GPU VRAM instead of hoarding 10+ GB of RAM.
+        let soft = ((total as f64 * 0.14) as u64).clamp(2 * GB, 6 * GB);
+        let hard = ((soft as f64 * 1.45) as u64).min((total as f64 * 0.25) as u64);
+        let textures = match vram_total {
+            Some(vram) => ((vram as f64 * 0.40) as u64).clamp(GB / 2, 8 * GB),
+            None => (total / 16).clamp(GB / 2, 3 * GB),
+        };
+        let vram_soft = vram_total.map(|v| ((v as f64 * 0.75) as u64).max(GB));
         Budget {
-            soft: (total as f64 * 0.20) as u64,
-            hard: (total as f64 * 0.30) as u64,
-            textures: (total / 16).clamp(GB / 2, 3 * GB),
-            models: (gb as usize * 180).clamp(800, 12000),
+            soft,
+            hard,
+            textures,
+            models: (gb as usize * 100).clamp(800, 3200),
             keep_free: (total / 8).clamp(GB, 4 * GB),
+            vram_soft,
+        }
+    }
+
+    /// Maximum GPU bytes kept for loaded map cells before LRU eviction.
+    pub fn cell_gpu_cap(&self) -> u64 {
+        const MB: u64 = 1 << 20;
+        match self.vram_soft {
+            Some(v) => ((v as f64 * 0.22) as u64).clamp(512 * MB, 2560 * MB),
+            None => 1536 * MB,
         }
     }
 
@@ -127,6 +154,116 @@ impl Budget {
             0
         }
     }
+}
+
+/// Dedicated video memory of the primary hardware GPU adapter (bytes), cached
+/// after the first query. On macOS unified memory returns ~65% of physical RAM.
+pub fn gpu_vram_total() -> Option<u64> {
+    static VRAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *VRAM.get_or_init(query_gpu_vram_total)
+}
+
+#[cfg(windows)]
+fn query_gpu_vram_total() -> Option<u64> {
+    use std::ffi::c_void;
+    type HModule = *mut c_void;
+    type FarProc = *const c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> HModule;
+        fn GetProcAddress(module: HModule, name: *const u8) -> FarProc;
+        fn FreeLibrary(module: HModule) -> i32;
+    }
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
+    const IID_IDXGIFACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: [u32; 2],
+        flags: u32,
+    }
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002_u32 as i32;
+
+    type CreateDxgiFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type EnumAdapters1Fn =
+        unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+
+    unsafe {
+        let name: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+        let lib = LoadLibraryW(name.as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(lib, b"CreateDXGIFactory1\0".as_ptr());
+        if proc.is_null() {
+            FreeLibrary(lib);
+            return None;
+        }
+        let create: CreateDxgiFactory1Fn = std::mem::transmute(proc);
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        if create(&IID_IDXGIFACTORY1, &mut factory) < 0 || factory.is_null() {
+            FreeLibrary(lib);
+            return None;
+        }
+        let f_vtbl = *(factory as *const *const *const c_void);
+        let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*f_vtbl.add(12));
+        let f_release: ReleaseFn = std::mem::transmute(*f_vtbl.add(2));
+
+        let mut best: u64 = 0;
+        let mut idx = 0u32;
+        loop {
+            let mut adapter: *mut c_void = std::ptr::null_mut();
+            let hr = enum_adapters1(factory, idx, &mut adapter);
+            if hr == DXGI_ERROR_NOT_FOUND || hr < 0 || adapter.is_null() {
+                break;
+            }
+            let a_vtbl = *(adapter as *const *const *const c_void);
+            let get_desc1: GetDesc1Fn = std::mem::transmute(*a_vtbl.add(10));
+            let a_release: ReleaseFn = std::mem::transmute(*a_vtbl.add(2));
+            let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+            if get_desc1(adapter, &mut desc) >= 0 && (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0
+            {
+                best = best.max(desc.dedicated_video_memory as u64);
+            }
+            a_release(adapter);
+            idx += 1;
+        }
+        f_release(factory);
+        FreeLibrary(lib);
+        (best >= 256 << 20).then_some(best)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_gpu_vram_total() -> Option<u64> {
+    Some((query().total as f64 * 0.65) as u64)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn query_gpu_vram_total() -> Option<u64> {
+    None
 }
 
 /// This process's GPU memory as the OS reports it (bytes): dedicated video
@@ -238,6 +375,32 @@ impl Budget {
         self.textures = self.textures.min(cap / 3);
         self.models = self.models.min((cap_gb.max(1.0) * 900.0) as usize);
         self
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn budget_decouples_ram_from_vram() {
+        const GB: u64 = 1 << 30;
+        let b = Budget::for_system(64 * GB, Some(16 * GB));
+        assert_eq!(b.soft, 6 * GB);
+        assert!(b.textures >= 6 * GB && b.textures <= 8 * GB);
+        assert_eq!(b.vram_soft, Some(12 * GB));
+        assert!(b.models <= 3200);
+        assert!(b.cell_gpu_cap() >= 1536 << 20);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_reports_real_vram_on_windows() {
+        let v = gpu_vram_total();
+        if let Some(bytes) = v {
+            assert!(bytes >= 256 << 20, "unexpected VRAM {bytes}");
+            eprintln!("DXGI dedicated VRAM: {:.2} GB", gb(bytes));
+        }
     }
 }
 
