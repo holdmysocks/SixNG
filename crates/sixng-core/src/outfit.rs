@@ -18,7 +18,7 @@ use crate::game::ArchiveInfo;
 use crate::gltf::{AnimChannel, AnimPath, Joint, NodeGroup, TriPrim};
 use crate::scan::{ArchiveIndex, Entry};
 use anyhow::{bail, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// Animal roots: `cr` + class letter (m mammal, b bird, f fish, r reptile,
@@ -424,7 +424,7 @@ pub fn clip_channels(d: &crate::anim::ClipDictionary, c: &crate::anim::Clip, joi
     }
     let scale = track::scale();
     let all = crate::anim::all_tracks(d, c);
-    let bone_tracks: Vec<_> = all.iter().filter(|t| t.0 != 0 && t.2 != crate::anim::ValueType::Float).collect();
+    let bone_tracks: Vec<_> = all.iter().filter(|t| t.0 != 0 && matches!(t.2, crate::anim::ValueType::Quaternion | crate::anim::ValueType::Vector3)).collect();
     let mapped = bone_tracks.iter().filter(|t| by_hash.contains_key(&t.0)).count();
     let mut unmapped: Vec<String> = bone_tracks.iter().filter(|t| !by_hash.contains_key(&t.0)).map(|t| format!("{:08x}", t.0)).collect();
     unmapped.sort();
@@ -444,10 +444,12 @@ pub fn clip_channels(d: &crate::anim::ClipDictionary, c: &crate::anim::Clip, joi
         };
         channels.push(AnimChannel { joint, path, times: t.times, values: t.values });
     }
+    let facial_tracks = all.iter().filter(|t| t.1 == crate::facecontrols::FACIAL_TRANSLATION).count();
     let stats = serde_json::json!({
         "tracks": all.len(),
         "mover_tracks": all.iter().filter(|t| t.0 == 0).count(),
-        "float_tracks": all.iter().filter(|t| t.0 != 0 && t.2 == crate::anim::ValueType::Float).count(),
+        "float_tracks": all.iter().filter(|t| t.0 != 0 && matches!(t.2, crate::anim::ValueType::Float | crate::anim::ValueType::Vector2)).count(),
+        "facial_control_tracks": facial_tracks,
         "bone_tracks": bone_tracks.len(),
         "bone_tracks_on_joints": mapped,
         "bone_tracks_on_joints_pct": if bone_tracks.is_empty() { 0.0 } else { 100.0 * mapped as f64 / bone_tracks.len() as f64 },
@@ -456,6 +458,196 @@ pub fn clip_channels(d: &crate::anim::ClipDictionary, c: &crate::anim::Clip, joi
         "other_track_types_skipped": skipped_kinds,
     });
     (channels, stats)
+}
+
+/// Load the canonical human mouth and LOD0 face-shapes rigs from
+/// `anim.facerigdict` (`Mouth_Shapes_Male` + `LOD0_Face_Shapes_{Female|Male}`).
+/// Missing rigs are skipped so exports degrade gracefully when `anim.rpf` is
+/// not indexed.
+pub fn load_human_facial_rigs(game_root: &Path, female: bool) -> Vec<&'static crate::bodyshape::Rig> {
+    let mut rigs = Vec::new();
+    if let Ok(r) = crate::bodyshape::get_mouth(game_root) {
+        rigs.push(r);
+    }
+    if let Ok(r) = crate::bodyshape::get_face_shapes(game_root, female) {
+        rigs.push(r);
+    }
+    rigs
+}
+
+/// Evaluate facial rigs (`Mouth_Shapes_*`, `LOD0_Face_Shapes_*`) over a clip's
+/// `FACIAL_TRANSLATION` tracks (1-D floats and 2-D `Vector2` controls, channels
+/// 4 and 5) and append bone channels for every driven tongue, ear-canal, and
+/// facial retargeting bone that is present on `joints` and not already animated
+/// directly by the clip. Returns a JSON summary when the clip carries facial
+/// controls read by at least one rig, or `None` otherwise.
+pub fn add_facial_rigs(
+    channels: &mut Vec<AnimChannel>,
+    d: &crate::anim::ClipDictionary,
+    c: &crate::anim::Clip,
+    joints: &[Joint],
+    rigs: &[&crate::bodyshape::Rig],
+) -> Option<serde_json::Value> {
+    if rigs.is_empty() || joints.is_empty() {
+        return None;
+    }
+    let controls = crate::anim::clip_facial_controls(d, c);
+    if controls.is_empty() {
+        return None;
+    }
+    let needed: HashSet<u32> = rigs.iter().flat_map(|r| r.facial_control_hashes()).collect();
+    let active: Vec<&crate::anim::ClipTrack> = controls.iter().filter(|t| needed.contains(&t.bone)).collect();
+    if active.is_empty() {
+        return None;
+    }
+    let mut by_hash: HashMap<u32, usize> = HashMap::new();
+    for (i, j) in joints.iter().enumerate() {
+        by_hash.entry(crate::meta7a::joaat(&j.name)).or_insert(i);
+    }
+    // Rest local TRS for every bone referenced by the rigs.
+    let mut rig_bones: HashSet<u32> = HashSet::new();
+    for r in rigs {
+        for ch in r.bone_in.iter().chain(&r.bone_out) {
+            if ch.t <= 2 {
+                rig_bones.insert(ch.hash);
+            }
+        }
+    }
+    let mut rest_locals: HashMap<u32, crate::bodyshape::Trs> = HashMap::new();
+    for &bh in &rig_bones {
+        let Some(&ji) = by_hash.get(&bh) else { continue };
+        let m = joints[ji].pose.unwrap_or(joints[ji].bind);
+        if m == [0.0; 16] {
+            rest_locals.insert(bh, ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+            continue;
+        }
+        let local = match joints[ji].parent {
+            Some(p) if p < joints.len() => {
+                let pm = joints[p].pose.unwrap_or(joints[p].bind);
+                if pm == [0.0; 16] { m } else { crate::bodyshape::mul(&crate::drawable::affine_inverse(&pm), &m) }
+            }
+            _ => m,
+        };
+        rest_locals.insert(bh, crate::bodyshape::to_trs(&local));
+    }
+    if rest_locals.is_empty() {
+        return None;
+    }
+    // Union of keyframe times across active control tracks.
+    let mut times: Vec<f32> = active.iter().flat_map(|t| t.times.iter().copied()).collect();
+    times.sort_by(f32::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    if times.is_empty() {
+        return None;
+    }
+    let sample_ctrl = |tr: &crate::anim::ClipTrack, t: f32| -> [f32; 2] {
+        let n = tr.times.len().min(tr.values.len());
+        if n == 0 {
+            return [0.0, 0.0];
+        }
+        let i = tr.times[..n].partition_point(|&x| x <= t);
+        if i == 0 {
+            return [tr.values[0][0], tr.values[0][1]];
+        }
+        if i >= n {
+            return [tr.values[n - 1][0], tr.values[n - 1][1]];
+        }
+        let k = ((t - tr.times[i - 1]) / (tr.times[i] - tr.times[i - 1]).max(1e-9)).clamp(0.0, 1.0);
+        let (a, b) = (tr.values[i - 1], tr.values[i]);
+        [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
+    };
+    let existing: HashSet<(usize, u8)> = channels
+        .iter()
+        .map(|ch| {
+            let p = match ch.path {
+                AnimPath::Translation => 0,
+                AnimPath::Rotation => 1,
+                AnimPath::Scale => 2,
+            };
+            (ch.joint, p)
+        })
+        .collect();
+    // (joint_index, channel_type 0|1|2) -> per-frame output values
+    let mut out_vals: BTreeMap<(usize, u8), Vec<[f32; 4]>> = BTreeMap::new();
+    let empty_floats: HashMap<u32, f32> = HashMap::new();
+    let mut ctrl_at_t: HashMap<u32, [f32; 2]> = HashMap::with_capacity(active.len());
+    for (fi, &t) in times.iter().enumerate() {
+        ctrl_at_t.clear();
+        for tr in &active {
+            ctrl_at_t.insert(tr.bone, sample_ctrl(tr, t));
+        }
+        let mut locals = rest_locals.clone();
+        for r in rigs {
+            for (ch, v) in r.run_with_controls(&locals, &empty_floats, &ctrl_at_t) {
+                if ch.t > 2 {
+                    continue;
+                }
+                let Some(&ji) = by_hash.get(&ch.hash) else { continue };
+                if existing.contains(&(ji, ch.t)) {
+                    continue;
+                }
+                if let Some(trs) = locals.get_mut(&ch.hash) {
+                    match ch.t {
+                        0 => trs.0.copy_from_slice(&v[..3]),
+                        1 => trs.1 = v,
+                        2 => trs.2.copy_from_slice(&v[..3]),
+                        _ => {}
+                    }
+                }
+                let slot = out_vals.entry((ji, ch.t)).or_insert_with(|| Vec::with_capacity(times.len()));
+                if slot.len() == fi {
+                    slot.push(v);
+                } else if let Some(last) = slot.last_mut() {
+                    *last = v;
+                }
+            }
+        }
+    }
+    let mut added = 0usize;
+    let mut driven_joints: HashSet<usize> = HashSet::new();
+    for ((ji, ct), mut values) in out_vals {
+        if values.len() != times.len() {
+            continue;
+        }
+        let bh = crate::meta7a::joaat(&joints[ji].name);
+        let rest = rest_locals.get(&bh).copied().unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+        let moved = match ct {
+            0 => values.iter().any(|v| (0..3).any(|k| (v[k] - rest.0[k]).abs() > 1e-5)),
+            1 => values.iter().any(|v| {
+                let d = (0..4).map(|k| v[k] * rest.1[k]).sum::<f32>().abs();
+                1.0 - d > 1e-6
+            }),
+            2 => values.iter().any(|v| (0..3).any(|k| (v[k] - rest.2[k]).abs() > 1e-5)),
+            _ => false,
+        };
+        if !moved {
+            continue;
+        }
+        if ct == 1 {
+            // Keep quaternion keyframes in the same hemisphere for clean slerp.
+            for k in 1..values.len() {
+                let dot: f32 = (0..4).map(|c| values[k - 1][c] * values[k][c]).sum();
+                if dot < 0.0 {
+                    values[k] = values[k].map(|x| -x);
+                }
+            }
+        }
+        let path = match ct {
+            0 => AnimPath::Translation,
+            1 => AnimPath::Rotation,
+            _ => AnimPath::Scale,
+        };
+        channels.push(AnimChannel { joint: ji, path, times: times.clone(), values });
+        driven_joints.insert(ji);
+        added += 1;
+    }
+    Some(serde_json::json!({
+        "applied": added > 0,
+        "controls_read": active.len(),
+        "bones_driven": driven_joints.len(),
+        "channels_added": added,
+        "frames": times.len(),
+    }))
 }
 
 /// Put a clip's movement over the ground (`anim::clip_mover`) on the root
@@ -1009,6 +1201,8 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
     let jaw_keys = crate::jawkeys::follow_jaw(&mut groups, &joints);
     let mut anims = Vec::new();
     let mut clip_reports = Vec::new();
+    let female = parts.iter().filter_map(|e| e.name.as_deref()).any(crate::pedskel::is_female_name);
+    let mut facial_rigs: Option<Vec<&'static crate::bodyshape::Rig>> = None;
     for &(d, c) in clips {
         if c.kind != 1 {
             bail!("clip {} has type {} (only animation clips, type 1, are decoded)", c.short_name(), c.kind);
@@ -1020,6 +1214,13 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
             bail!("clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip", c.short_name(), d.name);
         }
         let (mut channels, mut stats) = clip_channels(d, c, &joints);
+        if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
+            let rigs = facial_rigs.get_or_insert_with(|| load_human_facial_rigs(&crate::export::game_root(a), female));
+            if let Some(fr) = add_facial_rigs(&mut channels, d, c, &joints, rigs) {
+                stats["facial_rig"] = fr;
+                stats["channels"] = channels.len().into();
+            }
+        }
         // the clip's own movement over the ground, on the root joint
         stats["ground_movement"] = match (in_place, if in_place { None } else { add_mover(&mut channels, d, c, &joints) }) {
             (true, _) => serde_json::json!({"applied": false, "note": "left out (--in-place)"}),
@@ -1262,5 +1463,107 @@ mod tests {
             ("low", 0, 683, 2_532, 40_000, 56_816, 0x300),
         ]);
         assert_eq!(ranked, [("hi", 0), ("mid", 0), ("mid", 1), ("low", 0)]);
+    }
+
+    #[test]
+    fn facial_rigs_drive_mouth_bones_from_2d_controls() {
+        use crate::anim::{Animation, Binding, Clip, ClipDictionary, Track, ValueType};
+        use crate::bodyshape::Rig;
+        let ctrl = crate::meta7a::joaat("face_tongue00");
+        let bone = crate::meta7a::joaat("FB_Tongue00");
+        // Build a minimal RIG0 program: ch4 shifts X by +0.1, ch5 shifts Z by +0.2.
+        let mut prog = Vec::new();
+        for x in [2u16, 0, 0, 0, 2, 0, 0, 2, 1, 0] {
+            prog.extend(x.to_le_bytes());
+        }
+        for x in [0.1f32, 0.0, 0.0, 0.0, 0.0, 0.2] {
+            prog.extend(x.to_le_bytes());
+        }
+        let sec_inputs_body = {
+            let mut v = Vec::new();
+            v.extend(3u32.to_le_bytes());
+            for (t, kind, reg, h) in [(4u8, 3u8, 0u16, ctrl), (5, 3, 1, ctrl), (0, 3, 2, bone)] {
+                v.push(t);
+                v.push(kind);
+                v.extend(reg.to_le_bytes());
+                v.extend(h.to_le_bytes());
+            }
+            v
+        };
+        let sec_outputs_body = {
+            let mut v = Vec::new();
+            v.extend(1u32.to_le_bytes());
+            v.push(0);
+            v.push(3);
+            v.extend(2u16.to_le_bytes());
+            v.extend(bone.to_le_bytes());
+            v
+        };
+        let sec_blocks_body = {
+            let mut v = Vec::new();
+            v.extend(1u32.to_le_bytes());
+            v.extend(6u32.to_le_bytes());
+            v.extend((0x86u32 << 24).to_le_bytes());
+            v
+        };
+        let mut blob = Vec::new();
+        blob.extend(b"RIG0");
+        blob.extend([0u8; 12]);
+        blob.extend(4u32.to_le_bytes());
+        let sec_defs: [(u32, &[u8]); 4] = [
+            (0x2316833f, &sec_inputs_body),
+            (0x7224f987, &sec_outputs_body),
+            (0xe636c3e9, &sec_blocks_body),
+            (0xb00f0959, &prog),
+        ];
+        let mut off = 0x14 + 4 * sec_defs.len();
+        for (_, body) in &sec_defs {
+            blob.extend((off as u32).to_le_bytes());
+            off += 8 + body.len();
+        }
+        for (tag, body) in &sec_defs {
+            blob.extend(tag.to_le_bytes());
+            blob.extend(((8 + body.len()) as u32).to_le_bytes());
+            blob.extend(*body);
+        }
+        let rig: Rig = crate::bodyshape::parse_rig(&blob).unwrap();
+        let a = Animation {
+            hash: 1,
+            name: "face".into(),
+            frames: 2,
+            duration: 1.0,
+            tracks: vec![Track {
+                bone: ctrl,
+                kind: crate::facecontrols::FACIAL_TRANSLATION,
+                value: ValueType::Vector2,
+                frames: vec![[0.0, 0.0, 0.0, 0.0], [1.0, -0.5, 0.0, 0.0]],
+            }],
+        };
+        let c = Clip {
+            hash: 1,
+            kind: 1,
+            name: "pack:/face.clip".into(),
+            duration: 1.0,
+            bindings: vec![Binding { animation: 0, start: 0.0, end: 1.0, rate: 1.0, offset: 0.0 }],
+            pending: Vec::new(),
+            sections: 1,
+        };
+        let d = ClipDictionary { name: "t".into(), clips: vec![c], animations: vec![a] };
+        let id = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let joints = vec![Joint { name: "FB_Tongue00".into(), parent: None, bind: id, pose: None }];
+        let (mut ch, stats) = clip_channels(&d, &d.clips[0], &joints);
+        assert!(ch.is_empty());
+        assert_eq!(stats["bone_tracks"], 0);
+        assert_eq!(stats["facial_control_tracks"], 1);
+        let rep = add_facial_rigs(&mut ch, &d, &d.clips[0], &joints, &[&rig]).unwrap();
+        assert_eq!(rep["applied"], true);
+        assert_eq!(rep["bones_driven"], 1);
+        assert_eq!(ch.len(), 1);
+        assert_eq!(ch[0].path, AnimPath::Translation);
+        assert!((ch[0].values[1][0] - 0.1).abs() < 1e-5 && (ch[0].values[1][2] + 0.1).abs() < 1e-5, "{:?}", ch[0].values[1]);
+        // Re-running does not duplicate already-present bone channels.
+        let rep2 = add_facial_rigs(&mut ch, &d, &d.clips[0], &joints, &[&rig]).unwrap();
+        assert_eq!(rep2["channels_added"], 0);
+        assert_eq!(ch.len(), 1);
     }
 }

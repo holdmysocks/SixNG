@@ -16,7 +16,8 @@
 //!   +0x60 / +0x68 tracks of 12 bytes `{u32 bone id, u32 track type, u32
 //!   value type}`. The bone id is joaat(lowercase bone name), 0 = mover;
 //!   the track type is joaat of its name (`bonerotation`, `bonetranslation`
-//!   …); value type 0 = quaternion, 2 = vector3, 4 = float. Track k owns float
+//!   …); value type 0 = quaternion, 2 = vector3, 3 = vector2 (2-D facial
+//!   controls: x = channel 4, y = channel 5), 4 = float. Track k owns float
 //!   slots 4k..4k+3.
 //! - Block (`crAnimSequence`): 0x20 header, channel descriptors per class,
 //!   a per-frame bit stream, then 11 u16 class counts and the slot index
@@ -80,6 +81,10 @@ fn bits(b: &[u8], bit: usize, n: usize) -> u32 {
 pub enum ValueType {
     Quaternion,
     Vector3,
+    /// Two-axis float track (raw type 3): used by 2-D facial controls such as
+    /// `face_jaw`, `face_mouth`, `face_l_eye`/`face_r_eye`, and the tongue
+    /// controls (`frames[f][0]` = channel 4, `frames[f][1]` = channel 5).
+    Vector2,
     Float,
 }
 
@@ -90,7 +95,8 @@ pub struct Track {
     /// joaat of the track type name (`track::ROTATION` …).
     pub kind: u32,
     pub value: ValueType,
-    /// Per-frame values: xyzw (quaternion), xyz_ (vector3) or x___ (float).
+    /// Per-frame values: xyzw (quaternion), xyz_ (vector3), xy__ (vector2) or
+    /// x___ (float).
     pub frames: Vec<[f32; 4]>,
 }
 
@@ -507,6 +513,7 @@ fn animation(b: &[u8], o: usize, hash: u32) -> Result<Animation> {
         let value = match u32_at(b, p + 8)? {
             0 => ValueType::Quaternion,
             2 => ValueType::Vector3,
+            3 => ValueType::Vector2,
             _ => ValueType::Float,
         };
         tracks.push(Track { bone: u32_at(b, p)?, kind: u32_at(b, p + 4)?, value, frames: Vec::with_capacity(frames) });
@@ -677,7 +684,7 @@ pub fn clip_tracks(d: &ClipDictionary, c: &Clip) -> Vec<ClipTrack> {
             continue;
         }
         for tr in &a.tracks {
-            if tr.bone == 0 || tr.value == ValueType::Float || tr.frames.len() < a.frames {
+            if tr.bone == 0 || matches!(tr.value, ValueType::Float | ValueType::Vector2) || tr.frames.len() < a.frames {
                 continue;
             }
             let value = |f: usize| tr.frames.get(f).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
@@ -698,6 +705,58 @@ pub fn clip_tracks(d: &ClipDictionary, c: &Clip) -> Vec<ClipTrack> {
                 None => {
                     seen.insert((tr.bone, tr.kind), (out.len(), bd.offset));
                     out.push(ClipTrack { bone: tr.bone, kind: tr.kind, times: keys.iter().map(|k| k.1).collect(), values: keys.iter().map(|k| value(k.0)).collect() });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The facial control tracks (`facecontrols::FACIAL_TRANSLATION`) of a clip on
+/// the clip's time line. `values[k][0]` is the control's first axis (RIG0
+/// channel 4) and `values[k][1]` is its second axis (RIG0 channel 5) for 2-D
+/// `ValueType::Vector2` controls (0 for 1-D `ValueType::Float` controls).
+pub fn clip_facial_controls(d: &ClipDictionary, c: &Clip) -> Vec<ClipTrack> {
+    let mut out: Vec<ClipTrack> = Vec::new();
+    let mut seen: std::collections::HashMap<u32, (usize, f32)> = Default::default();
+    for bd in &c.bindings {
+        let a = &d.animations[bd.animation];
+        let keys = window_keys(a, bd, c.duration);
+        if keys.is_empty() {
+            continue;
+        }
+        for tr in &a.tracks {
+            if tr.kind != crate::facecontrols::FACIAL_TRANSLATION
+                || !matches!(tr.value, ValueType::Float | ValueType::Vector2)
+                || tr.frames.len() < a.frames
+            {
+                continue;
+            }
+            let is_2d = tr.value == ValueType::Vector2;
+            let value = |f: usize| {
+                let fr = tr.frames.get(f).copied().unwrap_or([0.0; 4]);
+                [fr[0], if is_2d { fr[1] } else { 0.0 }, 0.0, 0.0]
+            };
+            match seen.get_mut(&tr.bone) {
+                Some((_, off)) if *off == bd.offset => {}
+                Some((i, off)) => {
+                    *off = bd.offset;
+                    let t = &mut out[*i];
+                    for &(f, ct) in &keys {
+                        if t.times.last().is_none_or(|&l| ct > l) {
+                            t.times.push(ct);
+                            t.values.push(value(f));
+                        }
+                    }
+                }
+                None => {
+                    seen.insert(tr.bone, (out.len(), bd.offset));
+                    out.push(ClipTrack {
+                        bone: tr.bone,
+                        kind: tr.kind,
+                        times: keys.iter().map(|k| k.1).collect(),
+                        values: keys.iter().map(|k| value(k.0)).collect(),
+                    });
                 }
             }
         }
@@ -1261,6 +1320,52 @@ mod tests {
         assert_eq!(d2.join(vec![first, second]), 1);
         let b = &d2.clips[0].bindings[0];
         assert_eq!(d2.animations[b.animation].tracks[0].frames[0][0], 0.0);
+    }
+
+    #[test]
+    fn facial_controls_preserve_second_channel() {
+        let jaw = crate::meta7a::joaat("face_jaw");
+        let lip = crate::meta7a::joaat("face_l_lowerlip_depressor");
+        let a = Animation {
+            hash: 1,
+            name: "face".into(),
+            frames: 3,
+            duration: 1.0,
+            tracks: vec![
+                Track {
+                    bone: jaw,
+                    kind: crate::facecontrols::FACIAL_TRANSLATION,
+                    value: ValueType::Vector2,
+                    frames: vec![[0.0, 0.0, 0.0, 0.0], [0.2, -0.5, 0.0, 0.0], [-0.1, -0.8, 0.0, 0.0]],
+                },
+                Track {
+                    bone: lip,
+                    kind: crate::facecontrols::FACIAL_TRANSLATION,
+                    value: ValueType::Float,
+                    frames: vec![[0.0, 9.0, 0.0, 0.0], [0.4, 9.0, 0.0, 0.0], [0.8, 9.0, 0.0, 0.0]],
+                },
+            ],
+        };
+        let c = Clip {
+            hash: 1,
+            kind: 1,
+            name: "pack:/face.clip".into(),
+            duration: 1.0,
+            bindings: vec![Binding { animation: 0, start: 0.0, end: 1.0, rate: 1.0, offset: 0.0 }],
+            pending: Vec::new(),
+            sections: 1,
+        };
+        let d = ClipDictionary { name: "test".into(), clips: vec![c], animations: vec![a] };
+        // facial controls do not leak into bone tracks
+        assert!(clip_tracks(&d, &d.clips[0]).is_empty());
+        let fc = clip_facial_controls(&d, &d.clips[0]);
+        assert_eq!(fc.len(), 2);
+        let jt = fc.iter().find(|t| t.bone == jaw).unwrap();
+        assert_eq!(jt.values[1], [0.2, -0.5, 0.0, 0.0]);
+        assert_eq!(jt.values[2], [-0.1, -0.8, 0.0, 0.0]);
+        // 1-D float control zeros channel 1 even if slot 1 had stray data
+        let lt = fc.iter().find(|t| t.bone == lip).unwrap();
+        assert_eq!(lt.values[2], [0.8, 0.0, 0.0, 0.0]);
     }
 
     #[test]

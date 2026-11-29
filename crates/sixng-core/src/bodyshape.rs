@@ -30,11 +30,11 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
     /// 0 translation (3 floats), 1 rotation (x, y, z, w), 2 scale (3 floats),
-    /// 3 a scalar channel.
+    /// 3 a scalar channel, 4 facial control axis 0, 5 facial control axis 1.
     pub t: u8,
     /// First register.
     pub reg: u16,
-    /// joaat(bone name).
+    /// joaat(bone or facial control name).
     pub hash: u32,
 }
 
@@ -122,7 +122,7 @@ pub fn parse_rig(b: &[u8]) -> Option<Rig> {
     Some(Rig { registers, inputs, bone_in, bone_out, prog: code, blocks })
 }
 
-type Trs = ([f32; 3], Quat, [f32; 3]);
+pub(crate) type Trs = ([f32; 3], Quat, [f32; 3]);
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -163,24 +163,45 @@ impl Regs {
 }
 
 impl Rig {
+    /// Distinct facial control hashes read via pseudo-bone channels 4 or 5.
+    pub fn facial_control_hashes(&self) -> Vec<u32> {
+        let mut h: Vec<u32> = self.bone_in.iter().filter(|c| matches!(c.t, 4 | 5)).map(|c| c.hash).collect();
+        h.sort_unstable();
+        h.dedup();
+        h
+    }
+
     /// Run the program. Bone channels of the input list are loaded from
     /// `locals` (bone hash -> local translation, rotation, scale; missing
     /// bones read zero), float inputs from `floats` (missing ones read zero).
     /// Returns the output list's channels with their values (rotation x, y,
     /// z, w; translation and scale in the first three).
     pub fn run(&self, locals: &HashMap<u32, Trs>, floats: &HashMap<u32, f32>) -> Vec<(Channel, [f32; 4])> {
+        self.run_with_controls(locals, floats, &HashMap::new())
+    }
+
+    /// Run the program with facial control channels (`t == 4` reads axis 0,
+    /// `t == 5` reads axis 1 of 2-D `FACIAL_TRANSLATION` controls).
+    pub fn run_with_controls(&self, locals: &HashMap<u32, Trs>, floats: &HashMap<u32, f32>, controls: &HashMap<u32, [f32; 2]>) -> Vec<(Channel, [f32; 4])> {
         let mut r = Regs(vec![0f32; self.registers + 8]);
         for (h, &reg) in &self.inputs {
             r.p(reg, &[floats.get(h).copied().unwrap_or(0.0)]);
         }
         for c in &self.bone_in {
-            if let Some((t, q, s)) = locals.get(&c.hash) {
-                match c.t {
-                    0 => r.p(c.reg, t),
-                    1 => r.p(c.reg, q),
-                    2 => r.p(c.reg, s),
-                    _ => {}
+            match c.t {
+                0..=2 => {
+                    if let Some((t, q, s)) = locals.get(&c.hash) {
+                        match c.t {
+                            0 => r.p(c.reg, t),
+                            1 => r.p(c.reg, q),
+                            2 => r.p(c.reg, s),
+                            _ => {}
+                        }
+                    }
                 }
+                4 => r.p(c.reg, &[controls.get(&c.hash).map_or(0.0, |v| v[0])]),
+                5 => r.p(c.reg, &[controls.get(&c.hash).map_or(0.0, |v| v[1])]),
+                _ => {}
             }
         }
         let p = &self.prog;
@@ -721,7 +742,7 @@ fn m2q(r: [[f32; 3]; 3]) -> Quat {
 }
 
 /// Local transform as translation, rotation, scale (column-major 4x4 in).
-fn to_trs(m: &[f32; 16]) -> ([f32; 3], Quat, [f32; 3]) {
+pub(crate) fn to_trs(m: &[f32; 16]) -> ([f32; 3], Quat, [f32; 3]) {
     let a = |r: usize, c: usize| m[c * 4 + r];
     let mut s = [0f32; 3];
     for (c, sc) in s.iter_mut().enumerate() {
@@ -765,7 +786,7 @@ fn from_trs(t: [f32; 3], q: Quat, s: [f32; 3]) -> [f32; 16] {
     m[15] = 1.0;
     m
 }
-fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub(crate) fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut o = [0f32; 16];
     for r in 0..4 {
         for c in 0..4 {
@@ -1021,6 +1042,80 @@ pub fn get_garment(game_root: &Path, female: bool) -> Result<&'static Rig, Strin
     cell.get_or_init(|| load(game_root, garment_rig_path(female))).as_ref().map_err(|e| e.clone())
 }
 
+/// Rig path of the canonical human mouth rig (`Mouth_Shapes_Male`), which
+/// drives tongue (`FB_Tongue_*`) and ear-canal (`EarRig_*_Canal`) bones from
+/// `FACIAL_TRANSLATION` controls (channels 4 and 5) on both male and female
+/// adult ped skeletons.
+pub fn mouth_rig_path() -> &'static str {
+    "anim/rig/canonical/source/ped/human/male/body/Mouth_Shapes_Male"
+}
+
+/// Rig path of the canonical LOD0 face-shapes rig, which drives the
+/// `FB_Retargeting_*` cheek/lip/nose bones from `FACIAL_TRANSLATION` controls.
+pub fn face_shapes_rig_path(female: bool) -> &'static str {
+    if female {
+        "anim/rig/canonical/source/ped/human/female/facial/LOD0_Face_Shapes_Female"
+    } else {
+        "anim/rig/canonical/source/ped/human/male/facial/LOD0_Face_Shapes_Male"
+    }
+}
+
+/// The canonical face/mouth rig dictionary resource of `anim.rpf` (cached as
+/// `index/anim.facerigdict`).
+fn face_rig_dict(game_root: &Path) -> Result<&'static Resource, String> {
+    static D: OnceLock<Result<Resource, String>> = OnceLock::new();
+    D.get_or_init(|| {
+        let work = crate::names::work_dir().ok_or("no work directory")?;
+        let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
+        let ix = crate::scan::load_index(&ixp).map_err(|e| format!("anim.rpf index ({}): {e}; index anim.rpf first", ixp.display()))?;
+        let arch = game_root.join("anim.rpf");
+        let cache = work.join("index").join("anim.facerigdict");
+        let ok = |r: &Resource| dict_rig(r, mouth_rig_path()).is_some();
+        if let Some(id) = std::fs::read_to_string(&cache).ok() {
+            if let Some(e) = ix.entries.iter().find(|e| e.id == id.trim()) {
+                if let Ok(r) = Resource::load_sys(&arch, e) {
+                    if ok(&r) {
+                        return Ok(r);
+                    }
+                }
+            }
+        }
+        let mut cand: Vec<_> = ix.entries.iter().filter(|e| e.kind == crate::classify::Kind::RageObj && e.usize >= 512 << 10 && !e.streams.is_empty()).collect();
+        cand.sort_by_key(|e| std::cmp::Reverse(e.usize));
+        for e in cand {
+            if let Ok(r) = Resource::load_sys(&arch, e) {
+                if ok(&r) {
+                    let _ = crate::atomic::write(&cache, &e.id);
+                    return Ok(r);
+                }
+            }
+        }
+        Err("face rig dictionary (anim.facerigdict) not found in anim.rpf".into())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+fn load_face(game_root: &Path, path: &str) -> Result<Rig, String> {
+    let d = face_rig_dict(game_root)?;
+    let blob = dict_rig(d, path).ok_or_else(|| format!("{path} not in the face rig dictionary"))?;
+    parse_rig(blob).ok_or_else(|| format!("{path}: unexpected RIG0 layout"))
+}
+
+/// The canonical human mouth rig (`Mouth_Shapes_Male`, cached).
+pub fn get_mouth(game_root: &Path) -> Result<&'static Rig, String> {
+    static R: OnceLock<Result<Rig, String>> = OnceLock::new();
+    R.get_or_init(|| load_face(game_root, mouth_rig_path())).as_ref().map_err(|e| e.clone())
+}
+
+/// The canonical LOD0 face-shapes rig for a male or female ped (cached).
+pub fn get_face_shapes(game_root: &Path, female: bool) -> Result<&'static Rig, String> {
+    static F: OnceLock<Result<Rig, String>> = OnceLock::new();
+    static M: OnceLock<Result<Rig, String>> = OnceLock::new();
+    let cell = if female { &F } else { &M };
+    cell.get_or_init(|| load_face(game_root, face_shapes_rig_path(female))).as_ref().map_err(|e| e.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1266,41 @@ mod tests {
         // unshaped, it stays in its bind pose
         let n = pose(&bones, &rig, &HashMap::new()).unwrap().matrices;
         assert!((n[3][14] - 1.1).abs() < 1e-6 && (n[3][10] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn facial_channels_4_and_5_drive_bones() {
+        // Additive block 0x86 with 2 translation entries on bone "FB_Tongue00"
+        // (reg 2..5): axis 0 (ch 4, reg 0) shifts X by +0.1, axis 1 (ch 5, reg 1)
+        // shifts Z by +0.2.
+        let mut prog = Vec::new();
+        for x in [2u16, 0, 0, 0, 2, 0, 0, 2, 1, 0] {
+            prog.extend(x.to_le_bytes());
+        }
+        for x in [0.1f32, 0.0, 0.0, 0.0, 0.0, 0.2] {
+            prog.extend(x.to_le_bytes());
+        }
+        let ctrl = joaat("face_tongue00");
+        let bone = joaat("FB_Tongue00");
+        let ch_t = Channel { t: 0, reg: 2, hash: bone };
+        let rig = Rig {
+            registers: 6,
+            inputs: HashMap::new(),
+            bone_in: vec![
+                Channel { t: 4, reg: 0, hash: ctrl },
+                Channel { t: 5, reg: 1, hash: ctrl },
+                ch_t,
+            ],
+            bone_out: vec![ch_t],
+            blocks: vec![(0x86, 0, prog.len())],
+            prog,
+        };
+        assert_eq!(rig.facial_control_hashes(), vec![ctrl]);
+        let locals = HashMap::from([(bone, ([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]))]);
+        let controls = HashMap::from([(ctrl, [0.5, -0.5])]);
+        let out = rig.run_with_controls(&locals, &HashMap::new(), &controls);
+        assert_eq!(out.len(), 1);
+        let v = out[0].1;
+        assert!((v[0] - 1.05).abs() < 1e-5 && (v[1] - 2.0).abs() < 1e-5 && (v[2] - 2.9).abs() < 1e-5, "{v:?}");
     }
 }

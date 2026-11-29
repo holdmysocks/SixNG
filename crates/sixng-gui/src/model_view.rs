@@ -2115,7 +2115,9 @@ impl ModelView {
         } else if !self.ped_clip.loading && self.ped_clip.loaded_key != key {
             self.ped_clip.loading = true;
             self.ped_clip.status = format!("loading {want} …");
-            let names: Vec<String> = l.model.joints.iter().map(|j| j.name.clone()).collect();
+            let joint_info: Vec<(String, Option<usize>, [f32; 16])> = l.model.joints.iter().map(|j| (j.name.clone(), j.parent, j.ibm)).collect();
+            let female = l.parts.iter().any(|p| l.selected.contains(&p.off) && sixng_core::pedskel::is_female_name(&p.name))
+                || sixng_core::pedskel::is_female_name(&l.source);
             let model = l.base.split_once("#outfit:").map(|x| x.1.split('#').next().unwrap_or("").to_string()).unwrap_or_default();
             let (game, work, slot, ctx2) = (PathBuf::from(&self.game), PathBuf::from(&self.work), self.ped_clip.pending.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -2137,8 +2139,24 @@ impl ModelView {
                     if c.bindings.is_empty() {
                         anyhow::bail!("clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip", c.short_name(), d.name);
                     }
-                    let joints: Vec<sixng_core::gltf::Joint> = names.iter().map(|n| sixng_core::gltf::Joint { name: n.clone(), parent: None, bind: [0.0; 16], pose: None }).collect();
-                    let (ch, stats) = sixng_core::outfit::clip_channels(&d, c, &joints);
+                    let c_mat = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+                    let joints: Vec<sixng_core::gltf::Joint> = joint_info
+                        .iter()
+                        .map(|(n, parent, ibm)| {
+                            let inv = Mat4::from_cols_array(ibm).inverse();
+                            let bind = if inv.is_finite() { (c_mat.transpose() * inv * c_mat).to_cols_array() } else { [0.0; 16] };
+                            sixng_core::gltf::Joint { name: n.clone(), parent: *parent, bind, pose: None }
+                        })
+                        .collect();
+                    let (mut ch, stats) = sixng_core::outfit::clip_channels(&d, c, &joints);
+                    let facial_driven = if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
+                        let rigs = sixng_core::outfit::load_human_facial_rigs(&game, female);
+                        sixng_core::outfit::add_facial_rigs(&mut ch, &d, c, &joints, &rigs)
+                            .and_then(|v| v["bones_driven"].as_u64())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
                     // RAGE (Z-up) values to the viewer's Y-up, as the GLB export does
                     let channels: Vec<glb::AnimChannel> = ch
                         .into_iter()
@@ -2159,7 +2177,8 @@ impl ModelView {
                     } else {
                         format!("Over the ground the clip moves {:.2} m and turns {:.0} degrees (its mover tracks); each loop carries on from where the last one ended, and the camera follows.", (moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2]).sqrt(), (2.0 * turned[2].atan2(turned[3]).to_degrees()).abs())
                     };
-                    let note = format!("{} bone tracks of {} on this skeleton, {:.2} s. {ground}", stats["bone_tracks_on_joints"], stats["bone_tracks"], duration);
+                    let facial_note = if facial_driven > 0 { format!(" (+{facial_driven} facial-rig bones)") } else { String::new() };
+                    let note = format!("{} bone tracks of {} on this skeleton{facial_note}, {:.2} s. {ground}", stats["bone_tracks_on_joints"], stats["bone_tracks"], duration);
                     Ok((glb::Anim { name: want.clone(), duration, channels }, mover, note))
                 })()
                 .map_err(|e| format!("{e:#}"));
