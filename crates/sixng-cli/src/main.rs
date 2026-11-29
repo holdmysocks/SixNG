@@ -1183,11 +1183,14 @@ enum Cmd {
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
-    /// Mission and arc names for the story scenes, from the story-flow tags
-    /// in the story pack's protected rule files. Each tag that a mission id
-    /// shortens (letters left out) names that mission; the tags are cached in
-    /// <work>/index/story_flow_tags.json. Needs the cutscene catalog and, the
-    /// first time, the game executable (Windows x64) for the table of contents.
+    /// Mission and arc names and story order for the story scenes, from the
+    /// story pack's protected rule files (RBF flow tags) and story flow graph
+    /// (PSO). Each tag that a mission id shortens (letters left out) names
+    /// that mission; the directed story flow graph gives each mission's
+    /// chapter and chronological progression order. Cached in
+    /// <work>/index/story_flow_tags.json and story_flow_order.json. Needs the
+    /// cutscene catalog and, the first time, the game executable (Windows x64)
+    /// for the table of contents.
     StoryNames {
         /// Print the flow tags as well.
         #[arg(long)]
@@ -2310,7 +2313,38 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let ids = cutscene::mission_ids(c.dicts.iter().filter_map(|d| cutscene::parse_dict_name(&d.name)).map(|(s, _)| s));
             let t = sixng_core::storyflow::tags(&ws)?;
             let n = sixng_core::storyflow::match_names(&t, &ids);
-            let mut v = json!({"ok": true, "missions_in_scenes": ids.len(), "named_missions": n.missions.len(), "named_arcs": n.arcs.len(), "arcs": n.arcs, "missions": n.missions});
+            let ord = sixng_core::storyflow::order(&ws, &ids)?;
+            let story_order: Vec<_> = ord
+                .sequence
+                .iter()
+                .filter_map(|id| {
+                    let m = ord.mission(id)?;
+                    Some(json!({
+                        "rank": m.rank,
+                        "main_rank": m.main_rank,
+                        "chapter": m.chapter,
+                        "chapter_label": sixng_core::storyflow::chapter_label(m.chapter),
+                        "mission": m.mission,
+                        "is_main": m.is_main,
+                        "label": n.label(id),
+                        "step": m.step,
+                        "depth": m.depth,
+                        "sub_depth": m.sub_depth,
+                    }))
+                })
+                .collect();
+            let mut v = json!({
+                "ok": true,
+                "missions_in_scenes": ids.len(),
+                "named_missions": n.missions.len(),
+                "named_arcs": n.arcs.len(),
+                "ordered_missions": ord.sequence.len(),
+                "main_missions": ord.main_count,
+                "side_missions": ord.side_count,
+                "arcs": n.arcs,
+                "missions": n.missions,
+                "story_order": story_order,
+            });
             if *tags {
                 v["tags"] = json!(t);
             }

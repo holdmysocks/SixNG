@@ -1792,9 +1792,11 @@ impl App {
             if let Some(q) = c.get("cast") {
                 self.scenes.cast_q = q.to_string();
             }
-            // --order mission: the Scenes list in mission order
-            if c.get("order") == Some("mission") {
-                self.scenes.mission_order = true;
+            // --order mission|story: the Scenes list in mission or story order
+            match c.get("order") {
+                Some("mission") => self.scenes.order_mode = scenes_view::SceneOrder::Mission,
+                Some("story") => self.scenes.order_mode = scenes_view::SceneOrder::Story,
+                _ => {}
             }
             if c.has("palette") {
                 self.palette.open = true;

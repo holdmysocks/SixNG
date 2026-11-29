@@ -9,7 +9,7 @@ use sixng_core::anim::ClipDictionary;
 pub use sixng_core::cutscene::mission_stage;
 use sixng_core::cutscene::{self, Catalog, Models, Scene};
 use sixng_core::export::{Progress, Workspace};
-use sixng_core::storyflow::Names;
+use sixng_core::storyflow::{Names, StoryOrder};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -135,6 +135,35 @@ fn load_names(ws: &Workspace, scenes: &[Scene]) -> anyhow::Result<Names> {
     sixng_core::storyflow::names(ws, &ids)
 }
 
+/// Mission story order from the story pack's flow graph.
+fn load_story_order(ws: &Workspace, scenes: &[Scene]) -> anyhow::Result<StoryOrder> {
+    let ids = cutscene::mission_ids(scenes.iter().map(|s| s.name.as_str()));
+    sixng_core::storyflow::order(ws, &ids)
+}
+
+/// Lower-case search text for one scene: its story name label and chapter label
+/// (when known) so users can filter by arc, mission name, or chapter.
+pub fn search_label(names: Option<&Names>, order: Option<&StoryOrder>, scene: &str) -> String {
+    let m = mission_stage(&scene.to_ascii_lowercase()).0;
+    let mut parts = Vec::new();
+    if let Some(l) = names.and_then(|n| n.label(&m)) {
+        parts.push(l);
+    }
+    if let Some(l) = order.and_then(|o| o.label(&m)) {
+        parts.push(l);
+    }
+    parts.join(" ").to_lowercase()
+}
+
+/// How the Scenes tab lists cutscenes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SceneOrder {
+    #[default]
+    Alpha,
+    Mission,
+    Story,
+}
+
 /// Text with its digit runs compared as numbers (`p2` before `p10`).
 fn natural(s: &str) -> Vec<(u64, String)> {
     let mut out = Vec::new();
@@ -162,6 +191,19 @@ pub fn sort_mission_order(all: &[Scene], shown: &mut [usize]) {
         let n = all[i].name.to_ascii_lowercase();
         let (m, r, k) = mission_stage(&n);
         (m, r, k, natural(&n))
+    });
+}
+
+/// Sort scene indexes in story order: main story missions in chronological
+/// flow-graph order (Prologue through the chapters), followed by side
+/// activities in unlock order, then any remaining scenes by mission name;
+/// within each mission, intro, mid scenes by number, then outro.
+pub fn sort_story_order(all: &[Scene], order: &StoryOrder, shown: &mut [usize]) {
+    shown.sort_by_cached_key(|&i| {
+        let n = all[i].name.to_ascii_lowercase();
+        let (m, r, k) = mission_stage(&n);
+        let (tier, rank) = order.sort_key(&m);
+        (tier, rank, m, r, k, natural(&n))
     });
 }
 
@@ -319,6 +361,7 @@ struct LoadedScenes {
     dialogue: Result<DialogueRows, String>,
     bank_audio: BTreeMap<String, SceneAudio>,
     names: Result<Names, String>,
+    order: Result<StoryOrder, String>,
 }
 
 type Loaded = Option<Result<LoadedScenes, String>>;
@@ -334,15 +377,17 @@ pub struct ScenesView {
     bank_audio: BTreeMap<String, SceneAudio>,
     /// Arc and mission names, or why there are none.
     names: Result<Names, String>,
-    /// Each scene's story label in lower case, for the name search.
+    /// Mission story order from the flow graph, or why there is none.
+    order: Result<StoryOrder, String>,
+    /// Each scene's story label (and chapter) in lower case, for the name search.
     labels: Vec<String>,
     error: Option<String>,
     pub name_q: String,
     pub cast_q: String,
-    /// List scenes in mission order instead of by name.
-    pub mission_order: bool,
+    /// How scenes are ordered in the list.
+    pub order_mode: SceneOrder,
     shown: Vec<usize>,
-    shown_key: (String, String, usize, bool),
+    shown_key: (String, String, usize, SceneOrder),
     sel: Option<usize>,
     scroll_to_sel: bool,
 }
@@ -359,11 +404,12 @@ impl ScenesView {
             dialogue: Ok(BTreeMap::new()),
             bank_audio: BTreeMap::new(),
             names: Ok(Names::default()),
+            order: Ok(StoryOrder::default()),
             labels: Vec::new(),
             error: None,
             name_q: String::new(),
             cast_q: String::new(),
-            mission_order: false,
+            order_mode: SceneOrder::Alpha,
             shown: Vec::new(),
             shown_key: Default::default(),
             sel: None,
@@ -401,8 +447,12 @@ impl ScenesView {
             let r = load_scenes(&ws, p.clone())
                 .map(|bundle| {
                     p("mission names", 0, 1);
+                    let names = load_names(&ws, &bundle.scenes).map_err(|e| format!("{e:#}"));
+                    p("story order", 0, 1);
+                    let order = load_story_order(&ws, &bundle.scenes).map_err(|e| format!("{e:#}"));
                     LoadedScenes {
-                        names: load_names(&ws, &bundle.scenes).map_err(|e| format!("{e:#}")),
+                        names,
+                        order,
                         scenes: Arc::new(bundle.scenes),
                         dialogue: bundle.dialogue,
                         bank_audio: bundle.bank_audio,
@@ -421,14 +471,16 @@ impl ScenesView {
         if let Some(r) = self.pending.lock().unwrap().take() {
             match r {
                 Ok(loaded) => {
-                    self.labels = match &loaded.names {
-                        Ok(n) => loaded.scenes.iter().map(|s| label(n, &s.name).unwrap_or_default().to_lowercase()).collect(),
-                        Err(_) => Vec::new(),
-                    };
+                    self.labels = loaded
+                        .scenes
+                        .iter()
+                        .map(|s| search_label(loaded.names.as_ref().ok(), loaded.order.as_ref().ok(), &s.name))
+                        .collect();
                     self.scenes = Some(loaded.scenes);
                     self.dialogue = loaded.dialogue;
                     self.bank_audio = loaded.bank_audio;
                     self.names = loaded.names;
+                    self.order = loaded.order;
                 }
                 Err(e) => self.error = Some(e),
             }
@@ -456,11 +508,16 @@ impl ScenesView {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
             return None;
         };
-        let key = (self.name_q.clone(), self.cast_q.clone(), all.len(), self.mission_order);
+        let key = (self.name_q.clone(), self.cast_q.clone(), all.len(), self.order_mode);
         if key != self.shown_key {
             self.shown = filter_labelled(&all, &self.labels, &self.name_q, &self.cast_q);
-            if self.mission_order {
-                sort_mission_order(&all, &mut self.shown);
+            match self.order_mode {
+                SceneOrder::Alpha => {}
+                SceneOrder::Mission => sort_mission_order(&all, &mut self.shown),
+                SceneOrder::Story => match &self.order {
+                    Ok(ord) if !ord.missions.is_empty() => sort_story_order(&all, ord, &mut self.shown),
+                    _ => sort_mission_order(&all, &mut self.shown),
+                },
             }
             self.shown_key = key;
             if self.sel.is_none_or(|s| !self.shown.contains(&s)) {
@@ -473,15 +530,16 @@ impl ScenesView {
             ui.heading("Scenes");
             egui::Grid::new("scenes_search").num_columns(2).show(ui, |ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut self.name_q).hint_text("words of the scene or mission name").desired_width(250.0));
+                ui.add(egui::TextEdit::singleline(&mut self.name_q).hint_text("scene, mission, or chapter (e.g. chapter 2)").desired_width(250.0));
                 ui.end_row();
                 ui.label("Cast");
                 ui.add(egui::TextEdit::singleline(&mut self.cast_q).hint_text("lucia, player_story000_01 …").desired_width(250.0)).on_hover_text("Scenes whose cast has every word: each is part of a cast member's scene handle (lucia) or model (player_story000_00 is Lucia, player_story000_01 is Jason).");
                 ui.end_row();
                 ui.label("Order");
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.mission_order, false, "A–Z");
-                    ui.selectable_value(&mut self.mission_order, true, "Mission order").on_hover_text("Missions by name; in each mission the intro (int), the mid scenes (mcs1, mcs2 …), then the outro (ext), with parts and takes in number order. This is read from the scene names: the order of the missions in the story is not known yet.");
+                    ui.selectable_value(&mut self.order_mode, SceneOrder::Alpha, "A–Z");
+                    ui.selectable_value(&mut self.order_mode, SceneOrder::Mission, "Mission order").on_hover_text("Missions by name; in each mission the intro (int), the mid scenes (mcs1, mcs2 …), then the outro (ext), with parts and takes in number order.");
+                    ui.selectable_value(&mut self.order_mode, SceneOrder::Story, "Story order").on_hover_text("Main story missions in chronological story-flow order (Prologue through the chapters, read from the story pack's flow graph), followed by side activities in unlock order and remaining scenes by name; within each mission, intro, mid scenes, and outro.");
                 });
                 ui.end_row();
             });
@@ -512,6 +570,9 @@ impl ScenesView {
             if let Err(e) = &self.names {
                 ui.label(egui::RichText::new("Mission names not available").weak().small()).on_hover_text(format!("The arc and mission names come from the story flow tags in the story pack, read through its table of contents (Windows x64, with the game executable in the game folder). {e}"));
             }
+            if let Err(e) = &self.order {
+                ui.label(egui::RichText::new("Story order not available").weak().small()).on_hover_text(format!("The mission story order comes from the story flow graph in the story pack, read through its table of contents (Windows x64, with the game executable in the game folder). {e}"));
+            }
             ui.separator();
             let row_h = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
             let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
@@ -524,8 +585,15 @@ impl ScenesView {
                 for k in rows {
                     let i = self.shown[k];
                     let s = &all[i];
-                    let story = self.names.as_ref().ok().and_then(|n| label(n, &s.name)).map(|l| format!("{l}
-")).unwrap_or_default();
+                    let m = mission_stage(&s.name.to_ascii_lowercase()).0;
+                    let ord_lbl = self.order.as_ref().ok().and_then(|o| o.label(&m));
+                    let name_lbl = self.names.as_ref().ok().and_then(|n| n.label(&m));
+                    let story = match (ord_lbl, name_lbl) {
+                        (Some(o), Some(n)) => format!("{o} — {n}\n"),
+                        (Some(o), None) => format!("{o}\n"),
+                        (None, Some(n)) => format!("{n}\n"),
+                        (None, None) => String::new(),
+                    };
                     if ui.selectable_label(self.sel == Some(i), &s.name).on_hover_text(format!("{story}{} cast, {} props, {} cameras", s.cast.len(), s.props.len(), s.cameras.len())).clicked() {
                         self.sel = Some(i);
                     }
@@ -542,14 +610,14 @@ impl ScenesView {
             });
             let bank_audio = self.bank_audio.get(&s.name);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                act = scene_ui(ui, s, self.names.as_ref().ok(), dialogue.map_err(String::as_str), bank_audio);
+                act = scene_ui(ui, s, self.names.as_ref().ok(), self.order.as_ref().ok(), dialogue.map_err(String::as_str), bank_audio);
             });
         });
         act
     }
 }
 
-fn scene_ui(ui: &mut egui::Ui, s: &Scene, names: Option<&Names>, dialogue: Result<&[DialogueRow], &str>, bank_audio: Option<&SceneAudio>) -> Option<Action> {
+fn scene_ui(ui: &mut egui::Ui, s: &Scene, names: Option<&Names>, order: Option<&StoryOrder>, dialogue: Result<&[DialogueRow], &str>, bank_audio: Option<&SceneAudio>) -> Option<Action> {
     let mut act = None;
     ui.heading(&s.name);
     egui::Grid::new("scene_facts").num_columns(2).show(ui, |ui| {
@@ -565,6 +633,11 @@ fn scene_ui(ui: &mut egui::Ui, s: &Scene, names: Option<&Names>, dialogue: Resul
         if let Some(l) = names.and_then(|n| n.label(&m)) {
             ui.label("Story");
             ui.label(egui::RichText::new(l).strong()).on_hover_text("Arc and mission names from the story flow tags (for example FlowHarborBoatRaceComplete), paired with the mission id because the id is a short form of the tag's words. Only tags that fit one id are used, so some missions have only their arc's name and some have none.");
+            ui.end_row();
+        }
+        if let Some(o) = order.and_then(|ord| ord.label(&m)) {
+            ui.label("Story order");
+            ui.label(egui::RichText::new(o).strong()).on_hover_text("Chapter and progression position derived from the story pack's directed flow graph.");
             ui.end_row();
         }
         ui.label("Mission");
@@ -960,6 +1033,39 @@ mod tests {
         sort_mission_order(&all, &mut shown);
         let got: Vec<&str> = shown.iter().map(|&i| all[i].name.as_str()).collect();
         assert_eq!(got, ["air_w_ext_p1_t01", "air_x_int_p1_t01", "air_x_int_p1_t01_x1", "air_x_mcs2_a_p2_t01", "air_x_mcs2_a_p2_t01_x1", "air_x_mcs2_a_p10_t01", "air_x_mcs10_a_p1_t01", "air_x_ext_p1_t01"]);
+    }
+
+    #[test]
+    fn story_order_sorts_main_then_side_then_unordered_and_preserves_stages() {
+        use sixng_core::storyflow::MissionOrder;
+        let names = [
+            "zz_misc_int_p1_t01",
+            "hbr_side_int_p1_t01",
+            "hbr_late_ext_p1_t01",
+            "hbr_late_int_p1_t01",
+            "hbr_early_mcs1_p1_t01",
+            "hbr_early_int_p1_t01",
+        ];
+        let all: Vec<Scene> = names.iter().map(|n| scene(n, vec![])).collect();
+        let mut ord = StoryOrder::default();
+        ord.missions.insert("hbr_early".into(), MissionOrder { mission: "hbr_early".into(), main_rank: Some(1), rank: 1, chapter: 0, is_main: true, step: 1, depth: 5, sub_depth: 0 });
+        ord.missions.insert("hbr_late".into(), MissionOrder { mission: "hbr_late".into(), main_rank: Some(2), rank: 2, chapter: 2, is_main: true, step: 10, depth: 200, sub_depth: 0 });
+        ord.missions.insert("hbr_side".into(), MissionOrder { mission: "hbr_side".into(), main_rank: None, rank: 3, chapter: 1, is_main: false, step: 3, depth: 50, sub_depth: 0 });
+        let mut shown: Vec<usize> = (0..all.len()).collect();
+        sort_story_order(&all, &ord, &mut shown);
+        let got: Vec<&str> = shown.iter().map(|&i| all[i].name.as_str()).collect();
+        assert_eq!(got, [
+            "hbr_early_int_p1_t01",
+            "hbr_early_mcs1_p1_t01",
+            "hbr_late_int_p1_t01",
+            "hbr_late_ext_p1_t01",
+            "hbr_side_int_p1_t01",
+            "zz_misc_int_p1_t01",
+        ]);
+
+        let labels: Vec<String> = all.iter().map(|s| search_label(None, Some(&ord), &s.name)).collect();
+        assert_eq!(filter_labelled(&all, &labels, "prologue", ""), vec![4, 5]);
+        assert_eq!(filter_labelled(&all, &labels, "chapter 2", ""), vec![2, 3]);
     }
 
     #[test]
