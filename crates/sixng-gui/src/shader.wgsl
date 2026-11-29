@@ -1920,11 +1920,23 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
                     a = clamp(sum, 0.0, 1.0);
                     c = (ST[k].c0.rgb * t.r + ST[k].c1.rgb * t.g + ST[k].c2.rgb * t.b) / max(sum, 0.0001);
                 }
-                a = a * o.z;
+                let on_glass = cls == 5u || cls == 6u;
+                a = a * o.z * select(1.0, ST[k].pa.w, on_glass);
                 albedo = mix(albedo, c, a);
                 metal = metal * (1.0 - a);
                 rough = mix(rough, 0.45, a);
                 pearl = pearl * (1.0 - a);
+                if (on_glass) {
+                    alpha = mix(alpha, 1.0, a);
+                }
+                let em_s = select(
+                    max(ST[k].c0.w, max(ST[k].c1.w, ST[k].c2.w)),
+                    (ST[k].c0.w * t.r + ST[k].c1.w * t.g + ST[k].c2.w * t.b) / max(t.r + t.g + t.b, 0.0001),
+                    (fl.x & 2u) != 0u
+                );
+                if (em_s > 0.0) {
+                    emissive += c * (em_s * a * 2.5);
+                }
             }
             if ((fl.x & 8u) != 0u) {
                 // the selected sticker's border, about two pixels wide

@@ -253,14 +253,19 @@ fn mix_skin(j: [[u16; 4]; 3], wt: [[u8; 4]; 3], w: [f32; 3]) -> ([u16; 4], [u8; 
 
 /// Whether a vehicle shader keeps the sticker zone of a vertex in the first
 /// byte of the first colour stream (`_COLOR0`) rather than the fourth byte
-/// of the second (`_COLOR1`). The vehicle glass shaders
-/// (`standard_vehicle_glass`, `_crack`, `_windshield`) read the zone table
-/// like the body shaders, keyed by a flat vertex byte that the meshes fill
-/// from that stream: on the Buffalo, 93/94 are the windscreen halves, 97/98
-/// the rear screen's and 101-108 the side windows. Their `_COLOR1` byte 3
-/// holds 0-3 only.
+/// of the second (`_COLOR1`). Both the vehicle glass shaders
+/// (`standard_vehicle_glass`, `_crack`, `_windshield`) and the vehicle alpha
+/// shaders (`standard_vehicle_alpha`, `_secmo`, `_simple`,
+/// `standard_vehicle_iridescence_alpha`) share that pixel-shader family and
+/// read the sticker zone table keyed by `_COLOR0` byte 0: on the Buffalo,
+/// 93/94 are the windscreen halves, 97/98 the rear screen's, 101-108 the side
+/// windows, and 108/109 on `standard_vehicle_alpha` (`389206d1`) with lamp
+/// lenses marked 63 (no sticker). Their `_COLOR1` byte 3 holds unrelated
+/// per-vertex data.
 pub fn zone_in_colour0(shader: &str) -> bool {
     shader.starts_with("standard_vehicle_glass")
+        || shader.starts_with("standard_vehicle_alpha")
+        || shader == "standard_vehicle_iridescence_alpha"
 }
 
 /// The decal mesh of one sticker on the primitives of one model. `skip`:
@@ -360,11 +365,21 @@ pub fn decal_prim(prims: &[TriPrim], skip: &dyn Fn(&TriPrim) -> bool, glass: &dy
 /// its model's name and bone (`tyre_car_001_hi@wheel_lf`: a sticker for
 /// the tyre goes on all four). Returns one report per sticker.
 pub fn add(groups: &mut [NodeGroup], materials: &mut Vec<Material>, decals: &[Decal]) -> Vec<Value> {
-    // the model's own decal meshes (bolts, markers; shader 389206d1) have
-    // the second colour stream too, but its bytes are not zones there
-    let skip_at: Vec<bool> = materials.iter().map(|m| m.name.ends_with("389206d1")).collect();
-    let skip = |p: &TriPrim| p.material.is_some_and(|m| skip_at.get(m).copied().unwrap_or(false));
-    let glass_at: Vec<bool> = materials.iter().map(|m| m.extras["shader_name"].as_str().or(m.extras["classification"]["shader"].as_str()).is_some_and(zone_in_colour0)).collect();
+    // vehicle glass and alpha shaders (including 389206d1 standard_vehicle_alpha)
+    // keep their sticker zone in _COLOR0 byte 0 (with 63 = no sticker on lamp
+    // lenses), not _COLOR1 byte 3
+    let skip = |_p: &TriPrim| false;
+    let glass_at: Vec<bool> = materials
+        .iter()
+        .map(|m| {
+            m.extras["shader_name"]
+                .as_str()
+                .or(m.extras["classification"]["shader"].as_str())
+                .is_some_and(zone_in_colour0)
+                || m.name.ends_with("389206d1")
+                || m.name.ends_with("fa9cc069")
+        })
+        .collect();
     let glass = |p: &TriPrim| p.material.is_some_and(|m| glass_at.get(m).copied().unwrap_or(false));
     let mut reports = Vec::new();
     for (n, d) in decals.iter().enumerate() {
@@ -481,7 +496,12 @@ mod tests {
         assert!(decal_prim(&[w.clone()], &|_| false, &|_| false, &d, 0.001).is_none());
         let p = decal_prim(&[w], &|_| false, &|_| true, &d, 0.001).unwrap();
         assert!(!p.indices.is_empty());
-        assert!(zone_in_colour0("standard_vehicle_glass_windshield") && !zone_in_colour0("vehicle_paint_generic"));
+        assert!(zone_in_colour0("standard_vehicle_glass_windshield"));
+        assert!(zone_in_colour0("standard_vehicle_alpha"));
+        assert!(zone_in_colour0("standard_vehicle_alpha_simple"));
+        assert!(zone_in_colour0("standard_vehicle_iridescence_alpha"));
+        assert!(!zone_in_colour0("standard_vehicle_2lyr"));
+        assert!(!zone_in_colour0("vehicle_paint_generic"));
     }
 
     #[test]

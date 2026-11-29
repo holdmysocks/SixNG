@@ -1325,17 +1325,21 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
                     v[i].col = c[i];
                 }
             }
-            if let Some(a) = at["_COLOR1"].as_u64() {
+            // vehicle glass and alpha shaders keep their sticker zone in
+            // `_COLOR0` byte 0 rather than `_COLOR1` byte 3
+            let col0 = p["material"]
+                .as_u64()
+                .and_then(|m| zone_in_col0.get(m as usize).copied())
+                .unwrap_or(false)
+                && at["_COLOR0"].as_u64().is_some();
+            if col0 {
+                for i in 0..n {
+                    v[i].zone = [v[i].col[0], 0, 1, 0];
+                }
+            } else if let Some(a) = at["_COLOR1"].as_u64() {
                 let c = d.u8x4(a as usize)?;
-                // vehicle glass keeps its zone in the first colour stream
-                let col0 = p["material"]
-                    .as_u64()
-                    .and_then(|m| zone_in_col0.get(m as usize).copied())
-                    .unwrap_or(false)
-                    && at["_COLOR0"].as_u64().is_some();
                 for i in 0..n.min(c.len()) {
-                    let z = if col0 { v[i].col[0] } else { c[i][3] };
-                    v[i].zone = [z, 0, 1, 0];
+                    v[i].zone = [c[i][3], 0, 1, 0];
                 }
             }
             if let Some(a) = at["_REGION"].as_u64() {
@@ -1435,11 +1439,12 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
             });
         }
     }
-    // Sticker zones are a matter of the body surfaces. Decal meshes (bolts,
-    // markers, reflective strips) carry the same stream, but its fourth
-    // byte is not a zone there: they take no stickers.
+    // Sticker zones are a matter of the body, glass and vehicle-alpha
+    // surfaces (`389206d1` reads `_COLOR0` byte 0 above, with 63 = no sticker
+    // on lamp lenses). General decal meshes carry `_COLOR1` for other uses and
+    // take no stickers.
     for me in meshes.iter_mut() {
-        if me.material.and_then(|k| materials.get(k)).is_some_and(|m| m.decal.is_some() || m.shader_hash == "389206d1") {
+        if me.material.and_then(|k| materials.get(k)).is_some_and(|m| m.decal.is_some()) {
             me.verts.iter_mut().for_each(|v| v.zone = [0; 4]);
         }
     }

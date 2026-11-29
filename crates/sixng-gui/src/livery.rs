@@ -2,7 +2,7 @@
 //!
 //! A vehicle's panels are numbered: every vertex carries a **sticker zone**
 //! (the fourth byte of the model's second colour stream, GLB `_COLOR1`; on
-//! vehicle glass the first byte of `_COLOR0`), and
+//! vehicle glass and alpha shaders the first byte of `_COLOR0`), and
 //! the game's two-layer vehicle shader draws a sticker on the zones it is
 //! given where a transformed mesh UV lies between 0 and 1:
 //! `u = U*a + V*b + ou`, `v = U*c + V*d + ov`. The viewer draws stickers the
@@ -25,8 +25,8 @@
 //! panel is unwrapped in and onto zones of other models (`Sticker::also`:
 //! from the cab onto a fitted box). The game has no such layer.
 //!
-//! The game's own liveries (brands) are not drawn: the rule that turns a
-//! brand's layout numbers into a place on the panel is not decoded.
+//! The game's own liveries (brands) can be applied directly from
+//! `sixng_core::vehstickers::liveries` through the Liveries panel (`livery_ui`).
 //!
 //! The panel that edits the placements is in `livery_ui`.
 
@@ -72,6 +72,18 @@ impl Picture {
 fn one() -> f32 {
     1.0
 }
+fn is_one(v: &f32) -> bool {
+    (*v - 1.0).abs() < 1e-6
+}
+fn one_u8() -> u8 {
+    1
+}
+fn is_one_u8(v: &u8) -> bool {
+    *v == 1
+}
+fn is_zero3(v: &[f32; 3]) -> bool {
+    v.iter().all(|x| *x == 0.0)
+}
 fn yes() -> bool {
     true
 }
@@ -111,6 +123,15 @@ pub struct Sticker {
     /// sRGB.
     #[serde(default = "white3")]
     pub colours: [[u8; 3]; 3],
+    /// Game draw-order layer (0 = underlay/stripes, 1 = normal, 2-3 = top).
+    #[serde(default = "one_u8", skip_serializing_if = "is_one_u8")]
+    pub layer: u8,
+    /// Per-channel emissive strength (`emissiveRed/Green/Blue`, 0..1).
+    #[serde(default, skip_serializing_if = "is_zero3")]
+    pub emissive: [f32; 3],
+    /// Alpha scale on vehicle glass (`glassAlpha`, 0..1).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub glass_alpha: f32,
     #[serde(default = "one")]
     pub opacity: f32,
     #[serde(default = "yes")]
@@ -155,7 +176,7 @@ pub struct Also {
 
 impl Sticker {
     pub fn new(picture: Picture) -> Sticker {
-        Sticker { name: String::new(), picture, model: String::new(), zones: Vec::new(), uv_set: 1, centre: [0.5, 0.5], size: [1.0, 1.0], rotation: 0.0, mirror: false, mask: false, colours: white3(), opacity: 1.0, visible: true, shader_uv: None, game_uv: None, flat: false, from: Side::Panels, also: Vec::new(), projection: None, fresh: true }
+        Sticker { name: String::new(), picture, model: String::new(), zones: Vec::new(), uv_set: 1, centre: [0.5, 0.5], size: [1.0, 1.0], rotation: 0.0, mirror: false, mask: false, colours: white3(), layer: 1, emissive: [0.0; 3], glass_alpha: 1.0, opacity: 1.0, visible: true, shader_uv: None, game_uv: None, flat: false, from: Side::Panels, also: Vec::new(), projection: None, fresh: true }
     }
 }
 
@@ -824,9 +845,11 @@ pub struct Record {
     /// sticker, 16 laid on flat (`pa`, `pb`, `pn` instead of `m`); y: model slot; z: UV set; in the first record (the header)
     /// x is the number of records after it
     pub flags: [u32; 4],
+    /// Linear RGB of the three colour channels; `.w` carries per-channel
+    /// emissive strength (`emissiveRed`, `emissiveGreen`, `emissiveBlue`).
     pub c: [[f32; 4]; 3],
-    /// A flat sticker: A, B and N of `ZoneSet::projection` (w unused; ou
-    /// and ov are in `o`).
+    /// A flat sticker: A, B and N of `ZoneSet::projection` (`pa.w` carries
+    /// `glass_alpha` for all stickers; ou and ov are in `o`).
     pub pa: [f32; 4],
     pub pb: [f32; 4],
     pub pn: [f32; 4],
@@ -898,6 +921,11 @@ pub fn records(l: &mut Livery, zones: &Zones, layer_of: &dyn Fn(&Picture) -> Opt
                 flags |= 4;
             }
         }
+        let mut c = s.colours.map(lin);
+        for k in 0..3 {
+            c[k][3] = s.emissive[k].clamp(0.0, 1.0);
+        }
+        let ga = s.glass_alpha.clamp(0.0, 1.0);
         let mut rec = Record {
             zones: zone_bits(&s.zones),
             m: [uv[0], uv[1], uv[2], uv[3]],
@@ -905,14 +933,15 @@ pub fn records(l: &mut Livery, zones: &Zones, layer_of: &dyn Fn(&Picture) -> Opt
             // UV sets 2 and 3 only for the game's own placements (hand
             // placing measures the zones in the first two)
             flags: [flags, slot as u32, s.uv_set.min(if s.game_uv.is_some() { 3 } else { 1 }) as u32, 0],
-            c: s.colours.map(lin),
+            c,
+            pa: [0.0, 0.0, 0.0, ga],
             ..Default::default()
         };
         if let Some(p) = flat {
             rec.flags[0] |= 16;
             rec.o[0] = p[3];
             rec.o[1] = p[7];
-            rec.pa = [p[0], p[1], p[2], 0.0];
+            rec.pa = [p[0], p[1], p[2], ga];
             rec.pb = [p[4], p[5], p[6], 0.0];
             rec.pn = [p[8], p[9], p[10], 0.0];
         }

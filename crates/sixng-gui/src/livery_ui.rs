@@ -270,7 +270,7 @@ fn read_list(game: &str, work: &str, cache: &Path) -> Result<Vec<GameSticker>, S
 /// The game's liveries of every vehicle, from the viewer's cache or (once)
 /// from the game files.
 fn read_brands(game: &str, work: &str, cache: &Path) -> Result<Brands, String> {
-    let file = cache.join("vehicle_liveries_f4.json");
+    let file = cache.join("vehicle_liveries_f5.json");
     let mut b = match std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Brands>(&b).ok()) {
         Some(b) => b,
         None => {
@@ -310,10 +310,11 @@ fn brands_of<'b>(all: &'b Brands, vehicle: &str) -> &'b [serde_json::Value] {
 
 /// A brand's stickers as placements with the game's own transform. The
 /// layout's UV mode k (1..4) picks the mesh's UV set k - 1, as the paint
-/// shader does.
+/// shader does. Stickers are stably sorted by their `layer` (0 underlay/stripes
+/// -> 1 normal -> 2-3 top) so background stripes never cover foreground logos.
 fn brand_stickers(brand: &serde_json::Value, variant: usize) -> Vec<Sticker> {
     let title = brand["name"].as_str().or(brand["brand"].as_str()).unwrap_or("").to_string();
-    brand["stickers"]
+    let mut out: Vec<Sticker> = brand["stickers"]
         .as_array()
         .into_iter()
         .flatten()
@@ -332,6 +333,11 @@ fn brand_stickers(brand: &serde_json::Value, variant: usize) -> Vec<Sticker> {
             s.zones = l["zones"].as_array()?.iter().filter_map(|z| z.as_u64().map(|z| z as u8)).collect();
             s.uv_set = l["uv_mode"].as_u64().unwrap_or(1).clamp(1, 4) as u8 - 1;
             s.mask = e["mask"].as_bool().unwrap_or(false);
+            s.layer = e["layer"].as_u64().unwrap_or(1).min(3) as u8;
+            if let Some(em) = e["emissive"].as_array().filter(|em| em.len() == 3) {
+                s.emissive = std::array::from_fn(|k| em[k].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32);
+            }
+            s.glass_alpha = e["glass_alpha"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
             // Only a colour mask takes the layout's colours. A picture with
             // its own colours keeps them: most such stickers (1,899 of 2,444)
             // list three zero colours, which would draw them black.
@@ -342,8 +348,10 @@ fn brand_stickers(brand: &serde_json::Value, variant: usize) -> Vec<Sticker> {
             s.fresh = false;
             Some(s)
         })
-        .take(MAX_STICKERS)
-        .collect()
+        .collect();
+    out.sort_by_key(|s| s.layer);
+    out.truncate(MAX_STICKERS);
+    out
 }
 
 /// A picture as it will look on the vehicle, over a dark checker: a colour
@@ -1574,5 +1582,55 @@ impl State {
             dir = -dir;
         }
         livery::pick(model, eye, dir, Some(&self.ed.posed.3))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn brand_stickers_sorts_by_layer_and_reads_emissive_and_glass_alpha() {
+        let brand = json!({
+            "name": "TEST_BRAND",
+            "stickers": [
+                {
+                    "sticker": "logo_top",
+                    "texture": "0000000000000001",
+                    "uv": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    "layout": { "zones": [24], "uv_mode": 3 },
+                    "mask": true,
+                    "colours": ["ffff0000", "ff00ff00", "ff0000ff"],
+                    "layer": 2,
+                    "emissive": [1.0, 0.5, 0.0],
+                    "glass_alpha": 0.95
+                },
+                {
+                    "sticker": "stripe_underlay",
+                    "texture": "0000000000000002",
+                    "uv": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    "layout": { "zones": [24], "uv_mode": 3 },
+                    "mask": false,
+                    "layer": 0
+                },
+                {
+                    "sticker": "mid_default",
+                    "texture": "0000000000000003",
+                    "uv": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    "layout": { "zones": [24], "uv_mode": 3 },
+                    "mask": false
+                }
+            ]
+        });
+        let out = brand_stickers(&brand, 0);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].layer, out[1].layer, out[2].layer), (0, 1, 2));
+        assert!(out[0].name.ends_with("stripe_underlay"));
+        assert!(out[1].name.ends_with("mid_default"));
+        assert!(out[2].name.ends_with("logo_top"));
+        assert_eq!(out[2].emissive, [1.0, 0.5, 0.0]);
+        assert!((out[2].glass_alpha - 0.95).abs() < 1e-6);
+        assert_eq!(out[1].glass_alpha, 1.0);
     }
 }

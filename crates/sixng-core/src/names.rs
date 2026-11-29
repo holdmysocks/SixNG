@@ -101,7 +101,13 @@ pub const DERIVED_EXACT: &[&str] = &["fMass", "fInitialDragCoeff", "fDriveBiasFr
     // layered-material library (root 8419ab01, `matlib`) and the wardrobe's second preset field.
     // One- to three-word PascalCase search, 2026-11-23
     "Tiles", "TileName", "TileNameOverrides", "TilePresets", "TilePresetNames", "TransmissionProfiles", "TransmissionProfileName", "TransmissionProfileOverrides",
-    "FloatParameters", "ColorParameters", "UIntParameters", "TextureNameParameters", "garmentPreset"];
+    "FloatParameters", "ColorParameters", "UIntParameters", "TextureNameParameters", "garmentPreset",
+    // vehicle sticker records (ed9cf5df), sticker entries (86cdf3df) and
+    // layout records (e2d9c73a): case-sensitive joaat matches verified against
+    // the game executable's runtime struct descriptors, 2026-11-29
+    "AspectRatio", "Indices", "ScaleX", "ScaleY", "SizeCategory", "TranslationX", "TranslationY", "UVSet",
+    "backsideAlpha", "materialTextureHash64", "normalTextureHash64", "retroBlue", "retroGreen", "retroRed",
+    "singleSticker", "sizeCategory", "useBaseTexture", "useMaterialTexture", "useNormalTexture"];
 
 /// Meta field and struct names matched against the executable's parser
 /// table (`names_exe.txt`, case-sensitive joaat; see the file's header).
