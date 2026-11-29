@@ -4396,6 +4396,7 @@ pub(crate) fn load_model(
             force: false,
             skip_embedded_textures: false,
             lod: sixng_core::export::LodSelection::Default,
+            obj: false,
             body_shape: Vec::new(),
             head_skin: 0,
             animal_coat: 0,

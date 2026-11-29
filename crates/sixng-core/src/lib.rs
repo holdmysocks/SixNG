@@ -40,6 +40,7 @@ pub mod hairtables;
 pub mod hairtone;
 pub mod game;
 pub mod gltf;
+pub mod obj;
 pub mod groom;
 pub mod cloth;
 pub mod text;

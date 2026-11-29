@@ -142,6 +142,10 @@ struct OutArgs {
     /// writes every populated internal LOD of each selected entry.
     #[arg(long)]
     lod: Option<String>,
+    /// Also write Wavefront .obj + .mtl beside each exported .glb (mesh and
+    /// materials only; OBJ has no skeleton, skin weights, or animation).
+    #[arg(long)]
+    obj: bool,
 }
 
 impl OutArgs {
@@ -161,6 +165,7 @@ impl OutArgs {
                     std::process::exit(2);
                 }
             },
+            obj: self.obj,
             body_shape: match self.body_shape.as_deref().map(sixng_core::bodyshape::parse_spec) {
                 None => Vec::new(),
                 Some(Ok(v)) => v,
@@ -649,6 +654,10 @@ enum Cmd {
         /// given, one GLB is written per level (`<name>_lod<N>.glb`).
         #[arg(long)]
         lod: Option<String>,
+        /// Also write Wavefront .obj + .mtl beside the exported .glb (or pass
+        /// `-o <file.obj>` to write OBJ + MTL only).
+        #[arg(long)]
+        obj: bool,
     },
     Vehicles {
         /// Archive (default packs).
@@ -1047,6 +1056,11 @@ enum Cmd {
         /// (`<name>_lod<N>.glb`).
         #[arg(long)]
         lod: Option<String>,
+        /// Also write Wavefront .obj + .mtl beside the exported .glb (or pass
+        /// `-o <file.obj>` to write OBJ + MTL only; OBJ has no skeleton or
+        /// animation).
+        #[arg(long)]
+        obj: bool,
         /// Body shape, as for extract (e.g. "gcweightbelly=0.5"). Without it a
         /// --look outfit is posed in its own body-shape preset (from
         /// common.rpf's body-type XML; "gcweightback=0" for neutral).
@@ -1802,7 +1816,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, body_shape, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let prefix = character.to_ascii_lowercase();
@@ -1960,7 +1974,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 },
                 (None, None) => None,
             };
-            let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone() };
+            let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj };
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
             }
@@ -2997,7 +3011,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -3026,7 +3040,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: None, lod: lod.clone() };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: None, lod: lod.clone(), obj: *obj };
             let (decals, left) = match livery {
                 Some(f) => {
                     let f = if f.as_os_str().is_empty() { sixng_core::vehlivery::saved_file(&ws.work, &want) } else { f.clone() };

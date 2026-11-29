@@ -530,6 +530,8 @@ struct App {
     head_skin: usize,
     /// Selected LOD for Archives tab exports (`None` = All LODs, `Some(n)` = LOD `n`).
     extract_lod: Option<usize>,
+    /// Also write Wavefront `.obj` + `.mtl` during Archives tab exports.
+    extract_obj: bool,
     tab: Tab,
     model: model_view::ModelView,
     cli: Cli,
@@ -674,6 +676,7 @@ impl App {
             body_shape: String::new(),
             head_skin: 0,
             extract_lod: None,
+            extract_obj: false,
         };
         a.map3d.load_settings();
         a.refresh();
@@ -972,6 +975,7 @@ Optional layers not exported yet (the map works without them): {}.", opt.join(",
                 None => export::LodSelection::Default,
                 Some(n) => export::LodSelection::Only(vec![n]),
             },
+            obj: self.extract_obj,
             body_shape,
             head_skin: self.head_skin,
             animal_coat: 0,
@@ -1563,6 +1567,8 @@ impl App {
                     })
                     .response
                     .on_hover_text("LOD level to export for extracted models (0 = highest detail, 3 = lowest poly).");
+                ui.checkbox(&mut self.extract_obj, "+ OBJ")
+                    .on_hover_text("Also write Wavefront .obj + .mtl beside each exported .glb (mesh and materials only).");
                 if ui.button("Clear selection").clicked() {
                     self.selected.clear();
                 }

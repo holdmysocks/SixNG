@@ -2275,7 +2275,7 @@ impl ModelView {
     /// `lod`: `Some(n)` exports LOD `n` (0 = highest detail); `None` exports
     /// all available LOD levels (`--lod all`).
     /// Returns the file name and the job arguments.
-    pub(crate) fn outfit_export(&self, id: &str, out_root: &str, lod: Option<usize>) -> Option<(String, Vec<String>)> {
+    pub(crate) fn outfit_export(&self, id: &str, out_root: &str, lod: Option<usize>, obj: bool) -> Option<(String, Vec<String>)> {
         let (archive, prefix) = id.split_once("#outfit:")?;
         let prefix = prefix.split('#').next().unwrap_or(prefix);
         let shown = self.look_of(id);
@@ -2304,6 +2304,9 @@ impl ModelView {
             None => args.extend(["--lod".into(), "all".into()]),
             Some(n) if n > 0 => args.extend(["--lod".into(), n.to_string()]),
             Some(_) => {}
+        }
+        if obj {
+            args.push("--obj".into());
         }
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
@@ -10397,6 +10400,7 @@ fn export_load_shaped(
         force: head || shaped || !skins.is_empty() || !decorations.is_empty() || stale_deco || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
         skip_embedded_textures: false,
         lod: export::LodSelection::Default,
+        obj: false,
         body_shape,
         head_skin: HEAD_SKIN.load(std::sync::atomic::Ordering::Relaxed),
         animal_coat,
@@ -10555,21 +10559,24 @@ mod tests {
     }
 
     #[test]
-    fn outfit_export_encodes_requested_lod() {
+    fn outfit_export_encodes_requested_lod_and_obj() {
         let mv = super::ModelView::new("", "");
-        let (f0, a0) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0)).unwrap();
+        let (f0, a0) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
         assert_eq!(f0, "cs_ali.glb");
         assert!(!a0.iter().any(|x| x == "--lod"));
+        assert!(!a0.iter().any(|x| x == "--obj"));
 
-        let (f2, a2) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(2)).unwrap();
+        let (f2, a2) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(2), true).unwrap();
         assert_eq!(f2, "cs_ali_lod2.glb");
         let idx = a2.iter().position(|x| x == "--lod").unwrap();
         assert_eq!(a2[idx + 1], "2");
+        assert!(a2.iter().any(|x| x == "--obj"));
 
-        let (fall, aall) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", None).unwrap();
+        let (fall, aall) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", None, false).unwrap();
         assert_eq!(fall, "cs_ali.glb");
         let idx = aall.iter().position(|x| x == "--lod").unwrap();
         assert_eq!(aall[idx + 1], "all");
+        assert!(!aall.iter().any(|x| x == "--obj"));
     }
 
     #[test]

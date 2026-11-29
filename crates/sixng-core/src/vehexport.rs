@@ -649,16 +649,35 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
         bail!("nothing to export for {model}");
     }
     let stickers = crate::vehlivery::add(&mut groups, &mut materials, livery);
-    let extras = json!({"vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"], "colour": cfg["colour"], "paint_coat": paint_coat, "coordinate_system": crate::export::COORDS});
-    let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true });
-    crate::atomic::write(out, &glb)?;
-    Ok(json!({
-        "glb": out, "bytes": glb.len(), "vehicle": model, "lod": requested_lod, "available_lods": base_stem.tier_count(), "configuration": config, "configurations": configs.len(),
+    let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+    let write_obj = out_is_obj || o.obj;
+    let glb_len = if !out_is_obj {
+        let extras = json!({"vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"], "colour": cfg["colour"], "paint_coat": paint_coat, "coordinate_system": crate::export::COORDS});
+        let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true });
+        crate::atomic::write(out, &glb)?;
+        Some(glb.len())
+    } else {
+        None
+    };
+    let (obj_written, mtl_written) = if write_obj {
+        let obj_path = if out_is_obj { out.to_path_buf() } else { out.with_extension("obj") };
+        let (op, mp) = crate::obj::write_obj_mtl(&obj_path, &model, &groups, &materials)?;
+        (Some(op), Some(mp))
+    } else {
+        (None, None)
+    };
+    let mut rep = json!({
+        "glb": (!out_is_obj).then_some(out), "bytes": glb_len.unwrap_or(0), "vehicle": model, "lod": requested_lod, "available_lods": base_stem.tier_count(), "configuration": config, "configurations": configs.len(),
         "pieces": reports, "joints": joints.len(), "stock_triangles_replaced": dropped,
         "part_colours": if look.is_some() { "the configuration's" } else { "as exported (the vehicle has no part colours per configuration)" },
         "paint": paint, "paint_coat": paint_coat, "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
         "livery": if livery.is_empty() { Value::Null } else { json!({"stickers": stickers, "note": "each sticker is a mesh of its own, cut out of the faces under it and lifted off them (0.8 mm, 0.2 mm more per sticker), with the picture as a blended material"}) },
-    }))
+    });
+    if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
+        rep["obj"] = json!(op);
+        rep["mtl"] = json!(mp);
+    }
+    Ok(rep)
 }
 
 /// The parts of a vehicle that have models, for `sixng vehicle

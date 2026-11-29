@@ -1047,10 +1047,29 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
         groups.clear();
         materials.clear();
     }
-    let extras = serde_json::json!({"outfit": name, "lod": lod, "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
-    let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true };
-    let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
-    crate::atomic::write(out, &glb)?;
+    let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+    let write_obj = out_is_obj || o.obj;
+    let glb_len = if !out_is_obj {
+        let extras = serde_json::json!({"outfit": name, "lod": lod, "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
+        let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true };
+        let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
+        crate::atomic::write(out, &glb)?;
+        Some(glb.len())
+    } else {
+        None
+    };
+    let (obj_written, mtl_written) = if write_obj {
+        if anim_only {
+            warnings.push("OBJ export skipped: --anim-only writes skeleton/animation only (OBJ has no skeleton)".into());
+            (None, None)
+        } else {
+            let obj_path = if out_is_obj { out.to_path_buf() } else { out.with_extension("obj") };
+            let (op, mp) = crate::obj::write_obj_mtl(&obj_path, name, &groups, &materials)?;
+            (Some(op), Some(mp))
+        }
+    } else {
+        (None, None)
+    };
     // weighted influences whose bone is in no skeleton (weight moved by the writer)
     let unresolved_of = |p: &TriPrim| -> usize {
         let sets = [(&p.joints, &p.weights), (&p.joints1, &p.weights1)];
@@ -1060,15 +1079,20 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
         r["unresolved_influences"] = g.prims.iter().map(unresolved_of).sum::<usize>().into();
     }
     let unresolved: usize = groups.iter().flat_map(|g| &g.prims).map(unresolved_of).sum();
-    Ok(serde_json::json!({
-        "glb": out, "bytes": glb.len(), "outfit": name, "lod": lod, "available_lods": max_available_lods, "parts": reports, "joints": joints.len(),
+    let mut rep = serde_json::json!({
+        "glb": (!out_is_obj).then_some(out), "bytes": glb_len.unwrap_or(0), "outfit": name, "lod": lod, "available_lods": max_available_lods, "parts": reports, "joints": joints.len(),
         "renamed_joints": joints.iter().filter(|j| j.name.contains('.')).map(|j| j.name.clone()).collect::<Vec<_>>(),
         "joint_roots": joints.iter().filter(|j| j.parent.is_none()).map(|j| j.name.clone()).collect::<Vec<_>>(),
         "unresolved_influences": unresolved,
         "attached": attached.iter().map(|(part, root, at)| serde_json::json!({"part": part, "root": root, "on": at})).collect::<Vec<_>>(),
         "jaw_keys": jaw_keys,
         "clip": clip_report, "warnings": warnings,
-    }))
+    });
+    if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
+        rep["obj"] = serde_json::json!(op);
+        rep["mtl"] = serde_json::json!(mp);
+    }
+    Ok(rep)
 }
 
 #[cfg(test)]
@@ -1194,7 +1218,7 @@ mod tests {
         let parts = outfit_parts(&ix, "player_story000_00");
         assert!(parts.len() >= 5, "{} parts", parts.len());
         let out = std::env::temp_dir().join("sixng_outfit_real").join("outfit.glb");
-        let o = ExportOptions { out: out.parent().unwrap().into(), png: false, dds: false, raw: false, force: true, skip_embedded_textures: true, lod: crate::export::LodSelection::Default, body_shape: vec![], head_skin: 0, animal_coat: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
+        let o = ExportOptions { out: out.parent().unwrap().into(), png: false, dds: false, raw: false, force: true, skip_embedded_textures: true, lod: crate::export::LodSelection::Default, obj: false, body_shape: vec![], head_skin: 0, animal_coat: 0, paint: None, tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default() };
         let r = export_outfit(&a, &parts, "player_story000_00", &out, &o, &[(&d, clip)], false, false).unwrap();
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         assert_eq!(r["unresolved_influences"], 0);

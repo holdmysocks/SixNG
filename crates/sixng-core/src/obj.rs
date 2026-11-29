@@ -1,0 +1,383 @@
+//! Wavefront OBJ + MTL writer.
+//!
+//! Converts the same [`NodeGroup`] / [`Material`] scene graph used by
+//! [`crate::gltf`] into standard Wavefront `.obj` geometry and `.mtl` material
+//! libraries so exported models open directly in legacy engines and tools that
+//! do not support glTF/GLB.
+//!
+//! Conventions:
+//! - RAGE Z-up right-handed coordinates are converted to Y-up `(x, z, -y)` for
+//!   positions (`v`) and normals (`vn`), matching `gltf.rs`.
+//! - UV0 is written as `(u, 1.0 - v)` because Wavefront OBJ uses a bottom-left
+//!   texture origin whereas RAGE/glTF UVs use a top-left origin.
+//! - OBJ has no skeleton, skin weights, morph targets, or animation tracks;
+//!   those remain in `.glb`.
+use crate::gltf::{Material, NodeGroup};
+use anyhow::Result;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+/// Rendered Wavefront `.obj` and `.mtl` text.
+pub struct ObjOutput {
+    pub obj: String,
+    pub mtl: String,
+}
+
+#[inline]
+fn clean(x: f32) -> f32 {
+    if !x.is_finite() || x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+#[inline]
+fn yup(v: [f32; 3]) -> [f32; 3] {
+    [clean(v[0]), clean(v[2]), clean(-v[1])]
+}
+
+/// Sanitize an object, group, or material identifier for Wavefront OBJ/MTL
+/// (single whitespace-free ASCII token).
+fn sanitize_token(raw: &str, fallback: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
+
+fn normalize_uri(uri: &str) -> String {
+    uri.replace('\\', "/")
+}
+
+fn unique_material_names(materials: &[Material]) -> Vec<String> {
+    let mut used = HashSet::with_capacity(materials.len());
+    let mut out = Vec::with_capacity(materials.len());
+    for (i, m) in materials.iter().enumerate() {
+        let base = sanitize_token(&m.name, &format!("mat_{i}"));
+        let name = if used.insert(base.clone()) {
+            base
+        } else {
+            let mut k = 2usize;
+            loop {
+                let cand = format!("{base}_{k}");
+                if used.insert(cand.clone()) {
+                    break cand;
+                }
+                k += 1;
+            }
+        };
+        out.push(name);
+    }
+    out
+}
+
+/// Serialize `groups` and `materials` to Wavefront `.obj` and `.mtl` strings.
+///
+/// `mtl_filename` is written in the `mtllib` header line (e.g. `"model.mtl"`).
+pub fn mesh_obj_mtl(name: &str, mtl_filename: &str, groups: &[NodeGroup], materials: &[Material]) -> ObjOutput {
+    let mat_names = unique_material_names(materials);
+
+    // Build MTL
+    let mut mtl = String::with_capacity(materials.len() * 192 + 128);
+    let _ = writeln!(mtl, "# SixNG Wavefront MTL for {name}");
+    let _ = writeln!(mtl, "# Normal maps (map_Bump) are DirectX style (+Y down).");
+    for (m, safe_name) in materials.iter().zip(mat_names.iter()) {
+        let _ = writeln!(mtl);
+        let _ = writeln!(mtl, "newmtl {safe_name}");
+        let pbr = &m.gltf["pbrMetallicRoughness"];
+        let base = pbr["baseColorFactor"]
+            .as_array()
+            .filter(|a| a.len() >= 3)
+            .map(|a| {
+                [
+                    a[0].as_f64().unwrap_or(1.0) as f32,
+                    a[1].as_f64().unwrap_or(1.0) as f32,
+                    a[2].as_f64().unwrap_or(1.0) as f32,
+                    a.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                ]
+            })
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let roughness = pbr["roughnessFactor"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+        let metallic = pbr["metallicFactor"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        let ns = ((1.0 - roughness).powi(2) * 1000.0).clamp(1.0, 1000.0);
+        let alpha = clean(base[3]).clamp(0.0, 1.0);
+
+        let _ = writeln!(mtl, "Ka 0.0000 0.0000 0.0000");
+        let _ = writeln!(mtl, "Kd {:.4} {:.4} {:.4}", clean(base[0]), clean(base[1]), clean(base[2]));
+        let _ = writeln!(mtl, "Ks 0.2000 0.2000 0.2000");
+        let _ = writeln!(mtl, "Ns {:.2}", ns);
+        let _ = writeln!(mtl, "Pr {:.4}", roughness);
+        let _ = writeln!(mtl, "Pm {:.4}", metallic);
+        let _ = writeln!(mtl, "d {:.4}", alpha);
+        let _ = writeln!(mtl, "illum 2");
+
+        if let Some(ef) = m.gltf["emissiveFactor"].as_array().filter(|a| a.len() >= 3) {
+            let er = ef[0].as_f64().unwrap_or(0.0) as f32;
+            let eg = ef[1].as_f64().unwrap_or(0.0) as f32;
+            let eb = ef[2].as_f64().unwrap_or(0.0) as f32;
+            if er > 0.0 || eg > 0.0 || eb > 0.0 {
+                let _ = writeln!(mtl, "Ke {:.4} {:.4} {:.4}", clean(er), clean(eg), clean(eb));
+            }
+        }
+        if let Some(uri) = &m.base_color_uri {
+            let _ = writeln!(mtl, "map_Kd {}", normalize_uri(uri));
+        }
+        if let Some(uri) = &m.normal_uri {
+            let _ = writeln!(mtl, "map_Bump {}", normalize_uri(uri));
+        }
+        if let Some(uri) = m.gltf["emissiveTexture"]["uri"].as_str() {
+            let _ = writeln!(mtl, "map_Ke {}", normalize_uri(uri));
+        } else if m.gltf["emissiveTexture"] == "base" {
+            if let Some(uri) = &m.base_color_uri {
+                let _ = writeln!(mtl, "map_Ke {}", normalize_uri(uri));
+            }
+        }
+    }
+
+    // Build OBJ
+    let total_verts: usize = groups.iter().flat_map(|g| &g.prims).map(|p| p.positions.len()).sum();
+    let total_tris: usize = groups.iter().flat_map(|g| &g.prims).map(|p| p.indices.len() / 3).sum();
+    let mut obj = String::with_capacity(total_verts * 64 + total_tris * 32 + 256);
+    let _ = writeln!(obj, "# SixNG Wavefront OBJ for {name}");
+    let _ = writeln!(obj, "# Units: metres, Y-up (glTF convention: x, z, -y from RAGE Z-up); UVs flipped to bottom-left origin.");
+    if !mtl_filename.is_empty() {
+        let _ = writeln!(obj, "mtllib {mtl_filename}");
+    }
+
+    let mut v_off = 0usize;
+    let mut vt_off = 0usize;
+    let mut vn_off = 0usize;
+
+    for (gi, group) in groups.iter().enumerate() {
+        let non_empty: Vec<_> = group.prims.iter().filter(|p| !p.positions.is_empty() && p.indices.len() >= 3).collect();
+        if non_empty.is_empty() {
+            continue;
+        }
+        let gname = sanitize_token(&group.name, &format!("object_{gi}"));
+        let _ = writeln!(obj);
+        let _ = writeln!(obj, "o {gname}");
+
+        for (pi, p) in non_empty.iter().enumerate() {
+            let nv = p.positions.len();
+            let uv0 = p.uvs.first().filter(|u| u.len() == nv);
+            let normals = p.normals.as_ref().filter(|n| n.len() == nv);
+
+            let pname = sanitize_token(&p.name, &format!("{gname}_prim_{pi}"));
+            let _ = writeln!(obj, "g {pname}");
+            if let Some(mi) = p.material.and_then(|i| mat_names.get(i)) {
+                let _ = writeln!(obj, "usemtl {mi}");
+            }
+
+            for &pos in &p.positions {
+                let [x, y, z] = yup(pos);
+                let _ = writeln!(obj, "v {x:.6} {y:.6} {z:.6}");
+            }
+            if let Some(uvs) = uv0 {
+                for &[u, v] in uvs {
+                    let _ = writeln!(obj, "vt {:.6} {:.6}", clean(u), 1.0 - clean(v));
+                }
+            }
+            if let Some(ns) = normals {
+                for &n in ns {
+                    let [nx, ny, nz] = yup(n);
+                    let _ = writeln!(obj, "vn {nx:.6} {ny:.6} {nz:.6}");
+                }
+            }
+
+            match (uv0.is_some(), normals.is_some()) {
+                (true, true) => {
+                    for tri in p.indices.chunks_exact(3) {
+                        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if a < nv && b < nv && c < nv {
+                            let _ = writeln!(
+                                obj,
+                                "f {}/{}/{} {}/{}/{} {}/{}/{}",
+                                v_off + a + 1, vt_off + a + 1, vn_off + a + 1,
+                                v_off + b + 1, vt_off + b + 1, vn_off + b + 1,
+                                v_off + c + 1, vt_off + c + 1, vn_off + c + 1,
+                            );
+                        }
+                    }
+                }
+                (true, false) => {
+                    for tri in p.indices.chunks_exact(3) {
+                        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if a < nv && b < nv && c < nv {
+                            let _ = writeln!(
+                                obj,
+                                "f {}/{} {}/{} {}/{}",
+                                v_off + a + 1, vt_off + a + 1,
+                                v_off + b + 1, vt_off + b + 1,
+                                v_off + c + 1, vt_off + c + 1,
+                            );
+                        }
+                    }
+                }
+                (false, true) => {
+                    for tri in p.indices.chunks_exact(3) {
+                        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if a < nv && b < nv && c < nv {
+                            let _ = writeln!(
+                                obj,
+                                "f {}//{} {}//{} {}//{}",
+                                v_off + a + 1, vn_off + a + 1,
+                                v_off + b + 1, vn_off + b + 1,
+                                v_off + c + 1, vn_off + c + 1,
+                            );
+                        }
+                    }
+                }
+                (false, false) => {
+                    for tri in p.indices.chunks_exact(3) {
+                        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if a < nv && b < nv && c < nv {
+                            let _ = writeln!(obj, "f {} {} {}", v_off + a + 1, v_off + b + 1, v_off + c + 1);
+                        }
+                    }
+                }
+            }
+
+            v_off += nv;
+            if uv0.is_some() {
+                vt_off += nv;
+            }
+            if normals.is_some() {
+                vn_off += nv;
+            }
+        }
+    }
+
+    ObjOutput { obj, mtl }
+}
+
+/// Write `<obj_path>` and its companion `<stem>.mtl` atomically.
+pub fn write_obj_mtl(obj_path: &Path, name: &str, groups: &[NodeGroup], materials: &[Material]) -> Result<(PathBuf, PathBuf)> {
+    let mtl_path = obj_path.with_extension("mtl");
+    let mtl_filename = mtl_path.file_name().and_then(|s| s.to_str()).unwrap_or("model.mtl");
+    let out = mesh_obj_mtl(name, mtl_filename, groups, materials);
+    crate::atomic::write(&mtl_path, out.mtl.as_bytes())?;
+    crate::atomic::write(obj_path, out.obj.as_bytes())?;
+    Ok((obj_path.to_path_buf(), mtl_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gltf::TriPrim;
+    use serde_json::json;
+
+    fn prim(name: &str, positions: Vec<[f32; 3]>, normals: Option<Vec<[f32; 3]>>, uv0: Option<Vec<[f32; 2]>>, indices: Vec<u32>, material: Option<usize>) -> TriPrim {
+        TriPrim {
+            name: name.into(),
+            positions,
+            normals,
+            tangents: None,
+            uvs: uv0.into_iter().collect(),
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices,
+            material,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn converts_coords_flips_uv_and_tracks_global_indices() {
+        let g1 = NodeGroup {
+            name: "body mesh".into(),
+            prims: vec![prim(
+                "tri_full",
+                vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+                Some(vec![[0.0, 0.0, 1.0]; 3]),
+                Some(vec![[0.25, 0.2], [0.5, 0.8], [0.75, 1.0]]),
+                vec![0, 1, 2],
+                Some(0),
+            )],
+        };
+        let g2 = NodeGroup {
+            name: "extra".into(),
+            prims: vec![prim(
+                "tri_pos_only",
+                vec![[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                None,
+                None,
+                vec![0, 1, 2, 99, 0, 1], // out-of-bounds second tri is skipped
+                Some(1),
+            )],
+        };
+        let mats = vec![
+            Material {
+                name: "paint metal".into(),
+                base_color_uri: Some("textures\\albedo.png".into()),
+                normal_uri: Some("textures/normal.png".into()),
+                gltf: json!({
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.8, 0.2, 0.1, 0.5],
+                        "roughnessFactor": 0.25,
+                        "metallicFactor": 0.9
+                    },
+                    "emissiveFactor": [0.5, 0.4, 0.0],
+                    "emissiveTexture": "base"
+                }),
+                extras: json!({}),
+            },
+            Material {
+                name: "paint metal".into(), // duplicate name should be deduplicated
+                base_color_uri: None,
+                normal_uri: None,
+                gltf: json!({}),
+                extras: json!({}),
+            },
+        ];
+
+        let out = mesh_obj_mtl("test_car", "test_car.mtl", &[g1, g2], &mats);
+
+        // OBJ assertions
+        assert!(out.obj.contains("mtllib test_car.mtl\n"));
+        assert!(out.obj.contains("o body_mesh\n"));
+        assert!(out.obj.contains("usemtl paint_metal\n"));
+        // RAGE (1, 2, 3) -> Y-up (1, 3, -2)
+        assert!(out.obj.contains("v 1.000000 3.000000 -2.000000\n"));
+        // RAGE normal (0, 0, 1) -> Y-up (0, 1, 0) without negative zero
+        assert!(out.obj.contains("vn 0.000000 1.000000 0.000000\n"));
+        // UV (0.25, 0.2) -> OBJ (0.25, 0.8)
+        assert!(out.obj.contains("vt 0.250000 0.800000\n"));
+        assert!(out.obj.contains("f 1/1/1 2/2/2 3/3/3\n"));
+        // Second group continues vertex indices at 4..6 and uses deduplicated material name
+        assert!(out.obj.contains("usemtl paint_metal_2\n"));
+        assert!(out.obj.contains("f 4 5 6\n"));
+        assert!(!out.obj.contains("100"));
+
+        // MTL assertions
+        assert!(out.mtl.contains("newmtl paint_metal\n"));
+        assert!(out.mtl.contains("newmtl paint_metal_2\n"));
+        assert!(out.mtl.contains("Kd 0.8000 0.2000 0.1000\n"));
+        assert!(out.mtl.contains("Pr 0.2500\n"));
+        assert!(out.mtl.contains("Pm 0.9000\n"));
+        assert!(out.mtl.contains("d 0.5000\n"));
+        assert!(out.mtl.contains("Ke 0.5000 0.4000 0.0000\n"));
+        assert!(out.mtl.contains("map_Kd textures/albedo.png\n"));
+        assert!(out.mtl.contains("map_Bump textures/normal.png\n"));
+        assert!(out.mtl.contains("map_Ke textures/albedo.png\n"));
+    }
+}

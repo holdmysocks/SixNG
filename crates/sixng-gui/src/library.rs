@@ -85,6 +85,8 @@ pub struct Library {
     character_export_lod: ExportLod,
     /// Selected LOD level for other model exports (default: All LODs).
     model_export_lod: ExportLod,
+    /// Also write Wavefront `.obj` + `.mtl` alongside `.glb` on Library exports.
+    export_obj: bool,
 }
 
 /// Readable name from a model name: `phoenix_hi` → "Phoenix",
@@ -209,6 +211,7 @@ impl Library {
             parts: Default::default(),
             character_export_lod: ExportLod::Level(0),
             model_export_lod: ExportLod::All,
+            export_obj: false,
         }
     }
 
@@ -676,7 +679,7 @@ impl Library {
                             format!("Queues a job: the character's first outfit in its own body-shape preset as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level. Open it in the 3D viewer to pick another outfit or body shape first.")
                         };
                         if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
-                            if let Some((file, args)) = mv.outfit_export(id, out_root, self.character_export_lod.as_option()) {
+                            if let Some((file, args)) = mv.outfit_export(id, out_root, self.character_export_lod.as_option(), self.export_obj) {
                                 *act = Some(Action::Job(format!("export {file}"), args));
                             }
                         }
@@ -690,6 +693,8 @@ impl Library {
                             })
                             .response
                             .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs writes one GLB per available level).");
+                        ui.checkbox(&mut self.export_obj, "+ OBJ")
+                            .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                     });
                 } else {
                 ui.horizontal(|ui| {
@@ -701,6 +706,9 @@ impl Library {
                         let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| id.to_string());
                         let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), "both".into()];
                         args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
+                        if self.export_obj {
+                            args.push("--obj".into());
+                        }
                         *act = Some(Action::Job(format!("export {name}"), args));
                     }
                     egui::ComboBox::from_id_salt("model_export_lod")
@@ -713,6 +721,8 @@ impl Library {
                         })
                         .response
                         .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs exports every available LOD).");
+                    ui.checkbox(&mut self.export_obj, "+ OBJ")
+                        .on_hover_text("Also write Wavefront .obj + .mtl beside each exported .glb (mesh and materials only).");
                 });
                 }
             });
