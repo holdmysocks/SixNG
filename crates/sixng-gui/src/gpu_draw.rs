@@ -40,6 +40,9 @@ const MAT_CAP: u64 = 1 << 17;
 /// Frames a freed range or layer waits before it is handed out again (a
 /// frame recorded before the free may not be submitted yet).
 const HOLD_FRAMES: u64 = 3;
+/// Frames a completely empty texture array waits before reclamation so transient
+/// streaming churn does not ping-pong bind-group rebuilds.
+const EMPTY_RECLAIM_FRAMES: u64 = 180;
 /// Pool chunk sizes (bytes): vertices, indices, instances.
 const G_CHUNK: u64 = 128 << 20;
 /// Bytes of a vertex.
@@ -392,6 +395,8 @@ struct Arr {
     free: Vec<u32>,
     /// Bind group generation that first holds this array.
     gen: u64,
+    /// Frame when all layers of this array first became empty (for grace-period reclaim).
+    empty_since: Option<u64>,
 }
 
 enum Held {
@@ -748,7 +753,7 @@ impl Shared {
                 g,
                 n,
                 mats: Free::new(MAT_CAP),
-                arrays: vec![Some(Arr { tex: white, view: wview, class: wclass, cap: 1, free: Vec::new(), gen: 1 })],
+                arrays: vec![Some(Arr { tex: white, view: wview, class: wclass, cap: 1, free: Vec::new(), gen: 1, empty_since: None })],
                 classes: HashMap::new(),
                 frame: 0,
                 held: Vec::new(),
@@ -777,6 +782,7 @@ impl Shared {
         for &a in list.iter() {
             if let Some(arr) = g.arrays[a].as_mut() {
                 if let Some(l) = arr.free.pop() {
+                    arr.empty_since = None;
                     let out = (Arc::new(Layer { shared: self.clone(), slot: slot(a as u32, l), need: arr.gen }), arr.tex.clone(), l);
                     return Some(out);
                 }
@@ -810,7 +816,7 @@ impl Shared {
         // handed out from the top of the list: layer 0 first
         let mut free: Vec<u32> = (0..cap).rev().collect();
         let l = free.pop().unwrap();
-        g.arrays[a] = Some(Arr { tex: tex.clone(), view, class, cap, free, gen });
+        g.arrays[a] = Some(Arr { tex: tex.clone(), view, class, cap, free, gen, empty_since: None });
         g.classes.get_mut(&class).unwrap().push(a);
         Some((Arc::new(Layer { shared: self.clone(), slot: slot(a as u32, l), need: gen }), tex, l))
     }
@@ -919,10 +925,18 @@ impl Shared {
             .collect();
         let mut reclaimed = false;
         for a in 1..g.arrays.len() {
-            let empty = g.arrays[a]
-                .as_ref()
-                .is_some_and(|arr| arr.free.len() as u32 == arr.cap && !held_arrs.contains(&a));
-            if empty {
+            let ready_to_reclaim = if let Some(arr) = g.arrays[a].as_mut() {
+                if arr.free.len() as u32 == arr.cap && !held_arrs.contains(&a) {
+                    let since = *arr.empty_since.get_or_insert(f);
+                    f >= since + EMPTY_RECLAIM_FRAMES
+                } else {
+                    arr.empty_since = None;
+                    false
+                }
+            } else {
+                false
+            };
+            if ready_to_reclaim {
                 if let Some(arr) = g.arrays[a].take() {
                     if let Some(list) = g.classes.get_mut(&arr.class) {
                         list.retain(|&idx| idx != a);

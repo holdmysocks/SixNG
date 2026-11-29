@@ -3295,6 +3295,9 @@ impl Renderer3D {
         {
             return;
         }
+        // Release the old MSAA / HDR / depth targets before allocating the new
+        // ones so fullscreen / ultrawide resizes do not momentarily double VRAM.
+        let prev_egui_id = self.target.take().map(|t| t.egui_id);
         self.accum_n = 0;
         let device = &rs.device;
         let mk = |samples: u32, fmt: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
@@ -3363,15 +3366,15 @@ impl Renderer3D {
         });
         let shown = accum.as_ref().map(|a| &a.out_view).unwrap_or(frame);
         let mut r = rs.renderer.write();
-        let egui_id = match &self.target {
-            Some(t) => {
+        let egui_id = match prev_egui_id {
+            Some(id) => {
                 r.update_egui_texture_from_wgpu_texture(
                     device,
                     shown,
                     wgpu::FilterMode::Linear,
-                    t.egui_id,
+                    id,
                 );
-                t.egui_id
+                id
             }
             None => r.register_native_texture(device, shown, wgpu::FilterMode::Linear),
         };
@@ -4112,47 +4115,56 @@ impl Renderer3D {
         let eye = cam.eye();
         let mut culled = 0u32;
         let mut decals = Vec::new();
+        // World-space distance from `eye` to a mesh (uses the instance transform
+        // for single-instance placements, or the model's world sphere for
+        // multi-instance models, rather than raw local-space `me.centre`).
+        let mesh_dist = |gm: &GpuModel, me: &GpuMesh| -> f32 {
+            if gm.inst_cpu.len() == 1 {
+                (gm.inst_cpu[0].0.transform_point3(me.centre) - eye).length()
+            } else if let Some((c, _)) = gm.world {
+                (c - eye).length()
+            } else {
+                (me.centre - eye).length()
+            }
+        };
         // decals: after all opaque surfaces, by layer order; opaque-mode
         // decals (terrain blend layers) write depth, blended ones do not
         if self.decal_bias {
-            let mut dl: Vec<(u8, bool, f32, usize, usize, &GpuModel, &GpuMesh, bool)> = Vec::new();
+            // (layer_order, blend, pooled_chunk, dist, model_idx, pos, gm, me, shown)
+            let mut dl: Vec<(u8, bool, Option<(usize, usize)>, f32, usize, usize, &GpuModel, &GpuMesh, bool)> = Vec::new();
             for (mi, &gm) in models.iter().enumerate() {
                 if gm.n_normal() == 0 {
                     continue;
                 }
                 let ci = cull_inst(gm, &(0..gm.n_normal()));
                 let model_d = gm.world.map(|(c, _)| (c - eye).length());
+                let chunk = gm.gd.as_ref().and_then(|h| h.n.as_ref().map(|(nc, _)| (h.gc, *nc)));
                 for (pos, me) in gm.ordered().enumerate().filter(|(_, m)| m.visible && m.n_idx > 0) {
                     if let Some(o) = gm.mat_decal[me.material] {
                         let blend = look.mode == 0
                             && (gm.mat_alpha[me.material] == 2
                                 || matches!(gm.mat_class[me.material], 5 | 6 | 8));
-                        // opaque-mode decals write depth and do not blend, so
-                        // their order matters only between coplanar ones: keep
-                        // a model's together (far to near by model) so its
-                        // meshes of one material join; blended ones go far to
-                        // near by mesh
-                        let d = if blend { (me.centre - eye).length() } else { model_d.unwrap_or((me.centre - eye).length()) };
+                        let d = if blend { mesh_dist(gm, me) } else { model_d.unwrap_or_else(|| mesh_dist(gm, me)) };
                         let shown = ci.as_ref().is_none_or(|ir| view_cull.mesh(&gm.inst_cpu[ir.clone()], me));
-                        dl.push((o, blend, d, mi, pos, gm, me, shown));
+                        dl.push((o, blend, chunk, d, mi, pos, gm, me, shown));
                     }
                 }
             }
-            // by layer order (terrain blend layers 0, other decals 1), then
-            // opaque before blended, then far to near (grouping the table's
-            // opaque ones by chunk was tried: they are few, and it split the
-            // blended runs further)
+            // Group pooled decals by (layer_order, blend, chunk) so hundreds of
+            // depth-tested decals across chunks collapse into ~1 indirect call
+            // per chunk instead of alternating chunks every mesh.
             dl.sort_by(|a, b| {
                 a.0.cmp(&b.0)
                     .then(a.1.cmp(&b.1))
-                    .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
-                    .then(a.3.cmp(&b.3))
+                    .then(a.2.cmp(&b.2))
+                    .then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
                     .then(a.4.cmp(&b.4))
+                    .then(a.5.cmp(&b.5))
             });
-            culled += dl.iter().filter(|e| !e.7).count() as u32;
-            decals = dl.iter().map(|e| (e.1 as u8, e.3, e.5, e.6, e.7)).collect();
+            culled += dl.iter().filter(|e| !e.8).count() as u32;
+            decals = dl.iter().map(|e| (e.1 as u8, e.4, e.6, e.7, e.8)).collect();
         }
-        // blended, back to front by mesh centre
+        // blended, back to front by world-space distance
         let mut blended = Vec::new();
         if look.mode == 0 {
             let mut bl: Vec<(f32, usize, usize, &GpuModel, &GpuMesh, bool)> = Vec::new();
@@ -4169,7 +4181,7 @@ impl Renderer3D {
                         || matches!(gm.mat_class[me.material], 5 | 6 | 8)
                     {
                         let shown = ci.as_ref().is_none_or(|ir| view_cull.mesh(&gm.inst_cpu[ir.clone()], me));
-                        bl.push(((me.centre - eye).length(), mi, pos, gm, me, shown));
+                        bl.push((mesh_dist(gm, me), mi, pos, gm, me, shown));
                     }
                 }
             }
@@ -4549,7 +4561,8 @@ impl Renderer3D {
         lines_on_top: &[LineV],
     ) -> egui::TextureId {
         let t_r = std::time::Instant::now();
-        let size = [size[0].max(16), size[1].max(16)];
+        let max_dim = rs.device.limits().max_texture_dimension_2d.max(16);
+        let size = [size[0].clamp(16, max_dim), size[1].clamp(16, max_dim)];
         self.ensure_target(rs, size);
         let device = &rs.device;
         let queue = &rs.queue;
