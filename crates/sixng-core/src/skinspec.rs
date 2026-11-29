@@ -306,9 +306,9 @@ pub const DETAIL_NORMAL_ATLAS: u64 = 0xe4bb_0ab7_0797_9121;
 pub const DETAIL_CONTROL_ATLAS: u64 = 0x3e83_0fd3_713f_2e21;
 /// Material constant +0xc0 (int3): region -> tile, three 2-bit fields per region.
 pub const DETAIL_TABLE_PARAM: &str = "a6b9e97a";
-/// Material constant +0xa0: x colour (and roughness) strength, y normal strength, zw UV tiling.
+/// Material constant +0xa0 (`lyr0detailsettings`): x colour (and roughness) strength, y normal strength, zw UV tiling.
 pub const DETAIL_SCALE_PARAM: &str = "6022028b";
-/// Material constant +0xb4: one tile for every region when >= 0.
+/// Material constant +0xb4 (`lyr0detailindexoverride`): one tile for every region when >= 0.
 pub const DETAIL_FORCE_PARAM: &str = "24ffd0a6";
 /// Material constant +0x8: occlusion strength (`lerp(1, speculartex B, s)`).
 pub const OCCLUSION_PARAM: &str = "4d1ecedd";

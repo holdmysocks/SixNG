@@ -232,7 +232,18 @@ pub const DERIVED: &[&str] = &[
     "wrinkleocclusionmask",
     // per-layer sets: the same suffix matches every layer's hash
     "lyr0materialatex", "lyr1materialatex", "lyr2materialatex", "lyr3materialatex", "lyr0materialbtex", "lyr1materialbtex", "lyr2materialbtex",
-    "lyr3materialbtex", "lyr2controltex", "lyr3controltex", "surfacedetailtexture0", "surfacedetailtexture1", "surfacedetailtexture2",    // ped wardrobe property tags: keys whose values fit the name (kittype =
+    "lyr3materialbtex", "lyr2controltex", "lyr3controltex", "surfacedetailtexture0", "surfacedetailtexture1", "surfacedetailtexture2",
+    // two-layer (standard_2lyr / prop_2lyr_batch) exact lyr0/lyr1 pairs (16 pairs, 2^64-confirmed) plus adjacent switch constants
+    // (haspuddleswitch before puddleheightbias/puddlemaskscale; enabletintsplit before tintsplitcolor)
+    "lyr0fresnel", "lyr1fresnel", "lyr0bumpiness", "lyr1bumpiness", "lyr0tint", "lyr1tint",
+    "lyr0uvset", "lyr1uvset", "lyr0uvscale", "lyr1uvscale", "lyr0cavity", "lyr1cavity",
+    "lyr0hboheightscale", "lyr1hboheightscale", "lyr0hboheightbias", "lyr1hboheightbias",
+    "lyr0translucency", "lyr1translucency", "lyr0detailsettings", "lyr1detailsettings",
+    "lyr0detailamount", "lyr1detailamount", "lyr0detailindexoverride", "lyr1detailindexoverride",
+    "lyr0detailuvrotation", "lyr1detailuvrotation", "lyr0detailcurvaturebasecolor", "lyr1detailcurvaturebasecolor",
+    "lyr0detailcurvaturemetallic", "lyr1detailcurvaturemetallic", "lyr0detailcurvaturetranslucency", "lyr1detailcurvaturetranslucency",
+    "haspuddleswitch", "enabletintsplit",
+    // ped wardrobe property tags: keys whose values fit the name (kittype =
     // groom, hairlength = l01..l09, slodstyle = generic / generic_lob), the
     // audio group, and hair style values. Lower-case joaat search, 2026-11-23
     "kittype", "hairlength", "slodstyle", "ethnicity", "dirtdefinition", "bodyshapeprimary", "goretype", "decorationpresets",
@@ -1439,6 +1450,41 @@ mod tests {
             (0xbcc5_888e, "pedstitchesd"),
             (0x35f6_ad2e, "pedstitchesma"),
             (0x3418_f74b, "pedstitchesn"),
+            // two-layer shader pairs and switch constants
+            (0x0f0e_a676, "lyr0fresnel"),
+            (0xb27b_f833, "lyr1fresnel"),
+            (0xd42f_04a8, "lyr0bumpiness"),
+            (0x4aeb_23e1, "lyr1bumpiness"),
+            (0x52d8_a564, "lyr0tint"),
+            (0x6f07_eed1, "lyr1tint"),
+            (0x3f4b_6d62, "lyr0uvset"),
+            (0x7346_b832, "lyr1uvset"),
+            (0x86fe_5f22, "lyr0uvscale"),
+            (0xa88f_9b63, "lyr1uvscale"),
+            (0x579c_da6b, "lyr0cavity"),
+            (0xe574_8e07, "lyr1cavity"),
+            (0xea23_3972, "lyr0hboheightscale"),
+            (0x25c0_bb75, "lyr1hboheightscale"),
+            (0x516f_e28d, "lyr0hboheightbias"),
+            (0xd45a_7de9, "lyr1hboheightbias"),
+            (0x088a_e82a, "lyr0translucency"),
+            (0x50d8_095d, "lyr1translucency"),
+            (0x6022_028b, "lyr0detailsettings"),
+            (0xefff_27ff, "lyr1detailsettings"),
+            (0x8fa9_9d25, "lyr0detailamount"),
+            (0x34ef_3fbb, "lyr1detailamount"),
+            (0x24ff_d0a6, "lyr0detailindexoverride"),
+            (0x0ddd_ce62, "lyr1detailindexoverride"),
+            (0x5698_ff22, "lyr0detailuvrotation"),
+            (0xdc4f_eee2, "lyr1detailuvrotation"),
+            (0xc21f_39d4, "lyr0detailcurvaturebasecolor"),
+            (0x6133_483c, "lyr1detailcurvaturebasecolor"),
+            (0x85ff_f0bd, "lyr0detailcurvaturemetallic"),
+            (0x94f6_0d3a, "lyr1detailcurvaturemetallic"),
+            (0x8aa4_71c5, "lyr0detailcurvaturetranslucency"),
+            (0xe795_51d8, "lyr1detailcurvaturetranslucency"),
+            (0x042a_8b79, "haspuddleswitch"),
+            (0x7351_1514, "enabletintsplit"),
         ] {
             assert_eq!(joaat(expected), h, "hash mismatch for {expected}");
             assert_eq!(lookup(h, Ctx::Param).as_deref(), Some(expected));

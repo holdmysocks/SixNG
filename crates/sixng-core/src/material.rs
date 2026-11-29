@@ -465,9 +465,14 @@ pub fn is_paint(name_hash: &str) -> bool {
 ///   textures in 108 of 117 primitives for 1251cae5, 54 of 72 for
 ///   cd8ceb5e); the base uses TEXCOORD_0 by elimination (TEXCOORD_2 is
 ///   often constant). Confidence: medium (layer 2), low (base).
-/// * Data maps (BC7): R varies (AO-like), G is nearly constant per texture,
-///   B and A vary. Two-channel maps (BC1): R = 0, G/B vary and are
-///   anti-correlated. Meanings unverified.
+/// * Data maps (shader code, `PS_DeferredTextured` of `standard_2lyr` and
+///   `prop_2lyr_batch`): `lyr{0,1}materialatex` (`dmask:0x3`, R/G only) holds
+///   metallic in R and roughness in G; `lyr{0,1}materialbtex` (`dmask:0xf`)
+///   holds detail strength mask in R (overridden when `lyr{0,1}detailamount >= 0`),
+///   discrete detail-atlas slice index `floor(G * 16)` in G (slot 3 `0cd27763`
+///   `Texture2DArray`, overridden when `lyr{0,1}detailindexoverride >= 0`),
+///   cavity/wetness porosity in B (neutral `126/255`), and shared tint mask /
+///   inverse translucency in A.
 pub fn layers(name_hash: &str, entries: &[Value]) -> Option<Value> {
     let tex = |p: usize| -> Value {
         match entries.iter().find(|e| e["param"].as_u64() == Some(p as u64)) {
@@ -493,23 +498,27 @@ pub fn layers(name_hash: &str, entries: &[Value]) -> Option<Value> {
             layer("layer2", l2, "TEXCOORD_1", "w"),
         ],
         "blend": two_layer_blend_text(),
+        "data_channels": {
+            "two_channel": "lyr{0,1}materialatex (dmask 0x3, R/G only): R = metallic, G = roughness (B/A unread)",
+            "data": "lyr{0,1}materialbtex (dmask 0xf): R = detail mask (used when lyr{0,1}detailamount < 0), G = detail-atlas slice index floor(G * 16) (slot 3 Texture2DArray, overridden when lyr{0,1}detailindexoverride >= 0), B = cavity/porosity (neutral 126/255), A = shared tint mask / inverse translucency",
+        },
         "overlay": {"colour_alpha": tex(overlay), "uv_set": "TEXCOORD_2", "weight": "texture alpha (grime/dirt)", "uv_note": "TEXCOORD_2 by analogy with prop_2lyr_batch, where a seam test shows it (the tiling wall dirt maps cannot be checked that way). On walls it is constant (0, 1) on most primitives (uniform dirt), exactly the horizontal position at 1 m per unit (rotated, no residual) on ground and track pieces, and an irregular second mapping on others"},
         "extra_data": tex(extra),
         "vertex_color_channels": {"r": "unverified: a baked shading term, mostly 255 (dark blobs on ground tiles where trees stand, 23 on average on trees, 252 on interior shaders; does not follow sky visibility from its own or neighbouring placed geometry in ray tests, nor nearby batch trees, grass AO or road distance)", "g": "unverified: equal to r on 63 % of ordinary vertices; low on ground shaders and varies widely within one collision surface, so not a surface-type mask (looks painted per vertex)", "b": "tint palette index (entry within the palette row)", "a": "multiplies the dirt overlay's alpha (shader code); not the layer weight"},
-        "vertex_color1_channels": {"r": "layer 2 weight input c (shader code; see blend)", "g": "subtracted from w for the normal blend (max(0, w - g)); not traced further", "b": "not read by the blend", "a": "not read by the blend"},
-        "confidence": {"grouping": "high", "weight_channel": "high (shader code: mesh and pixel programs)", "weight_formula": "medium-high (read in full for standard_2lyr and prop_2lyr_batch; the pxm and decal ground variants have the same code shape; not compared with a rendered image)", "uv_layer2": "medium", "uv_base": "low", "uv_overlay": "low", "data_channels": "unknown"},
-        "note": "Slots from texture-size grouping and recovered slot names; the blend from shader code: lerp(base, layer2, w) with w in blend, then the overlay by its alpha (TEXCOORD_2) times _COLOR0.a. Normal maps: DirectX green.",
+        "vertex_color1_channels": {"r": "layer 2 weight input c (shader code; see blend)", "g": "subtracted from w for world-space normal blend only: normalize(lerp(nrm0, nrm1, max(0, w - g))); albedo and material maps blend by w", "b": "not read by the blend", "a": "not read by the blend"},
+        "confidence": {"grouping": "high", "weight_channel": "high (shader code: mesh and pixel programs)", "weight_formula": "medium-high (read in full for standard_2lyr and prop_2lyr_batch; the pxm and decal ground variants have the same code shape; not compared with a rendered image)", "uv_layer2": "medium", "uv_base": "low", "uv_overlay": "low", "data_channels": "high (shader code: standard_2lyr and prop_2lyr_batch pixel programs)"},
+        "note": "Slots from texture-size grouping and recovered slot names; the blend from shader code: lerp(base, layer2, w) for colour and material maps, normalize(lerp(nrm0, nrm1, max(0, w - _COLOR1.g))) for normals, then the overlay by its alpha (TEXCOORD_2) times _COLOR0.a. Normal maps: DirectX green.",
     });
     if name_hash == "89c8fe07" {
         out["vertex_color_channels"]["r"] = json!("unverified on props: 0/1 part masks on containers, varies on concrete barriers (lower on upward faces)");
-        out["note"] = json!("Slots from recovered slot names and UV tests; the blend from shader code (same code shape as standard_2lyr): lerp(base, layer2, w) with w in blend, then the dirt overlay by its alpha on TEXCOORD_2 times _COLOR0.a. Normal maps: DirectX green.");
+        out["note"] = json!("Slots from recovered slot names and UV tests; the blend from shader code (same code shape as standard_2lyr): lerp(base, layer2, w) for colour and material maps, normalize(lerp(nrm0, nrm1, max(0, w - _COLOR1.g))) for normals, then the dirt overlay by its alpha on TEXCOORD_2 times _COLOR0.a. Normal maps: DirectX green.");
         out["overlay"].as_object_mut().unwrap().remove("uv_note");
         out["confidence"]["uv_overlay"] = json!("medium");
         out["prop_2lyr"] = json!({
-            "slot_names": {"p0": "lyr0diffusetex", "p6": "lyr0normaltex", "p7": "lyr0materialbtex", "p9": "lyr0materialatex", "p4": "lyr1diffusetex", "p10": "lyr1normaltex", "p5": "lyr1materialbtex", "p2": "lyr1materialatex", "p8": "dirtdiffusetex", "p1": "tintpalettetex (embedded)", "p11": "unnamed (greyscale mask, containers only)"},
-            "tint": "the tintpalettetex colour is applied per vertex as COLOR_0 (tint_applied in meshes[]; props with a palette such as containers and barriers, not the rocks); multiply it into the base layer (white paint), not the rust or moss overlay, whose textures are already coloured",
+            "slot_names": {"p0": "lyr0diffusetex", "p1": "tintpalettetex (embedded)", "p2": "lyr1materialatex", "p3": "0cd27763 (detail map Texture2DArray)", "p4": "lyr1diffusetex", "p5": "lyr1materialbtex", "p6": "lyr0normaltex", "p7": "lyr0materialbtex", "p8": "dirtdiffusetex", "p9": "lyr0materialatex", "p10": "lyr1normaltex", "p11": "controltexturetex"},
+            "tint": "per-layer tint weight from shader code: w_i = lyr{i}tint * (1 - (1 - lyr{i}materialbtex.a) * 381999f3); props with a palette typically set lyr0tint = 1 and lyr1tint = 0 so only the base layer takes the palette colour",
             "dirt_uv": "TEXCOORD_2. On barriers and most containers it is a mapping of its own with almost no seams (27 against about 560 for TEXCOORD_0 and _1 on one barrier), and the dirt map is continuous across those seams while it reads as random across the other sets' seams. On every rock and on some containers it is parked at one point, (1, 0) or (0, 1), so the dirt there is one uniform sample (with wrap and bilinear filtering, the average of the four corner texels: alpha about 64 of 255 on the rock dirt map); sampling it as-is matches the vertex data. Not checked against shader code",
-            "note": "prop_2lyr_batch (rocks, containers, concrete barriers): same slot layout as the multilayer walls. Layer 0 is the unwrapped base (rock chunk atlas, painted metal) on TEXCOORD_0 (checked: rock UV0 triangles fall inside the atlas chunks, UV1 ones do not); layer 1 is a tiling overlay (moss, rust). The layer weight comes from _COLOR1.r and the blend mask (slot 11), not from COLOR0.a as was guessed before (see blend); COLOR0.a scales the dirt overlay.",
+            "note": "prop_2lyr_batch (rocks, containers, concrete barriers): same slot layout as the multilayer walls. Layer 0 is the unwrapped base (rock chunk atlas, painted metal) on TEXCOORD_0 (checked: rock UV0 triangles fall inside the atlas chunks, UV1 ones do not); layer 1 is a tiling overlay (moss, rust). The layer weight comes from _COLOR1.r and the blend mask (slot 11, controltexturetex), not from COLOR0.a as was guessed before (see blend); COLOR0.a scales the dirt overlay.",
         });
     }
     Some(out)
@@ -578,11 +587,12 @@ fn two_layer_blend_text() -> Value {
             "m = b if b + instance_switch < 1, else min(blendintensity, 3 b)      (b = 1: m = blendintensity)",
             "w = saturate(s x m + blendoffset)",
             "w = w x lyr1diffusetex.a                where layer2_alpha is not 0",
-            "colour = lerp(base, layer2, w)",
+            "colour, metallic, roughness, fresnel, cavity, translucency = lerp(layer0, layer1, w)",
+            "normal = normalize(lerp(nrm0, nrm1, max(0, w - _COLOR1.g)))",
         ],
         "simple": "with b = 1 and the mask ignored (h = 0): w = saturate(sharpen(c) x blendintensity + blendoffset), sharpen(c) = c / (c + k (1 - c)); blendsoftness 1 gives sharpen(c) = c",
         "source": "shader code: the deferred pixel programs of standard_2lyr and prop_2lyr_batch read in full, the pxm and decal ground ones compared; the mesh programs' export of _COLOR1.r to the pixel input checked. Not compared with a rendered image",
-        "not_read": "which placement field fills b for ordinary entities (two u8 entity fields that default to 255, 0dc5f270 and 540ca436, are candidates but differ from each other on most entities); the normal and material-map blend (they use max(0, w - _COLOR1.g))",
+        "not_read": "which placement field fills b for ordinary entities (two u8 entity fields that default to 255, 0dc5f270 and 540ca436, are candidates but differ from each other on most entities)",
     })
 }
 
@@ -1428,5 +1438,17 @@ mod paint_tests {
         let l = layers("61e09df7", &[]).unwrap();
         let g = l["data_map_channels"]["g"].as_str().unwrap();
         assert!(g.starts_with("roughness") && g.contains("GBuffer1.R"));
+    }
+
+    #[test]
+    fn two_layer_data_channels_and_slots_decoded() {
+        let l = layers("89c8fe07", &[]).unwrap();
+        let a = l["data_channels"]["two_channel"].as_str().unwrap();
+        let b = l["data_channels"]["data"].as_str().unwrap();
+        assert!(a.contains("metallic") && a.contains("roughness"));
+        assert!(b.contains("detail mask") && b.contains("floor(G * 16)") && b.contains("cavity") && b.contains("tint mask"));
+        assert_eq!(l["confidence"]["data_channels"], "high (shader code: standard_2lyr and prop_2lyr_batch pixel programs)");
+        assert_eq!(l["prop_2lyr"]["slot_names"]["p11"], "controltexturetex");
+        assert!(l["vertex_color1_channels"]["g"].as_str().unwrap().contains("max(0, w - g)"));
     }
 }

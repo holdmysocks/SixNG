@@ -1252,41 +1252,63 @@ fn emissive_strength(s: &crate::drawable::Shader) -> crate::material::EmissiveSt
 /// decode).
 /// `speculartex2`: the map whose alpha masks the tint palette.
 const TINT_MASK: &str = "739e3d0d";
-/// Tint strength (name not recovered).
+/// Shared tint-mask / inverse-translucency switch on `speculartex2.a` and
+/// `lyr{0,1}materialbtex.a` (name not recovered).
 const TINT_STRENGTH: &str = "381999f3";
-/// Second tint control (name not recovered): smooths the weight and blends
-/// toward `TINT_TARGET`.
+/// `enabletintsplit`: smooths the tint weight and blends toward `tintsplitcolor`.
 const TINT_SMOOTH: &str = "73511514";
-/// sRGB colour the second control blends toward (name not recovered).
+/// `tintsplitcolor`: sRGB colour `enabletintsplit` blends toward.
 const TINT_TARGET: &str = "b1b16aaf";
+/// Two-layer per-layer tint weights (`lyr0tint`, `lyr1tint`) and their
+/// `lyr{0,1}materialbtex` mask slots.
+const LYR0_TINT: &str = "52d8a564";
+const LYR1_TINT: &str = "6f07eed1";
+const LYR0_MATB: &str = "3c4af3d4";
+const LYR1_MATB: &str = "fa0446c7";
 
 /// `tint_weight` of a material with a tint palette: how much of the palette
 /// colour the game applies at each pixel. Read in the deferred pixel shaders
-/// of prop_batch_dirt, standard, standard_dirt and standard_decal_blend
-/// (every effect that binds `speculartex2`, the palette and both controls
-/// lists the same three): the albedo is multiplied by lerp(1, palette, w)
-/// with w = 1 - (1 - speculartex2.a) * strength. Null without a palette;
-/// for other shaders (the two-layer ones use 381999f3 for something else)
-/// the status says the weight is not decoded.
+/// of `prop_batch_dirt`, `standard`, `standard_dirt`, `standard_decal_blend`
+/// (single-layer: `w = 1 - (1 - speculartex2.a) * strength`) and
+/// `standard_2lyr` / `prop_2lyr_batch` (two-layer: per layer `i`,
+/// `w_i = lyr{i}tint * (1 - (1 - lyr{i}materialbtex.a) * strength)`). Null
+/// without a palette; other shaders report status not decoded.
 fn tint_weight_json(s: &crate::drawable::Shader, st: &ShaderTextures) -> serde_json::Value {
     if st.tint_palette.is_none() {
         return serde_json::Value::Null;
     }
     let get = |h: &str| s.constants.iter().find(|c| c.hash == h).and_then(|c| c.components()).map(|v| v.to_vec());
-    let mask = st.entries.iter().find(|e| e["param_hash"] == TINT_MASK);
-    let (Some(strength), Some(smooth), Some(mask)) = (get(TINT_STRENGTH), get(TINT_SMOOTH), mask) else {
-        return serde_json::json!({"status": "not decoded for this shader: the albedo is multiplied by the full palette colour here, which may be too strong"});
-    };
-    let (k, c) = (strength[0], smooth[0]);
-    serde_json::json!({
-        "status": "decoded",
-        "strength": k,
-        "smooth": c,
-        "smooth_target": get(TINT_TARGET).map(|v| v[..v.len().min(3)].to_vec()),
-        "mask": {"param_hash": TINT_MASK, "param_name": "speculartex2", "channel": "a", "png": mask["png"], "hash64": mask["hash64"]},
-        "full_palette": k == 0.0 && c == 0.0,
-        "formula": "a = mask alpha (speculartex2.a, first UV set); w = 1 - (1 - a) * strength; with smooth = s: w += s * (smoothstep(saturate(2 w)) - w); t = lerp(1, palette colour, w); t = lerp(t, linear(smooth_target), s * smoothstep(saturate(1 - 2 (1 - a) * strength))); albedo *= t. With strength 0 and smooth 0 the full palette colour applies; with strength 1 and smooth 0, w = a.",
-    })
+    let find_tex = |h: &str| st.entries.iter().find(|e| e["param_hash"] == h);
+    if let (Some(strength), Some(smooth), Some(mask)) = (get(TINT_STRENGTH), get(TINT_SMOOTH), find_tex(TINT_MASK)) {
+        let (k, c) = (strength[0], smooth[0]);
+        return serde_json::json!({
+            "status": "decoded",
+            "strength": k,
+            "smooth": c,
+            "smooth_target": get(TINT_TARGET).map(|v| v[..v.len().min(3)].to_vec()),
+            "mask": {"param_hash": TINT_MASK, "param_name": "speculartex2", "channel": "a", "png": mask["png"], "hash64": mask["hash64"]},
+            "full_palette": k == 0.0 && c == 0.0,
+            "formula": "a = mask alpha (speculartex2.a, first UV set); w = 1 - (1 - a) * strength; with smooth = s (enabletintsplit): w += s * (smoothstep(saturate(2 w)) - w); t = lerp(1, palette colour, w); t = lerp(t, linear(tintsplitcolor), s * smoothstep(saturate(1 - 2 (1 - a) * strength))); albedo *= t. With strength 0 and smooth 0 the full palette colour applies; with strength 1 and smooth 0, w = a.",
+        });
+    }
+    if let (Some(strength), Some(t0), Some(t1)) = (get(TINT_STRENGTH), get(LYR0_TINT), get(LYR1_TINT)) {
+        let (k, l0, l1) = (strength[0], t0[0], t1[0]);
+        let mask_obj = |h: &str, name: &str| {
+            find_tex(h).map(|m| serde_json::json!({"param_hash": h, "param_name": name, "channel": "a", "png": m["png"], "hash64": m["hash64"]}))
+        };
+        return serde_json::json!({
+            "status": "decoded",
+            "family": "two_layer",
+            "strength": k,
+            "layers": [
+                {"name": "base", "tint": l0, "mask": mask_obj(LYR0_MATB, "lyr0materialbtex")},
+                {"name": "layer2", "tint": l1, "mask": mask_obj(LYR1_MATB, "lyr1materialbtex")},
+            ],
+            "full_palette": k == 0.0 && l0 == 1.0 && l1 == 1.0,
+            "formula": "per layer i in {0, 1}: w_i = lyr{i}tint * (1 - (1 - lyr{i}materialbtex.a) * strength); albedo_i *= lerp(1, palette colour, w_i). With strength 0, tint is unmasked (w_i = lyr{i}tint) and (1 - matB.a) adds to translucency; with strength 1, matB.a masks the tint and zeroes matB.a translucency.",
+        });
+    }
+    serde_json::json!({"status": "not decoded for this shader: the albedo is multiplied by the full palette colour here, which may be too strong"})
 }
 
 fn emissive_strength_json(s: &crate::drawable::Shader, st: &ShaderTextures, c: &serde_json::Value) -> serde_json::Value {
@@ -5173,9 +5195,45 @@ mod dictionary_tests {
         assert_eq!(w["strength"], 1.0);
         assert_eq!(w["mask"]["png"], "m.png");
         assert_eq!(w["full_palette"], false);
-        // no mask (the two-layer shaders), or no palette
+        // no mask (single-layer without speculartex2), or no palette
         assert_ne!(tint_weight_json(&both, &st(false))["status"], "decoded");
         assert!(tint_weight_json(&both, &ShaderTextures::default()).is_null());
+    }
+
+    #[test]
+    fn tint_weight_decodes_two_layer_shaders() {
+        let shader = |strength: f32, l0: f32, l1: f32| -> crate::drawable::Shader {
+            serde_json::from_value(serde_json::json!({
+                "index": 0, "record_off": 0, "name_hash": "89c8fe07", "param_hashes": [], "textures": [],
+                "constants": [
+                    {"hash": TINT_STRENGTH, "desc": "00400003", "offset": 0, "values": [strength, 0.0, 0.0, 0.0]},
+                    {"hash": LYR0_TINT, "desc": "00400003", "offset": 4, "values": [l0, 0.0, 0.0, 0.0]},
+                    {"hash": LYR1_TINT, "desc": "00400003", "offset": 8, "values": [l1, 0.0, 0.0, 0.0]}
+                ]
+            }))
+            .unwrap()
+        };
+        let st = ShaderTextures {
+            tint_palette: Some(vec![[255, 255, 255, 255]]),
+            entries: vec![
+                serde_json::json!({"param_hash": LYR0_MATB, "png": "l0_mb.png", "hash64": "01"}),
+                serde_json::json!({"param_hash": LYR1_MATB, "png": "l1_mb.png", "hash64": "02"}),
+            ],
+            ..Default::default()
+        };
+        let w = tint_weight_json(&shader(1.0, 1.0, 0.0), &st);
+        assert_eq!(w["status"], "decoded");
+        assert_eq!(w["family"], "two_layer");
+        assert_eq!(w["strength"], 1.0);
+        assert_eq!(w["full_palette"], false);
+        assert_eq!(w["layers"][0]["tint"], 1.0);
+        assert_eq!(w["layers"][0]["mask"]["png"], "l0_mb.png");
+        assert_eq!(w["layers"][1]["tint"], 0.0);
+        assert_eq!(w["layers"][1]["mask"]["png"], "l1_mb.png");
+        // strength 0 with both layers tinted applies the full palette colour
+        assert_eq!(tint_weight_json(&shader(0.0, 1.0, 1.0), &st)["full_palette"], true);
+        assert_eq!(tint_weight_json(&shader(0.0, 1.0, 0.0), &st)["full_palette"], false);
+        assert!(tint_weight_json(&shader(1.0, 1.0, 0.0), &ShaderTextures::default()).is_null());
     }
 
     #[test]
