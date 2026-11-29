@@ -1871,7 +1871,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             // character's wardrobe (the first outfit or variation that wears
             // it): --parts, --add and the default parts. A garment another
             // part hides regions of is drawn as its `_cull_00` twin.
-            let mut hidden: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = Default::default();
+            let mut hide_parts: Vec<sixng_core::pedlook::LookPart> = Vec::new();
+            let mut hide_twins: std::collections::HashMap<String, String> = Default::default();
             let mut layers: std::collections::HashMap<String, sixng_core::export::PartLayer> = Default::default();
             if !animal {
                 let name_of = |off: u64| ix.entries.iter().find(|e| e.off == off).and_then(|e| e.name.as_ref()).map(|n| n.to_ascii_lowercase());
@@ -1889,17 +1890,16 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 let names: std::collections::HashSet<String> = ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| e.name.as_ref().map(|n| n.to_ascii_lowercase())).collect();
                 let twins = sixng_core::pedlook::cull_twins(&all, |n| names.contains(n));
-                for (i, p) in all.iter().enumerate() {
-                    let (own, waist) = sixng_core::pedlook::hidden_masks(&all, i);
-                    if !own.is_empty() || !waist.is_empty() {
-                        hidden.insert(twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), (own, waist));
-                    }
+                for p in &all {
                     if let Some(layer) = &p.layer {
                         let insert = sixng_core::pedlook::is_skin_insert(&p.slot);
                         let garment = !insert && !matches!(p.slot.as_str(), "body upper" | "body lower" | "head" | "eyes" | "teeth");
-                        layers.insert(twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), sixng_core::export::PartLayer { layer: layer.clone(), insert, garment, hides: p.hides.iter().map(|h| h.0.clone()).collect() });
+                        let hides = p.hides.iter().filter(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER).map(|h| h.0.clone()).collect();
+                        layers.insert(twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), sixng_core::export::PartLayer { layer: layer.clone(), insert, garment, hides });
                     }
                 }
+                hide_parts = all;
+                hide_twins = twins.clone();
                 let twin_of = sixng_core::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
                     let n = e.name.as_ref()?.to_ascii_lowercase();
                     twins.values().any(|t| *t == n).then_some((n, e))
@@ -2037,7 +2037,6 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     eo.ped_tints.insert(p.drawable.clone(), (pal, t.rows));
                 }
             }
-            eo.part_hidden = hidden;
             eo.part_layers = layers;
             for t in tint {
                 let (name, pal, rows) = sixng_core::pedtint::parse_spec(t).map_err(|e| anyhow!(e))?;
@@ -2055,6 +2054,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let mut results = Vec::with_capacity(target_lods.len());
             let mut first_glb = glb.clone();
             for (li, &lod_level) in target_lods.iter().enumerate() {
+                let mut hidden_lod: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = Default::default();
+                for (i, p) in hide_parts.iter().enumerate() {
+                    let (own, self_m) = sixng_core::pedlook::hidden_masks_for_lod(&hide_parts, i, lod_level);
+                    if !own.is_empty() || !self_m.is_empty() {
+                        hidden_lod.insert(hide_twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), (own, self_m));
+                    }
+                }
+                eo.part_hidden = hidden_lod;
                 let target_path = export::LodSelection::glb_path_for_lod(&glb, lod_level, multi_lod);
                 if li == 0 {
                     first_glb = target_path.clone();

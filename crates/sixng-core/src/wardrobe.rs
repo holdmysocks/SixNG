@@ -114,11 +114,17 @@ pub struct Part {
     pub layer: Option<String>,
     /// Hide masks of the chosen state (`35ff19d7`), first chain item that
     /// stores any: layer id (hex) -> 256-bit set over that layer's regions
-    /// (hex, 64 digits, region 1 = lowest bit; see `mask_has`).
+    /// (hex, 64 digits, region 1 = lowest bit; see `mask_has`). Layer id
+    /// `275822c4` (`joaat("self")`) is the part's own self-cull mask over
+    /// vertex stream 13 byte 1 (`region2`), used on body skin, multi-piece
+    /// piercings/jewellery, shoes, shorts, etc.; other layer ids hide other
+    /// worn parts' stream 13 byte 0 regions at LOD 0.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hides: Vec<(String, String)>,
-    /// The second mask list of that state (`3b7601de`): layer id (hex), sub
-    /// key (1 to 3), mask. What the sub key selects is not decoded.
+    /// LOD-tier cross-layer hide-mask overrides of that state (`3b7601de`):
+    /// layer id (hex), LOD key (1 to 3), mask. At build time the game ORs
+    /// each LOD override with the LOD 0 base mask (`hides`), and at render
+    /// time selects the entry with the highest key <= the ped's active LOD.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hides_sub: Vec<(String, u32, String)>,
     /// Asset GUID of every state along the chain that names one: state name

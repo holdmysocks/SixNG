@@ -39,8 +39,9 @@ fn tyre_material(name: &str) -> bool {
 }
 /// Default rim colour: a plain alloy (the true per-vehicle colour is not decoded).
 const RIM_ALLOY: [f32; 3] = [0.6, 0.6, 0.62];
-/// The second region layer of body skins (see `glb::Mesh::region2`): the waist strip both halves carry.
-const SKIN_LAYER2: u32 = 0x2758_22c4;
+/// Sentinel layer id (`joaat("self")`) in `PartFx::hides`: each part's own
+/// self-cull mask over vertex stream 13 byte 1 (`glb::Mesh::region2`).
+const SELF_HIDE_LAYER: u32 = 0x2758_22c4;
 pub const SLOTS: [&str; 4] = ["base colour", "normal", "packed RMA", "emissive"];
 
 /// Which side-panel controls do something for a model.
@@ -5940,7 +5941,7 @@ fn load_parts(
                 if f.is_some_and(|f| f.body) {
                     skin_meshes.push(mesh0..mesh0 + m.meshes.len());
                 }
-                if let Some(f) = f.filter(|f| f.region_layer != 0) {
+                if let Some(f) = f.filter(|f| f.region_layer != 0 || f.hides.iter().any(|h| h.0 == SELF_HIDE_LAYER)) {
                     region_parts.push((mesh0..mesh0 + m.meshes.len(), f.region_layer, e.off));
                 }
                 if f.is_some_and(|f| f.covers) {
@@ -6028,34 +6029,47 @@ fn load_parts(
         }
         let (mut skin_hidden, mut cloth_hidden) = (0, 0);
         for (range, layer, off) in &region_parts {
-            let has_regions = range.clone().filter_map(|i| m.meshes.get(i)).any(|me| me.verts.iter().any(|v| v.zone[3] != 0));
-            if !has_regions {
+            let has_r0 = range.clone().filter_map(|i| m.meshes.get(i)).any(|me| me.verts.iter().any(|v| v.zone[3] != 0));
+            let has_r1 = range.clone().filter_map(|i| m.meshes.get(i)).any(|me| me.region2.iter().any(|&r| r != 0));
+            if !has_r0 && !has_r1 {
                 continue;
             }
-            // Clothes: the `_full` garment meshes carry no regions, so only a
-            // garment drawn as its `_cull_00` twin (one another item hides
-            // regions of) is cut here. Every garment under another still goes
-            // through the distance test below as well: the masks leave some
-            // of an under-layer that pokes through (Pretzel's tank top under
-            // his open shirt).
+            // Clothes: the `_full` garment meshes carry no cross-layer regions
+            // in byte 0 (so only a `_cull_00` twin is cut by other items), but
+            // `_full` meshes DO carry self-cull regions in byte 1 (`region2`)
+            // for `0x275822c4` (`joaat("self")`): multi-piece piercings, rings,
+            // necklaces, shoes, shorts, and the body-upper waist overlap strip.
+            // Every garment under another still goes through the distance test
+            // below as well: the masks leave some of an under-layer that pokes
+            // through (Pretzel's tank top under his open shirt).
             let is_skin = skin_meshes.contains(range);
-            by_distance.retain(|r| r != range);
-            // only the items shown hide anything: a garment switched off
-            // in the Parts panel leaves the skin under it whole
-            let mut masks: Vec<&str> = fx.iter().filter(|(o, _)| *o != off && parts.iter().any(|e| e.off == **o)).flat_map(|(_, f)| f.hides.iter()).filter(|h| h.0 == *layer).map(|h| h.1.as_str()).collect();
-            // The second mask list (`hides_sub`, keys 1 to 3, nested sets that add the belly band, the torso sides
-            // and, for key 3, the upper arms) is left out: when the game applies a key is not decoded (applying
-            // key 2 on a heavy body, the body-shape guess, removes only a few of the patches). Research:
-            // SIXNG_SUB=1,2 applies those keys.
-            let keys: Vec<u32> = std::env::var("SIXNG_SUB").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-            masks.extend(fx.iter().filter(|(o, _)| *o != off && parts.iter().any(|e| e.off == **o)).flat_map(|(_, f)| f.hides_sub.iter()).filter(|h| h.0 == *layer && keys.contains(&h.1)).map(|h| h.2.as_str()));
-            let hide: Vec<bool> = (0..256u32).map(|n| masks.iter().any(|k| sixng_core::wardrobe::mask_has(k, n))).collect();
-            // The second byte of a body skin's regions is a region in a second layer, shared by the
-            // two halves: the strip round the waist that both carry. Each half hides it there, so
-            // the upper half's copy goes when the lower half is worn and the two do not fight. Only
-            // on skin: a garment's second byte is not that layer (a shoe would go).
-            let masks2: Vec<&str> = fx.iter().filter(|(o, _)| *o != off && parts.iter().any(|e| e.off == **o)).flat_map(|(_, f)| f.hides.iter()).filter(|h| h.0 == SKIN_LAYER2).map(|h| h.1.as_str()).collect();
-            let hide2: Vec<bool> = (0..256u32).map(|n| n != 0 && is_skin && masks2.iter().any(|k| sixng_core::wardrobe::mask_has(k, n))).collect();
+            if has_r0 {
+                by_distance.retain(|r| r != range);
+            }
+            // Cross-layer hide masks (stream 13 byte 0): only the items shown
+            // hide anything; `hides_sub` (3b7601de, keys 1..=3) holds LOD 1..=3
+            // overrides while the viewer displays LOD 0, so `hides` applies.
+            let masks: Vec<&str> = if *layer != 0 && *layer != SELF_HIDE_LAYER {
+                fx.iter()
+                    .filter(|(o, _)| *o != off && parts.iter().any(|e| e.off == **o))
+                    .flat_map(|(_, f)| f.hides.iter())
+                    .filter(|h| h.0 == *layer)
+                    .map(|h| h.1.as_str())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hide: Vec<bool> = (0..256u32).map(|n| n != 0 && masks.iter().any(|k| sixng_core::wardrobe::mask_has(k, n))).collect();
+            // Self-cull mask (stream 13 byte 1 / `region2`): key `0x275822c4`
+            // (`joaat("self")`) from this part's OWN `hides` list only.
+            let masks2: Vec<&str> = fx
+                .get(off)
+                .into_iter()
+                .flat_map(|f| f.hides.iter())
+                .filter(|h| h.0 == SELF_HIDE_LAYER)
+                .map(|h| h.1.as_str())
+                .collect();
+            let hide2: Vec<bool> = (0..256u32).map(|n| n != 0 && masks2.iter().any(|k| sixng_core::wardrobe::mask_has(k, n))).collect();
             for i in range.clone() {
                 let Some(me) = m.meshes.get_mut(i) else { continue };
                 let before = me.indices.len() / 3;
@@ -6072,9 +6086,12 @@ fn load_parts(
         }
     }
     if let Some(m) = &mut model {
-        let inserts: Vec<(std::ops::Range<usize>, u32)> = region_parts.iter().filter(|p| fx.get(&p.2).is_some_and(|f| f.insert)).map(|p| (p.0.clone(), p.1)).collect();
+        let inserts: Vec<(std::ops::Range<usize>, u32)> = region_parts.iter().filter(|p| p.1 != 0 && fx.get(&p.2).is_some_and(|f| f.insert)).map(|p| (p.0.clone(), p.1)).collect();
         if !inserts.is_empty() {
-            let garments: Vec<(std::ops::Range<usize>, Vec<u32>)> = region_parts.iter().filter_map(|p| fx.get(&p.2).filter(|f| !f.body && !f.head).map(|f| (p.0.clone(), f.hides.iter().map(|h| h.0).collect()))).collect();
+            let garments: Vec<(std::ops::Range<usize>, Vec<u32>)> = region_parts
+                .iter()
+                .filter_map(|p| fx.get(&p.2).filter(|f| !f.body && !f.head).map(|f| (p.0.clone(), f.hides.iter().filter(|h| h.0 != SELF_HIDE_LAYER).map(|h| h.0).collect())))
+                .collect();
             let hidden = hide_covered_inserts(m, &inserts, &garments);
             if hidden > 0 {
                 notes.push(format!("Skin inserts under clothes: {hidden} triangles of an insert (the genitals, the nipples) over which a garment of its layer lies are hidden, so it does not come through a loose garment (by distance, not the game's own rule)."));
@@ -7261,7 +7278,7 @@ fn garment_levels(shown: impl Iterator<Item = u64>, fx: &HashMap<u64, PartFx>) -
 fn inherit_skin_regions(m: &mut glb::Model, region_parts: &[(std::ops::Range<usize>, u32, u64)], skin: &[std::ops::Range<usize>]) -> usize {
     let has = |m: &glb::Model, r: &std::ops::Range<usize>| r.clone().filter_map(|i| m.meshes.get(i)).any(|me| me.verts.iter().any(|v| v.zone[3] != 0));
     let mut n = 0;
-    for (range, layer, _) in region_parts.iter().filter(|p| skin.contains(&p.0)) {
+    for (range, layer, _) in region_parts.iter().filter(|p| p.1 != 0 && skin.contains(&p.0)) {
         if has(m, range) {
             continue;
         }

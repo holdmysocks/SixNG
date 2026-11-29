@@ -1233,20 +1233,30 @@ pub fn item_word(name: &str) -> &str {
     }
 }
 
-/// The second region layer of body skins: the waist strip both halves carry.
-pub const SKIN_LAYER2: &str = "275822c4";
+/// Sentinel layer id (`joaat("self")`) in `Part::hides` (`35ff19d7`): each
+/// part's own self-cull mask applied to its own vertex stream 13 byte 1
+/// (`region2`). Used by body upper/lower (`hand_*_nude_cull` region 10 =
+/// waist overlap strip) and by garments/accessories with hideable sub-parts
+/// (multi-piercing combos, ring sets, necklaces, shoe variants, shorts, etc.).
+pub const SELF_HIDE_LAYER: &str = "275822c4";
 
 /// Garments of one outfit to draw as their `_cull_00` twin: those another
 /// part of the outfit hides regions of (a t-shirt under an open shirt). The
 /// twin is the same garment cut a little closer to the body, whose vertices
-/// carry the regions the hide masks name; the `_full` meshes carry none.
-/// `exists` says whether a drawable name is in the archive. Returns
-/// `_full` name -> twin name.
+/// carry the regions the hide masks name; the `_full` meshes carry none (self
+/// regions in byte 1 are already on `_full`). `exists` says whether a drawable
+/// name is in the archive. Returns `_full` name -> twin name.
 pub fn cull_twins(parts: &[LookPart], exists: impl Fn(&str) -> bool) -> HashMap<String, String> {
     parts
         .iter()
         .enumerate()
-        .filter(|(i, p)| p.drawable.ends_with("_full") && p.layer.as_deref().is_some_and(|l| parts.iter().enumerate().any(|(j, q)| j != *i && q.hides.iter().any(|h| h.0 == l && h.1.chars().any(|c| c != '0')))))
+        .filter(|(i, p)| {
+            p.drawable.ends_with("_full")
+                && p.layer
+                    .as_deref()
+                    .filter(|&l| l != SELF_HIDE_LAYER)
+                    .is_some_and(|l| parts.iter().enumerate().any(|(j, q)| j != *i && q.hides.iter().any(|h| h.0 == l && h.1.chars().any(|c| c != '0'))))
+        })
         .filter_map(|(_, p)| {
             let twin = format!("{}_cull_00", p.drawable.trim_end_matches("_full"));
             exists(&twin).then(|| (p.drawable.clone(), twin))
@@ -1254,16 +1264,39 @@ pub fn cull_twins(parts: &[LookPart], exists: impl Fn(&str) -> bool) -> HashMap<
         .collect()
 }
 
-/// The hide masks over part `i` of an outfit: the masks the other parts
-/// give the part's own layer, and, for the two body-skin halves, those they
-/// give the second skin layer (the second region byte is that layer only on
-/// body skin: a shoe's second byte is something else, and a waist mask would
-/// take the shoe away).
+/// The hide masks over part `i` of an outfit at LOD `lod` (0 = high detail,
+/// 1..=3 = lower LODs):
+/// - First element (stream 13 byte 0): cross-layer masks other parts give this
+///   part's `layer` (`35ff19d7` base LOD 0 masks, OR'd with `3b7601de`
+///   `hides_sub` overrides at the highest available key `1..=3` `<= lod`).
+/// - Second element (stream 13 byte 1 / `region2`): this part's own `self`
+///   (`275822c4`) masks from its own `hides` list.
+pub fn hidden_masks_for_lod(parts: &[LookPart], i: usize, lod: usize) -> (Vec<String>, Vec<String>) {
+    let mut cross = Vec::new();
+    if let Some(layer) = parts[i].layer.as_deref().filter(|&l| l != SELF_HIDE_LAYER) {
+        cross.extend(parts.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, q)| q.hides.iter()).filter(|h| h.0 == layer).map(|h| h.1.clone()));
+        if lod > 0 {
+            let target = lod.min(3) as u32;
+            let best_key = parts
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, q)| q.hides_sub.iter())
+                .filter(|h| h.0 == layer && h.1 >= 1 && h.1 <= target)
+                .map(|h| h.1)
+                .max();
+            if let Some(k) = best_key {
+                cross.extend(parts.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, q)| q.hides_sub.iter()).filter(|h| h.0 == layer && h.1 == k).map(|h| h.2.clone()));
+            }
+        }
+    }
+    let self_masks: Vec<String> = parts[i].hides.iter().filter(|h| h.0 == SELF_HIDE_LAYER).map(|h| h.1.clone()).collect();
+    (cross, self_masks)
+}
+
+/// The hide masks over part `i` of an outfit at LOD 0 (`hidden_masks_for_lod`).
 pub fn hidden_masks(parts: &[LookPart], i: usize) -> (Vec<String>, Vec<String>) {
-    let Some(layer) = parts[i].layer.as_deref() else { return Default::default() };
-    let of = |l: &str| parts.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, q)| q.hides.iter()).filter(|h| h.0 == l).map(|h| h.1.clone()).collect::<Vec<_>>();
-    let body = matches!(parts[i].slot.as_str(), "body upper" | "body lower");
-    (of(layer), if body { of(SKIN_LAYER2) } else { Vec::new() })
+    hidden_masks_for_lod(parts, i, 0)
 }
 
 /// Outfit slot of a ped drawable name.
@@ -2194,24 +2227,58 @@ mod tests {
 
     #[test]
     fn cull_twins_and_masks_follow_the_hide_masks() {
-        let part = |d: &str, layer: &str, hides: Vec<(&str, &str)>| LookPart { decorations: vec![], skin_tone: None, slot: "top".into(), drawable: d.into(), item: String::new(), strands: false, guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "x", category: None, layer: Some(layer.into()), hides: hides.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), hides_sub: vec![], hair_state: None, state_guids: vec![], layer_set: None, skin_from: None };
+        let part = |d: &str, layer: Option<&str>, hides: Vec<(&str, &str)>, hides_sub: Vec<(&str, u32, &str)>| LookPart {
+            decorations: vec![],
+            skin_tone: None,
+            slot: "top".into(),
+            drawable: d.into(),
+            item: String::new(),
+            strands: false,
+            guid: None,
+            tint: None,
+            colour: None,
+            colour_tag: None,
+            hair_preset: None,
+            preset_colours: vec![],
+            preset: None,
+            tex_remap: vec![],
+            skins: vec![],
+            found_by: "x",
+            category: None,
+            layer: layer.map(str::to_string),
+            hides: hides.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            hides_sub: hides_sub.into_iter().map(|(a, k, b)| (a.to_string(), k, b.to_string())).collect(),
+            hair_state: None,
+            state_guids: vec![],
+            layer_set: None,
+            skin_from: None,
+        };
         let parts = vec![
-            part("tshirt_mr1_000_full", "15793985", vec![]),
-            part("shirt_mr1_000_full", "752a6eba", vec![("15793985", "0a00"), ("275822c4", "0001")]),
-            part("pants_mr1_000_full", "a9e764eb", vec![("15793985", "0000")]),
+            part("tshirt_mr1_000_full", Some("15793985"), vec![], vec![]),
+            part("shirt_mr1_000_full", Some("752a6eba"), vec![("15793985", "0a00"), (SELF_HIDE_LAYER, "0001")], vec![("15793985", 1, "0010"), ("15793985", 2, "0020")]),
+            part("pants_mr1_000_full", Some("a9e764eb"), vec![("15793985", "0000")], vec![]),
+            part("piercing_mr1_000_full", None, vec![(SELF_HIDE_LAYER, "0400")], vec![]),
         ];
         let twins = cull_twins(&parts, |n| n.ends_with("_cull_00"));
         assert_eq!(twins.len(), 1);
         assert_eq!(twins["tshirt_mr1_000_full"], "tshirt_mr1_000_cull_00");
         assert!(cull_twins(&parts, |_| false).is_empty());
-        let (own, waist) = hidden_masks(&parts, 0);
+        // LOD 0: cross-layer hides only; self mask belongs to the part that declares it
+        let (own, self_m) = hidden_masks(&parts, 0);
         assert_eq!(own, ["0a00", "0000"]);
-        // the waist layer is a body-skin layer only
-        assert!(waist.is_empty());
+        assert!(self_m.is_empty());
+        // Self mask applies to the declaring garment/accessory itself, never leaking onto body skin
+        assert_eq!(hidden_masks(&parts, 1), (Vec::<String>::new(), vec!["0001".to_string()]));
+        assert_eq!(hidden_masks(&parts, 3), (Vec::<String>::new(), vec!["0400".to_string()]));
         let mut body = parts.clone();
         body[0].slot = "body upper".into();
-        assert_eq!(hidden_masks(&body, 0).1, ["0001"]);
-        assert!(hidden_masks(&parts, 1).0.is_empty());
+        body[0].hides.push((SELF_HIDE_LAYER.into(), "0200".into()));
+        assert_eq!(hidden_masks(&body, 0).1, ["0200"]);
+        // LOD 1..3: base LOD 0 mask OR'd with highest available hides_sub key <= lod
+        assert_eq!(hidden_masks_for_lod(&parts, 0, 0).0, ["0a00", "0000"]);
+        assert_eq!(hidden_masks_for_lod(&parts, 0, 1).0, ["0a00", "0000", "0010"]);
+        assert_eq!(hidden_masks_for_lod(&parts, 0, 2).0, ["0a00", "0000", "0020"]);
+        assert_eq!(hidden_masks_for_lod(&parts, 0, 3).0, ["0a00", "0000", "0020"]);
     }
 
     use super::*;

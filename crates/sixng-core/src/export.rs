@@ -516,10 +516,10 @@ pub struct ExportOptions {
     /// (`pedlook::LookPart::colour`), times the fabric shade.
     #[serde(default)]
     pub part_flat_colours: std::collections::HashMap<String, [u8; 3]>,
-    /// Hide masks by lower-case drawable name (`pedlook::hidden_masks`):
-    /// the masks of the part's own layer and of the shared second skin
-    /// layer. `outfit` export drops the triangles whose vertices all lie in
-    /// hidden regions (the part's `_REGION` stream).
+    /// Hide masks by lower-case drawable name (`pedlook::hidden_masks_for_lod`):
+    /// `(cross-layer masks for stream 13 byte 0, own self masks for byte 1)`.
+    /// `outfit` export drops the triangles whose vertices all lie in hidden
+    /// regions (the part's `_REGION` stream).
     #[serde(default)]
     pub part_hidden: std::collections::HashMap<String, (Vec<String>, Vec<String>)>,
     /// Layer facts by lower-case drawable name, for hiding the anatomical

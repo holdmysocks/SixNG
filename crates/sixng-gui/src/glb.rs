@@ -185,8 +185,10 @@ pub struct Mesh {
     pub centre: [f32; 3],
     /// A strand hair piece that follows the game's strand count rule.
     pub strand_lod: Option<StrandLod>,
-    /// Per vertex, the second byte of the `_REGION` stream: a region in a second layer (on body skins,
-    /// the waist strip the upper and lower halves both carry). Empty when the mesh has none.
+    /// Per vertex, the second byte of the `_REGION` stream: the part's own
+    /// self-cull region for `0x275822c4` (`joaat("self")`), used on body skin
+    /// (waist overlap strip / first-person torso) and multi-variant garments
+    /// and accessories (piercings, rings, shoes, shorts). Empty when all zero.
     pub region2: Vec<u8>,
     /// Morph targets (glTF `targets`, names from the mesh's
     /// `extras.targetNames`): one position offset per vertex, glTF space.
