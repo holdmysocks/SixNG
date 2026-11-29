@@ -224,7 +224,7 @@ fn cs_ambient(@builtin(local_invocation_index) li: u32) {
         var l = sky_radiance(d);
         if (d.y < 0.0) {
             // the scene's sunlit ground (sky irradiance on it added below, once known)
-            l = e_dir * (S.air_glow.w * 0.65 * bounce_k) / PI;
+            l = e_dir * (S.air_glow.w * 0.78 * bounce_k) / PI;
         }
         for (var j = 0u; j < 6u; j++) {
             e[j] += l * max(dot(d, axes[j]), 0.0);
@@ -241,9 +241,9 @@ fn cs_ambient(@builtin(local_invocation_index) li: u32) {
         // each direction stands for 4 pi / 512 sr
         let w = 4.0 * PI / 512.0;
         let sky_on_ground = t[6] * w * S.air_glow.w / PI;
-        // subtle horizontal wall-to-wall multi-bounce in urban canyons (zero on +y open sky,
-        // zero extra on -y which already integrates the full lower ground hemisphere above)
-        let wall_bounce = e_dir * (S.air_glow.w * 0.12 * bounce_k);
+        // horizontal urban-canyon wall multi-bounce (keeps +y open-sky shadows crisp
+        // while preventing dark shadowed vertical skyscrapers from crushing into black)
+        let wall_bounce = e_dir * (S.air_glow.w * 0.22 * bounce_k);
         for (var j = 0u; j < 6u; j++) {
             // the ground's share from the sky: the lower hemisphere seen by the axis
             let below = select(0.5, select(0.0, 1.0, j == 3u), j == 2u || j == 3u);

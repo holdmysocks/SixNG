@@ -448,14 +448,18 @@ fn sky_ambient(n: vec3<f32>) -> vec3<f32> {
 }
 
 // Radiance of the sky along d as seen from the camera (no sun or moon
-// disc); under the horizon a ground of the scene's albedo.
+// disc); under the horizon, smoothly transitions from horizon sky/urban bounce
+// into a sunlit ground of the scene's albedo (avoiding a harsh dark cliff at d.y = 0).
 fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     let r = S.radii.x + max(S.radii.z, 0.002);
     var l = textureSampleLevel(t_sky, lin_clamp, sky_uv(d, r), 0.0).rgb;
     if (hits_ground(r, d.y)) {
         let up = sky_ambient(vec3(0.0, 1.0, 0.0));
         let sun = S.sun_dir_e.rgb * SCN.v[7].rgb * max(S.sun.y, 0.0) + S.moon_dir_e.rgb * SCN.v[8].rgb * max(S.moon.y, 0.0);
-        l += S.air_glow.w * (up + sun / PI) * 0.7;
+        let gnd = S.air_glow.w * (up + sun / PI) * 0.95;
+        let hor = textureSampleLevel(t_sky, lin_clamp, sky_uv(normalize(vec3(d.x, 0.02, d.z)), r), 0.0).rgb;
+        let below = smoothstep(0.0, -0.35, d.y);
+        l += mix(hor * 0.55 + gnd * 0.45, gnd, below);
     }
     return l;
 }
@@ -2448,14 +2452,12 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         pearl = pearl * w0;
     }
     if (cls == 5u || cls == 6u) {
-        rough = 0.04; metal = 0.0;
+        rough = 0.05; metal = 0.0;
         alpha = min(alpha, 0.45);
         if (F.misc3.z > 0.5) {
-            // map: building glass reads as dark reflective glass (the
-            // game's reflections and interiors behind it are not drawn; the
-            // texture is only a light dirt layer, so pale and see-through
-            // otherwise)
-            albedo = albedo * 0.12 + vec3(0.025, 0.03, 0.04);
+            // map: building glass reads as architectural low-E reflective glass
+            // (keeps subtle mullion/facade tone instead of crushing head-on towers to black)
+            albedo = albedo * 0.22 + vec3(0.045, 0.055, 0.07);
             alpha = 0.9;
         }
     } else if (cls == 8u) {
@@ -2542,6 +2544,10 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let k = (rough + 1.0) * (rough + 1.0) / 8.0;
     let G = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
     var f0 = mix(vec3(0.04), albedo, metal);
+    // map architectural glazing: low-E coated skyscraper glass reflects ~10% even head-on
+    if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
+        f0 = vec3(0.10);
+    }
     // ped skin: the game's F0 = 0.04 x (1 + fresnel), the material's specular
     // factor x 100 in bits 16-23
     if ((M.flags.w & 32u) != 0u && (M.flags.w & 256u) == 0u) {
@@ -2611,10 +2617,12 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let r = reflect(-v, n);
     var r_env = reflect(-v, n_env);
     if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
-        // building glass seen from above reflects downward rays into the flat dark ground
-        // stand-in; lift grazing downward reflections toward the sky/horizon so glass
-        // facades catch sky reflections instead of turning dead black
-        r_env = normalize(vec3(r_env.x, max(r_env.y, 0.04 + 0.14 * abs(r_env.y)), r_env.z));
+        // building glass seen from above reflects downward rays into the ground stand-in;
+        // lift downward reflections toward the sky/horizon so glass towers catch sky light
+        r_env = normalize(vec3(r_env.x, max(r_env.y, 0.05 + 0.16 * abs(r_env.y)), r_env.z));
+    } else if (hdr() && F.misc3.z > 0.5 && metal > 0.3 && abs(n.y) < 0.5) {
+        // vertical metallic skyscraper cladding reflects neighboring horizon/sky, not void
+        r_env = normalize(vec3(r_env.x, max(r_env.y, -0.12), r_env.z));
     }
     let env = environment(r_env, rough) * F.misc.w;
     // a strand's ribbon faces the camera, so its derivatives are screen pixel steps; the game temporally
@@ -3103,17 +3111,21 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     var rough = 0.75;
     var emissive = vec3(0.0);
     if (cls == 5u || cls == 6u) {
-        rough = 0.04;
+        rough = 0.05;
         alpha = min(alpha, 0.45);
         if (F.misc3.z > 0.5) {
-            // dark reflective building glass (see fs_mesh)
-            albedo = albedo * 0.12 + vec3(0.025, 0.03, 0.04);
+            // architectural low-E reflective building glass (matches fs_mesh)
+            albedo = albedo * 0.22 + vec3(0.045, 0.055, 0.07);
             alpha = 0.9;
         }
     } else if (cls == 8u) {
         albedo = vec3(0.04, 0.12, 0.16); rough = 0.05; alpha = 0.7;
     } else if (cls == 7u) {
         emissive = albedo * F.misc.y;
+        let sat = 1.0 - min(albedo.r, min(albedo.g, albedo.b)) / max(max(albedo.r, max(albedo.g, albedo.b)), 1.0e-4);
+        let peak = max(emissive.r, max(emissive.g, emissive.b)) * F.sky_hor.w;
+        let cap = mix(1.0e4, 1.2, smoothstep(0.05, 0.3, sat));
+        if (peak > cap) { emissive = emissive * (cap / peak); }
     }
     albedo = albedo * (1.0 - 0.45 * F.misc.x);
     let v = normalize(F.cam_pos.xyz - i.world);
@@ -3127,7 +3139,10 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let D = a2 / (3.14159 * dd * dd);
     let kk = (rough + 1.0) * (rough + 1.0) / 8.0;
     let G = (ndl / (ndl * (1.0 - kk) + kk)) * (ndv / (ndv * (1.0 - kk) + kk));
-    let f0 = vec3(0.04);
+    var f0 = vec3(0.04);
+    if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
+        f0 = vec3(0.10);
+    }
     let Fr = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
     let spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
     let kd = 1.0 - Fr;
@@ -3151,7 +3166,7 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         let fr_v = (et.x * (1.0 - f0) + et.y * f0) * (1.0 + (1.0 / max(et.y, 0.001) - 1.0) * f0);
         var r_cell = reflect(-v, n);
         if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
-            r_cell = normalize(vec3(r_cell.x, max(r_cell.y, 0.04 + 0.14 * abs(r_cell.y)), r_cell.z));
+            r_cell = normalize(vec3(r_cell.x, max(r_cell.y, 0.05 + 0.16 * abs(r_cell.y)), r_cell.z));
         }
         let env = environment(r_cell, rough) * F.misc.w;
         col = direct + kd * albedo * amb_d + env * fr_v + emissive;
