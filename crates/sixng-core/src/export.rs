@@ -846,7 +846,7 @@ fn roof_animation(a: &ArchiveInfo, name: &str, joints: &[crate::gltf::Joint]) ->
                 }
                 let name = format!("{}/{}", d.name, c.short_name());
                 list.push(serde_json::json!({"name": name, "clip": c.short_name(), "duration": c.duration, "channels": channels.len(), "coverage": stats}));
-                anims.push(crate::gltf::Animation { name, channels });
+                anims.push(crate::gltf::Animation { name, channels, morph_channels: Vec::new() });
             }
             let roof = list.iter().find(|x| x["clip"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("roof"))).cloned();
             let info = serde_json::json!({

@@ -2108,7 +2108,9 @@ impl ModelView {
         }
         let Some(l) = self.loaded.as_ref().filter(|l| l.takes_clips()) else { return };
         let want = self.ped_clip.want.trim().to_string();
-        let key = format!("{want}#{}#{}", l.model.joints.len(), l.model.joints[0].name);
+        let part_names: Vec<String> = l.parts.iter().filter(|p| l.selected.contains(&p.off)).map(|p| p.name.clone()).collect();
+        let head_key = part_names.iter().find(|n| n.to_ascii_lowercase().contains("_head_")).map(String::as_str).unwrap_or("");
+        let key = format!("{want}#{}#{}#{head_key}", l.model.joints.len(), l.model.joints[0].name);
         if want.is_empty() {
             self.ped_clip.anim = None;
             self.ped_clip.loaded_key.clear();
@@ -2149,14 +2151,37 @@ impl ModelView {
                         })
                         .collect();
                     let (mut ch, stats) = sixng_core::outfit::clip_channels(&d, c, &joints);
-                    let facial_driven = if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
+                    let mut facial_driven = 0u64;
+                    let mut morphs = Vec::new();
+                    let mut morph_keys_driven = 0usize;
+                    if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
                         let rigs = sixng_core::outfit::load_human_facial_rigs(&game, female);
-                        sixng_core::outfit::add_facial_rigs(&mut ch, &d, c, &joints, &rigs)
+                        facial_driven = sixng_core::outfit::add_facial_rigs(&mut ch, &d, c, &joints, &rigs)
                             .and_then(|v| v["bones_driven"].as_u64())
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
+                            .unwrap_or(0);
+                        let _ = sixng_core::names::set_work_dir(&work);
+                        let archives = sixng_core::game::discover(&game);
+                        if let Some(packs) = archives.iter().find(|a| a.id == "packs.rpf") {
+                            if let Some(solver) = part_names.iter().find_map(|nm| sixng_core::facegraph::solver_for_head(packs, nm, false)) {
+                                if let Some((times, frames, _)) = sixng_core::outfit::eval_facial_clip(&d, c, &solver) {
+                                    let active_idx: Vec<usize> = (0..solver.formula.outputs)
+                                        .filter(|&k| frames.iter().any(|fw| fw.get(k).copied().unwrap_or(0.0).abs() > 1e-4))
+                                        .collect();
+                                    if !active_idx.is_empty() {
+                                        morph_keys_driven = active_idx.len();
+                                        let target_names: Vec<String> = active_idx.iter().map(|&k| sixng_core::facegraph::control_name(k)).collect();
+                                        let mut weights = Vec::with_capacity(times.len() * active_idx.len());
+                                        for fw in &frames {
+                                            for &k in &active_idx {
+                                                weights.push(fw.get(k).copied().unwrap_or(0.0));
+                                            }
+                                        }
+                                        morphs.push(glb::MorphAnim { times, target_names, weights });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // RAGE (Z-up) values to the viewer's Y-up, as the GLB export does
                     let channels: Vec<glb::AnimChannel> = ch
                         .into_iter()
@@ -2169,7 +2194,12 @@ impl ModelView {
                             glb::AnimChannel { joint: c.joint, path, times: c.times, values: c.values.into_iter().map(f).collect() }
                         })
                         .collect();
-                    let duration = channels.iter().filter_map(|c| c.times.last().copied()).fold(c.duration, f32::max).max(1e-3);
+                    let duration = channels
+                        .iter()
+                        .filter_map(|c| c.times.last().copied())
+                        .chain(morphs.iter().filter_map(|m| m.times.last().copied()))
+                        .fold(c.duration, f32::max)
+                        .max(1e-3);
                     let mover = sixng_core::anim::clip_mover(&d, c);
                     let (moved, turned) = sixng_core::anim::mover_at(&mover, c.duration);
                     let ground = if mover.is_empty() {
@@ -2177,9 +2207,16 @@ impl ModelView {
                     } else {
                         format!("Over the ground the clip moves {:.2} m and turns {:.0} degrees (its mover tracks); each loop carries on from where the last one ended, and the camera follows.", (moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2]).sqrt(), (2.0 * turned[2].atan2(turned[3]).to_degrees()).abs())
                     };
-                    let facial_note = if facial_driven > 0 { format!(" (+{facial_driven} facial-rig bones)") } else { String::new() };
+                    let mut facial_parts = Vec::new();
+                    if facial_driven > 0 {
+                        facial_parts.push(format!("+{facial_driven} facial-rig bones"));
+                    }
+                    if morph_keys_driven > 0 {
+                        facial_parts.push(format!("+{morph_keys_driven} face shape keys"));
+                    }
+                    let facial_note = if facial_parts.is_empty() { String::new() } else { format!(" ({})", facial_parts.join(", ")) };
                     let note = format!("{} bone tracks of {} on this skeleton{facial_note}, {:.2} s. {ground}", stats["bone_tracks_on_joints"], stats["bone_tracks"], duration);
-                    Ok((glb::Anim { name: want.clone(), duration, channels }, mover, note))
+                    Ok((glb::Anim { name: want.clone(), duration, channels, morphs }, mover, note))
                 })()
                 .map_err(|e| format!("{e:#}"));
                 *slot.lock().unwrap() = Some((key, r));
@@ -4990,12 +5027,48 @@ impl ModelView {
                 ren.set_joints(rs, g, &skin);
             }
         }
-        // face expression: rebuild the morphed meshes when a weight changed
-        let weights: Vec<f32> = self.expr.iter().map(|e| e.1).collect();
+        // face expression: combine manual Face panel weights with any active
+        // clip's morph-weight animation (e.g. facial clips solved via FaceSolver
+        // or exported GLBs with morph weight tracks) and rebuild when changed
+        let mut effective_expr: Vec<(String, f32)> = self.expr.clone();
+        if let Some(l) = &self.loaded {
+            let mut clip_morphs: Vec<(String, f32)> = Vec::new();
+            if self.roof_anim.0 == l.model.path {
+                for (a, &pos) in self.clips.iter().zip(&self.clip_pos).filter(|(_, p)| **p > 0.0) {
+                    let t = pos * a.duration;
+                    for ma in &a.morphs {
+                        ma.sample(t, &mut clip_morphs);
+                        if !clip_morphs.is_empty() {
+                            let by_name: std::collections::HashMap<&str, f32> = clip_morphs.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+                            for (name, w) in &mut effective_expr {
+                                if let Some(&cw) = by_name.get(name.as_str()) {
+                                    *w += cw;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let (true, Some(a)) = (l.takes_clips(), &self.ped_clip.anim) {
+                let t = self.ped_clip.pos * a.duration;
+                for ma in &a.morphs {
+                    ma.sample(t, &mut clip_morphs);
+                    if !clip_morphs.is_empty() {
+                        let by_name: std::collections::HashMap<&str, f32> = clip_morphs.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+                        for (name, w) in &mut effective_expr {
+                            if let Some(&cw) = by_name.get(name.as_str()) {
+                                *w += cw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let weights: Vec<f32> = effective_expr.iter().map(|e| e.1).collect();
         if weights != self.expr_shown {
             if let (Some(l), Some(g)) = (&self.loaded, &self.gpu) {
                 for (k, me) in l.model.meshes.iter().enumerate().filter(|m| !m.1.morphs.is_empty()) {
-                    ren.write_vertices(rs, g, k, &morph_vertices(me, &self.expr));
+                    ren.write_vertices(rs, g, k, &morph_vertices(me, &effective_expr));
                 }
             }
             self.expr_shown = weights;
@@ -10983,9 +11056,17 @@ fn finish_load(slot: &Pending, latest: &std::sync::atomic::AtomicU64, gen: u64, 
 /// gets the change of its face-averaged normal.
 fn morph_vertices(me: &glb::Mesh, weights: &[(String, f32)]) -> Vec<glb::Vertex> {
     let mut v = me.verts.clone();
+    let active: std::collections::HashMap<&str, f32> = weights
+        .iter()
+        .filter(|e| e.1.abs() > 1e-5)
+        .map(|e| (e.0.as_str(), e.1))
+        .collect();
+    if active.is_empty() {
+        return v;
+    }
     let mut any = false;
     for (name, d) in &me.morphs {
-        let Some(w) = weights.iter().find(|e| &e.0 == name).map(|e| e.1).filter(|w| *w != 0.0) else { continue };
+        let Some(&w) = active.get(name.as_str()) else { continue };
         any = true;
         for (x, d) in v.iter_mut().zip(d) {
             for k in 0..3 {

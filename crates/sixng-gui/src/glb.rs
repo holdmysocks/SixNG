@@ -1543,10 +1543,58 @@ pub struct AnimChannel {
     pub values: Vec<[f32; 4]>,
 }
 
+/// Animated morph-target weights (`target.path = "weights"`): `weights` is
+/// flat row-major (`times.len() * target_names.len()`).
+pub struct MorphAnim {
+    pub times: Vec<f32>,
+    pub target_names: Vec<String>,
+    pub weights: Vec<f32>,
+}
+
+impl MorphAnim {
+    /// Linearly interpolate morph weights at time `t` (clamped to key range),
+    /// returning `(target_name, weight)` pairs for non-zero weights (or all).
+    pub fn sample(&self, t: f32, out: &mut Vec<(String, f32)>) {
+        out.clear();
+        let m = self.target_names.len();
+        let n = self.times.len();
+        if m == 0 || n == 0 || self.weights.len() < n * m {
+            return;
+        }
+        let i = self.times.partition_point(|&x| x <= t);
+        if i == 0 {
+            let row = &self.weights[..m];
+            for (name, &w) in self.target_names.iter().zip(row) {
+                if w.abs() > 1e-4 {
+                    out.push((name.clone(), w));
+                }
+            }
+        } else if i >= n {
+            let row = &self.weights[(n - 1) * m..n * m];
+            for (name, &w) in self.target_names.iter().zip(row) {
+                if w.abs() > 1e-4 {
+                    out.push((name.clone(), w));
+                }
+            }
+        } else {
+            let f = ((t - self.times[i - 1]) / (self.times[i] - self.times[i - 1]).max(1e-9)).clamp(0.0, 1.0);
+            let a = &self.weights[(i - 1) * m..i * m];
+            let b = &self.weights[i * m..(i + 1) * m];
+            for ((name, &va), &vb) in self.target_names.iter().zip(a).zip(b) {
+                let w = va + (vb - va) * f;
+                if w.abs() > 1e-4 {
+                    out.push((name.clone(), w));
+                }
+            }
+        }
+    }
+}
+
 pub struct Anim {
     pub name: String,
     pub duration: f32,
     pub channels: Vec<AnimChannel>,
+    pub morphs: Vec<MorphAnim>,
 }
 
 impl AnimChannel {
@@ -1592,23 +1640,46 @@ pub fn load_anims(path: &Path) -> Result<Vec<Anim>> {
     let mut out = Vec::new();
     for an in d.j["animations"].as_array().cloned().unwrap_or_default() {
         let mut channels = Vec::new();
+        let mut morphs = Vec::new();
         for ch in an["channels"].as_array().cloned().unwrap_or_default() {
+            let path_str = ch["target"]["path"].as_str();
+            let s = &an["samplers"][ch["sampler"].as_u64().unwrap_or(0) as usize];
+            let (Some(i), Some(o)) = (s["input"].as_u64(), s["output"].as_u64()) else { continue };
+            if path_str == Some("weights") {
+                let Some(node) = ch["target"]["node"].as_u64().map(|x| x as usize) else { continue };
+                let Some(mesh_idx) = d.j["nodes"][node]["mesh"].as_u64().map(|x| x as usize) else { continue };
+                let names: Vec<String> = d.j["meshes"][mesh_idx]["extras"]["targetNames"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    continue;
+                }
+                let (times, _) = d.floats(i as usize)?;
+                let (weights, _) = d.floats(o as usize)?;
+                if weights.len() == times.len() * names.len() {
+                    morphs.push(MorphAnim { times, target_names: names, weights });
+                }
+                continue;
+            }
             let Some(joint) = ch["target"]["node"].as_u64().and_then(|n| skin.iter().position(|&x| x == n)) else { continue };
-            let path = match ch["target"]["path"].as_str() {
+            let path = match path_str {
                 Some("translation") => 0,
                 Some("rotation") => 1,
                 Some("scale") => 2,
                 _ => continue,
             };
-            let s = &an["samplers"][ch["sampler"].as_u64().unwrap_or(0) as usize];
-            let (Some(i), Some(o)) = (s["input"].as_u64(), s["output"].as_u64()) else { continue };
             let (times, _) = d.floats(i as usize)?;
             let (vals, comps) = d.floats(o as usize)?;
             let values = vals.chunks_exact(comps.max(1)).map(|c| [c[0], c.get(1).copied().unwrap_or(0.0), c.get(2).copied().unwrap_or(0.0), c.get(3).copied().unwrap_or(0.0)]).collect();
             channels.push(AnimChannel { joint, path, times, values });
         }
-        let duration = channels.iter().filter_map(|c| c.times.last().copied()).fold(0.0f32, f32::max);
-        out.push(Anim { name: an["name"].as_str().unwrap_or("").to_string(), duration, channels });
+        let duration = channels
+            .iter()
+            .filter_map(|c| c.times.last().copied())
+            .chain(morphs.iter().filter_map(|m| m.times.last().copied()))
+            .fold(0.0f32, f32::max);
+        out.push(Anim { name: an["name"].as_str().unwrap_or("").to_string(), duration, channels, morphs });
     }
     Ok(out)
 }
@@ -1861,5 +1932,65 @@ mod slot_status_tests {
         let lost = serde_json::json!({"status": "not in any ttpf store", "texture_fallback": {"source": "typical value of this slot (median over decoded textures in it)"}});
         assert_eq!(slot_status(&lost).0, "missing");
         assert_eq!(slot_status(&serde_json::json!({"status": "not in any ttpf store"})).0, "missing");
+    }
+
+    #[test]
+    fn morph_anim_samples_and_loads_from_glb() {
+        let ma = MorphAnim {
+            times: vec![0.0, 1.0],
+            target_names: vec!["face_000".into(), "face_001".into()],
+            weights: vec![0.0, 0.2, 0.8, 0.6],
+        };
+        let mut out = Vec::new();
+        ma.sample(0.5, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "face_000");
+        assert!((out[0].1 - 0.4).abs() < 1e-5);
+        assert_eq!(out[1].0, "face_001");
+        assert!((out[1].1 - 0.4).abs() < 1e-5);
+
+        let prim = sixng_core::gltf::TriPrim {
+            name: "head".into(),
+            positions: vec![[0.0; 3]; 3],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![
+                ("face_000".into(), vec![[0.0, 0.0, 0.1]; 3]),
+                ("face_001".into(), vec![[0.0, 0.1, 0.0]; 3]),
+            ],
+        };
+        let groups = vec![sixng_core::gltf::NodeGroup { name: "g".into(), prims: vec![prim] }];
+        let anims = vec![sixng_core::gltf::Animation {
+            name: "talk".into(),
+            channels: vec![],
+            morph_channels: vec![sixng_core::gltf::MorphChannel {
+                group: 0,
+                prim: 0,
+                times: vec![0.0, 1.0],
+                weights: vec![0.0, 0.0, 0.5, 0.9],
+            }],
+        }];
+        let bytes = sixng_core::gltf::mesh_glb_with("m", &groups, &[], &[], serde_json::json!({}), &sixng_core::gltf::GlbOptions { animations: &anims, ..Default::default() });
+        let tmp = std::env::temp_dir().join("sixng_morph_anim_roundtrip.glb");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let loaded = load_anims(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].morphs.len(), 1);
+        assert_eq!(loaded[0].morphs[0].target_names, vec!["face_000", "face_001"]);
+        loaded[0].morphs[0].sample(1.0, &mut out);
+        assert!((out[0].1 - 0.5).abs() < 1e-5);
+        assert!((out[1].1 - 0.9).abs() < 1e-5);
     }
 }

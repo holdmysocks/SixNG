@@ -85,10 +85,21 @@ pub struct AnimChannel {
     pub values: Vec<[f32; 4]>,
 }
 
-/// A glTF animation over the skeleton joints.
+/// Keyframes of one primitive's morph-target weights (`target.path = "weights"`).
+/// `weights` is flat row-major: `times.len() * morph_count` floats (keyframe `f`,
+/// target `k` at `f * morph_count + k`).
+pub struct MorphChannel {
+    pub group: usize,
+    pub prim: usize,
+    pub times: Vec<f32>,
+    pub weights: Vec<f32>,
+}
+
+/// A glTF animation over the skeleton joints and/or mesh morph targets.
 pub struct Animation {
     pub name: String,
     pub channels: Vec<AnimChannel>,
+    pub morph_channels: Vec<MorphChannel>,
 }
 
 /// Extra choices for `mesh_glb_with`.
@@ -459,9 +470,13 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
             mat
         })
         .collect();
-    for g in groups {
+    let mut prim_nodes: std::collections::HashMap<(usize, usize), (usize, usize)> = Default::default();
+    for (gi, g) in groups.iter().enumerate() {
         let mut children = Vec::new();
-        for p in g.prims.iter().filter(|p| !p.positions.is_empty() && !p.indices.is_empty()) {
+        for (pi, p) in g.prims.iter().enumerate() {
+            if p.positions.is_empty() || p.indices.is_empty() {
+                continue;
+            }
             let pos: Vec<[f32; 3]> = p.positions.iter().map(|&v| yup(v)).collect();
             let mut attrs = json!({"POSITION": b.vec3(&pos, true)});
             if let Some(n) = &p.normals {
@@ -562,10 +577,14 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
                 nd["skin"] = json!(0);
             }
             nodes.push(nd);
+            let node_idx = nodes.len() - 1;
+            if !morphs.is_empty() {
+                prim_nodes.insert((gi, pi), (node_idx, morphs.len()));
+            }
             if skinned && opt.skinned_meshes_at_root {
-                scene_meshes.push(nodes.len() - 1);
+                scene_meshes.push(node_idx);
             } else {
-                children.push(nodes.len() - 1);
+                children.push(node_idx);
             }
         }
         if !children.is_empty() || !opt.skinned_meshes_at_root {
@@ -612,6 +631,25 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
                 AnimPath::Scale => "scale",
             };
             channels.push(json!({"sampler": samplers.len() - 1, "target": {"node": ch.joint, "path": path}}));
+        }
+        for mc in &an.morph_channels {
+            let Some(&(node_idx, morph_count)) = prim_nodes.get(&(mc.group, mc.prim)) else { continue };
+            if mc.times.is_empty() || morph_count == 0 || mc.weights.len() != mc.times.len() * morph_count {
+                continue;
+            }
+            let key: Vec<u32> = mc.times.iter().map(|t| t.to_bits()).collect();
+            let input = *time_acc.entry(key).or_insert_with(|| {
+                let bytes: Vec<u8> = mc.times.iter().flat_map(|t| t.to_le_bytes()).collect();
+                let bv = b.view(&bytes, None);
+                let (mn, mx) = (mc.times[0], *mc.times.last().unwrap());
+                b.accessors.push(json!({"bufferView": bv, "componentType": 5126, "count": mc.times.len(), "type": "SCALAR", "min": [mn], "max": [mx]}));
+                b.accessors.len() - 1
+            });
+            let bytes: Vec<u8> = mc.weights.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let bv = b.view(&bytes, None);
+            b.accessors.push(json!({"bufferView": bv, "componentType": 5126, "count": mc.weights.len(), "type": "SCALAR"}));
+            samplers.push(json!({"input": input, "output": b.accessors.len() - 1, "interpolation": "LINEAR"}));
+            channels.push(json!({"sampler": samplers.len() - 1, "target": {"node": node_idx, "path": "weights"}}));
         }
         if !channels.is_empty() {
             anims.push(json!({"name": an.name, "samplers": samplers, "channels": channels}));
@@ -804,5 +842,53 @@ mod tests {
         ]);
         assert_eq!(extensions_used(&mats), vec!["KHR_materials_emissive_strength".to_string()]);
         assert!(extensions_used(&json!([{"name": "a"}])).is_empty());
+    }
+
+    #[test]
+    fn morph_weight_animation_channel_emits_valid_gltf() {
+        let prim = TriPrim {
+            name: "head".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![
+                ("face_000".into(), vec![[0.0, 0.0, 0.1]; 3]),
+                ("face_001".into(), vec![[0.0, 0.1, 0.0]; 3]),
+            ],
+        };
+        let groups = vec![NodeGroup { name: "g".into(), prims: vec![prim] }];
+        let anims = vec![Animation {
+            name: "smile".into(),
+            channels: vec![],
+            morph_channels: vec![MorphChannel {
+                group: 0,
+                prim: 0,
+                times: vec![0.0, 0.5, 1.0],
+                weights: vec![0.0, 0.0, 0.8, 0.2, 0.1, 0.9],
+            }],
+        }];
+        let opt = GlbOptions { animations: &anims, ..Default::default() };
+        let glb = mesh_glb_with("m", &groups, &[], &[], json!({}), &opt);
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let ch = &doc["animations"][0]["channels"][0];
+        assert_eq!(ch["target"]["path"], "weights");
+        let node = ch["target"]["node"].as_u64().unwrap() as usize;
+        assert_eq!(doc["nodes"][node]["name"], "head");
+        let sampler = &doc["animations"][0]["samplers"][ch["sampler"].as_u64().unwrap() as usize];
+        let out_acc = &doc["accessors"][sampler["output"].as_u64().unwrap() as usize];
+        assert_eq!(out_acc["type"], "SCALAR");
+        assert_eq!(out_acc["count"], 6);
     }
 }

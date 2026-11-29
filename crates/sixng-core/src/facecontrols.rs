@@ -20,8 +20,11 @@
 //! bones.
 //!
 //! The head expression network (see [`crate::facegraph`]) is driven from
-//! these controls by the face engine setup, which is not in the shipped
-//! archives, so which network input a control feeds is not known.
+//! these controls via each head's pipeline PSO (`051c6b17`), which pairs a
+//! `ComputeScheme` (resource type 99, mapping control hashes to flat input
+//! indices) with a `Formula` `ComputeGraph` (`op 0x4e`, evaluating the
+//! non-linear corrective expressions and clamping them to `[0, 1]`) whose
+//! outputs feed the linear head blendshape network 1-to-1.
 
 /// joaat("facialtranslation"): the track kind of facial control values.
 pub const FACIAL_TRANSLATION: u32 = 0x364d3bdb;

@@ -650,6 +650,133 @@ pub fn add_facial_rigs(
     }))
 }
 
+/// Evaluate a head's [`crate::facegraph::FaceSolver`] over a clip's
+/// `FACIAL_TRANSLATION` tracks (1-D floats and 2-D `Vector2` controls),
+/// returning `(times, per_frame_weights, controls_read)` or `None` when the
+/// clip carries no controls read by the solver.
+pub fn eval_facial_clip(
+    d: &crate::anim::ClipDictionary,
+    c: &crate::anim::Clip,
+    solver: &crate::facegraph::FaceSolver,
+) -> Option<(Vec<f32>, Vec<Vec<f32>>, usize)> {
+    let controls = crate::anim::clip_facial_controls(d, c);
+    if controls.is_empty() {
+        return None;
+    }
+    let needed: HashSet<u32> = solver.facial_control_hashes().into_iter().collect();
+    let active: Vec<&crate::anim::ClipTrack> = controls.iter().filter(|t| needed.contains(&t.bone)).collect();
+    if active.is_empty() {
+        return None;
+    }
+    let mut times: Vec<f32> = active.iter().flat_map(|t| t.times.iter().copied()).collect();
+    times.sort_by(f32::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    if times.is_empty() {
+        return None;
+    }
+    let sample_ctrl = |tr: &crate::anim::ClipTrack, t: f32| -> [f32; 2] {
+        let n = tr.times.len().min(tr.values.len());
+        if n == 0 {
+            return [0.0, 0.0];
+        }
+        let i = tr.times[..n].partition_point(|&x| x <= t);
+        if i == 0 {
+            return [tr.values[0][0], tr.values[0][1]];
+        }
+        if i >= n {
+            return [tr.values[n - 1][0], tr.values[n - 1][1]];
+        }
+        let k = ((t - tr.times[i - 1]) / (tr.times[i] - tr.times[i - 1]).max(1e-9)).clamp(0.0, 1.0);
+        let (a, b) = (tr.values[i - 1], tr.values[i]);
+        [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
+    };
+    let mut frame_weights = Vec::with_capacity(times.len());
+    let mut ctrl_map: HashMap<u32, [f32; 2]> = HashMap::with_capacity(active.len());
+    for &t in &times {
+        ctrl_map.clear();
+        for tr in &active {
+            ctrl_map.insert(tr.bone, sample_ctrl(tr, t));
+        }
+        frame_weights.push(solver.eval_controls(&ctrl_map));
+    }
+    Some((times, frame_weights, active.len()))
+}
+
+/// Evaluate a head's expression formula solver over a clip's facial controls
+/// and append glTF `"weights"` [`crate::gltf::MorphChannel`]s for every
+/// primitive that carries matching `face_NNN` morph targets.
+///
+/// When `jaw_bone_animated` is true (the clip directly animates `FB_Jaw`),
+/// auxiliary jaw-only morph copies on non-head meshes (teeth/tongue) are
+/// skipped so they are not double-transformed.
+pub fn add_facial_expressions(
+    morph_channels: &mut Vec<crate::gltf::MorphChannel>,
+    groups: &[NodeGroup],
+    d: &crate::anim::ClipDictionary,
+    c: &crate::anim::Clip,
+    solver: &crate::facegraph::FaceSolver,
+    jaw_bone_animated: bool,
+) -> Option<serde_json::Value> {
+    let (times, frames, controls_read) = eval_facial_clip(d, c, solver)?;
+    let n_frames = times.len();
+    let mut meshes_driven = 0usize;
+    let mut keys_driven: HashSet<usize> = HashSet::new();
+
+    for (gi, g) in groups.iter().enumerate() {
+        for (pi, p) in g.prims.iter().enumerate() {
+            if p.positions.is_empty() || p.indices.is_empty() {
+                continue;
+            }
+            let valid_morphs: Vec<&(String, Vec<[f32; 3]>)> = p.morphs.iter().filter(|m| m.1.len() == p.positions.len()).collect();
+            let face_count = valid_morphs.iter().filter(|m| crate::facegraph::morph_index(&m.0).is_some()).count();
+            if face_count == 0 {
+                continue;
+            }
+            // Teeth/tongue only carry a handful of fitted jaw keys; skip them
+            // when the clip already drives FB_Jaw directly via bone tracks.
+            if jaw_bone_animated && face_count * 4 < solver.formula.outputs {
+                continue;
+            }
+            let mut weights = vec![0.0f32; n_frames * valid_morphs.len()];
+            let mut any_active = false;
+            for (mi, m) in valid_morphs.iter().enumerate() {
+                let Some(idx) = crate::facegraph::morph_index(&m.0) else { continue };
+                let mut key_active = false;
+                for f in 0..n_frames {
+                    let w = frames[f].get(idx).copied().unwrap_or(0.0);
+                    if w.abs() > 1e-4 {
+                        key_active = true;
+                        any_active = true;
+                    }
+                    weights[f * valid_morphs.len() + mi] = w;
+                }
+                if key_active {
+                    keys_driven.insert(idx);
+                }
+            }
+            if any_active {
+                morph_channels.push(crate::gltf::MorphChannel {
+                    group: gi,
+                    prim: pi,
+                    times: times.clone(),
+                    weights,
+                });
+                meshes_driven += 1;
+            }
+        }
+    }
+
+    Some(serde_json::json!({
+        "applied": meshes_driven > 0,
+        "controls_read": controls_read,
+        "keys_driven": keys_driven.len(),
+        "meshes_driven": meshes_driven,
+        "frames": n_frames,
+        "solver_inputs": solver.formula.inputs,
+        "solver_outputs": solver.formula.outputs,
+    }))
+}
+
 /// Put a clip's movement over the ground (`anim::clip_mover`) on the root
 /// joint: at every key time the root's own translation and rotation (its
 /// channels, else its rest pose) are moved and turned by the mover since
@@ -1203,6 +1330,8 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
     let mut clip_reports = Vec::new();
     let female = parts.iter().filter_map(|e| e.name.as_deref()).any(crate::pedskel::is_female_name);
     let mut facial_rigs: Option<Vec<&'static crate::bodyshape::Rig>> = None;
+    let mut face_solver: Option<Option<std::sync::Arc<crate::facegraph::FaceSolver>>> = None;
+    let jaw_joint = joints.iter().position(|j| j.name.eq_ignore_ascii_case("FB_Jaw"));
     for &(d, c) in clips {
         if c.kind != 1 {
             bail!("clip {} has type {} (only animation clips, type 1, are decoded)", c.short_name(), c.kind);
@@ -1214,11 +1343,24 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
             bail!("clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip", c.short_name(), d.name);
         }
         let (mut channels, mut stats) = clip_channels(d, c, &joints);
+        let mut morph_channels = Vec::new();
         if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
             let rigs = facial_rigs.get_or_insert_with(|| load_human_facial_rigs(&crate::export::game_root(a), female));
             if let Some(fr) = add_facial_rigs(&mut channels, d, c, &joints, rigs) {
                 stats["facial_rig"] = fr;
                 stats["channels"] = channels.len().into();
+            }
+            let solver = face_solver.get_or_insert_with(|| {
+                parts
+                    .iter()
+                    .filter_map(|e| e.name.as_deref())
+                    .find_map(|nm| crate::facegraph::solver_for_head(a, nm, lod > 0))
+            });
+            if let Some(solver) = solver.as_deref() {
+                let jaw_animated = jaw_joint.is_some_and(|ji| channels.iter().any(|ch| ch.joint == ji));
+                if let Some(fe) = add_facial_expressions(&mut morph_channels, &groups, d, c, solver, jaw_animated) {
+                    stats["facial_expressions"] = fe;
+                }
             }
         }
         // the clip's own movement over the ground, on the root joint
@@ -1234,9 +1376,15 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
             stats["sections"] = c.sections.into();
             stats["missing_windows"] = c.pending.len().into();
         }
-        stats["frames"] = channels.iter().map(|ch| ch.times.len()).max().unwrap_or(0).into();
+        stats["frames"] = channels
+            .iter()
+            .map(|ch| ch.times.len())
+            .chain(morph_channels.iter().map(|mc| mc.times.len()))
+            .max()
+            .unwrap_or(0)
+            .into();
         clip_reports.push(stats);
-        anims.push(crate::gltf::Animation { name: format!("{}/{}", d.name, c.short_name()), channels });
+        anims.push(crate::gltf::Animation { name: format!("{}/{}", d.name, c.short_name()), channels, morph_channels });
     }
     // one clip: the report as before (an object); several: a list
     let clip_report = match clip_reports.len() {
@@ -1589,5 +1737,109 @@ mod tests {
         let rep2 = add_facial_rigs(&mut ch, &d, &d.clips[0], &joints, &[&rig]).unwrap();
         assert_eq!(rep2["channels_added"], 0);
         assert_eq!(ch.len(), 1);
+    }
+
+    #[test]
+    fn add_facial_expressions_emits_morph_channels_from_formula_solver() {
+        use crate::anim::{Animation, Binding, Clip, ClipDictionary, Track, ValueType};
+        let ctrl = crate::meta7a::joaat("face_jaw");
+        // Build a minimal ComputeScheme with face_jaw (2-D -> slots 0, 1) and
+        // a Formula with out[0] = -in[1] (clamped 0..1), out[1] = in[0].
+        let mut sc_sys = vec![0u8; 0x240];
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        w64(&mut sc_sys, 0x08, 0x5000_0220);
+        w32(&mut sc_sys, 0x10, 0x42);
+        w32(&mut sc_sys, 0x14, 0x42);
+        w32(&mut sc_sys, 0x18, 1);
+        w32(&mut sc_sys, 0x1c, 1);
+        w64(&mut sc_sys, 0x20, 0x5000_01c0);
+        w32(&mut sc_sys, 0x28, 2);
+        w32(&mut sc_sys, 0x2c, 2);
+        w64(&mut sc_sys, 0x30, 0x5000_01e0);
+        w32(&mut sc_sys, 0x38, 1);
+        w32(&mut sc_sys, 0x3c, 1);
+        w64(&mut sc_sys, 0x40, 0x5000_0200);
+        w32(&mut sc_sys, 0x1c0, ctrl);
+        w32(&mut sc_sys, 0x1c4, crate::facecontrols::FACIAL_TRANSLATION);
+        sc_sys[0x1e0..0x1e4].copy_from_slice(&[0, 0, 1, 0]);
+        sc_sys[0x200] = 2;
+        let scheme = crate::facegraph::parse_scheme(&sc_sys).unwrap();
+
+        let mut cgfx = vec![0u8; 16]; // 16 bytes for f16 consts (0.0)
+        let mut u16s: Vec<u16> = vec![2, 1, 1, 2, 0, 0, 0, 0, 9, 2];
+        // Pass 0: 1 inst -> NEG dst=8 cnt=1 src=1
+        u16s.push(1);
+        while u16s.len() % 8 != 0 { u16s.push(0); }
+        let p0 = [8u8, 8, 0, 1, 0, 1, 0, 0];
+        for c in p0.chunks_exact(2) { u16s.push(u16::from_le_bytes([c[0], c[1]])); }
+        // Pass 1: 1 inst -> STORE_OUT cnt=2 (out0=8, out1=0)
+        u16s.push(1);
+        while u16s.len() % 8 != 0 { u16s.push(0); }
+        let p1 = [2u8, 0xff, 0xff, 2, 0, 0, 0, 8, 0, 1, 0, 0, 0, 0];
+        for c in p1.chunks_exact(2) { u16s.push(u16::from_le_bytes([c[0], c[1]])); }
+        for w in u16s { cgfx.extend_from_slice(&w.to_le_bytes()); }
+
+        let words: Vec<u32> = vec![0x4e, 3, 0, 2, (1 << 7) | 2, 0x103, 0x10c, 3, 3, 2, 0.0f32.to_bits(), 1.0f32.to_bits(), 0xff00];
+        let mut f_sys = vec![0u8; 0x60];
+        f_sys[0x10..0x14].copy_from_slice(&((words.len() * 4) as u32).to_le_bytes());
+        f_sys[0x18..0x20].copy_from_slice(&0x5000_0060u64.to_le_bytes());
+        f_sys[0x48..0x50].copy_from_slice(&1u64.to_le_bytes());
+        f_sys.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        let formula = crate::facegraph::parse_formula(&f_sys, &cgfx).unwrap();
+        let solver = crate::facegraph::FaceSolver { scheme, formula };
+
+        let a = Animation {
+            hash: 1,
+            name: "face".into(),
+            frames: 2,
+            duration: 1.0,
+            tracks: vec![Track {
+                bone: ctrl,
+                kind: crate::facecontrols::FACIAL_TRANSLATION,
+                value: ValueType::Vector2,
+                frames: vec![[0.0, 0.0, 0.0, 0.0], [0.25, -0.75, 0.0, 0.0]],
+            }],
+        };
+        let c = Clip {
+            hash: 1,
+            kind: 1,
+            name: "pack:/face.clip".into(),
+            duration: 1.0,
+            bindings: vec![Binding { animation: 0, start: 0.0, end: 1.0, rate: 1.0, offset: 0.0 }],
+            pending: Vec::new(),
+            sections: 1,
+        };
+        let d = ClipDictionary { name: "t".into(), clips: vec![c], animations: vec![a] };
+        let head = TriPrim {
+            name: "head".into(),
+            positions: vec![[0.0; 3]; 3],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![
+                ("face_000".into(), vec![[0.0, 0.0, 0.1]; 3]),
+                ("face_001".into(), vec![[0.1, 0.0, 0.0]; 3]),
+            ],
+        };
+        let groups = vec![NodeGroup { name: "head".into(), prims: vec![head] }];
+        let mut mcs = Vec::new();
+        let rep = add_facial_expressions(&mut mcs, &groups, &d, &d.clips[0], &solver, false).unwrap();
+        assert_eq!(rep["applied"], true);
+        assert_eq!(rep["keys_driven"], 2);
+        assert_eq!(mcs.len(), 1);
+        assert_eq!(mcs[0].weights.len(), 4);
+        assert!((mcs[0].weights[2] - 0.75).abs() < 1e-5);
+        assert!((mcs[0].weights[3] - 0.25).abs() < 1e-5);
     }
 }
