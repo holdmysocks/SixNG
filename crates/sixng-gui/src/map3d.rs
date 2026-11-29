@@ -2636,14 +2636,19 @@ impl Map3D {
         let er = rage(eye);
         if self.show_terrain {
             if !self.world.started() {
-                self.world
-                    .start(Arc::new(data.h8.clone()), Some((self.game.clone(), self.work.clone())));
+                let wgpu_up = render_state.map(|rs| world3d::WgpuUpload {
+                    device: rs.device.clone(),
+                    queue: rs.queue.clone(),
+                    uploader: self.renderer.as_ref().unwrap().uploader(),
+                });
+                self.world.start(
+                    Arc::new(data.h8.clone()),
+                    Some((self.game.clone(), self.work.clone())),
+                    wgpu_up,
+                );
             }
-            if let Some(rs) = render_state {
-                let ren = self.renderer.as_ref().unwrap();
-                if self.world.poll(rs, ren, 4.0) {
-                    ctx.request_repaint();
-                }
+            if render_state.is_some() && self.world.poll() {
+                ctx.request_repaint();
             }
             #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
             if render_state.is_none() {

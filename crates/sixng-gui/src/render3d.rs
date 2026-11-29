@@ -2240,27 +2240,10 @@ impl Renderer3D {
         rs: &egui_wgpu::RenderState,
         m: &glb::Model,
         overrides: &[Option<[f32; 4]>],
-        mut cache: Option<&mut std::collections::HashMap<String, wgpu::Texture>>,
+        cache: Option<&mut std::collections::HashMap<String, wgpu::Texture>>,
     ) -> GpuModel {
-        let (device, queue) = (&rs.device, &rs.queue);
-        self.uploader().upload_with(
-            device,
-            queue,
-            m,
-            overrides,
-            &mut |i| match cache.as_deref_mut() {
-                Some(c) => match c.get(&i.key) {
-                    Some(t) => Some(Tex::own(t.clone())),
-                    None if has_pixels(i) => {
-                        let t = tex_rgba(device, queue, i);
-                        c.insert(i.key.clone(), t.clone());
-                        Some(Tex::own(t))
-                    }
-                    None => None,
-                },
-                None => has_pixels(i).then(|| Tex::own(tex_rgba(device, queue, i))),
-            },
-        )
+        self.uploader()
+            .upload_shared_with(&rs.device, &rs.queue, m, overrides, cache)
     }
 
     /// What uploading needs, for loader threads (wgpu objects can be made on
@@ -2833,6 +2816,95 @@ impl Uploader {
             drawn: Default::default(),
         }
     }
+
+    /// Upload with a texture cache shared between models (safe to call from a
+    /// background upload thread).
+    pub fn upload_shared_with(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        m: &glb::Model,
+        overrides: &[Option<[f32; 4]>],
+        mut cache: Option<&mut std::collections::HashMap<String, wgpu::Texture>>,
+    ) -> GpuModel {
+        self.upload_with(
+            device,
+            queue,
+            m,
+            overrides,
+            &mut |i| match cache.as_deref_mut() {
+                Some(c) => match c.get(&i.key) {
+                    Some(t) => Some(Tex::own(t.clone())),
+                    None if has_pixels(i) => {
+                        let t = tex_rgba(device, queue, i);
+                        c.insert(i.key.clone(), t.clone());
+                        Some(Tex::own(t))
+                    }
+                    None => None,
+                },
+                None => has_pixels(i).then(|| Tex::own(tex_rgba(device, queue, i))),
+            },
+        )
+    }
+}
+
+/// Update a model's instance buffer directly against a device/queue (safe to
+/// call from a background upload thread).
+pub fn set_instances_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    gm: &mut GpuModel,
+    inst: &[Instance],
+) {
+    if inst.len() as u32 > gm.instance_cap {
+        let cap = inst.len();
+        gm.instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inst"),
+            size: (cap * std::mem::size_of::<Instance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gm.instance_cap = cap as u32;
+    }
+    let n_fb = inst.iter().filter(|i| i.is_fallback()).count();
+    if n_fb == 0 || n_fb == inst.len() {
+        queue.write_buffer(&gm.instances, 0, bytemuck::cast_slice(inst));
+        if let Some(h) = &mut gm.gd {
+            h.set_instances(inst);
+        }
+    } else {
+        // normal instances first, fallbacks after them
+        let v: Vec<Instance> = inst
+            .iter()
+            .filter(|i| !i.is_fallback())
+            .chain(inst.iter().filter(|i| i.is_fallback()))
+            .copied()
+            .collect();
+        queue.write_buffer(&gm.instances, 0, bytemuck::cast_slice(&v));
+        if let Some(h) = &mut gm.gd {
+            h.set_instances(&v);
+        }
+    }
+    gm.inst_cpu.clear();
+    if inst.len() <= CULL_MAX_INST {
+        let ordered = inst
+            .iter()
+            .filter(|i| !i.is_fallback())
+            .chain(inst.iter().filter(|i| i.is_fallback()));
+        gm.inst_cpu.extend(ordered.map(|i| {
+            let m = Mat4::from_cols_array_2d(&i.m);
+            let s = m
+                .x_axis
+                .truncate()
+                .length()
+                .max(m.y_axis.truncate().length())
+                .max(m.z_axis.truncate().length());
+            (m, s)
+        }));
+    }
+    gm.n_instances = inst.len() as u32;
+    gm.n_fb = n_fb as u32;
+    gm.world = world_sphere(gm.bbox, inst.iter().filter(|i| !i.is_fallback()));
 }
 
 /// The images a material binds at bindings 1-8 of its group (None: white).
@@ -2873,49 +2945,7 @@ impl Renderer3D {
     }
 
     pub fn set_instances(&self, rs: &egui_wgpu::RenderState, gm: &mut GpuModel, inst: &[Instance]) {
-        if inst.len() as u32 > gm.instance_cap {
-            let cap = inst.len();
-            gm.instances = rs.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("inst"),
-                size: (cap * std::mem::size_of::<Instance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            gm.instance_cap = cap as u32;
-        }
-        let n_fb = inst.iter().filter(|i| i.is_fallback()).count();
-        if n_fb == 0 || n_fb == inst.len() {
-            rs.queue
-                .write_buffer(&gm.instances, 0, bytemuck::cast_slice(inst));
-            if let Some(h) = &mut gm.gd {
-                h.set_instances(inst);
-            }
-        } else {
-            // normal instances first, fallbacks after them
-            let v: Vec<Instance> = inst
-                .iter()
-                .filter(|i| !i.is_fallback())
-                .chain(inst.iter().filter(|i| i.is_fallback()))
-                .copied()
-                .collect();
-            rs.queue
-                .write_buffer(&gm.instances, 0, bytemuck::cast_slice(&v));
-            if let Some(h) = &mut gm.gd {
-                h.set_instances(&v);
-            }
-        }
-        gm.inst_cpu.clear();
-        if inst.len() <= CULL_MAX_INST {
-            let ordered = inst.iter().filter(|i| !i.is_fallback()).chain(inst.iter().filter(|i| i.is_fallback()));
-            gm.inst_cpu.extend(ordered.map(|i| {
-                let m = Mat4::from_cols_array_2d(&i.m);
-                let s = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
-                (m, s)
-            }));
-        }
-        gm.n_instances = inst.len() as u32;
-        gm.n_fb = n_fb as u32;
-        gm.world = world_sphere(gm.bbox, inst.iter().filter(|i| !i.is_fallback()));
+        set_instances_with(&rs.device, &rs.queue, gm, inst);
         self.bump_accum(bytemuck::cast_slice(inst));
     }
 

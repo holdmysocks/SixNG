@@ -647,11 +647,33 @@ pub struct Stats {
     pub ground: usize,
 }
 
+/// GPU handles for off-thread terrain tile uploads on WGPU.
+pub struct WgpuUpload {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub uploader: crate::render3d::Uploader,
+}
+
+enum UploadCmd {
+    Node(Key, glb::Model),
+    ReleaseTex(String),
+}
+
+struct ReadyNode {
+    key: Key,
+    gm: GpuModel,
+    tex: String,
+    has_tex: bool,
+    bytes: u64,
+}
+
 pub struct World {
     shared: Arc<Shared>,
+    #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
     rx: Option<mpsc::Receiver<(Key, glb::Model)>>,
+    upload_tx: Option<mpsc::Sender<UploadCmd>>,
+    rx_ready: Option<mpsc::Receiver<ReadyNode>>,
     nodes: HashMap<Key, Node>,
-    tex_cache: HashMap<String, wgpu::Texture>,
     tex_refs: HashMap<String, u32>,
     #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
     nodes4: HashMap<Key, Node4>,
@@ -683,9 +705,11 @@ impl World {
                 stop: AtomicBool::new(false),
                 py: OnceLock::new(),
             }),
+            #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
             rx: None,
+            upload_tx: None,
+            rx_ready: None,
             nodes: HashMap::new(),
-            tex_cache: HashMap::new(),
             tex_refs: HashMap::new(),
             #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
             nodes4: HashMap::new(),
@@ -726,14 +750,123 @@ impl World {
 
     /// Start the pyramid build and the workers (once).
     /// `src` (game, work) lets the build fill cells without collision from
-    /// the game's height map.
-    pub fn start(&mut self, h8: Arc<Vec<f32>>, src: Option<(String, String)>) {
+    /// the game's height map. When `wgpu` is `Some`, a dedicated background
+    /// upload thread creates GPU buffers and textures off the UI thread.
+    pub fn start(
+        &mut self,
+        h8: Arc<Vec<f32>>,
+        src: Option<(String, String)>,
+        wgpu: Option<WgpuUpload>,
+    ) {
         if self.started {
             return;
         }
         self.started = true;
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
+        enum WorkerSink {
+            Wgpu(mpsc::Sender<UploadCmd>),
+            #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
+            Cpu(mpsc::Sender<(Key, glb::Model)>),
+            #[cfg(not(all(target_os = "macos", feature = "metal4-poc")))]
+            None,
+        }
+        let sink = if let Some(up) = wgpu {
+            let (upload_tx, upload_rx) = mpsc::channel::<UploadCmd>();
+            let (ready_tx, ready_rx) = mpsc::channel::<ReadyNode>();
+            self.upload_tx = Some(upload_tx.clone());
+            self.rx_ready = Some(ready_rx);
+            let sh = self.shared.clone();
+            let tex_keys = self.tex_keys.clone();
+            let tiles = self.tiles.clone();
+            std::thread::spawn(move || {
+                crate::mem::lower_thread_priority();
+                let mut tex_cache: HashMap<String, wgpu::Texture> = HashMap::new();
+                while let Ok(cmd) = upload_rx.recv() {
+                    if sh.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match cmd {
+                        UploadCmd::ReleaseTex(tex) => {
+                            tex_cache.remove(&tex);
+                        }
+                        UploadCmd::Node(k, mut m) => {
+                            let tex = m
+                                .images
+                                .first()
+                                .map(|i| i.key.clone())
+                                .unwrap_or_default();
+                            // If a concurrent eviction released `tex` after the CPU worker saw
+                            // it in `tex_keys`, decode the tile PNG here so the upload never
+                            // falls back to white.
+                            if let Some(img) = m.images.first_mut() {
+                                if img.mips.is_empty() && !tex_cache.contains_key(&img.key) {
+                                    if let Some(rel) = img.key.strip_prefix("world/") {
+                                        let path = tiles.join(format!("{rel}.png"));
+                                        if let Ok(decoded) = image::open(&path) {
+                                            let rgba = decoded.to_rgba8();
+                                            let (iw, ih) = rgba.dimensions();
+                                            img.mips = glb::mip_chain(iw, ih, rgba.into_raw());
+                                        }
+                                    }
+                                }
+                            }
+                            let mut gm = up.uploader.upload_shared_with(
+                                &up.device,
+                                &up.queue,
+                                &m,
+                                &[],
+                                Some(&mut tex_cache),
+                            );
+                            gm.stencil = 0; // far field: coverage fallbacks may draw over it
+                            if k.ground {
+                                // Near the camera the ground only fills what the streamed
+                                // models leave open: it draws in the coverage pass (pixels no
+                                // real surface covers), lifted a little above its estimate
+                                // so it also covers ground-level coarse slabs there.
+                                crate::render3d::set_instances_with(
+                                    &up.device,
+                                    &up.queue,
+                                    &mut gm,
+                                    &[Instance::new(
+                                        glam::Mat4::from_translation(Vec3::Y * (SINK + GROUND_LIFT)),
+                                        false,
+                                    )
+                                    .fallback()],
+                                );
+                            }
+                            let has_tex = !tex.is_empty() && tex_cache.contains_key(&tex);
+                            if has_tex {
+                                tex_keys.lock().unwrap().insert(tex.clone());
+                            }
+                            let bytes = gm.meshes.iter().map(|g| g.bytes()).sum::<u64>();
+                            if ready_tx
+                                .send(ReadyNode {
+                                    key: k,
+                                    gm,
+                                    tex,
+                                    has_tex,
+                                    bytes,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            WorkerSink::Wgpu(upload_tx)
+        } else {
+            #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
+            {
+                let (tx, rx) = mpsc::channel();
+                self.rx = Some(rx);
+                WorkerSink::Cpu(tx)
+            }
+            #[cfg(not(all(target_os = "macos", feature = "metal4-poc")))]
+            {
+                WorkerSink::None
+            }
+        };
         {
             let sh = self.shared.clone();
             std::thread::spawn(move || {
@@ -760,7 +893,13 @@ impl World {
         }
         for _ in 0..2 {
             let sh = self.shared.clone();
-            let tx = tx.clone();
+            let sink = match &sink {
+                WorkerSink::Wgpu(tx) => WorkerSink::Wgpu(tx.clone()),
+                #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
+                WorkerSink::Cpu(tx) => WorkerSink::Cpu(tx.clone()),
+                #[cfg(not(all(target_os = "macos", feature = "metal4-poc")))]
+                WorkerSink::None => WorkerSink::None,
+            };
             let tiles = self.tiles.clone();
             let keys = self.tex_keys.clone();
             std::thread::spawn(move || loop {
@@ -788,7 +927,14 @@ impl World {
                 };
                 let py = sh.py.get().unwrap().clone();
                 let m = node_model(&py, key, &tiles, &keys);
-                if tx.send((key, m)).is_err() {
+                let ok = match &sink {
+                    WorkerSink::Wgpu(tx) => tx.send(UploadCmd::Node(key, m)).is_ok(),
+                    #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
+                    WorkerSink::Cpu(tx) => tx.send((key, m)).is_ok(),
+                    #[cfg(not(all(target_os = "macos", feature = "metal4-poc")))]
+                    WorkerSink::None => false,
+                };
+                if !ok {
                     return;
                 }
             });
@@ -805,53 +951,38 @@ impl World {
         v
     }
 
-    /// Upload finished nodes (time-boxed); returns true if any arrived.
-    pub fn poll(&mut self, rs: &egui_wgpu::RenderState, ren: &Renderer3D, budget_ms: f32) -> bool {
-        let Some(rx) = self.rx.take() else {
+    /// Book tiles finished by the background GPU upload thread; returns true if any arrived.
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = self.rx_ready.take() else {
             return false;
         };
-        let t0 = std::time::Instant::now();
         let mut any = false;
-        while t0.elapsed().as_secs_f32() * 1000.0 < budget_ms {
-            let Ok((k, m)) = rx.try_recv() else { break };
-            self.shared.inflight.lock().unwrap().remove(&k);
+        let mut done_keys = Vec::new();
+        while let Ok(r) = rx.try_recv() {
             any = true;
-            let tex = m.images.first().map(|i| i.key.clone()).unwrap_or_default();
-            let mut gm = ren.upload_shared(rs, &m, &[], Some(&mut self.tex_cache));
-            gm.stencil = 0; // far field: coverage fallbacks may draw over it
-            if k.ground {
-                // Near the camera the ground only fills what the streamed
-                // models leave open: it draws in the coverage pass (pixels no
-                // real surface covers), lifted a little above its estimate
-                // so it also covers ground-level coarse slabs there.
-                ren.set_instances(
-                    rs,
-                    &mut gm,
-                    &[Instance::new(
-                        glam::Mat4::from_translation(Vec3::Y * (SINK + GROUND_LIFT)),
-                        false,
-                    )
-                    .fallback()],
-                );
+            done_keys.push(r.key);
+            if r.has_tex {
+                *self.tex_refs.entry(r.tex.clone()).or_insert(0) += 1;
             }
-            if !tex.is_empty() && self.tex_cache.contains_key(&tex) {
-                *self.tex_refs.entry(tex.clone()).or_insert(0) += 1;
-                self.tex_keys.lock().unwrap().insert(tex.clone());
-            }
-            let bytes = gm.meshes.iter().map(|g| g.bytes()).sum::<u64>();
             if let Some(old) = self.nodes.insert(
-                k,
+                r.key,
                 Node {
-                    gm,
+                    gm: r.gm,
                     used: self.frame,
-                    tex,
-                    bytes,
+                    tex: r.tex,
+                    bytes: r.bytes,
                 },
             ) {
                 self.release_tex(&old.tex);
             }
         }
-        self.rx = Some(rx);
+        if !done_keys.is_empty() {
+            let mut inf = self.shared.inflight.lock().unwrap();
+            for k in done_keys {
+                inf.remove(&k);
+            }
+        }
+        self.rx_ready = Some(rx);
         any
     }
 
@@ -916,13 +1047,15 @@ impl World {
             *r = r.saturating_sub(1);
             if *r == 0 {
                 self.tex_refs.remove(tex);
-                self.tex_cache.remove(tex);
                 #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
                 let cached_by_mtl4 = self.tex_cache4.contains_key(tex);
                 #[cfg(not(all(target_os = "macos", feature = "metal4-poc")))]
                 let cached_by_mtl4 = false;
                 if !cached_by_mtl4 {
                     self.tex_keys.lock().unwrap().remove(tex);
+                }
+                if let Some(tx) = &self.upload_tx {
+                    let _ = tx.send(UploadCmd::ReleaseTex(tex.to_string()));
                 }
             }
         }
@@ -940,7 +1073,7 @@ impl World {
                 if let Some(texture) = self.tex_cache4.remove(tex) {
                     ren.release_texture(&texture)?;
                 }
-                if !self.tex_cache.contains_key(tex) {
+                if !self.tex_refs.contains_key(tex) {
                     self.tex_keys.lock().unwrap().remove(tex);
                 }
             }
@@ -1116,7 +1249,7 @@ impl World {
             } else {
                 (
                     self.nodes.values().map(|n| n.bytes).sum::<u64>(),
-                    self.tex_cache.len(),
+                    self.tex_refs.len(),
                 )
             };
             self.stats.gpu_bytes = node_bytes + texture_count as u64 * 350_000;
@@ -1135,7 +1268,7 @@ impl World {
                         .sum::<usize>()
                 })
                 .sum();
-            let tex_bytes: u64 = self.tex_cache.len() as u64 * 350_000;
+            let tex_bytes: u64 = self.tex_refs.len() as u64 * 350_000;
             self.stats.gpu_bytes = self.nodes.values().map(|n| n.bytes).sum::<u64>() + tex_bytes;
         }
     }
