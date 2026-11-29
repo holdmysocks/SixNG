@@ -1547,6 +1547,12 @@ fn look_uncached(game_root: &Path, a: &ArchiveInfo, ix: &ArchiveIndex, model: &s
     if let Some(l) = look_by_alias(t, a, ix, model) {
         return Ok(l);
     }
+    // The character casting table in data.rpf maps the character's short name
+    // to a listed model id (`cs_mischa` -> `cs_mattia`, `cs_blair` -> a
+    // shared model).
+    if let Some(l) = look_by_cast(game_root, t, a, ix, model) {
+        return Ok(l);
+    }
     // A head no wardrobe names: the character whose head has the nearest shape
     if let Some(l) = look_by_head_shape(t, a, ix, model) {
         return Ok(l);
@@ -1558,7 +1564,7 @@ fn look_uncached(game_root: &Path, a: &ArchiveInfo, ix: &ArchiveIndex, model: &s
         .ok_or_else(|| last_err.unwrap_or_else(|| format!("{model} is not in the game's outfit list, and no wardrobe names its head")))
 }
 
-/// Stand-in clothes for a character that is only a head (`cs_blair`,
+/// Stand-in clothes for a character that is only a head (`cs_connie`,
 /// `cs_vern`): nothing in the files says what it wears, so it is shown in
 /// the outfits of the listed model whose head is nearest in shape, among
 /// the heads of the same fit and ethnicity code (and the same age letter,
@@ -1772,6 +1778,209 @@ fn look_by_alias(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) ->
     l.note = Some(match head {
         Some(_) => format!("{model} is not in the outfit list under its own name. The outfits of the model named after \"{short}\" ({was}) are shown with this character's own head."),
         None => format!("{model} has no head of its own and is not in the outfit list. The outfits and head of the model named after \"{short}\" ({was}) are shown."),
+    });
+    Some(l)
+}
+
+const PED_MODEL_INFO: u32 = 0xeb66_d086;
+const PED_MODEL_ID: u32 = 0xe91f_a78e;
+const CAST_TABLE: u32 = 0x0617_a7e1;
+const CAST_ENTRIES: u32 = 0xa840_7c78;
+
+fn parse_hex_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).filter(|&x| x != 0)
+}
+
+/// Extract `model_id (e91fa78e u64) -> model_hash (Name u32)` from a decoded
+/// `packs.rpf` ped model table PSO (`eb66d086`).
+fn parse_model_ids(j: &serde_json::Value, out: &mut HashMap<u64, u32>) {
+    let f = crate::meta7a::field_name;
+    let id_key = f(PED_MODEL_ID);
+    for (k, objs) in j["objects"].as_object().into_iter().flatten() {
+        if !k.ends_with("eb66d086") {
+            continue;
+        }
+        for o in objs.as_array().into_iter().flatten() {
+            if let (Some(name), Some(id)) = (o["Name"].as_u64(), parse_hex_u64(&o[&id_key])) {
+                out.insert(id, name as u32);
+            }
+        }
+    }
+}
+
+/// Extract `joaat(character_name) -> (target_model_hash, shared_count)` from a
+/// decoded `data.rpf` character-casting PSO (`0617a7e1` -> `a8407c78`),
+/// joining each entry's 64-bit `Model` id through `model_ids`.
+fn parse_cast_table(j: &serde_json::Value, model_ids: &HashMap<u64, u32>) -> HashMap<u32, (u32, usize)> {
+    let f = crate::meta7a::field_name;
+    let list_key = f(CAST_ENTRIES);
+    let mut raw: Vec<(u32, u64)> = Vec::new();
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for (k, objs) in j["objects"].as_object().into_iter().flatten() {
+        if !k.ends_with("0617a7e1") {
+            continue;
+        }
+        for o in objs.as_array().into_iter().flatten() {
+            for ent in o[&list_key].as_array().into_iter().flatten() {
+                if let (Some(key), Some(mid)) = (ent["key"].as_u64(), parse_hex_u64(&ent["value"]["Model"])) {
+                    raw.push((key as u32, mid));
+                    *counts.entry(mid).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for (key, mid) in raw {
+        if let Some(&target) = model_ids.get(&mid) {
+            out.entry(key).or_insert((target, counts[&mid]));
+        }
+    }
+    out
+}
+
+/// Look up a character's short-name hash in the character-casting table of
+/// `data.rpf` (`0617a7e1`) joined with the ped model table of `packs.rpf`
+/// (`eb66d086`): `joaat(short_name) -> (model_hash, shared_count)`. Loaded
+/// lazily only when a character is absent from the outfit list and ped alias
+/// table; does not cache an empty result so indexing `data.rpf` mid-session
+/// takes effect without a restart.
+fn character_cast_entry(game_root: &Path, packs: &Path, ix: &ArchiveIndex, key: u32) -> Option<(u32, usize)> {
+    static CAST: Mutex<Option<HashMap<u32, (u32, usize)>>> = Mutex::new(None);
+    if let Some(m) = CAST.lock().unwrap().as_ref() {
+        return m.get(&key).copied();
+    }
+    let work = crate::names::work_dir()?;
+    let ixp = crate::scan::index_path(&work.join("index"), "data.rpf");
+    let dix = crate::scan::load_index(&ixp).ok()?;
+    let mut model_ids: HashMap<u64, u32> = HashMap::new();
+    for e in ix.entries.iter().filter(|e| e.kind == crate::classify::Kind::Pso) {
+        let Ok(b) = crate::scan::read_entry(packs, e) else { continue };
+        if !b.windows(4).any(|w| w == PED_MODEL_INFO.to_le_bytes() || w == PED_MODEL_INFO.to_be_bytes()) {
+            continue;
+        }
+        if let Some(p) = crate::pso::parse(&b) {
+            parse_model_ids(&p.to_json(), &mut model_ids);
+        }
+    }
+    if model_ids.is_empty() {
+        return None;
+    }
+    let data_path = game_root.join("data.rpf");
+    let mut loaded = HashMap::new();
+    for e in dix.entries.iter().filter(|e| e.kind == crate::classify::Kind::Pso && e.usize >= 1 << 16) {
+        let Ok(b) = crate::scan::read_entry(&data_path, e) else { continue };
+        if !b.windows(4).any(|w| w == CAST_TABLE.to_le_bytes() || w == CAST_TABLE.to_be_bytes()) {
+            continue;
+        }
+        if let Some(p) = crate::pso::parse(&b) {
+            let m = parse_cast_table(&p.to_json(), &model_ids);
+            if !m.is_empty() {
+                loaded = m;
+                break;
+            }
+        }
+    }
+    if loaded.is_empty() {
+        return None;
+    }
+    let hit = loaded.get(&key).copied();
+    *CAST.lock().unwrap() = Some(loaded);
+    hit
+}
+
+/// For a character absent from the outfit list whose short name is cast to a
+/// listed model in `data.rpf`'s character-casting table (`0617a7e1`): that
+/// model's outfits, with this character's own head, eyes, and extra parts
+/// (such as `cs_mischa` -> `cs_mattia` and `cs_blair` -> its cast model).
+fn look_by_cast(game_root: &Path, t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) -> Option<Look> {
+    let short = model.split_once('_')?.1;
+    let (target, shared) = character_cast_entry(game_root, &a.path, ix, joaat(short))?;
+    let row = t.by_model.get(&target)?;
+    let mut l = look_row(t, a, ix, model, row, false).ok()?;
+    let own_p = format!("{model}_head_");
+    let head = crate::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
+        let n = e.name.as_ref()?.to_ascii_lowercase();
+        (n.starts_with(&own_p) && item_word(&n) == "head" && !n.contains("_eye") && !n.contains("_earring")).then_some((n, e))
+    }))
+    .into_iter()
+    .map(|(n, _)| n)
+    .min();
+    let own_parts: Vec<String> = crate::outfit::outfit_options(ix, model)
+        .into_iter()
+        .map(|o| o.name)
+        .filter(|n| head.as_deref() != Some(n.as_str()) && !n.contains("_eyecap"))
+        .collect();
+    let own_eyes = own_parts.iter().find(|n| n.starts_with(&own_p) && n.contains("_eyes")).cloned();
+    let mut extras: Vec<&String> = Vec::new();
+    for n in own_parts.iter().filter(|n| !n.starts_with(&own_p)) {
+        if !extras.iter().any(|x| slot_of(x) == slot_of(n)) {
+            extras.push(n);
+        }
+    }
+    for o in &mut l.outfits {
+        for p in &mut o.parts {
+            if p.slot == "head" {
+                if let Some(h) = &head {
+                    p.drawable = h.clone();
+                    p.skins.clear();
+                    p.found_by = "own";
+                }
+            } else if p.slot == "eyes" {
+                if let Some(e) = &own_eyes {
+                    p.drawable = e.clone();
+                    p.skins.clear();
+                    p.found_by = "own";
+                }
+            }
+        }
+        for x in &extras {
+            let slot = slot_of(x);
+            let strands = is_strand_word(item_word(x));
+            o.parts.retain(|p| p.slot != slot);
+            o.parts.push(LookPart {
+                decorations: vec![],
+                skin_tone: None,
+                strands,
+                slot,
+                drawable: (*x).clone(),
+                item: String::new(),
+                guid: strands.then(|| format!("{:016x}", crate::meta7a::asset_id(x))),
+                tint: None,
+                colour: None,
+                colour_tag: None,
+                hair_preset: None,
+                layer_set: None,
+                skin_from: None,
+                preset_colours: vec![],
+                preset: None,
+                tex_remap: vec![],
+                skins: vec![],
+                found_by: "own",
+                category: None,
+                layer: None,
+                hides: vec![],
+                hides_sub: vec![],
+                hair_state: None,
+                state_guids: vec![],
+            });
+        }
+    }
+    l.other_variations.clear();
+    l.model = model.to_string();
+    let who = model_names(game_root).ok().and_then(|m| m.names.get(&target).cloned()).unwrap_or_else(|| format!("ped_0x{target:08x}"));
+    let extra_str = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" and parts ({})", extras.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+    };
+    let own_str = match head {
+        Some(_) => format!("this character's own head{extra_str}"),
+        None => format!("this character's own parts{extra_str}"),
+    };
+    l.note = Some(if shared > 3 {
+        format!("{model} is not in the outfit list under its own name. The character casting table maps \"{short}\" to {who} (a shared model used by {shared} characters), so that model's outfits are shown with {own_str}.")
+    } else {
+        format!("{model} is not in the outfit list under its own name. The character casting table maps \"{short}\" to {who}, so {who}'s outfits are shown with {own_str}.")
     });
     Some(l)
 }
@@ -2444,5 +2653,40 @@ mod tests {
         assert!(first_person_drawable(&hex, none, none).is_none());
         // and the GUID lookup leaves it to this rule
         assert!(guid_drawable(&hex, main, none).is_none());
+    }
+
+    #[test]
+    fn cast_table_joins_character_key_to_model_info() {
+        let model_info = serde_json::json!({
+            "objects": {
+                "e80f5c6beb66d086": [
+                    { "Name": 0x1111_2222u64, "e91fa78e": "0123456789abcdef" },
+                    { "Name": 0x3333_4444u64, "e91fa78e": "fedcba9876543210" },
+                    { "Name": 0x5555_6666u64, "e91fa78e": "0000000000000000" }
+                ]
+            }
+        });
+        let mut ids = HashMap::new();
+        parse_model_ids(&model_info, &mut ids);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.get(&0x0123_4567_89ab_cdef), Some(&0x1111_2222));
+
+        let cast_pso = serde_json::json!({
+            "objects": {
+                "71e2c6730617a7e1": [{
+                    "a8407c78": [
+                        { "key": joaat("alpha"), "value": { "Model": "0123456789abcdef" } },
+                        { "key": joaat("beta"),  "value": { "Model": "0123456789abcdef" } },
+                        { "key": joaat("gamma"), "value": { "Model": "fedcba9876543210" } },
+                        { "key": joaat("gone"),  "value": { "Model": "aaaaaaaaaaaaaaaa" } }
+                    ]
+                }]
+            }
+        });
+        let cast = parse_cast_table(&cast_pso, &ids);
+        assert_eq!(cast.get(&joaat("alpha")), Some(&(0x1111_2222, 2)));
+        assert_eq!(cast.get(&joaat("beta")), Some(&(0x1111_2222, 2)));
+        assert_eq!(cast.get(&joaat("gamma")), Some(&(0x3333_4444, 1)));
+        assert!(!cast.contains_key(&joaat("gone")));
     }
 }
