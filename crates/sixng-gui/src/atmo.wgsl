@@ -208,6 +208,9 @@ fn cs_ambient(@builtin(local_invocation_index) li: u32) {
     let tm = transmittance(r, S.moon.y);
     // light on the ground: sun and moon, and the sky above it (cosine-weighted average of the zenith band)
     let e_dir = S.sun_dir_e.rgb * ts * max(S.sun.y, 0.0) + S.moon_dir_e.rgb * tm * max(S.moon.y, 0.0);
+    // ground bounce intensity from the timecycle (`ambient_bounce_intensity`), applied physically
+    // to the lower hemisphere rather than isotropically to upward faces (which washed out shadows)
+    let bounce_k = clamp(S.post2.z, 0.25, 2.0);
     var e = array<vec3<f32>, 7>(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     // 64 threads x 8 directions: 512 over the sphere
     for (var k = 0u; k < 8u; k++) {
@@ -220,8 +223,8 @@ fn cs_ambient(@builtin(local_invocation_index) li: u32) {
         let d = vec3(sz * cos(ph), cz, sz * sin(ph));
         var l = sky_radiance(d);
         if (d.y < 0.0) {
-            // the scene's ground (sky irradiance on it added below, once known)
-            l = e_dir * S.air_glow.w / PI;
+            // the scene's sunlit ground (sky irradiance on it added below, once known)
+            l = e_dir * (S.air_glow.w * 0.65 * bounce_k) / PI;
         }
         for (var j = 0u; j < 6u; j++) {
             e[j] += l * max(dot(d, axes[j]), 0.0);
@@ -238,15 +241,15 @@ fn cs_ambient(@builtin(local_invocation_index) li: u32) {
         // each direction stands for 4 pi / 512 sr
         let w = 4.0 * PI / 512.0;
         let sky_on_ground = t[6] * w * S.air_glow.w / PI;
-        // sun and moon light bounced off lit surroundings (ground, walls)
-        // reaches a surface from every side: the timecycle's
-        // ambient_bounce_intensity times the ground's albedo, as irradiance
-        let bounce = e_dir * S.air_glow.w * S.post2.z;
+        // subtle horizontal wall-to-wall multi-bounce in urban canyons (zero on +y open sky,
+        // zero extra on -y which already integrates the full lower ground hemisphere above)
+        let wall_bounce = e_dir * (S.air_glow.w * 0.12 * bounce_k);
         for (var j = 0u; j < 6u; j++) {
             // the ground's share from the sky: the lower hemisphere seen by the axis
             let below = select(0.5, select(0.0, 1.0, j == 3u), j == 2u || j == 3u);
             let g = sky_on_ground * PI * below;
-            ST.v[1u + j] = vec4((t[j] * w + g) / PI * S.intens.w + bounce / PI, 1.0);
+            let horiz = select(1.0, 0.0, j == 2u || j == 3u);
+            ST.v[1u + j] = vec4((t[j] * w + g) / PI * S.intens.w + wall_bounce * (horiz / PI), 1.0);
         }
         ST.v[7] = vec4(ts, 1.0);
         ST.v[8] = vec4(tm, 1.0);

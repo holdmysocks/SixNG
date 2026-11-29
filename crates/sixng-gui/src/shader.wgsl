@@ -23,7 +23,7 @@ struct Frame {
 
 struct Mat {
     base: vec4<f32>,
-    flags: vec4<u32>,     // x has-bits (1 base 2 normal 4 packed 8 emissive, 64 base on the fourth UV set), y cls, z alpha (0 opaque 1 mask 2 blend), w gap in bits 0-1 (0 ok 1 low 2 flat), bit 8 = stand-in surface with metallic in bits 16-23 and roughness in bits 24-31, bit 9 = base texture is a tint mask, bit 12 = an emissive shader of another class (lit by its emissive map), bit 13 = the packed map is a vehicle material map, bit 14 = the emissive slot holds the part ramp image with the parts' surfaces, bit 5 = the packed map is ped skin's spec map (green = roughness) with the specular factor x 100 in bits 16-23, bit 6 = ped skin's engine detail bound (6 speculartex2, 7 / 8 the normal and control sheets; tiling in strand.yz, colour strength strand.w, normal strength tile.y), bit 7 = ped skin occlusion (strength tile.x); on skin tile.z = 1 + translucency bias when translucent (0 = none)
+    flags: vec4<u32>,     // x has-bits (1 base 2 normal 4 packed 8 emissive, 64 base on the fourth UV set), y cls, z alpha (0 opaque 1 mask 2 blend), w gap in bits 0-1 (0 ok 1 low 2 flat), bit 2 = verified RG metallic/roughness in t_pk (R = metal, G = roughness, B/A unread), bit 8 = stand-in surface with metallic in bits 16-23 and roughness in bits 24-31, bit 9 = base texture is a tint mask, bit 12 = an emissive shader of another class (lit by its emissive map), bit 13 = the packed map is a vehicle material map (with bit 10 = vehicle parts AO; without bit 10 = world 2-layer RG metallic/roughness), bit 14 = the emissive slot holds the part ramp image with the parts' surfaces, bit 5 = the packed map is ped skin's spec map (green = roughness) with the specular factor x 100 in bits 16-23, bit 6 = ped skin's engine detail bound (6 speculartex2, 7 / 8 the normal and control sheets; tiling in strand.yz, colour strength strand.w, normal strength tile.y), bit 7 = ped skin occlusion (strength tile.x); on skin tile.z = 1 + translucency bias when translucent (0 = none)
     tile: vec4<f32>,      // fabric detail tile: x UV scale, y rotation, z mean grey value, w bound
     emis: vec4<f32>,      // x emissive scale of the material (from the GLB's emissive strength), yzw the light's colour
     strand: vec4<f32>,    // x a strand piece's width factor this frame (stored over drawn strands; 1 otherwise)
@@ -189,23 +189,30 @@ fn ground_noise(p: vec2<f32>) -> f32 {
 }
 
 // Reflectance of made-up ground at p (world, true height) with normal n:
-// sand near the sea, dry grass and scrub inland, darker woods in patches,
-// rock on steep slopes (our choice: the map tiles hold no ground types).
+// coastal sand near the sea, sun-warmed coastal grass and scrub inland,
+// deeper woods in patches, limestone/rock on steep slopes (our choice:
+// the map tiles hold no ground types).
 fn filled_ground(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let big = ground_noise(p.xz / 380.0);
-    let mid = ground_noise(p.xz / 60.0 + 7.3);
-    let fine = ground_noise(p.xz / 23.0 + 3.1);
-    let sand = vec3(0.42, 0.36, 0.25);
-    let grass = vec3(0.17, 0.19, 0.09);
-    let scrub = vec3(0.12, 0.13, 0.07);
-    let woods = vec3(0.06, 0.08, 0.04);
-    let rock = vec3(0.24, 0.22, 0.19);
-    var c = mix(grass, scrub, smoothstep(0.35, 0.65, mid));
-    c = mix(c, woods, smoothstep(0.55, 0.7, big) * 0.85);
+    let mid = ground_noise(p.xz / 65.0 + 7.3);
+    let fine = ground_noise(p.xz / 18.0 + 3.1);
+    let micro = ground_noise(p.xz / 4.5 + 11.7);
+    let dry_sand = vec3(0.46, 0.39, 0.28);
+    let wet_sand = vec3(0.24, 0.20, 0.14);
+    let sand = mix(wet_sand, dry_sand, smoothstep(-3.8, -1.6, p.y));
+    let grass = vec3(0.14, 0.17, 0.085);
+    let dry_grass = vec3(0.20, 0.19, 0.105);
+    let scrub = vec3(0.10, 0.125, 0.065);
+    let woods = vec3(0.052, 0.075, 0.036);
+    let rock = vec3(0.25, 0.23, 0.195);
+    var c = mix(grass, dry_grass, smoothstep(0.30, 0.72, mid));
+    c = mix(c, scrub, smoothstep(0.42, 0.75, fine) * 0.55);
+    c = mix(c, woods, smoothstep(0.54, 0.72, big) * 0.85);
     // the beach band just above the sea
-    c = mix(sand, c, smoothstep(-2.5, 0.5, p.y + (mid - 0.5) * 2.0));
-    c = mix(c, rock, smoothstep(0.3, 0.5, 1.0 - n.y));
-    return c * (0.88 + 0.24 * fine);
+    c = mix(sand, c, smoothstep(-2.4, 0.6, p.y + (mid - 0.5) * 2.2));
+    c = mix(c, rock, smoothstep(0.26, 0.48, 1.0 - n.y));
+    let detail = 0.86 + 0.18 * fine + 0.10 * micro;
+    return c * detail;
 }
 
 // The map bake's colour by height (mapbake `hypso`, sRGB 0 to 1).
@@ -1749,6 +1756,7 @@ fn mesh_out(i: VOut, ff: bool) -> MeshOut {
 
 fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let fp = footprint(i.world);
+    let uv0_grad = max(length(dpdx(i.uv0)), length(dpdy(i.uv0)));
     let has = M.flags.x;
     let cls = M.flags.y;
     var base = M.base;
@@ -1764,8 +1772,18 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         if (M.tile.w > 0.5 && M.tile.w < 1.5) { weave_w = bt.a; bt.a = 1.0; }
         base = base * bt;
     }
-    if (M.flags.z == 1u && base.a < 0.5) {
-        discard;
+    if (M.flags.z == 1u) {
+        // gently lower the alpha cutoff at coarser mip levels in the 3D map so distant
+        // tree canopies and foliage keep their coverage instead of thinning into sticks;
+        // floor stays well above 0 so M.base.a == 0 hidden placeholders still discard
+        var cut = 0.5;
+        if (hdr() && (has & 1u) != 0u) {
+            let mip_est = clamp(log2(max(uv0_grad * 256.0, 1.0)), 0.0, 4.0);
+            cut = clamp(0.5 - 0.04 * mip_est, 0.34, 0.5);
+        }
+        if (base.a < cut) {
+            discard;
+        }
     }
     var n = normalize(i.nrm);
     if (ff == (i.extra.w < 0.0)) { n = -n; }
@@ -1806,9 +1824,24 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     var sss_t = 0.0;
     if ((has & 4u) != 0u && (M.flags.w & 8192u) != 0u) {
         let mm = textureSample(t_pk, samp, i.uv0);
-        mat_blend = mm.rg;
-        ao = mm.b;
-        ao_direct = ao;
+        if ((M.flags.w & 1024u) != 0u) {
+            // vehicle / weapon parts material map (`lyr0materialatex`): RG blends per-part
+            // metallic/roughness bounds, B is occlusion on direct and ambient light
+            mat_blend = mm.rg;
+            ao = mm.b;
+            ao_direct = ao;
+        } else {
+            // non-vehicle world two-layer material map (`standard_2lyr` / `prop_2lyr_batch`
+            // `lyr0materialatex`): R = metallic, G = roughness; B/A are unread by world shaders
+            metal = mm.r;
+            rough = clamp(mm.g, 0.04, 1.0);
+        }
+    } else if ((has & 4u) != 0u && (M.flags.w & 4u) != 0u) {
+        // verified RG metallic/roughness map (`standard` `speculartex`, 2-layer `lyr0materialatex`):
+        // R = metallic, G = roughness; B/A are unread by the game's world shaders
+        let p = textureSample(t_pk, samp, i.uv0);
+        metal = p.r;
+        rough = clamp(p.g, 0.04, 1.0);
     } else if ((has & 4u) != 0u && (M.flags.w & 32u) != 0u) {
         // ped skin's spec map (`speculartex`): green is roughness, no metal,
         // as the game's studio skin program reads it (GGX alpha = roughness
@@ -2371,15 +2404,21 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // for them, and skip directional shadow lookup when N.L == 0 (unless skin
     // translucency needs the back-lit sun term).
     let skip_std_lit = cls == 11u || cls == 12u || (hdr() && cls == 8u && F.mode.x == 0u);
+    let is_foliage = hdr() && cls == 3u && albedo.g > albedo.r * 0.98 && albedo.g > albedo.b * 1.12;
+    let back_ndl = select(0.0, max(dot(-n, l), 0.0), is_foliage);
     var sun_lit = vec3(0.0);
-    if (!skip_std_lit && (ndl > 0.0 || sss_t > 0.0)) {
-        sun_lit = sun_e_n(i.world, n, ndl, i.clip.xy);
+    if (!skip_std_lit && (ndl > 0.0 || sss_t > 0.0 || back_ndl > 0.0)) {
+        sun_lit = sun_e_n(i.world, n, max(ndl, back_ndl * 0.5), i.clip.xy);
     }
     var loc_lit = vec3(0.0);
     if (!skip_std_lit) {
         loc_lit = local_e(i.world, n);
     }
     var direct = (kd * albedo / 3.14159 + spec) * sun_lit * ndl + kd * albedo / 3.14159 * loc_lit;
+    if (back_ndl > 0.0) {
+        // backlit foliage translucency: sun passing through sunlit canopies
+        direct = direct + (kd * albedo / 3.14159) * sun_lit * (back_ndl * 0.28);
+    }
     // ped skin translucency, as the game's skin lighting adds it per light
     // (here the sun) to the diffuse light, with no N.L: 0.17182 T (2 + 0.75 /
     // (1.25 + L.V)^1.5), T = (e^3 + 3e) / 4, e = exp(-0.480898 s / d) per
@@ -2401,7 +2440,14 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let et = env_tab(ndv, rough);
     let fr_v = (et.x * (1.0 - f0) + et.y * f0) * (1.0 + (1.0 / max(et.y, 0.001) - 1.0) * f0);
     let r = reflect(-v, n);
-    let env = environment(reflect(-v, n_env), rough) * F.misc.w;
+    var r_env = reflect(-v, n_env);
+    if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
+        // building glass seen from above reflects downward rays into the flat dark ground
+        // stand-in; lift grazing downward reflections toward the sky/horizon so glass
+        // facades catch sky reflections instead of turning dead black
+        r_env = normalize(vec3(r_env.x, max(r_env.y, 0.04 + 0.14 * abs(r_env.y)), r_env.z));
+    }
+    let env = environment(r_env, rough) * F.misc.w;
     // a strand's ribbon faces the camera, so its derivatives are screen pixel steps; the game temporally
     // accumulates and spatially denoises its hair shadow buffer before this read (kernels not read): here the
     // 13 taps reach three times as far on strands (12 pixels), which with the many-frame accumulation of the
@@ -2634,7 +2680,15 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         var t = vec4(0.5, 0.5, 0.5, 1.0);
         var bit = 1u;
         if (s == 0u) { t = textureSample(t_base, samp, i.uv0); bit = 1u; }
-        else if (s == 1u) { t = textureSample(t_nrm, samp, i.uv0); bit = 2u; }
+        else if (s == 1u) {
+            t = textureSample(t_nrm, samp, i.uv0);
+            // native BC5 normal maps leave B = 0; reconstruct Z for the slot inspector
+            if (t.z < 0.01) {
+                let xy = t.xy * 2.0 - 1.0;
+                t.z = sqrt(max(1.0 - dot(xy, xy), 0.0)) * 0.5 + 0.5;
+            }
+            bit = 2u;
+        }
         else if (s == 2u) { t = textureSample(t_pk, samp, i.uv0); bit = 4u; }
         else { t = textureSample(t_em, samp, i.uv0); bit = 8u; }
         if ((has & bit) == 0u) { t = vec4(vec3(checker(i.uv0 * 0.25)) * vec3(0.6, 0.2, 0.6), 1.0); }
@@ -2858,11 +2912,19 @@ fn cell_vert(v: CIn, fb: bool) -> COut {
 @fragment
 fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let fp = footprint(i.world);
+    let uv_grad = max(length(dpdx(i.uv)), length(dpdy(i.uv)));
     let amode = i.lf.y & 3u;
     let cls = i.lf.y >> 2u;
     let base = i.base * textureSample(t_cell, samp, i.uv, i.lf.x);
-    if (amode == 1u && base.a < 0.5) {
-        discard;
+    if (amode == 1u) {
+        var cut = 0.5;
+        if (hdr()) {
+            let mip_est = clamp(log2(max(uv_grad * 256.0, 1.0)), 0.0, 4.0);
+            cut = clamp(0.5 - 0.04 * mip_est, 0.34, 0.5);
+        }
+        if (base.a < cut) {
+            discard;
+        }
     }
     var n = normalize(i.nrm + vec3(0.0, 1.0e-4, 0.0));
     if (!ff) { n = -n; }
@@ -2905,14 +2967,24 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         col = water_shade(i.world, fp, select(i.world.y, SEA_LEVEL, i.world.y < SEA_PLANE_BELOW), NO_BED - 1.0, 0.0, i.clip.xy);
         alpha = select(0.92, 1.0, amode != 2u);
     } else {
+        let is_foliage = hdr() && cls == 3u && albedo.g > albedo.r * 0.98 && albedo.g > albedo.b * 1.12;
+        let back_ndl = select(0.0, max(dot(-n, l), 0.0), is_foliage);
         var csun = vec3(0.0);
-        if (ndl > 0.0) {
-            csun = sun_e_n(i.world, n, ndl, i.clip.xy);
+        if (ndl > 0.0 || back_ndl > 0.0) {
+            csun = sun_e_n(i.world, n, max(ndl, back_ndl * 0.5), i.clip.xy);
         }
-        let direct = (kd * albedo / 3.14159 + spec) * csun * ndl + kd * albedo / 3.14159 * local_e(i.world, n);
+        var direct = (kd * albedo / 3.14159 + spec) * csun * ndl + kd * albedo / 3.14159 * local_e(i.world, n);
+        if (back_ndl > 0.0) {
+            direct = direct + (kd * albedo / 3.14159) * csun * (back_ndl * 0.28);
+        }
         let amb_d = ambient(n);
-        let fr_v = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
-        let env = environment(reflect(-v, n), rough) * F.misc.w;
+        let et = env_tab(ndv, rough);
+        let fr_v = (et.x * (1.0 - f0) + et.y * f0) * (1.0 + (1.0 / max(et.y, 0.001) - 1.0) * f0);
+        var r_cell = reflect(-v, n);
+        if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
+            r_cell = normalize(vec3(r_cell.x, max(r_cell.y, 0.04 + 0.14 * abs(r_cell.y)), r_cell.z));
+        }
+        let env = environment(r_cell, rough) * F.misc.w;
         col = direct + kd * albedo * amb_d + env * fr_v + emissive;
     }
     let mode = F.mode.x;
