@@ -198,7 +198,7 @@ impl MapData {
         }
         let eb = std::fs::read(dir.join("entities.bin")).unwrap_or_default();
         let n = std::mem::size_of::<EntRec>();
-        let ents: Vec<EntRec> = bytemuck::pod_collect_to_vec(&eb[..eb.len() / n * n]);
+        let mut ents: Vec<EntRec> = bytemuck::pod_collect_to_vec(&eb[..eb.len() / n * n]);
         let mut ent_grid = Grid::new(128.0);
         for (i, e) in ents.iter().enumerate() {
             ent_grid.add(e.pos[0], e.pos[1], i as u32);
@@ -206,12 +206,24 @@ impl MapData {
         let sb = std::fs::read(dir.join("strings.json")).unwrap_or_default();
         let bake_id = fingerprint(&eb) ^ fingerprint(&sb).rotate_left(17);
         let sj: Value = serde_json::from_slice(&sb).unwrap_or_default();
-        let strings = sj["strings"]
+        let strings: Vec<String> = sj["strings"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|s| s.as_str().unwrap_or("").to_string())
             .collect();
+        // Refresh render-hint proxy bits at load time so newly discovered
+        // proxy patterns (e.g. RTGI boxes, shell_proxy SLODs, light blockers)
+        // take effect on existing baked maps without requiring a rebake.
+        let hint_bits: Vec<u8> = strings
+            .iter()
+            .map(|s| crate::mapbake::reason_bit(sixng_core::meta7a::render_hint(Some(s), true)))
+            .collect();
+        for e in &mut ents {
+            if let Some(&b) = hint_bits.get(e.name as usize) {
+                e.rflags |= b;
+            }
+        }
         let files = sj["files"]
             .as_array()
             .into_iter()

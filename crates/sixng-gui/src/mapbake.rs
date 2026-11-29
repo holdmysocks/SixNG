@@ -296,13 +296,16 @@ pub const RF_LIGHT_PROXY: u8 = 16;
 pub const RF_DEGENERATE: u8 = 32;
 /// Model bounds unknown: lo/hi are a placeholder unit cube.
 pub const RF_BBOX_UNKNOWN: u8 = 64;
+/// RTGI bounce-lighting proxy (`*gi_proxy*`).
+pub const RF_GI_PROXY: u8 = 128;
 /// Bits that hide a placement by default.
 pub const RF_HIDE: u8 = RF_PLACEHOLDER
     | RF_VFX_PROXY
     | RF_INTERIOR_PROXY
     | RF_SHADOW_PROXY
     | RF_LIGHT_PROXY
-    | RF_DEGENERATE;
+    | RF_DEGENERATE
+    | RF_GI_PROXY;
 
 pub fn rflag_names(f: u8) -> Vec<&'static str> {
     [
@@ -313,6 +316,7 @@ pub fn rflag_names(f: u8) -> Vec<&'static str> {
         (RF_LIGHT_PROXY, "light_proxy"),
         (RF_DEGENERATE, "degenerate"),
         (RF_BBOX_UNKNOWN, "bbox_unknown"),
+        (RF_GI_PROXY, "gi_proxy"),
     ]
     .iter()
     .filter(|(b, _)| f & b != 0)
@@ -320,13 +324,14 @@ pub fn rflag_names(f: u8) -> Vec<&'static str> {
     .collect()
 }
 
-fn reason_bit(r: Option<&str>) -> u8 {
+pub(crate) fn reason_bit(r: Option<&str>) -> u8 {
     match r {
         Some("placeholder") => RF_PLACEHOLDER,
         Some("vfx_proxy") => RF_VFX_PROXY,
         Some("interior_proxy") => RF_INTERIOR_PROXY,
         Some("shadow_proxy") => RF_SHADOW_PROXY,
         Some("light_proxy") => RF_LIGHT_PROXY,
+        Some("gi_proxy") => RF_GI_PROXY,
         _ => 0,
     }
 }

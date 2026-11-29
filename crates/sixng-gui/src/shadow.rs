@@ -169,6 +169,29 @@ mod tests {
         let b = c.view_proj * (eye + fwd * 2.0 + light.normalize() * 3.0).extend(1.0);
         assert!(b.z > a.z);
     }
+
+    #[test]
+    fn cascade_cache_skips_unchanged_and_redraws_on_change() {
+        let eye = Vec3::new(10.0, 50.0, -20.0);
+        let fwd = Vec3::new(0.3, -0.2, 1.0).normalize();
+        let light = Vec3::new(0.4, 0.8, 0.2);
+        let cs = cascades(eye, fwd, 1.0, 16.0 / 9.0, light, 0.5);
+        // Cold cache: all 4 cascades must draw on frame 0
+        let empty = [None; CASCADES];
+        assert_eq!(due_cascades(&empty, &[0; CASCADES], 0, &cs, 42), [true; CASCADES]);
+        // Warm cache with identical view_proj + scene_hash: zero cascades draw
+        let warm = [Some(cs[0]), Some(cs[1]), Some(cs[2]), Some(cs[3])];
+        let hashes = [42u64; CASCADES];
+        assert_eq!(due_cascades(&warm, &hashes, 1, &cs, 42), [false; CASCADES]);
+        assert_eq!(due_cascades(&warm, &hashes, 2, &cs, 42), [false; CASCADES]);
+        // Scene caster change: near cascades + scheduled far cascade redraw
+        assert_eq!(due_cascades(&warm, &hashes, 0, &cs, 99), [true, true, true, false]);
+        assert_eq!(due_cascades(&warm, &hashes, 1, &cs, 99), [true, true, false, true]);
+        // Single-cascade matrix change: only that cascade redraws
+        let mut moved = cs;
+        moved[0].view_proj = Mat4::from_translation(Vec3::X) * moved[0].view_proj;
+        assert_eq!(due_cascades(&warm, &hashes, 2, &moved, 42), [true, false, false, false]);
+    }
 }
 
 /// The cascades on the GPU: one depth array (a 1-texel stand-in for the
@@ -184,6 +207,8 @@ pub struct ShadowGpu {
     pub frame_ubs: Vec<wgpu::Buffer>,
     /// What each cascade was last drawn with.
     pub drawn: [Option<Cascade>; CASCADES],
+    /// Scene-caster fingerprint each cascade was last drawn with.
+    pub scene_hash: [u64; CASCADES],
     pub frame: u64,
 }
 
@@ -254,17 +279,47 @@ impl ShadowGpu {
             ub,
             frame_ubs,
             drawn: [None; CASCADES],
+            scene_hash: [0; CASCADES],
             frame: 0,
         }
     }
 
     /// Which cascades to draw this frame: the near two always, the far two
-    /// in turn (and any not drawn yet).
-    pub fn due(&self) -> [bool; CASCADES] {
-        let mut d = [true; CASCADES];
-        let odd = self.frame % 2 == 1;
-        d[2] = !odd || self.drawn[2].is_none();
-        d[3] = odd || self.drawn[3].is_none();
-        d
+    /// in turn (and any not drawn yet), skipping any cascade whose texel-snapped
+    /// `view_proj` and scene-caster fingerprint match what is already in the map.
+    pub fn due(&self, cs: &[Cascade; CASCADES], scene_hash: u64) -> [bool; CASCADES] {
+        due_cascades(&self.drawn, &self.scene_hash, self.frame, cs, scene_hash)
     }
+}
+
+/// Pure schedule + cache decision for `ShadowGpu::due`, split out for unit tests.
+pub(crate) fn due_cascades(
+    drawn: &[Option<Cascade>; CASCADES],
+    drawn_hash: &[u64; CASCADES],
+    frame: u64,
+    cs: &[Cascade; CASCADES],
+    scene_hash: u64,
+) -> [bool; CASCADES] {
+    let mut d = [true; CASCADES];
+    let odd = frame % 2 == 1;
+    d[2] = !odd || drawn[2].is_none();
+    d[3] = odd || drawn[3].is_none();
+    for i in 0..CASCADES {
+        if !d[i] {
+            continue;
+        }
+        if let Some(prev) = drawn[i] {
+            if drawn_hash[i] == scene_hash
+                && prev
+                    .view_proj
+                    .to_cols_array()
+                    .iter()
+                    .zip(cs[i].view_proj.to_cols_array().iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                d[i] = false;
+            }
+        }
+    }
+    d
 }

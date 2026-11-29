@@ -622,6 +622,9 @@ pub struct GpuModel {
     /// The last `n_fb` instances are coverage fallbacks (see `Instance::fallback`).
     pub n_fb: u32,
     pub instance_cap: u32,
+    /// Monotonic counter bumped whenever `set_instances_with` updates the
+    /// instance buffer (used by the stationary shadow-cascade cache).
+    pub inst_ver: u64,
     pub bbox: [Vec3; 2],
     /// World bounding sphere of the normally drawn instances (centre,
     /// radius), set with the instances; None: unknown (always drawn).
@@ -2806,6 +2809,7 @@ impl Uploader {
             n_instances: 1,
             n_fb: 0,
             instance_cap: 1,
+            inst_ver: 0,
             bbox: [Vec3::from(m.bbox[0]), Vec3::from(m.bbox[1])],
             world: None,
             stencil: 1,
@@ -2904,6 +2908,7 @@ pub fn set_instances_with(
     }
     gm.n_instances = inst.len() as u32;
     gm.n_fb = n_fb as u32;
+    gm.inst_ver = gm.inst_ver.wrapping_add(1);
     gm.world = world_sphere(gm.bbox, inst.iter().filter(|i| !i.is_fallback()));
 }
 
@@ -3637,14 +3642,50 @@ impl Renderer3D {
 
     /// The frame's shadow cascades and which of them are drawn this frame
     /// (None: no shadows).
-    fn shadow_plan(&self, cam: &Camera, look: &Look, aspect: f32) -> Option<([crate::shadow::Cascade; crate::shadow::CASCADES], [bool; crate::shadow::CASCADES])> {
+    /// Lightweight fingerprint of the current frame's shadow casters (models,
+    /// instance revisions, and active baked map cell batches) so unchanged
+    /// shadow cascades can be reused without re-rendering when stationary.
+    fn shadow_scene_hash(&self, models: &[&GpuModel]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(models.len() as u64);
+        mix(self.cells.len() as u64);
+        mix((crate::gpu_draw::opt("shadowold") as u64) | ((crate::gpu_draw::opt("noshadow") as u64) << 1));
+        for &gm in models {
+            mix(std::ptr::from_ref(gm) as usize as u64);
+            mix(gm.inst_ver);
+            mix(((gm.n_instances as u64) << 32) | (gm.n_fb as u64));
+            mix(gm.gd.is_some() as u64);
+        }
+        for (c, active) in &self.cells {
+            mix(std::sync::Arc::as_ptr(c) as usize as u64);
+            mix(active.len() as u64);
+            for &bi in active {
+                mix(bi as u64);
+            }
+        }
+        h
+    }
+
+    fn shadow_plan(
+        &self,
+        cam: &Camera,
+        look: &Look,
+        aspect: f32,
+        scene_hash: u64,
+    ) -> Option<([crate::shadow::Cascade; crate::shadow::CASCADES], [bool; crate::shadow::CASCADES])> {
         let light = look.sun_dir.normalize_or_zero();
         let on = self.hdr && self.shadows && self.sky.is_some() && look.mode == 0 && light.y > 0.02;
         if !on {
             return None;
         }
         let fwd = -cam.view().row(2).truncate();
-        Some((crate::shadow::cascades(cam.eye(), fwd, cam.fov, aspect, light, cam.near), self.shadow.due()))
+        let cs = crate::shadow::cascades(cam.eye(), fwd, cam.fov, aspect, light, cam.near);
+        let due = self.shadow.due(&cs, scene_hash);
+        Some((cs, due))
     }
 
     /// The material table's part of the frame (gpu_draw.rs): per pass the
@@ -3653,6 +3694,7 @@ impl Renderer3D {
     /// buffers and read their material from the vertex, so they are one
     /// sub-draw, split only where the per-mesh cull leaves meshes out. The
     /// models it cannot draw are left in `rest` for the old path.
+    #[allow(clippy::too_many_arguments)]
     fn gd_frame<'a>(
         &mut self,
         cam: &Camera,
@@ -3660,6 +3702,7 @@ impl Renderer3D {
         aspect: f32,
         models: &[&'a GpuModel],
         view_cull: &MeshCull,
+        shadow_scene: u64,
     ) -> Option<GdFrame<'a>> {
         use crate::gpu_draw::Args;
         use crate::shadow::CASCADES;
@@ -3673,7 +3716,9 @@ impl Renderer3D {
         if look.mode != 0 || crate::gpu_draw::opt("nodraw") {
             return None;
         }
-        let plan = self.shadow_plan(cam, look, aspect).filter(|_| !crate::gpu_draw::opt("noshadow") && !crate::gpu_draw::opt("shadowold"));
+        let plan = self
+            .shadow_plan(cam, look, aspect, shadow_scene)
+            .filter(|_| !crate::gpu_draw::opt("noshadow") && !crate::gpu_draw::opt("shadowold"));
         // (stencil, geometry chunk, instance chunk)
         type Key = (u32, usize, usize);
         let mut main: Vec<(Key, Args)> = Vec::new();
@@ -4085,22 +4130,26 @@ impl Renderer3D {
         aspect: f32,
         models: &[&GpuModel],
         gd: Option<&GdFrame>,
+        shadow_scene: u64,
     ) {
         use crate::shadow::{ShadowU, CASCADES};
         self.shadow_draws = 0;
         SHADOW_TRIS.store(gd.map_or(0, |f| f.tris), std::sync::atomic::Ordering::Relaxed);
-        let Some((cs, due)) = self.shadow_plan(cam, look, aspect) else {
+        let Some((cs, due)) = self.shadow_plan(cam, look, aspect, shadow_scene) else {
             self.shadow.drawn = [None; CASCADES];
+            self.shadow.scene_hash = [0; CASCADES];
             queue.write_buffer(&self.shadow.ub, 0, bytemuck::bytes_of(&ShadowU::default()));
             return;
         };
         // the models the material table does not draw (`shadowold`: the old
         // way draws every model's shadow, for A/B runs)
         let models = if crate::gpu_draw::opt("shadowold") { models } else { gd.map_or(models, |f| &f.rest[..]) };
+        let mut any_drawn = false;
         for i in 0..CASCADES {
             if !due[i] {
                 continue;
             }
+            any_drawn = true;
             let c = cs[i];
             let mut sfu = *fu;
             sfu.view_proj = c.view_proj.to_cols_array_2d();
@@ -4141,9 +4190,12 @@ impl Renderer3D {
             }
             drop(pass);
             self.shadow.drawn[i] = Some(c);
+            self.shadow.scene_hash[i] = shadow_scene;
         }
-        let used: [crate::shadow::Cascade; CASCADES] = std::array::from_fn(|i| self.shadow.drawn[i].unwrap_or(cs[i]));
-        queue.write_buffer(&self.shadow.ub, 0, bytemuck::bytes_of(&ShadowU::new(&used, true, 1.0)));
+        if any_drawn {
+            let used: [crate::shadow::Cascade; CASCADES] = std::array::from_fn(|i| self.shadow.drawn[i].unwrap_or(cs[i]));
+            queue.write_buffer(&self.shadow.ub, 0, bytemuck::bytes_of(&ShadowU::new(&used, true, 1.0)));
+        }
         self.shadow.frame += 1;
     }
 
@@ -4433,7 +4485,8 @@ impl Renderer3D {
         // the material table's part (map models in the shared pools),
         // gathered and written before any pass is recorded
         crate::gpu_draw::watch::at(0, 3);
-        let mut gdf = self.gd_frame(cam, look, aspect, models, &view_cull);
+        let shadow_scene = self.shadow_scene_hash(models);
+        let mut gdf = self.gd_frame(cam, look, aspect, models, &view_cull, shadow_scene);
         // the sorted decal and see-through lists: the table's models' entries
         // become its sub-draws, in the same order
         let (decals, blended, late_culled) = self.late_lists(models, cam, look, &view_cull);
@@ -4452,7 +4505,7 @@ impl Renderer3D {
             self.gd_stats[1] += self.gd_late.iter().sum::<u32>();
         }
         crate::gpu_draw::watch::at(0, 4);
-        self.render_shadows(queue, &mut enc, cam, look, &fu, aspect, models, gdf.as_ref());
+        self.render_shadows(queue, &mut enc, cam, look, &fu, aspect, models, gdf.as_ref(), shadow_scene);
         gmark(&self.gpu_timer, &mut enc, 2);
         let t = self.target.as_ref().unwrap();
         let mut draws = 0u32;

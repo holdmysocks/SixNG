@@ -626,10 +626,13 @@ fn is_zero(v: &u32) -> bool {
 /// * `placeholder`: no model resolved for the archetype.
 /// * `vfx_proxy`: effect markers (`*vfx*proxy*`, `vfx_dummy*`); one is a
 ///   119 m box, others are 10-20 cm stubs.
-/// * `interior_proxy`: interior-shell stand-ins (`*_pxy`, `*shell_proxy`,
-///   `int_*_proxy`); they duplicate the interior shells.
+/// * `gi_proxy`: RTGI bounce-lighting box stand-ins (`*gi_proxy*`; 120 models,
+///   377 placements duplicating carparks, towers, and fire/smoke volumes).
+/// * `interior_proxy`: interior-shell stand-ins (`*_pxy`, `*shell_proxy*`,
+///   `int_*_proxy`); they duplicate the interior shells (including LOD/SLOD).
 /// * `shadow_proxy`: `*_shadow` meshes (shadow casters).
-/// * `light_proxy`: `*_lit_proxy` (zero-size geometry).
+/// * `light_proxy`: `*_lit_proxy` (zero-size geometry) and `*light_blocker`
+///   (light-occlusion boxes; real `fizzblocker`/`door_blocker` props stay visible).
 /// Shop items named `gmt_*_proxy_*` and cables named `*_occl_*` are real
 /// render geometry and stay visible.
 pub fn render_hint(name: Option<&str>, has_model: bool) -> Option<&'static str> {
@@ -637,13 +640,16 @@ pub fn render_hint(name: Option<&str>, has_model: bool) -> Option<&'static str> 
         return Some("placeholder");
     }
     let n = name.unwrap_or("").to_ascii_lowercase();
+    if n.contains("gi_proxy") {
+        return Some("gi_proxy");
+    }
     if n.contains("vfx") && (n.contains("proxy") || n.contains("dummy")) {
         return Some("vfx_proxy");
     }
-    if n.ends_with("_lit_proxy") {
+    if n.ends_with("_lit_proxy") || n.ends_with("light_blocker") {
         return Some("light_proxy");
     }
-    if n.ends_with("_pxy") || n.ends_with("shell_proxy") || (n.starts_with("int_") && n.contains("_proxy")) {
+    if n.ends_with("_pxy") || n.contains("shell_proxy") || (n.starts_with("int_") && n.contains("_proxy")) {
         return Some("interior_proxy");
     }
     if n.ends_with("_shadow") {
@@ -990,5 +996,20 @@ mod tests {
         assert_eq!(STRUCT_NAMES.len(), 22);
         // the vehicle configuration struct does not resolve
         assert_eq!(struct_name(0x5101_9114), None);
+    }
+
+    #[test]
+    fn render_hint_classifies_proxies_without_false_positives() {
+        assert_eq!(render_hint(Some("bk_01_carpark_gi_proxy"), true), Some("gi_proxy"));
+        assert_eq!(render_hint(Some("gi_proxy_fire_large"), true), Some("gi_proxy"));
+        assert_eq!(render_hint(Some("ap_02h_light_blocker"), true), Some("light_proxy"));
+        assert_eq!(render_hint(Some("dn_26_buildx_led_shell_proxy_slod1"), true), Some("interior_proxy"));
+        assert_eq!(render_hint(Some("dn_26_buildx_led_shell_proxy"), true), Some("interior_proxy"));
+        assert_eq!(render_hint(None, false), Some("placeholder"));
+        // Real geometry must stay visible
+        assert_eq!(render_hint(Some("ap_rail_bridge_fizzblocker_01"), true), None);
+        assert_eq!(render_hint(Some("dn_05b_am_e_frozen_door_blocker_cln"), true), None);
+        assert_eq!(render_hint(Some("gmt_01_proxy_shirt"), true), None);
+        assert_eq!(render_hint(Some("dn_01_cable_occl_01"), true), None);
     }
 }

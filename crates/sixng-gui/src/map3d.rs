@@ -2216,7 +2216,10 @@ impl Map3D {
         let hour = (self.tod.floor() as u32).min(23);
         let on = self.placed_lights;
         if let Some((e, h, o)) = self.lights_key {
-            if h == hour && o == on && (e - eye).length() < 8.0 {
+            // The shading light grid spans ±512 m (shade_r = 768 m), so 32 m
+            // of travel leaves >= 480 m of shaded lights ahead of the camera
+            // while cutting flythrough rebuild frequency by 4x.
+            if h == hour && o == on && (e - eye).length_squared() < 32.0 * 32.0 {
                 return;
             }
         }
@@ -2229,6 +2232,10 @@ impl Map3D {
         const GLOW_FAR: f32 = 3000.0;
         const GLOW_NEAR: f32 = 600.0;
         let shade_r = crate::lights::N as f32 * crate::lights::CELL * 0.75;
+        let glow_far2 = GLOW_FAR * GLOW_FAR;
+        let glow_near2 = GLOW_NEAR * GLOW_NEAR;
+        let shade_r2 = shade_r * shade_r;
+        const SMALL_GLOW_R2: f32 = 150.0 * 150.0;
         let er = rage(eye);
         static LIN_LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
         let lut = LIN_LUT.get_or_init(|| std::array::from_fn(|b| (b as f32 / 255.0).powf(2.2)));
@@ -2244,12 +2251,11 @@ impl Map3D {
             }
             let (dx, dy) = (l.pos[0] - er[0], l.pos[1] - er[1]);
             let d2 = dx * dx + dy * dy;
-            if d2 >= GLOW_FAR * GLOW_FAR {
+            if d2 >= glow_far2 {
                 return;
             }
-            let d = d2.sqrt();
-            let want_shade = d < shade_r && l.range >= 1.0;
-            let want_glow = (d < GLOW_NEAR || l.intensity >= 50.0) && (d < 150.0 || l.range >= 3.0);
+            let want_shade = d2 < shade_r2 && l.range >= 1.0;
+            let want_glow = (d2 < glow_near2 || l.intensity >= 50.0) && (d2 < SMALL_GLOW_R2 || l.range >= 3.0);
             if !want_shade && !want_glow {
                 return;
             }
