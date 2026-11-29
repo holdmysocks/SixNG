@@ -200,8 +200,105 @@ impl Detail {
             drawable_lod: 0,
             max_tex,
             textures: true,
-            hd_fallback: true,
+            hd_fallback: false,
         }
+    }
+}
+
+/// Rockstar-authored default lower distance (m, at unit LOD scale k = 1.0) per LOD tier
+/// when `child_lod_dist <= 0`. Matches retail medians across 119k LOD/SLOD placements.
+pub const NATIVE_LO: [f32; 6] = [0.0, 130.0, 450.0, 1000.0, 2000.0, 6000.0];
+/// Rockstar-authored default upper distance (m, at unit LOD scale k = 1.0) per LOD tier
+/// when `lod_dist <= 0`.
+pub const NATIVE_HI: [f32; 6] = [175.0, 450.0, 1100.0, 2200.0, 6500.0, 22000.0];
+/// Maximum horizon draw distance (m) so SLOD4 (authored out to ~23 km) is never clipped.
+pub const MAX_DRAW_DIST: f32 = 25_000.0;
+
+/// Screen-size cull threshold per LOD level: keeps SLOD2..SLOD4 district and horizon
+/// meshes visible at all distances while trimming distant small HD/LOD1 objects.
+pub fn lod_min_size(min_size: f32, lod: usize) -> f32 {
+    if lod >= 3 {
+        0.0
+    } else if lod == 2 {
+        min_size * 0.35
+    } else {
+        min_size
+    }
+}
+
+/// `[lo, hi)` draw range (m, at unit LOD scale `k = 1.0`) for an unlinked placement.
+/// When `d.hd_fallback` is false (default), honors GTA's native 6-tier
+/// `[child_lod_dist, lod_dist]` hierarchy (`HD -> LOD1 -> SLOD1 -> SLOD2 -> SLOD3 -> SLOD4`).
+pub fn band_unit(e: &EntRec, rad: f32, d: &Detail, own_only: bool) -> (f32, f32) {
+    let l = e.lod.min(5) as usize;
+    let k = (d.radii[0] / 330.0).max(1e-3);
+    let rn: [f32; 6] = d.radii.map(|r| r / k);
+    let rmax_unit = (d.radii[5].max(MAX_DRAW_DIST)) / k;
+    if !d.hd_fallback {
+        if l == 0 {
+            let hi = if e.lod_dist > 0.0 {
+                if own_only {
+                    e.lod_dist.min(rn[0])
+                } else {
+                    e.lod_dist.min(rmax_unit)
+                }
+            } else {
+                NATIVE_HI[0]
+            };
+            return (0.0, hi);
+        }
+        let lo = if e.child_lod_dist > 0.0 {
+            e.child_lod_dist
+        } else {
+            NATIVE_LO[l]
+        } * 0.92;
+        let hi = if e.lod_dist > 0.0 {
+            e.lod_dist
+        } else {
+            NATIVE_HI[l]
+        };
+        return (lo, hi.max(lo + 50.0).min(rmax_unit));
+    }
+    // Legacy HD-fallback mode (UI checkbox): skip LOD1, stretch large HD to 1.75x,
+    // and start primary SLOD1 where large HD ends.
+    let lo = if l == 0 {
+        0.0
+    } else if l == 2 {
+        rn[1].min(rn[0] * 1.75) * 0.92
+    } else {
+        rn[l - 1] * 0.92
+    };
+    let hi = if l == 0 && e.lod_dist > 0.0 && own_only {
+        e.lod_dist.min(rn[0])
+    } else if l == 0 && rad >= 10.0 {
+        rn[1].min(rn[0] * 1.75)
+    } else {
+        rn[l]
+    };
+    (lo, hi)
+}
+
+/// Coverage-fallback inner distance (m, unit scale `k = 1.0`) for an unlinked
+/// LOD placement, or `None` when the level does not draw as an inner coverage fallback.
+pub fn fb_floor_unit(d: &Detail, l: usize) -> Option<f32> {
+    if l == 0 {
+        return None;
+    }
+    if !d.hd_fallback {
+        // LOD1 covers [child_lod_dist, lod_dist] directly without flooding the 0..130 m
+        // HD ring; SLOD1..4 fill coverage holes up to one tier nearer (never inside 0..120 m).
+        if l == 1 {
+            None
+        } else {
+            Some(NATIVE_LO[l - 1] * 0.92)
+        }
+    } else {
+        if l == 1 {
+            return None;
+        }
+        let k = (d.radii[0] / 330.0).max(1e-3);
+        let rn: [f32; 6] = d.radii.map(|r| r / k);
+        Some(fb_floor(&rn, l))
     }
 }
 
@@ -1087,7 +1184,7 @@ impl Map3D {
         let eye_a = [eye[0] + ahead_v.x, eye[1] + ahead_v.y, eye[2] + ahead_v.z];
         let look_ahead = ahead_v.length() > 20.0;
         let d = &self.detail;
-        let rmax = d.radii[5];
+        let rmax = d.radii[5].max(MAX_DRAW_DIST);
         // Game LOD distances scaled by the detail setting (1.0 at detail ~0.4).
         let k = d.radii[0] / 330.0;
         let show_proxies = self.show_proxies;
@@ -1126,27 +1223,10 @@ impl Map3D {
                 .sqrt()
             }
         };
-        // band limits for placements without usable LOD links
+        // band limits for placements without usable LOD links (shared with map_cells.rs)
         let band = |e: &EntRec, rad: f32| -> (f32, f32) {
-            let l = e.lod.min(5) as usize;
-            let lo_r = if l == 0 {
-                0.0
-            } else if l == 2 && d.hd_fallback {
-                // LOD1 is skipped when hd_fallback is on and large HD stops at
-                // radii[0] * 1.75; start SLOD1 as primary right there so the
-                // 1.75x..3.22x ring is not stuck in the stencil == 0 fallback pass.
-                d.radii[1].min(d.radii[0] * 1.75) * 0.92
-            } else {
-                d.radii[l - 1] * 0.92
-            };
-            let hi_r = if l == 0 && e.lod_dist > 0.0 && own_lod_only(data.name(e.name)) {
-                (e.lod_dist * k).min(d.radii[0])
-            } else if l == 0 && d.hd_fallback && rad >= 10.0 {
-                d.radii[1].min(d.radii[0] * 1.75)
-            } else {
-                d.radii[l]
-            };
-            (lo_r, hi_r)
+            let (lo, hi) = band_unit(e, rad, d, own_lod_only(data.name(e.name)));
+            (lo * k, (hi * k).min(rmax))
         };
         let outer = |e: &EntRec, rad: f32| -> f32 {
             if e.lod_dist > 0.0 {
@@ -1299,7 +1379,10 @@ impl Map3D {
                     return 2;
                 }
                 if dist < lo_r / hy {
-                    return if l >= 1 && dist >= fb_floor(&d.radii, l) / hy { 3 } else { 1 };
+                    return match fb_floor_unit(d, l) {
+                        Some(f) if dist >= f * k / hy => 3,
+                        _ => 1,
+                    };
                 }
                 0
             }
@@ -1377,7 +1460,8 @@ impl Map3D {
                     }
                 }
             }
-            if dd > 1.0 && rad / dd < min_size {
+            let ms = lod_min_size(min_size, l);
+            if ms > 0.0 && dd > 1.0 && rad / dd < ms {
                 return;
             }
             let dens = match kind {
@@ -3268,7 +3352,11 @@ impl Map3D {
         self.detail.drawable_lod = keep.0;
         self.detail.textures = keep.1;
         self.detail.hd_fallback = keep.2;
-        self.detail.max_tex = tex;
+        self.detail.max_tex = if q >= 2 {
+            tex.max(self.detail.max_tex)
+        } else {
+            tex
+        };
         self.tri_budget = (tris * 1.0e6) as usize;
         self.world_tau = tau;
         self.size_boost = 1.0;
@@ -3674,7 +3762,8 @@ impl Map3D {
                     ui.label(format!("entities {} · models {} wanted / {} loaded", st.entities, st.models_wanted, st.models_ready));
                     ui.label(format!("queue {} (sharpen {}) · loading {} · failed {}", st.queued, st.upgrades, st.inflight, st.failed));
                     ui.label(format!("instances {} · {:.1} M tris · textures {} ({:.2} GB)", st.instances, st.tris as f32 / 1e6, st.textures, st.tex_gb));
-                    ui.label(format!("bands: {}", (0..6).map(|k| format!("{} {}", LOD_NAMES[k], st.per_band[k])).collect::<Vec<_>>().join(" · ")));
+                    let cb = self.cells.drawn_per_band;
+                    ui.label(format!("bands: {}", (0..6).map(|k| format!("{} {}", LOD_NAMES[k], st.per_band[k] + cb[k])).collect::<Vec<_>>().join(" · ")));
                     ui.label(format!("LOD parents handed to children {} · proxies hidden {}", st.handoffs, st.hidden));
                     let ws = self.world.stats.clone();
                     ui.label(egui::RichText::new(format!("draw calls {} · render {:.1} ms · size cut ×{:.2} (budget {:.0} M tris, {} draws)", st.draws, st.render_ms, self.size_boost, self.tri_budget as f32 / 1e6, self.draw_budget)).small().weak());
@@ -4504,7 +4593,7 @@ struct Bucket {
 impl Bucket {
     /// Query radius around the eye for the current detail settings.
     fn radius(&self, d: &Detail) -> f32 {
-        let rmax = d.radii[5];
+        let rmax = d.radii[5].max(MAX_DRAW_DIST);
         let k = d.radii[0] / 330.0;
         let lim = if self.dist == usize::MAX {
             rmax
@@ -4514,15 +4603,20 @@ impl Bucket {
             d.radii[0].max(if d.hd_fallback {
                 d.radii[1].min(d.radii[0] * 1.75)
             } else {
-                0.0
+                2800.0 * k
             })
+        } else if self.level == 1 {
+            d.radii[1].max(4000.0 * k)
+        } else if !d.hd_fallback {
+            rmax
         } else {
             d.radii[self.level]
         };
-        let size_lim = if self.dist == usize::MAX || d.min_size <= 0.0 {
+        let ms = lod_min_size(d.min_size, self.level);
+        let size_lim = if self.dist == usize::MAX || ms <= 0.0 {
             f32::INFINITY
         } else {
-            SIZE_CLASSES[self.size] / d.min_size
+            SIZE_CLASSES[self.size] / ms
         };
         // bbox centres sit up to one radius from the placement origin
         let margin = if self.size + 1 < SIZE_CLASSES.len() {
@@ -4875,5 +4969,42 @@ mod tests {
             &mut streak,
         );
         assert_eq!(p2, 2);
+    }
+
+    #[test]
+    fn native_lod_bands_honor_gta_ranges_and_skip_lod1_fallback_flood() {
+        let d = Detail::from_level(0.4); // medium: k = 1.0
+        assert!(!d.hd_fallback);
+        let mk = |lod: u8, ld: f32, cld: f32| EntRec {
+            pos: [0.0; 3],
+            yaw: 0.0,
+            lo: [-20.0; 3],
+            hi: [20.0; 3],
+            name: 0,
+            model: 1,
+            file: 0,
+            arch: 1,
+            lod,
+            kind: 1,
+            rflags: 0,
+            _pad: 0,
+            parent: u32::MAX,
+            lod_dist: ld,
+            child_lod_dist: cld,
+        };
+        // HD honors own lod_dist (e.g. 171 m building, 60 m prop)
+        assert_eq!(band_unit(&mk(0, 171.0, 0.0), 30.0, &d, false), (0.0, 171.0));
+        assert_eq!(band_unit(&mk(0, 60.0, 0.0), 1.0, &d, false), (0.0, 60.0));
+        // LOD1 uses [child_lod_dist * 0.92, lod_dist] and does NOT flood 0..120 m as fallback
+        let (lo1, hi1) = band_unit(&mk(1, 450.0, 130.0), 45.0, &d, false);
+        assert!((lo1 - 119.6).abs() < 0.1 && (hi1 - 450.0).abs() < 0.1);
+        assert_eq!(fb_floor_unit(&d, 1), None);
+        // SLOD1..SLOD4 chain seamlessly up to 23+ km and SLOD2..4 are exempt from min_size culling
+        let (lo5, hi5) = band_unit(&mk(5, 20044.0, 6787.0), 150.0, &d, false);
+        assert!((lo5 - 6787.0 * 0.92).abs() < 1.0 && (hi5 - 20044.0).abs() < 1.0);
+        assert_eq!(lod_min_size(0.0084, 3), 0.0);
+        assert_eq!(lod_min_size(0.0084, 4), 0.0);
+        assert_eq!(lod_min_size(0.0084, 5), 0.0);
+        assert!(fb_floor_unit(&d, 2).unwrap() > 100.0);
     }
 }

@@ -931,11 +931,9 @@ impl Baker {
         let mut needed_archs: HashSet<u32> = HashSet::new();
         for (_, es) in &parsed {
             for e in es {
-                if e.model_id.as_deref().map_or(true, str::is_empty) {
-                    if let Some(a) = e.archetype {
-                        if a != 0 {
-                            needed_archs.insert(a as u32);
-                        }
+                if let Some(a) = e.archetype {
+                    if a != 0 {
+                        needed_archs.insert(a as u32);
                     }
                 }
             }
@@ -957,11 +955,7 @@ impl Baker {
             file_ids.push(id);
             for e in es {
                 let arch = e.archetype.unwrap_or(0) as u32;
-                let bf = if e.model_id.as_deref().map_or(true, str::is_empty) && arch != 0 {
-                    backfill.get(&arch)
-                } else {
-                    None
-                };
+                let bf = if arch != 0 { backfill.get(&arch) } else { None };
                 let (pi, mut ld, cld) = e
                     .lod
                     .as_ref()
@@ -976,14 +970,19 @@ impl Baker {
                 if let (Some(pi), Some(pf)) = (pi, &parent_file) {
                     pending.push((ents.len(), pf.clone(), pi));
                 }
+                let cur_model = e.model_id.unwrap_or_default();
                 let model = if let Some(b) = bf {
-                    backfilled += 1;
                     if ld <= 0.0 && b.lod_dist.is_finite() && b.lod_dist > 0.0 {
                         ld = b.lod_dist;
                     }
-                    b.model_id.clone()
+                    if cur_model.is_empty() || cur_model != b.model_id {
+                        backfilled += 1;
+                        b.model_id.clone()
+                    } else {
+                        cur_model
+                    }
                 } else {
-                    e.model_id.unwrap_or_default()
+                    cur_model
                 };
                 let name = e
                     .name

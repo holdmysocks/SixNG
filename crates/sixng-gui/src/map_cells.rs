@@ -127,10 +127,11 @@ pub struct Cells {
     rx: Option<mpsc::Receiver<Done>>,
     started: bool,
     pub bytes: u64,
-    /// For the stats: cells in the index, loaded, drawn, batches drawn.
+    /// For the stats: cells in the index, loaded, drawn, batches drawn, placements per LOD band.
     pub n_index: usize,
     pub n_drawn: usize,
     pub n_batches: usize,
+    pub drawn_per_band: [usize; 6],
 }
 
 /// Static [near, far) range of a placement (m, default LOD scale): the
@@ -148,8 +149,8 @@ fn static_range(
     i: usize,
 ) -> Option<(f32, f32, Option<f32>)> {
     let n = data.ents.len();
-    let k = d.radii[0] / 330.0;
-    let rn: [f32; 6] = d.radii.map(|r| r / k);
+    let k = (d.radii[0] / 330.0).max(1e-3);
+    let rmax_unit = d.radii[5].max(map3d::MAX_DRAW_DIST) / k;
     let drawable =
         |e: &crate::mapbake::EntRec| !data.name(e.model).is_empty() && e.rflags & RF_HIDE == 0;
     let rad_of = |e: &crate::mapbake::EntRec| -> f32 {
@@ -163,27 +164,11 @@ fn static_range(
         }
     };
     let band = |e: &crate::mapbake::EntRec, rad: f32| -> (f32, f32) {
-        let l = e.lod.min(5) as usize;
-        let lo = if l == 0 {
-            0.0
-        } else if l == 2 && d.hd_fallback {
-            // Keep in sync with map3d.rs: start primary SLOD1 where hd_fallback HD ends.
-            rn[1].min(rn[0] * 1.75) * 0.92
-        } else {
-            rn[l - 1] * 0.92
-        };
-        let hi = if l == 0 && e.lod_dist > 0.0 && map3d::own_lod_only(data.name(e.name)) {
-            e.lod_dist.min(rn[0])
-        } else if l == 0 && d.hd_fallback && rad >= 10.0 {
-            rn[1].min(rn[0] * 1.75)
-        } else {
-            rn[l]
-        };
-        (lo, hi)
+        map3d::band_unit(e, rad, d, map3d::own_lod_only(data.name(e.name)))
     };
     let outer = |e: &crate::mapbake::EntRec, rad: f32| -> f32 {
         if e.lod_dist > 0.0 {
-            e.lod_dist.min(rn[5])
+            e.lod_dist.min(rmax_unit)
         } else {
             band(e, rad).1
         }
@@ -228,15 +213,13 @@ fn static_range(
             // the large HD placements stand in for this level
             return None;
         }
-        if e.lod >= 1 {
-            // as the per-placement path (map3d::fb_floor), in these units
-            fb = Some(map3d::fb_floor(&rn, e.lod.min(5) as usize));
-        }
+        fb = map3d::fb_floor_unit(d, e.lod.min(5) as usize);
         (lo, hi)
     };
-    // screen-size cut
-    if d.min_size > 0.0 {
-        hi = hi.min(rad / d.min_size / k);
+    // screen-size cut (SLOD2..SLOD4 are never screen-size culled)
+    let ms = map3d::lod_min_size(d.min_size, e.lod.min(5) as usize);
+    if ms > 0.0 {
+        hi = hi.min(rad / ms / k);
     }
     let dens = match e.kind.min(5) {
         2 => d.prop_density,
@@ -431,6 +414,7 @@ impl Cells {
             n_index: 0,
             n_drawn: 0,
             n_batches: 0,
+            drawn_per_band: [0; 6],
         }
     }
 
@@ -938,6 +922,8 @@ impl Cells {
     ) -> Vec<(Arc<CellGpu>, Vec<u16>)> {
         let mut out = Vec::new();
         let mut nb = 0;
+        let mut per_band = [0usize; 6];
+        let ix = self.index.as_deref();
         for &c in self.drawn.iter().chain(self.handover.keys()) {
             let Some(Slot::Ready { gpu, .. }) = self.slots.get(&c) else {
                 continue;
@@ -964,11 +950,15 @@ impl Cells {
                 .collect();
             if !act.is_empty() {
                 nb += act.len();
+                if let Some(info) = ix.and_then(|i| i.cells.get(c as usize)) {
+                    per_band[info.key.level.min(5) as usize] += info.ents.len();
+                }
                 out.push((gpu.clone(), act));
             }
         }
         self.n_drawn = out.len();
         self.n_batches = nb;
+        self.drawn_per_band = per_band;
         out
     }
 

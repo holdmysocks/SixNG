@@ -220,9 +220,11 @@ impl MapData {
             let index_path = work_dir.join("index").join("archetype_lod.jsonl");
             let backfilled = backfill_entities(&mut ents, &mut strings, &index_path);
             if backfilled > 0 {
-                bake_id ^= (backfilled as u32).wrapping_mul(0x9e37_79b9);
+                // Mix version salt so pre-existing cell caches that baked Member 0 of
+                // unsuffixed drawable dictionaries rebuild with exact `#member` geometry.
+                bake_id ^= (backfilled as u32).wrapping_mul(0x9e37_79b9) ^ 0xdd02_0001;
                 eprintln!(
-                    "[map] backfilled {backfilled} unlinked entities from archetype_lod.jsonl in {:.0} ms",
+                    "[map] backfilled {backfilled} entities from archetype_lod.jsonl in {:.0} ms",
                     t_bf.elapsed().as_secs_f32() * 1000.0
                 );
             }
@@ -1418,9 +1420,10 @@ fn nice_len(m: f32) -> f32 {
     p
 }
 
-/// Resolve unlinked placements (`model == ""`) at load time against
-/// `<work>/index/archetype_lod.jsonl`, restoring `model`, `name`, conservative
-/// bounding sphere AABB (preserving placement scale), `kind`, and `lod_dist`.
+/// Resolve unlinked placements (`model == ""`), unsuffixed drawable-dictionary
+/// links (`archive@off` -> `archive@off#member`), hash-collided models, missing
+/// bounds (`RF_BBOX_UNKNOWN`), and archetype-default `lod_dist <= 0` at load time
+/// against `<work>/index/archetype_lod.jsonl`.
 pub(crate) fn backfill_entities(
     ents: &mut [EntRec],
     strings: &mut Vec<String>,
@@ -1428,7 +1431,15 @@ pub(crate) fn backfill_entities(
 ) -> usize {
     let mut needed: HashSet<u32> = HashSet::new();
     for e in ents.iter() {
-        if e.arch != 0 && strings.get(e.model as usize).map_or(true, String::is_empty) {
+        if e.arch == 0 {
+            continue;
+        }
+        let cur = strings.get(e.model as usize).map(String::as_str).unwrap_or("");
+        if cur.is_empty()
+            || !cur.contains('#')
+            || e.lod_dist <= 0.0
+            || (e.rflags & mapbake::RF_BBOX_UNKNOWN != 0)
+        {
             needed.insert(e.arch);
         }
     }
@@ -1456,18 +1467,28 @@ pub(crate) fn backfill_entities(
     let inv_sqrt3 = 1.0 / 3.0_f32.sqrt();
     let mut count = 0usize;
     for e in ents.iter_mut() {
-        if e.arch == 0 || !strings.get(e.model as usize).map_or(true, String::is_empty) {
+        if e.arch == 0 {
             continue;
         }
         let Some(bf) = backfill.get(&e.arch) else {
             continue;
         };
-        e.model = intern(&bf.model_id, strings);
-        if !bf.name.is_empty() {
-            e.name = intern(&bf.name, strings);
+        let mut changed = false;
+        let cur_needs_model = strings
+            .get(e.model as usize)
+            .map_or(true, |s| s.is_empty() || s.as_str() != bf.model_id.as_str());
+        if cur_needs_model {
+            e.model = intern(&bf.model_id, strings);
+            if !bf.name.is_empty() {
+                e.name = intern(&bf.name, strings);
+            }
+            e.rflags &= !mapbake::RF_PLACEHOLDER;
+            changed = true;
         }
-        e.rflags &= !mapbake::RF_PLACEHOLDER;
-        if e.rflags & mapbake::RF_BBOX_UNKNOWN != 0 && bf.bs_radius.is_finite() && bf.bs_radius > 0.01 {
+        if e.rflags & mapbake::RF_BBOX_UNKNOWN != 0
+            && bf.bs_radius.is_finite()
+            && bf.bs_radius > 0.01
+        {
             let sx = (e.hi[0] - e.lo[0]).abs();
             let s = if sx > 0.01 && sx < 1000.0 { sx } else { 1.0 };
             let sz_raw = (e.hi[2] - e.lo[2]).abs();
@@ -1477,16 +1498,22 @@ pub(crate) fn backfill_entities(
             e.lo = [(c[0] - r) * s, (c[1] - r) * s, (c[2] - r) * sz];
             e.hi = [(c[0] + r) * s, (c[1] + r) * s, (c[2] + r) * sz];
             e.rflags &= !mapbake::RF_BBOX_UNKNOWN;
+            changed = true;
         }
-        let nm = strings.get(e.name as usize).map(|s| s.as_str()).unwrap_or("");
-        let bbox = (e.rflags & mapbake::RF_BBOX_UNKNOWN == 0).then_some([
-            e.lo[0], e.lo[1], e.lo[2], e.hi[0], e.hi[1], e.hi[2],
-        ]);
-        e.kind = mapbake::kind_of(nm, e.lod, bbox.as_ref());
+        if changed {
+            let nm = strings.get(e.name as usize).map(|s| s.as_str()).unwrap_or("");
+            let bbox = (e.rflags & mapbake::RF_BBOX_UNKNOWN == 0).then_some([
+                e.lo[0], e.lo[1], e.lo[2], e.hi[0], e.hi[1], e.hi[2],
+            ]);
+            e.kind = mapbake::kind_of(nm, e.lod, bbox.as_ref());
+        }
         if e.lod_dist <= 0.0 && bf.lod_dist.is_finite() && bf.lod_dist > 0.0 {
             e.lod_dist = bf.lod_dist;
+            changed = true;
         }
-        count += 1;
+        if changed {
+            count += 1;
+        }
     }
     count
 }
@@ -1583,5 +1610,43 @@ mod tests {
         // 4. Empty model_id entry left untouched
         assert_eq!(ents[3].model, 0);
         assert_ne!(ents[3].rflags & RF_PLACEHOLDER, 0);
+    }
+
+    #[test]
+    fn backfill_entities_upgrades_unsuffixed_dd_and_missing_lod_dist() {
+        let dir = std::env::temp_dir().join(format!("sixng_bf_dd_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let idx = dir.join("archetype_lod.jsonl");
+        let content = concat!(
+            r#"{"archetype":"0d5580fe","bs_centre":[0.0,0.0,0.0],"bs_radius":559.0,"lod_dist":2552.0,"model_id":"levels.rpf@5f8178010#ma_sfm_lod_02_03_04_06_07_14_15_slod2","name":"ma_sfm_lod_02_03_04_06_07_14_15_slod2"}"#, "\n",
+            r#"{"archetype":"3743655e","bs_centre":[0.0,0.0,192.0],"bs_radius":1075.0,"lod_dist":21043.0,"model_id":"levels.rpf@5f5347010","name":"ma_sfm_lod_slod4"}"#, "\n",
+        );
+        std::fs::write(&idx, content).unwrap();
+
+        let mut strings = vec![
+            String::new(),
+            "ma_sfm_lod_02_03_04_06_07_14_15_slod2".into(),
+            "levels.rpf@5f8178010".into(), // unsuffixed DD (the floating-district bug)
+            "ma_sfm_lod_slod4".into(),
+            "levels.rpf@5f5347010".into(), // matching model_id, missing lod_dist
+        ];
+        let mut dd_ent = dummy_ent(0x0d5580fe, 3, 1, 2, 1.0, 1.0);
+        dd_ent.rflags = RF_BBOX_UNKNOWN;
+        let mut slod4_ent = dummy_ent(0x3743655e, 5, 3, 4, 1.0, 1.0);
+        slod4_ent.rflags = 0;
+        let mut ents = vec![dd_ent, slod4_ent];
+
+        let n = backfill_entities(&mut ents, &mut strings, &idx);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(n, 2);
+        assert_eq!(
+            strings[ents[0].model as usize],
+            "levels.rpf@5f8178010#ma_sfm_lod_02_03_04_06_07_14_15_slod2"
+        );
+        assert_eq!(ents[0].rflags & RF_BBOX_UNKNOWN, 0);
+        assert!((ents[0].lod_dist - 2552.0).abs() < 1e-2);
+        assert_eq!(strings[ents[1].model as usize], "levels.rpf@5f5347010");
+        assert!((ents[1].lod_dist - 21043.0).abs() < 1e-2);
     }
 }
