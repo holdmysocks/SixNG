@@ -189,6 +189,12 @@ fn tag_words(v: &Value, pre: &HashMap<u32, (String, String)>, out: &mut BTreeMap
                 if crate::bodyshape::PRESET_ITEM_KEYS.contains(&(k as u32)) {
                     return Some(format!("{x:08x}"));
                 }
+                // `BodyShapePreset` identifies body-shape variations in
+                // `pedlook::collect_body_preset_items`; recognise its hash
+                // directly so body presets work even without `names.json`.
+                if x as u32 == crate::meta7a::joaat("BodyShapePreset") {
+                    return Some("BodyShapePreset".to_string());
+                }
                 pre.get(&(x as u32)).map(|p| p.0.clone()).or_else(|| crate::names::lookup(x as u32, crate::names::Ctx::Field).filter(|n| !n.is_empty()))
                     // a body-shape preset's profile word is kept as its hash
                     // when unnamed (`bodyshape::preset_controls` matches it)
@@ -623,5 +629,23 @@ mod dirt_tests {
         assert_eq!(b["SkinDirtModifiers"]["DirtBoostStrength"], serde_json::json!(0.5));
         assert_eq!(b["AlphaCurve"], serde_json::json!(1.5));
         assert_eq!(b["IgnoreZoneColor"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn tag_words_resolves_body_shape_preset_without_name_dict() {
+        let f = crate::meta7a::field_name;
+        let bsp = crate::meta7a::joaat("BodyShapePreset") as u64;
+        let v = serde_json::json!({
+            f(0x12f8_5293): [
+                {"Key": 0x2d49_7cdbu64, "Item": [bsp]},
+                {"Key": 0xc2cf_c00au64, "Item": [0x1234_5678u64]},
+                {"Key": 0x6b3f_b5a6u64, "Item": [0x1d61_da02u64]},
+            ]
+        });
+        let mut out = std::collections::BTreeMap::new();
+        super::tag_words(&v, &std::collections::HashMap::new(), &mut out);
+        assert_eq!(out.get("2d497cdb"), Some(&vec!["BodyShapePreset".to_string()]));
+        assert_eq!(out.get("c2cfc00a"), Some(&vec!["12345678".to_string()]));
+        assert_eq!(out.get("6b3fb5a6"), Some(&vec!["1d61da02".to_string()]));
     }
 }

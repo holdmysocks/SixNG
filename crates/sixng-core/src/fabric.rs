@@ -207,21 +207,26 @@ pub struct Fabric {
     detail_pivot: f32,
 }
 
-fn library_result(game: &Path) -> &'static Result<Library, String> {
-    static LIB: OnceLock<Result<Library, String>> = OnceLock::new();
-    LIB.get_or_init(|| {
-        let work = crate::names::work_dir().ok_or_else(|| "work directory not set".to_string())?;
-        Library::load(&crate::export::Workspace::new(game, work))
-    })
+fn library_result(game: &Path) -> Result<&'static Library, String> {
+    static LIB: Mutex<Option<&'static Library>> = Mutex::new(None);
+    let mut guard = LIB.lock().unwrap();
+    if let Some(lib) = *guard {
+        return Ok(lib);
+    }
+    let work = crate::names::work_dir().ok_or_else(|| "work directory not set".to_string())?;
+    let lib = Library::load(&crate::export::Workspace::new(game, work))?;
+    let leaked: &'static Library = Box::leak(Box::new(lib));
+    *guard = Some(leaked);
+    Ok(leaked)
 }
 
 fn library(game: &Path) -> Option<&'static Library> {
-    library_result(game).as_ref().ok()
+    library_result(game).ok()
 }
 
 /// If loading the layered-material library (`data.rpf`) failed, the reason.
-pub fn library_error(game: &Path) -> Option<&'static str> {
-    library_result(game).as_ref().err().map(String::as_str)
+pub fn library_error(game: &Path) -> Option<String> {
+    library_result(game).err()
 }
 
 /// One channel (0 = red, 1 = green) of a store texture.
@@ -269,8 +274,10 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
     if let Some(f) = cache.lock().unwrap().get(&preset) {
         return f.clone();
     }
+    // Do not cache `None` while the layered-material library (`data.rpf`) is
+    // unavailable, so indexing `data.rpf` mid-session takes effect on reload.
+    let lib = library(game)?;
     let f = (|| {
-        let lib = library(game)?;
         lib.presets.get(&preset)?;
         let sc = |r: Option<f32>| r.map_or((0.0, 1.0), |r| r.sin_cos());
         let pwear = lib.preset_wear(preset);

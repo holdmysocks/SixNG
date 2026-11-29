@@ -619,22 +619,45 @@ pub fn preset_items(game_root: &Path, items: &[String]) -> Result<Vec<(String, f
     preset_from_items(preset_item_table(game_root)?, items)
 }
 
-/// An outfit's body-shape preset: its preset items (`Outfit::body_preset_items`)
-/// when it has any (falling back to its profile word through the body-type XML
-/// if `anim.rpf` is not indexed yet), else its profile word (`preset_controls`);
-/// `None` when it has neither.
-pub fn outfit_preset(game_root: &Path, word: Option<&str>, items: &[String]) -> Option<Result<Vec<(String, f32)>, String>> {
+/// Resolve an outfit's body-shape preset given closures for the `anim.rpf`
+/// `890b5009` preset table and `common.rpf`'s body-type XML.
+///
+/// When the outfit names preset items (`!items.is_empty()`), only fall back to
+/// the generic profile word (`word`) if the `anim.rpf` preset table itself was
+/// readable (i.e. `anim.rpf` is indexed, just missing those hashes). If
+/// `anim.rpf` is not indexed yet, propagate that error instead of silently
+/// substituting `"Average"` (`0` weight / `0` muscle) and hiding the
+/// `anim.rpf` indexing notice.
+fn resolve_outfit_preset(
+    word: Option<&str>,
+    items: &[String],
+    table: impl FnOnce() -> Result<&'static HashMap<u32, Vec<(u32, f32)>>, String>,
+    xml_preset: impl FnOnce(&str) -> Result<Vec<(String, f32)>, String>,
+) -> Option<Result<Vec<(String, f32)>, String>> {
     if !items.is_empty() {
-        match preset_items(game_root, items) {
+        let tbl = match table() {
+            Ok(t) => t,
+            Err(e) => return Some(Err(e)),
+        };
+        match preset_from_items(tbl, items) {
             Ok(v) => Some(Ok(v)),
-            Err(e) => match word.map(|w| preset_controls(game_root, w)) {
+            Err(e) => match word.map(xml_preset) {
                 Some(Ok(v)) => Some(Ok(v)),
                 _ => Some(Err(e)),
             },
         }
     } else {
-        word.map(|w| preset_controls(game_root, w))
+        word.map(xml_preset)
     }
+}
+
+/// An outfit's body-shape preset: its preset items (`Outfit::body_preset_items`)
+/// when it has any (falling back to its profile word through the body-type XML
+/// only if `anim.rpf` is indexed and none of the item hashes appear in the
+/// preset PSO), else its profile word (`preset_controls`); `None` when it has
+/// neither.
+pub fn outfit_preset(game_root: &Path, word: Option<&str>, items: &[String]) -> Option<Result<Vec<(String, f32)>, String>> {
+    resolve_outfit_preset(word, items, || preset_item_table(game_root), |w| preset_controls(game_root, w))
 }
 
 /// True when a preset item's control list sets at least one control in [`CONTROLS`].
@@ -1736,5 +1759,48 @@ mod tests {
         assert!(item_list_sets_body_shape(&[(0x1234_5678, 1.0), (j("gcweightbelly"), 0.7)]));
         assert!(!item_list_sets_body_shape(&[(0x0637_2b92, 0.0), (0x9ffe_dedc, 1.0)]));
         assert!(!item_list_sets_body_shape(&[]));
+    }
+
+    #[test]
+    fn resolve_outfit_preset_propagates_missing_anim_instead_of_average_fallback() {
+        static EMPTY: OnceLock<HashMap<u32, Vec<(u32, f32)>>> = OnceLock::new();
+        static RAUL: OnceLock<HashMap<u32, Vec<(u32, f32)>>> = OnceLock::new();
+        let empty = EMPTY.get_or_init(HashMap::new);
+        let raul = RAUL.get_or_init(|| {
+            HashMap::from([(0x1d61_da02, vec![(crate::meta7a::joaat("gcmusclechest"), 0.2)])])
+        });
+        let items = vec!["1d61da02".to_string()];
+        // When anim.rpf is not indexed yet, do NOT silently fall back to "Average" (0/0).
+        let r = resolve_outfit_preset(
+            Some("Average"),
+            &items,
+            || Err("anim.rpf index missing".into()),
+            |_| Ok(vec![("gcweightback".into(), 0.0)]),
+        );
+        assert!(matches!(r, Some(Err(ref e)) if e.contains("anim.rpf")));
+        // When anim.rpf IS indexed and has the item, return its real values.
+        let r = resolve_outfit_preset(
+            Some("Average"),
+            &items,
+            || Ok(raul),
+            |_| Ok(vec![("gcweightback".into(), 0.0)]),
+        );
+        assert_eq!(r.unwrap().unwrap(), vec![("gcmusclechest".to_string(), 0.2)]);
+        // When anim.rpf IS indexed but the item hash is absent, fall back to the XML profile word.
+        let r = resolve_outfit_preset(
+            Some("Average"),
+            &items,
+            || Ok(empty),
+            |_| Ok(vec![("gcweightback".into(), 0.0)]),
+        );
+        assert_eq!(r.unwrap().unwrap(), vec![("gcweightback".to_string(), 0.0)]);
+        // When the outfit has no preset items, use the XML profile word directly.
+        let r = resolve_outfit_preset(
+            Some("Average"),
+            &[],
+            || Err("should not be called".into()),
+            |_| Ok(vec![("gcweightback".into(), 0.0)]),
+        );
+        assert_eq!(r.unwrap().unwrap(), vec![("gcweightback".to_string(), 0.0)]);
     }
 }

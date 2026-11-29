@@ -38,7 +38,7 @@ use crate::meta7a::joaat;
 use crate::resource::Resource;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 /// Shader slot of the packed data map whose G channel is the shade.
 pub const SHADE_PARAM: &str = "739e3d0d";
@@ -282,37 +282,50 @@ pub fn nearest_word(c: [u8; 3]) -> &'static str {
     COLOUR_WORDS.iter().min_by_key(|(_, w)| (0..3).map(|k| (w[k] as i32 - c[k] as i32).pow(2)).sum::<i32>()).map(|x| x.0).unwrap_or("grey")
 }
 
-/// The palettes of `textures.rpf` by name hash (read once per run).
+/// The palettes of `textures.rpf` by name hash (cached once successfully
+/// loaded; errors are never cached). Falls back to scanning `textures.rpf` in
+/// memory when `textures.rpf` has not been indexed yet.
 pub fn palettes(game_root: &Path) -> Result<&'static HashMap<u32, Palette>, String> {
-    static P: OnceLock<Result<HashMap<u32, Palette>, String>> = OnceLock::new();
-    P.get_or_init(|| {
-        let work = crate::names::work_dir().ok_or("no work directory")?;
-        let ixp = crate::scan::index_path(&work.join("index"), "textures.rpf");
-        let ix = crate::scan::load_index(&ixp).map_err(|e| format!("textures.rpf index ({}): {e}; index textures.rpf first", ixp.display()))?;
-        let arc = game_root.join("textures.rpf");
-        let want: HashMap<u32, &str> = NAMES.iter().map(|n| (joaat(n), *n)).collect();
-        let mut out = HashMap::new();
-        for e in ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("txd")) {
-            let Ok(sys) = Resource::load_sys(&arc, e) else { continue };
-            let hit = |t: &crate::texture::TexInfo| want.contains_key(&joaat(&t.name)) && t.dxgi_format == 29 && t.mips == 1;
-            if !crate::texture::find_textures(&sys).iter().any(hit) {
-                continue;
-            }
-            let Ok(r) = Resource::load(&arc, e) else { continue };
-            for t in crate::texture::find_textures(&r).iter().filter(|t| hit(t)) {
-                let Some(raw) = r.gfx.get(t.data_off as usize..) else { continue };
-                if let Some(rgba) = untile(raw, t.width, t.height) {
-                    out.insert(joaat(&t.name), Palette { w: t.width as usize, h: t.height as usize, rgba });
-                }
+    static P: Mutex<Option<&'static HashMap<u32, Palette>>> = Mutex::new(None);
+    let mut guard = P.lock().unwrap();
+    if let Some(m) = *guard {
+        return Ok(m);
+    }
+    let arc = game_root.join("textures.rpf");
+    let entries: Vec<crate::scan::Entry> = match crate::names::work_dir()
+        .map(|w| crate::scan::index_path(&w.join("index"), "textures.rpf"))
+        .and_then(|ixp| crate::scan::load_index(&ixp).ok())
+    {
+        Some(ix) => ix.entries.into_iter().filter(|e| e.rtype.as_deref() == Some("txd")).collect(),
+        None if arc.is_file() => crate::scan::scan_entries_in_memory(&arc, "textures.rpf")
+            .map_err(|e| format!("textures.rpf scan: {e}"))?
+            .into_iter()
+            .filter(|e| e.kind == crate::classify::Kind::RageObj)
+            .collect(),
+        None => return Err("textures.rpf not found or indexed".into()),
+    };
+    let want: HashMap<u32, &str> = NAMES.iter().map(|n| (joaat(n), *n)).collect();
+    let mut out = HashMap::new();
+    for e in &entries {
+        let Ok(sys) = Resource::load_sys(&arc, e) else { continue };
+        let hit = |t: &crate::texture::TexInfo| want.contains_key(&joaat(&t.name)) && t.dxgi_format == 29 && t.mips == 1;
+        if !crate::texture::find_textures(&sys).iter().any(hit) {
+            continue;
+        }
+        let Ok(r) = Resource::load(&arc, e) else { continue };
+        for t in crate::texture::find_textures(&r).iter().filter(|t| hit(t)) {
+            let Some(raw) = r.gfx.get(t.data_off as usize..) else { continue };
+            if let Some(rgba) = untile(raw, t.width, t.height) {
+                out.insert(joaat(&t.name), Palette { w: t.width as usize, h: t.height as usize, rgba });
             }
         }
-        if out.is_empty() {
-            return Err("no ped tint palettes found in textures.rpf".into());
-        }
-        Ok(out)
-    })
-    .as_ref()
-    .map_err(|e| e.clone())
+    }
+    if out.is_empty() {
+        return Err("no ped tint palettes found in textures.rpf".into());
+    }
+    let leaked: &'static HashMap<u32, Palette> = Box::leak(Box::new(out));
+    *guard = Some(leaked);
+    Ok(leaked)
 }
 
 #[cfg(test)]

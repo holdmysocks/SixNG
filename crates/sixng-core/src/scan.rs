@@ -872,6 +872,37 @@ pub fn read_entry(archive: &Path, e: &Entry) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Scan an archive's streams into classified entries in memory without reading
+/// or writing `<work>/index`. Used as an on-demand fallback for small core
+/// archives (such as `textures.rpf`) when the user has not indexed them yet.
+pub fn scan_entries_in_memory(archive: &Path, archive_id: &str) -> Result<Vec<Entry>> {
+    let size = fs::metadata(archive)?.len();
+    let header = crate::rpf9::read_header(archive).ok();
+    let data_start = header.as_ref().map(|h| ((h.toc_end as u64) + 15) & !15).unwrap_or(0);
+    let nseg = size.div_ceil(SEGMENT);
+    let done = AtomicU64::new(0);
+    let results: Vec<Result<Vec<RawStream>>> = (0..nseg)
+        .into_par_iter()
+        .map(|i| {
+            let s = (i * SEGMENT).max(data_start);
+            let e = ((i + 1) * SEGMENT).min(size);
+            if s >= e {
+                return Ok(Vec::new());
+            }
+            scan_segment(archive, s, e, &done)
+        })
+        .collect();
+    let mut all = Vec::new();
+    for r in results {
+        all.extend(r?);
+    }
+    let mut entries = group_streams(archive_id, all);
+    for e in entries.iter_mut() {
+        crate::classify::refine(e);
+    }
+    Ok(entries)
+}
+
 pub fn index_path(index_dir: &Path, archive_id: &str) -> PathBuf {
     index_dir.join(format!("{}.json", crate::game::index_stem(archive_id)))
 }

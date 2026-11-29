@@ -378,7 +378,10 @@ pub struct TtpfSet {
     /// Game root for the de-duplication table ([`TtpfSet::dupes`]); None
     /// for a set opened from a bare folder.
     root: Option<PathBuf>,
-    dupes: std::sync::OnceLock<HashMap<u64, u64>>,
+    /// Cached once non-empty (or when no `textures.rpf` exists), so opening a
+    /// model before `textures.rpf` is indexed never permanently caches an empty
+    /// de-duplication table.
+    dupes: std::sync::Mutex<Option<&'static HashMap<u64, u64>>>,
 }
 
 /// Magic of the texture de-duplication table: "EDUP" as stored.
@@ -426,20 +429,32 @@ pub fn find_dupes(b: &[u8]) -> HashMap<u64, u64> {
 /// searched for the magic. A search of every archive of the install found
 /// tables only there (textures.rpf and core_restofworld). Cached as
 /// `<work>/index/texture_dupes.json`, rebuilt when one of those indexes
-/// changes; empty when none is indexed.
+/// changes. When `textures.rpf` has not been indexed yet, falls back to an
+/// in-memory scan of `textures.rpf` so de-duplicated textures (ped body skins,
+/// bandanas, glasses, watches, etc.) still resolve automatically.
 fn load_dupes(game_root: &Path, work: &Path) -> HashMap<u64, u64> {
     use crate::classify::Kind;
     let dir = work.join("index");
     let archives: Vec<_> = crate::game::discover(game_root).into_iter().filter(|a| (a.id.eq_ignore_ascii_case("textures.rpf") || a.id.starts_with("pack/")) && crate::scan::index_path(&dir, &a.id).is_file()).collect();
-    // the key: every index file's size and modification time
-    let key: Vec<String> = archives
+    let has_indexed_textures = archives.iter().any(|a| a.id.eq_ignore_ascii_case("textures.rpf"));
+    let raw_textures = (!has_indexed_textures).then(|| game_root.join("textures.rpf")).filter(|p| p.is_file());
+    let file_stamp = |p: &Path| {
+        let m = std::fs::metadata(p).ok();
+        let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        (m.map_or(0, |m| m.len()), t)
+    };
+    // the key: every index file's size and modification time (plus raw textures.rpf when unindexed)
+    let mut key: Vec<String> = archives
         .iter()
         .map(|a| {
-            let m = std::fs::metadata(crate::scan::index_path(&dir, &a.id)).ok();
-            let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            format!("{} {} {t}", a.id, m.map_or(0, |m| m.len()))
+            let (sz, t) = file_stamp(&crate::scan::index_path(&dir, &a.id));
+            format!("{} {sz} {t}", a.id)
         })
         .collect();
+    if let Some(p) = &raw_textures {
+        let (sz, t) = file_stamp(p);
+        key.push(format!("textures.rpf:raw {sz} {t}"));
+    }
     #[derive(Serialize, serde::Deserialize)]
     struct Cache {
         key: Vec<String>,
@@ -458,10 +473,21 @@ fn load_dupes(game_root: &Path, work: &Path) -> HashMap<u64, u64> {
             }
         }
     }
+    if let Some(p) = &raw_textures {
+        if let Ok(entries) = crate::scan::scan_entries_in_memory(p, "textures.rpf") {
+            for e in entries.iter().filter(|e| matches!(e.kind, Kind::Bin | Kind::Xml | Kind::Text) && e.usize >= 8 && e.usize < 1 << 20) {
+                if let Ok(b) = crate::scan::read_entry(p, e) {
+                    out.extend(find_dupes(&b));
+                }
+            }
+        }
+    }
     let mut pairs: Vec<(String, String)> = out.iter().map(|(a, k)| (format!("{a:016x}"), format!("{k:016x}"))).collect();
     pairs.sort();
-    if let Ok(b) = serde_json::to_vec(&Cache { key, pairs }) {
-        let _ = crate::atomic::write(&cache, b);
+    if !pairs.is_empty() || raw_textures.is_none() {
+        if let Ok(b) = serde_json::to_vec(&Cache { key, pairs }) {
+            let _ = crate::atomic::write(&cache, b);
+        }
     }
     out
 }
@@ -504,14 +530,23 @@ impl TtpfSet {
     }
 
     /// The de-duplication table (dropped hash -> kept hash), read on first
-    /// use once the work folder is known; None before that.
+    /// use once the work folder is known; None before that. Does not permanently
+    /// cache an empty map while `textures.rpf` is present so mid-session setup
+    /// can take effect immediately.
     pub fn dupes(&self) -> Option<&HashMap<u64, u64>> {
-        if let Some(d) = self.dupes.get() {
+        let mut guard = self.dupes.lock().unwrap();
+        if let Some(d) = *guard {
             return Some(d);
         }
         let root = self.root.as_deref()?;
         let work = crate::names::work_dir()?;
-        Some(self.dupes.get_or_init(|| load_dupes(root, &work)))
+        let map = load_dupes(root, &work);
+        if map.is_empty() && root.join("textures.rpf").is_file() {
+            return None;
+        }
+        let leaked: &'static HashMap<u64, u64> = Box::leak(Box::new(map));
+        *guard = Some(leaked);
+        Some(leaked)
     }
 }
 
@@ -919,5 +954,42 @@ mod tests {
         assert!(tex(d0, d1, 0x1000).layout().is_none());
         let (d0, d1) = desc(32, 32, 2, 10, 32, 6, 1);
         assert!(tex(d0, d1, 0x1000).layout().is_none());
+    }
+
+    #[test]
+    fn load_dupes_scans_unindexed_textures_rpf_fallback() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("sixng_dupes_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game = tmp.join("game");
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(work.join("index")).unwrap();
+        // Build a minimal valid EDUP table (2 sorted pairs) inside a zlib stream in textures.rpf.
+        let mut edup = Vec::new();
+        edup.extend_from_slice(b"EDUP");
+        edup.extend_from_slice(&2u32.to_le_bytes());
+        edup.extend_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        edup.extend_from_slice(&0xaaaa_bbbb_cccc_ddddu64.to_le_bytes());
+        edup.extend_from_slice(&0x2222_3333_4444_5555u64.to_le_bytes());
+        edup.extend_from_slice(&0xbbbb_cccc_dddd_eeeeu64.to_le_bytes());
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&edup).unwrap();
+        let compressed = enc.finish().unwrap();
+        // Place at 16-byte aligned offset >= 0x20 (no RPF9 header, pure raw scan fallback).
+        let mut rpf = vec![0u8; 0x100];
+        rpf.extend_from_slice(&compressed);
+        rpf.resize((rpf.len() + 63) & !63, 0);
+        std::fs::write(game.join("textures.rpf"), &rpf).unwrap();
+
+        let dupes = load_dupes(&game, &work);
+        assert_eq!(dupes.get(&0x1111_2222_3333_4444), Some(&0xaaaa_bbbb_cccc_dddd));
+        assert_eq!(dupes.get(&0x2222_3333_4444_5555), Some(&0xbbbb_cccc_dddd_eeee));
+        // Second call hits texture_dupes.json cache without rescanning.
+        assert!(work.join("index").join("texture_dupes.json").is_file());
+        let dupes2 = load_dupes(&game, &work);
+        assert_eq!(dupes2, dupes);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

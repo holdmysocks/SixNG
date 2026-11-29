@@ -2498,17 +2498,17 @@ impl ModelView {
         });
         ui.horizontal(|ui| {
             let preset = look.body_preset;
-            if ui.add_enabled(preset.is_some(), egui::Button::new("Reset")).on_hover_text("Back to the outfit's own body-shape preset.").clicked() {
+            if ui.add_enabled(preset.is_some(), egui::Button::new("Game preset")).on_hover_text("Back to this outfit's in-game body-shape preset.").clicked() {
                 shape = preset.unwrap_or(NEUTRAL_BODY);
                 released = true;
             }
-            if ui.button("Neutral").on_hover_text("Every control 0 (the game's REGULAR shape).").clicked() {
+            if ui.button("Neutral (0)").on_hover_text("Every control 0 (0 weight, 0 muscle — unshaped base skeleton, not this character's in-game preset).").clicked() {
                 shape = NEUTRAL_BODY;
                 released = true;
             }
         });
         if let Some(p) = &look.body_shape {
-            let how = if look.body_preset.is_some() { "the sliders open in its values" } else { "its values could not be read (anim.rpf and common.rpf need to be indexed); the sliders open neutral" };
+            let how = if look.body_preset.is_some() { "the sliders open in its values" } else { "its values could not be read (index anim.rpf and common.rpf); the sliders open neutral (0 weight, 0 muscle)" };
             ui.label(egui::RichText::new(format!("Body-shape preset of this outfit: {p} ({how}).")).weak().small());
         }
         ui.checkbox(&mut self.look.skin_detail, "skin detail").on_hover_text("The engine's skin detail maps (pores, fine wrinkles) on the bare skin, as the game draws them up close. Turn it off to see whether a pattern on the skin comes from them. Also --skin-detail off or SIXNG_SKIN_DETAIL=0.");
