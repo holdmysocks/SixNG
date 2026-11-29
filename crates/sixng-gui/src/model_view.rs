@@ -6547,7 +6547,7 @@ fn surface_of_code(code: u8) -> [u8; 4] {
 fn sub_material_map(mat: &glb::Material, roots: &[&Path], w: u32, h: u32) -> Option<Vec<u8>> {
     let want = format!("{:08x}", sixng_core::meta7a::joaat("materialid"));
     let png = mat.slots.iter().find(|s| s.param_hash == want).and_then(|s| s.png.as_ref())?;
-    let img = roots.iter().find_map(|r| image::open(r.join(png)).ok())?.to_luma8();
+    let img = roots.iter().find_map(|r| image::open(r.join(png)).ok())?.to_rgba8();
     let (iw, ih) = img.dimensions();
     let mut out = Vec::with_capacity((w * h) as usize);
     for y in 0..h {
@@ -6557,6 +6557,16 @@ fn sub_material_map(mat: &glb::Material, roots: &[&Path], w: u32, h: u32) -> Opt
         }
     }
     Some(out)
+}
+
+/// Raw RGBA `speculartex` (`c6f46e79`) of a garment material from cache, so
+/// `fabric::bake` in the viewer sees intact R (wear), G (curvature), and
+/// B (linear-light detail) channels rather than the greyscale `_shade.png`.
+fn speculartex_map(mat: &glb::Material, roots: &[&Path]) -> Option<(u32, u32, Vec<u8>)> {
+    let png = mat.slots.iter().find(|s| s.param_hash == sixng_core::fabric::SPECULAR_PARAM).and_then(|s| s.png.as_ref())?;
+    let img = roots.iter().find_map(|r| image::open(r.join(png)).ok())?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((w, h, img.into_raw()))
 }
 
 pub(crate) enum DaylightState {
@@ -6617,7 +6627,7 @@ fn colour_weapon(m: &mut glb::Model, name: &str, presets: &sixng_core::matlib::I
             continue;
         }
         done = true;
-        let ids = m.materials[mi].slots.iter().find(|s| s.param_hash == want).and_then(|s| s.png.as_ref()).and_then(|png| Some((image::open(cache.join(png)).ok()?.to_luma8(), png.clone())));
+        let ids = m.materials[mi].slots.iter().find(|s| s.param_hash == want).and_then(|s| s.png.as_ref()).and_then(|png| Some((image::open(cache.join(png)).ok()?.to_rgba8(), png.clone())));
         match ids {
             Some((img, png)) => {
                 let (w, h) = img.dimensions();
@@ -6651,12 +6661,13 @@ fn colour_weapon(m: &mut glb::Model, name: &str, presets: &sixng_core::matlib::I
 }
 
 fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> bool {
-    // Garment preset colours: one base colour per sub-material. The
-    // sub-material of a texel comes from the material's `materialid`
-    // texture; a material without one marks it per vertex, in the green
-    // byte of the raw vertex colour (values 2, 6, 10 … 30 = 4 x id + 2 on
-    // every garment looked at), and takes the colour as its vertex tint.
-    if f.colour.is_none() && f.subs.iter().any(|c| c.is_some()) {
+    // Garment preset colours win over the stored swatch/average flat colour
+    // (`46d26d93`): one base colour per sub-material. The sub-material of a
+    // texel comes from the material's `materialid` texture; a material without
+    // one marks it per vertex, in the green byte of the raw vertex colour
+    // (values 2, 6, 10 … 30 = 4 x id + 2 on every garment looked at), and takes
+    // the colour as its vertex tint.
+    if f.subs.iter().any(|c| c.is_some()) {
         let first = f.subs.iter().flatten().next().copied().unwrap_or([128; 3]);
         let shaped = cache.join("shaped");
         let mut done = std::collections::HashSet::new();
@@ -6709,8 +6720,10 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                         glass.push(k);
                     }
                 }
-                if let Some(main) = crate::fabric::bake(m, &mats, &by_vertex, &glass, i, &fab, &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h), detail) {
-                    m.images[i].key = format!("{}#fabric{:08x}{}", m.images[i].key, f.preset.unwrap_or(0), if main.is_some() { "d" } else { "" });
+                let spec = speculartex_map(&mat, &[cache, shaped.as_path()]);
+                let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                if let Some(main) = crate::fabric::bake(m, &mats, &by_vertex, &glass, i, spec_arg, &fab, &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h), detail) {
+                    m.images[i].key = format!("{}#fabric2_{:08x}{}", m.images[i].key, f.preset.unwrap_or(0), if main.is_some() { "d" } else { "" });
                     if let Some((tile, scale, rot)) = main.and_then(|s| fab.detail(s)) {
                         let (w, h, px) = tile.rgba();
                         m.images.push(glb::Image { key: format!("{}#tile", m.images[i].key), mips: glb::mip_chain(w, h, px), srgb: false, bc: None });

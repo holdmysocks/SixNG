@@ -1,25 +1,28 @@
 //! Ped clothing surface, baked into the garment's base texture: the tiling
-//! fabric texture of each sub-material under its colour gradient, then the
-//! tint-mask layers (trims, washes, prints), as the clothing shader composes
-//! them (`matlib` module notes). Shared by the viewer and the export.
+//! fabric texture of each sub-material under its colour gradient, optional
+//! `tintablepatternmap`, tint-mask layers (trims, washes, prints), and the
+//! three `speculartex` (`c6f46e79`) albedo stages (Colour Set B wear blend,
+//! curvature S-curve + sRGB→linear pivoted Overlay, and pivoted Linear Light),
+//! as `ped_standard_muv` composes them (`matlib` module notes). Shared by the
+//! viewer and the export.
 //!
 //! The game samples the tiles per pixel; here they are resampled into the
 //! garment's own texture, so the weave is as fine as that texture allows
 //! (each texel takes the tile at the mip level of its footprint, which
 //! gives the right mean colour where the weave is finer than a texel).
 //!
-//! Read from the shader: the gradient over the tile's green channel, the
-//! layer order and the lerp by mask x opacity x tint alpha. Assumed: the
-//! tiling UV is the mesh's second UV set, transformed as scale, then
-//! rotation, then translation; a layer without a scale uses the tile's;
-//! texture values are taken as linear. Not applied: colour set B
-//! (`tint2`), the layer flags other than invert, the tile normal map,
-//! stitches, dirt and sheen.
+//! Not applied: layer flags other than invert, the tile normal map, stitches,
+//! dirt and sheen.
 
 use crate::matlib::{self, Library};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Shader slot of `speculartex` (`joaat("speculartex")`), whose R/G/B channels
+/// drive Colour Set B wear, curvature Overlay, and Linear Light on
+/// `ped_standard_muv`.
+pub const SPECULAR_PARAM: &str = "c6f46e79";
 
 /// One channel of a tiling texture with its mip chain.
 pub struct Tex {
@@ -80,11 +83,89 @@ impl Tex {
     }
 }
 
+/// Four-channel RGBA8 tiling texture with its mip chain (for `tintablepatternmap`).
+struct RgbaTex {
+    mips: Vec<(u32, u32, Vec<u8>)>,
+    srgb: bool,
+}
+
+impl RgbaTex {
+    fn new(w: u32, h: u32, px: Vec<u8>, srgb: bool) -> RgbaTex {
+        let mut mips = vec![(w, h, px)];
+        loop {
+            let (pw, ph, p) = mips.last().unwrap();
+            if *pw <= 1 && *ph <= 1 {
+                break;
+            }
+            let (nw, nh) = ((*pw / 2).max(1), (*ph / 2).max(1));
+            let mut n = Vec::with_capacity((nw * nh * 4) as usize);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = [2u32; 4];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let idx = ((((y * 2 + dy).min(ph - 1)) * pw + (x * 2 + dx).min(pw - 1)) * 4) as usize;
+                        for ch in 0..4 {
+                            sum[ch] += p[idx + ch] as u32;
+                        }
+                    }
+                    for ch in 0..4 {
+                        n.push((sum[ch] / 4) as u8);
+                    }
+                }
+            }
+            mips.push((nw, nh, n));
+        }
+        RgbaTex { mips, srgb }
+    }
+
+    fn level(&self, l: usize, u: f32, v: f32) -> [f32; 4] {
+        let (w, h, p) = &self.mips[l];
+        let (x, y) = (u * *w as f32 - 0.5, v * *h as f32 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let at = |dx: i64, dy: i64| {
+            let i = (((y0 as i64 + dy).rem_euclid(*h as i64) * *w as i64 + (x0 as i64 + dx).rem_euclid(*w as i64)) * 4) as usize;
+            [p[i] as f32, p[i + 1] as f32, p[i + 2] as f32, p[i + 3] as f32]
+        };
+        let (c00, c10, c01, c11) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+        std::array::from_fn(|ch| {
+            let v = ((c00[ch] * (1.0 - fx) + c10[ch] * fx) * (1.0 - fy) + (c01[ch] * (1.0 - fx) + c11[ch] * fx) * fy) / 255.0;
+            if self.srgb && ch < 3 { srgb_to_linear(v) } else { v }
+        })
+    }
+
+    fn sample(&self, u: f32, v: f32, foot: f32) -> [f32; 4] {
+        let lod = (foot * self.mips[0].0 as f32).max(1.0).log2().min((self.mips.len() - 1) as f32);
+        let l = lod.floor() as usize;
+        let a = self.level(l, u, v);
+        if l + 1 >= self.mips.len() {
+            return a;
+        }
+        let b = self.level(l + 1, u, v);
+        let f = lod - l as f32;
+        std::array::from_fn(|ch| a[ch] + (b[ch] - a[ch]) * f)
+    }
+}
+
+struct PatternLayer {
+    map: Arc<RgbaTex>,
+    opacity: f32,
+    scale: [f32; 2],
+    rot: (f32, f32),
+    shift: [f32; 2],
+    /// Colour Set A `tintablepatterntint[0..2]` (linear stops + alpha 0..1).
+    tints: [Option<([[f32; 3]; 3], f32)>; 3],
+    /// Colour Set B `tintablepatterntint[3..5]` (linear stops + alpha 0..1).
+    tints_b: [Option<([[f32; 3]; 3], f32)>; 3],
+}
+
 struct Layer {
     mask: Arc<Tex>,
     /// gradient stops of the tint (linear) and its weight (opacity x alpha)
     stops: [[f32; 3]; 3],
     weight: f32,
+    /// Colour Set B (`tintmasktint[4 + L]`): stops (linear) and weight (opacity x alpha)
+    stops_b: Option<([[f32; 3]; 3], f32)>,
     invert: bool,
     scale: [f32; 2],
     rot: (f32, f32),
@@ -95,6 +176,9 @@ struct Layer {
 struct Sub {
     stops: Option<[[f32; 3]; 3]>,
     alpha: f32,
+    /// Colour Set B (`tiletint[2]`): stops (linear) and alpha.
+    stops_b: Option<[[f32; 3]; 3]>,
+    alpha_b: f32,
     tile: Option<Arc<Tex>>,
     /// The tile's material map alpha: how much of the glass shader's opacity
     /// the texel has (`ped_standard_muv_alpha` multiplies it by the
@@ -102,21 +186,42 @@ struct Sub {
     cover: Option<Arc<Tex>>,
     scale: f32,
     rot: (f32, f32),
+    pattern: Option<PatternLayer>,
     layers: Vec<Layer>,
+    /// `curvatureblendamount` (`58645355`)
+    curv_blend: f32,
+    /// `curvaturemultiplier` (`fb7f02d8`)
+    curv_mult: f32,
+    /// `abrasionmapblendamount` (`2830b00c`): Linear Light blend weight for `speculartex.B`
+    detail_blend: f32,
 }
 
 /// What a garment preset says about its eight sub-materials.
 pub struct Fabric {
     subs: Vec<Sub>,
+    /// `albedovariationblendamount` (`8dffd2cd`): Colour Set B weight × `speculartex.R`.
+    albedo_var: f32,
+    /// `srgb_to_linear(curvatureblendmidtone)` (`8d9c4984`): curvature Overlay pivot in linear space.
+    curv_pivot_lin: f32,
+    /// `abrasionmapblendmidtone` (`7d578005`): Linear Light pivot for `speculartex.B`.
+    detail_pivot: f32,
+}
+
+fn library_result(game: &Path) -> &'static Result<Library, String> {
+    static LIB: OnceLock<Result<Library, String>> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let work = crate::names::work_dir().ok_or_else(|| "work directory not set".to_string())?;
+        Library::load(&crate::export::Workspace::new(game, work))
+    })
 }
 
 fn library(game: &Path) -> Option<&'static Library> {
-    static LIB: OnceLock<Option<Library>> = OnceLock::new();
-    LIB.get_or_init(|| {
-        let work = crate::names::work_dir()?;
-        Library::load(&crate::export::Workspace::new(game, work)).ok()
-    })
-    .as_ref()
+    library_result(game).as_ref().ok()
+}
+
+/// If loading the layered-material library (`data.rpf`) failed, the reason.
+pub fn library_error(game: &Path) -> Option<&'static str> {
+    library_result(game).as_ref().err().map(String::as_str)
 }
 
 /// One channel (0 = red, 1 = green) of a store texture.
@@ -137,6 +242,25 @@ fn texture(game: &Path, hash: &str, channel: usize) -> Option<Arc<Tex>> {
     t
 }
 
+/// Full RGBA8 store texture (with sRGB flag from its DXGI format).
+fn texture_rgba(game: &Path, hash: &str) -> Option<Arc<RgbaTex>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Option<Arc<RgbaTex>>>>> = OnceLock::new();
+    let h = u64::from_str_radix(hash, 16).ok().filter(|&h| h != 0)?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(t) = cache.lock().unwrap().get(&h) {
+        return t.clone();
+    }
+    let t = (|| {
+        let (store, t) = crate::ttpf::global(game).get(h)?;
+        let data = store.data(t).ok()?;
+        let (rgba, w, hh) = crate::ttpf::decode_rgba(t, &data, 0).ok()?;
+        let srgb = matches!(t.dxgi_format, 29 | 72 | 75 | 78 | 91 | 99);
+        Some(Arc::new(RgbaTex::new(w, hh, rgba, srgb)))
+    })();
+    cache.lock().unwrap().insert(h, t.clone());
+    t
+}
+
 /// The fabric of a garment preset; None when the library or the preset is
 /// not there, or nothing in it has a colour.
 pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
@@ -149,23 +273,41 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
         let lib = library(game)?;
         lib.presets.get(&preset)?;
         let sc = |r: Option<f32>| r.map_or((0.0, 1.0), |r| r.sin_cos());
+        let pwear = lib.preset_wear(preset);
         let mut subs = Vec::new();
         for s in 0..8 {
             let Some(c) = lib.colour(preset, s, 0) else {
                 subs.push(Sub::default());
                 continue;
             };
+            let cb = lib.colour(preset, s, 2).filter(|x| x[0] != 0 || x[1] != 0 || x[2] != 0 || x[3] != 0);
             let tile = lib.tile(preset, s);
             let scale = tile.as_ref().and_then(|t| t.scale).unwrap_or(1.0);
+            let sw = lib.sub_wear(preset, s);
+            let pattern = lib.pattern(preset, s).and_then(|pat| {
+                let map = texture_rgba(game, &pat.map)?;
+                let mk_tint = |c: Option<[u8; 4]>| c.filter(|x| x[3] > 0).map(|x| (matlib::stops([x[0], x[1], x[2]]), x[3] as f32 / 255.0));
+                Some(PatternLayer {
+                    map,
+                    opacity: pat.opacity,
+                    scale: [pat.scale[0].unwrap_or(scale), pat.scale[1].or(pat.scale[0]).unwrap_or(scale)],
+                    rot: sc(pat.rotation),
+                    shift: [pat.translation[0].unwrap_or(0.0), pat.translation[1].unwrap_or(0.0)],
+                    tints: pat.tints.map(mk_tint),
+                    tints_b: pat.tints2.map(mk_tint),
+                })
+            });
             let layers = lib
                 .layers(preset, s)
                 .into_iter()
                 .filter_map(|l| {
                     let tint = l.tint?;
+                    let stops_b = l.tint2.filter(|t| t[3] > 0).map(|t| (matlib::stops([t[0], t[1], t[2]]), l.opacity * t[3] as f32 / 255.0));
                     Some(Layer {
                         mask: texture(game, &l.mask_map, 0)?,
                         stops: matlib::stops([tint[0], tint[1], tint[2]]),
                         weight: l.opacity * tint[3] as f32 / 255.0,
+                        stops_b,
                         invert: l.invert,
                         scale: [l.scale[0].unwrap_or(scale), l.scale[1].or(l.scale[0]).unwrap_or(scale)],
                         rot: sc(l.rotation),
@@ -176,14 +318,27 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
             subs.push(Sub {
                 stops: Some(matlib::stops([c[0], c[1], c[2]])),
                 alpha: c[3] as f32 / 255.0,
+                stops_b: cb.map(|x| matlib::stops([x[0], x[1], x[2]])),
+                alpha_b: cb.map_or(0.0, |x| x[3] as f32 / 255.0),
                 tile: tile.as_ref().and_then(|t| texture(game, &t.material_map, 1)),
                 cover: tile.as_ref().and_then(|t| texture(game, &t.material_map, 3)),
                 scale,
                 rot: sc(tile.as_ref().and_then(|t| t.rotation)),
+                pattern,
                 layers,
+                curv_blend: sw.curv_blend,
+                curv_mult: sw.curv_mult,
+                detail_blend: sw.detail_blend,
             });
         }
-        subs.iter().any(|s| s.stops.is_some()).then(|| Arc::new(Fabric { subs }))
+        subs.iter().any(|s| s.stops.is_some()).then(|| {
+            Arc::new(Fabric {
+                subs,
+                albedo_var: pwear.albedo_var,
+                curv_pivot_lin: srgb_to_linear(pwear.curv_pivot),
+                detail_pivot: pwear.detail_pivot,
+            })
+        })
     })();
     cache.lock().unwrap().insert(preset, f.clone());
     f
@@ -200,9 +355,35 @@ fn gradient(stops: &[[f32; 3]; 3], g: f32) -> [f32; 3] {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
 }
 
+fn srgb_to_linear(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
 fn srgb(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn overlay_scalar(base: f32, blend: f32) -> f32 {
+    if base < 0.5 { 2.0 * base * blend } else { 1.0 - 2.0 * (1.0 - base) * (1.0 - blend) }
+}
+
+fn sample_rgba_bilinear(w: u32, h: u32, px: &[u8], u: f32, v: f32) -> [f32; 4] {
+    let x = (u * w as f32 - 0.5).clamp(0.0, (w.saturating_sub(1)) as f32);
+    let y = (v * h as f32 - 0.5).clamp(0.0, (h.saturating_sub(1)) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let at = |ix: u32, iy: u32| {
+        let i = ((iy * w + ix) * 4) as usize;
+        [px[i] as f32, px[i + 1] as f32, px[i + 2] as f32, px[i + 3] as f32]
+    };
+    let (c00, c10, c01, c11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    std::array::from_fn(|ch| ((c00[ch] * (1.0 - fx) + c10[ch] * fx) * (1.0 - fy) + (c01[ch] * (1.0 - fx) + c11[ch] * fx) * fy) / 255.0)
 }
 
 impl Fabric {
@@ -213,12 +394,16 @@ impl Fabric {
         Some((sub.tile.as_deref()?, sub.scale, sub.rot.0.atan2(sub.rot.1)))
     }
 
-    /// Colour (linear) of sub-material `s` at tiling UV `uv`; `foot` = the
-    /// tiling-UV distance one output texel covers. `flat` takes the tile at
-    /// its mean value (the shader draws its weave).
-    fn colour(&self, s: usize, uv: [f32; 2], foot: f32, flat: bool) -> Option<[f32; 3]> {
-        let sub = self.subs.get(s).filter(|x| x.stops.is_some()).or_else(|| self.subs.iter().find(|x| x.stops.is_some()))?;
-        let stops = sub.stops.as_ref()?;
+    fn sub_or_first(&self, s: usize) -> Option<&Sub> {
+        self.subs.get(s).filter(|x| x.stops.is_some()).or_else(|| self.subs.iter().find(|x| x.stops.is_some()))
+    }
+
+    /// Evaluate Colour Set A (and optional Colour Set B) in linear RGB for
+    /// sub-material `s` at tiling UV `uv`; `foot` = the tiling-UV distance one
+    /// output texel covers. `flat` takes the tile at its mean value (the shader
+    /// draws its weave).
+    fn colour_sets(&self, sub: &Sub, uv: [f32; 2], foot: f32, flat: bool, want_b: bool) -> ([f32; 3], Option<[f32; 3]>) {
+        let stops = sub.stops.as_ref().unwrap();
         let turn = |p: [f32; 2], (sn, cs): (f32, f32)| [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs];
         let g = match &sub.tile {
             Some(t) => {
@@ -227,16 +412,96 @@ impl Fabric {
             }
             None => 0.5,
         };
-        let c = gradient(stops, g);
-        let mut c = c.map(|x| x * sub.alpha + (1.0 - sub.alpha) * g);
-        for l in &sub.layers {
-            let p = turn([uv[0] * l.scale[0], uv[1] * l.scale[1]], l.rot);
-            let m = l.mask.sample(p[0] + l.shift[0], p[1] + l.shift[1], foot * l.scale[0].abs().max(l.scale[1].abs()));
-            let t = (if l.invert { 1.0 - m } else { m }) * l.weight;
-            let k = gradient(&l.stops, g);
-            c = [0, 1, 2].map(|i| c[i] + (k[i] - c[i]) * t);
+        let eval_set = |base_stops: &[[f32; 3]; 3], base_alpha: f32, is_b: bool| -> [f32; 3] {
+            let mut c = gradient(base_stops, g).map(|x| x * base_alpha + (1.0 - base_alpha) * g);
+            if let Some(pat) = &sub.pattern {
+                let p = turn([uv[0] * pat.scale[0], uv[1] * pat.scale[1]], pat.rot);
+                let rgba = pat.map.sample(p[0] + pat.shift[0], p[1] + pat.shift[1], foot * pat.scale[0].abs().max(pat.scale[1].abs()));
+                let tints = if is_b && pat.tints_b[0].is_some() { &pat.tints_b } else { &pat.tints };
+                let p_col = if let Some((st0, a0)) = tints[0] {
+                    let g_pat = overlay_scalar(g, rgba[1]);
+                    let k0 = gradient(&st0, g_pat);
+                    let mut pc = [0, 1, 2].map(|i| rgba[i] * (1.0 - a0) + k0[i] * a0);
+                    if let Some((st1, a1)) = tints[1] {
+                        let t1 = (a1 * rgba[0]).clamp(0.0, 1.0);
+                        let k1 = gradient(&st1, g_pat);
+                        pc = [0, 1, 2].map(|i| pc[i] + (k1[i] - pc[i]) * t1);
+                    }
+                    if let Some((st2, a2)) = tints[2] {
+                        let t2 = (a2 * rgba[2]).clamp(0.0, 1.0);
+                        let k2 = gradient(&st2, g_pat);
+                        pc = [0, 1, 2].map(|i| pc[i] + (k2[i] - pc[i]) * t2);
+                    }
+                    pc
+                } else {
+                    [0, 1, 2].map(|i| overlay_scalar(g, rgba[i]))
+                };
+                let w = (pat.opacity * rgba[3]).clamp(0.0, 1.0);
+                c = [0, 1, 2].map(|i| c[i] + (p_col[i] - c[i]) * w);
+            }
+            for l in &sub.layers {
+                let (l_stops, l_weight) = if is_b {
+                    match l.stops_b {
+                        Some((st, w)) => (st, w),
+                        None => continue,
+                    }
+                } else {
+                    (l.stops, l.weight)
+                };
+                let p = turn([uv[0] * l.scale[0], uv[1] * l.scale[1]], l.rot);
+                let m = l.mask.sample(p[0] + l.shift[0], p[1] + l.shift[1], foot * l.scale[0].abs().max(l.scale[1].abs()));
+                let t = (if l.invert { 1.0 - m } else { m }) * l_weight;
+                let k = gradient(&l_stops, g);
+                c = [0, 1, 2].map(|i| c[i] + (k[i] - c[i]) * t);
+            }
+            c
+        };
+        let ca = eval_set(stops, sub.alpha, false);
+        let cb = if want_b { sub.stops_b.as_ref().map(|sb| eval_set(sb, sub.alpha_b, true)) } else { None };
+        (ca, cb)
+    }
+
+    /// Apply the three `speculartex` (`c6f46e79`) albedo stages on linear RGB:
+    /// 1. `spec.R` × `albedovariationblendamount` -> Colour Set B lerp
+    /// 2. `spec.G` -> curvature gain S-curve + sRGB→linear + pivoted Overlay
+    /// 3. `spec.B` -> pivoted Linear Light
+    fn apply_specular(&self, sub: &Sub, mut c: [f32; 3], cb: Option<[f32; 3]>, spec_rgb: [f32; 3]) -> [f32; 3] {
+        // 1. Colour Set B blend via speculartex.R
+        if let Some(cb) = cb {
+            let w = (self.albedo_var * spec_rgb[0]).clamp(0.0, 1.0);
+            if w > 0.0 {
+                c = [0, 1, 2].map(|i| c[i] + (cb[i] - c[i]) * w);
+            }
         }
-        Some(c)
+        // 2. Curvature S-curve + sRGB→linear + pivoted Overlay via speculartex.G
+        if sub.curv_blend != 0.0 {
+            let g = spec_rgb[1].clamp(0.0, 1.0);
+            let g_s = if sub.curv_mult == 0.0 {
+                0.5
+            } else {
+                let t = if g < 0.5 { g } else { 1.0 - g };
+                let p = (2.0 * t).powf(sub.curv_mult);
+                if g < 0.5 { 0.5 * p } else { 1.0 - 0.5 * p }
+            };
+            let g_lin = srgb_to_linear(g_s);
+            let piv = self.curv_pivot_lin.clamp(1e-4, 1.0 - 1e-4);
+            let w = sub.curv_blend;
+            c = [0, 1, 2].map(|i| {
+                let ci = c[i];
+                let ov = if ci < piv { (g_lin * ci) / piv } else { 1.0 - ((1.0 - g_lin) * (1.0 - ci)) / (1.0 - piv) };
+                ci + (ov - ci) * w
+            });
+        }
+        // 3. Pivoted Linear Light via speculartex.B
+        if sub.detail_blend != 0.0 {
+            let delta = 2.0 * (spec_rgb[2] - self.detail_pivot);
+            let w = sub.detail_blend;
+            c = [0, 1, 2].map(|i| {
+                let ll = (c[i] + delta).clamp(0.0, 1.0);
+                c[i] + (ll - c[i]) * w
+            });
+        }
+        c
     }
 
     /// The tile's material map alpha of sub-material `s` at tiling UV `uv`
@@ -278,25 +543,46 @@ pub struct Baked {
     pub main: Option<usize>,
 }
 
-/// Bake the fabric into a garment texture of `sw` x `sh` texels whose
-/// pixels `shade` (RGBA8) hold the garment's fabric shade (green, mid grey
-/// 125 on plain cloth), which stays multiplied in. `ids` gives the
-/// sub-material per texel at a size (the garment's `materialid` texture);
-/// without it the sub-material is each triangle's part number.
-/// None when no triangle maps into the texture.
+/// Bake the fabric into a garment texture.
+///
+/// When `spec` (`speculartex`, slot `c6f46e79`, RGBA8) is provided, its R/G/B
+/// channels drive Colour Set B wear, curvature Overlay, and Linear Light in
+/// linear space — matching `ped_standard_muv`. Otherwise `shade` (`speculartex2`,
+/// slot `739e3d0d`, RGBA8) is used as a fallback multiplier (G / 125).
+///
+/// `ids` gives the sub-material per texel at a size (the garment's `materialid`
+/// texture, red channel x 63); without it the sub-material is each triangle's
+/// part number. None when no triangle maps into the texture.
 ///
 /// With `detail` the weave of the garment's main sub-material (the one with
 /// a tile that covers most texels) is left to the shader: its texels are
 /// baked at the tile's mean value and marked with alpha 255, all others get
 /// alpha 0, and the sub-material is returned. Without it every texel's
 /// alpha is 255 (glass: the tile's material map alpha).
-pub fn bake(sw: u32, sh: u32, shade: &[u8], tris: &[Tri], fab: &Fabric, ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>, detail: bool) -> Option<Baked> {
-    if sw == 0 || sh == 0 || shade.len() < (sw * sh * 4) as usize {
-        return None;
-    }
+#[allow(clippy::too_many_arguments)]
+pub fn bake(
+    sw: u32,
+    sh: u32,
+    shade: &[u8],
+    spec: Option<(u32, u32, &[u8])>,
+    tris: &[Tri],
+    fab: &Fabric,
+    ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
+    detail: bool,
+) -> Option<Baked> {
+    let spec = spec.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
+    let (bw, bh) = match spec {
+        Some((w, h, _)) => (w, h),
+        None => {
+            if sw == 0 || sh == 0 || shade.len() < (sw * sh * 4) as usize {
+                return None;
+            }
+            (sw, sh)
+        }
+    };
     // the weave wants more texels than most shade maps have
-    let up = (2048 / sw.max(sh)).max(1);
-    let (w, h) = (sw * up, sh * up);
+    let up = (2048 / bw.max(bh)).max(1);
+    let (w, h) = (bw * up, bh * up);
     let n = (w * h) as usize;
     let ids = ids(w, h);
     // per texel: tiling UV, its footprint, sub-material (255 = no triangle)
@@ -384,15 +670,40 @@ pub fn bake(sw: u32, sh: u32, shade: &[u8], tris: &[Tri], fab: &Fabric, ids: &dy
     let mut px = vec![0u8; n * 4];
     use rayon::prelude::*;
     px.par_chunks_exact_mut(4 * w as usize).enumerate().for_each(|(y, row)| {
+        let vf = (y as f32 + 0.5) / h as f32;
         for x in 0..w as usize {
             let k = y * w as usize + x;
             let s = sub_at(k);
             let flat = main == Some(s);
-            // outside every triangle: the plain colour (middle of the gradient, no layers)
-            let c = if sub[k] == 255 { fab.subs.get(s).and_then(|x| x.stops).or(fab.subs.iter().find_map(|x| x.stops)).map(|st| st[1]) } else { fab.colour(s, uv[k], foot[k], flat) }.unwrap_or([0.5; 3]);
-            let g = shade[((y as u32 / up) * sw + x as u32 / up) as usize * 4 + 1] as f32 / 125.0;
-            for i in 0..3 {
-                row[x * 4 + i] = (srgb(c[i]) * g * 255.0).min(255.0) as u8;
+            let sub_rec = fab.sub_or_first(s);
+            if let Some((spw, sph, spx)) = spec {
+                let uf = (x as f32 + 0.5) / w as f32;
+                let sp = sample_rgba_bilinear(spw, sph, spx, uf, vf);
+                let want_b = fab.albedo_var > 0.0 && sp[0] > 0.0;
+                let c = if let Some(sr) = sub_rec {
+                    let (ca, cb) = if sub[k] == 255 {
+                        (sr.stops.unwrap()[1], want_b.then(|| sr.stops_b.map(|b| b[1])).flatten())
+                    } else {
+                        fab.colour_sets(sr, uv[k], foot[k], flat, want_b)
+                    };
+                    fab.apply_specular(sr, ca, cb, [sp[0], sp[1], sp[2]])
+                } else {
+                    [0.5; 3]
+                };
+                for i in 0..3 {
+                    row[x * 4 + i] = (srgb(c[i]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            } else {
+                // Fallback without `speculartex`: keep legacy shade G / 125 multiplier
+                let c = if let Some(sr) = sub_rec {
+                    if sub[k] == 255 { sr.stops.unwrap()[1] } else { fab.colour_sets(sr, uv[k], foot[k], flat, false).0 }
+                } else {
+                    [0.5; 3]
+                };
+                let g = shade[((y as u32 / up) * sw + x as u32 / up) as usize * 4 + 1] as f32 / 125.0;
+                for i in 0..3 {
+                    row[x * 4 + i] = (srgb(c[i]) * g * 255.0).min(255.0) as u8;
+                }
             }
             row[x * 4 + 3] = if clear[k] {
                 // the glass shader's a0 = this x the speculartex alpha (255 on
@@ -416,17 +727,32 @@ mod tests {
         Arc::new(Tex::new(4, 4, vec![v; 16]))
     }
 
+    fn tri(uv0: [[f32; 2]; 3], sub: u8) -> Tri {
+        Tri { uv0, uv1: uv0, sub, per_vertex: false, glass: false }
+    }
+
+    fn full_quad(sub: u8) -> [Tri; 2] {
+        [tri([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], sub), tri([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], sub)]
+    }
+
     #[test]
     fn a_print_layer_is_baked_over_the_colour_times_the_shade() {
         let red = [[1.0, 0.0, 0.0]; 3];
         let blue = [[0.0, 0.0, 1.0]; 3];
-        let print = Layer { mask: flat(255), stops: blue, weight: 1.0, invert: false, scale: [1.0; 2], rot: (0.0, 1.0), shift: [0.0; 2] };
-        let fab = Fabric { subs: vec![Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), layers: vec![print], ..Default::default() }, Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), ..Default::default() }] };
+        let print = Layer { mask: flat(255), stops: blue, weight: 1.0, stops_b: None, invert: false, scale: [1.0; 2], rot: (0.0, 1.0), shift: [0.0; 2] };
+        let fab = Fabric {
+            subs: vec![
+                Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), layers: vec![print], curv_mult: 1.0, ..Default::default() },
+                Sub { stops: Some(red), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, ..Default::default() },
+            ],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+        };
         // a 2 x 2 texture covered by two triangles; shade G 125 left, 250 right
         let shade: Vec<u8> = (0..4).flat_map(|k| [0, if k % 2 == 0 { 125 } else { 250 }, 0, 255]).collect();
-        let tri = |uv0: [[f32; 2]; 3], sub: u8| Tri { uv0, uv1: uv0, sub, per_vertex: false, glass: false };
-        let tris = [tri([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], 0), tri([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 0)];
-        let b = bake(2, 2, &shade, &tris, &fab, &|_, _| None, false).unwrap();
+        let tris = full_quad(0);
+        let b = bake(2, 2, &shade, None, &tris, &fab, &|_, _| None, false).unwrap();
         assert_eq!((b.w, b.h), (2048, 2048));
         let at = |x: usize, y: usize| &b.px[(y * b.w as usize + x) * 4..][..4];
         // the print (blue) over the red, the shade kept: x 1 on the left, x 2 (clamped) on the right
@@ -435,10 +761,75 @@ mod tests {
         assert!(blue_at(at(2040, 10)), "{:?}", at(2040, 10));
         // sub-material 1 from the materialid map: red, no print; half the shade at G 62
         let shade_dim: Vec<u8> = (0..4).flat_map(|_| [0, 62, 0, 255]).collect();
-        let b = bake(2, 2, &shade_dim, &tris, &fab, &|w, h| Some(vec![1; (w * h) as usize]), false).unwrap();
+        let b = bake(2, 2, &shade_dim, None, &tris, &fab, &|w, h| Some(vec![1; (w * h) as usize]), false).unwrap();
         let p = &b.px[..4];
         assert!(p[0] > 120 && p[0] < 135 && p[1] == 0 && p[2] == 0, "{p:?}");
         // nothing maps into the texture: no bake
-        assert!(bake(2, 2, &shade, &[], &fab, &|_, _| None, false).is_none());
+        assert!(bake(2, 2, &shade, None, &[], &fab, &|_, _| None, false).is_none());
+    }
+
+    #[test]
+    fn speculartex_rgb_applies_colour_set_b_curvature_and_linear_light() {
+        let dark = [[0.04, 0.04, 0.04]; 3];
+        let warm = [[0.5, 0.2, 0.05]; 3];
+        let fab = Fabric {
+            subs: vec![Sub {
+                stops: Some(dark),
+                alpha: 1.0,
+                stops_b: Some(warm),
+                alpha_b: 1.0,
+                scale: 1.0,
+                rot: (0.0, 1.0),
+                curv_blend: 1.0,
+                curv_mult: 4.0,
+                detail_blend: 0.5,
+                ..Default::default()
+            }],
+            albedo_var: 1.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+        };
+        let tris = full_quad(0);
+        // Neutral speculartex (R=0, G=128, B=128) leaves linear colour near `dark`
+        let spec_neutral: Vec<u8> = (0..16).flat_map(|_| [0, 128, 128, 255]).collect();
+        let bn = bake(4, 4, &spec_neutral, Some((4, 4, &spec_neutral)), &tris, &fab, &|_, _| None, false).unwrap();
+        let pn = &bn.px[..4];
+        // Bright wear + positive curvature + positive detail brightens and shifts warm
+        let spec_worn: Vec<u8> = (0..16).flat_map(|_| [255, 220, 200, 255]).collect();
+        let bw = bake(4, 4, &spec_worn, Some((4, 4, &spec_worn)), &tris, &fab, &|_, _| None, false).unwrap();
+        let pw = &bw.px[..4];
+        assert!(pw[0] > pn[0] + 100 && pw[0] > pw[2] + 40, "neutral={pn:?} worn={pw:?}");
+        // Negative curvature darkens significantly
+        let spec_dark: Vec<u8> = (0..16).flat_map(|_| [0, 40, 128, 255]).collect();
+        let bd = bake(4, 4, &spec_dark, Some((4, 4, &spec_dark)), &tris, &fab, &|_, _| None, false).unwrap();
+        let pd = &bd.px[..4];
+        assert!(pd[0] < pn[0] / 2, "neutral={pn:?} dark={pd:?}");
+    }
+
+    #[test]
+    fn untinted_pattern_overlays_onto_white_base() {
+        let white = [[1.0, 1.0, 1.0]; 3];
+        // Pink pattern (sRGB 255, 64, 160, 255)
+        let pat_px: Vec<u8> = (0..16).flat_map(|_| [255, 64, 160, 255]).collect();
+        let pat = PatternLayer {
+            map: Arc::new(RgbaTex::new(4, 4, pat_px, true)),
+            opacity: 1.0,
+            scale: [1.0; 2],
+            rot: (0.0, 1.0),
+            shift: [0.0; 2],
+            tints: [None; 3],
+            tints_b: [None; 3],
+        };
+        let fab = Fabric {
+            subs: vec![Sub { stops: Some(white), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), pattern: Some(pat), curv_mult: 1.0, ..Default::default() }],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+        };
+        let spec_neutral: Vec<u8> = (0..16).flat_map(|_| [0, 128, 128, 255]).collect();
+        let b = bake(4, 4, &spec_neutral, Some((4, 4, &spec_neutral)), &full_quad(0), &fab, &|_, _| None, false).unwrap();
+        let p = &b.px[..4];
+        // Overlay with g=0.5 is identity -> pink preserved (not white!)
+        assert!(p[0] >= 250 && p[1] < 80 && p[2] > 140 && p[2] < 180, "{p:?}");
     }
 }

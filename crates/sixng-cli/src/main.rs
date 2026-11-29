@@ -2022,15 +2022,16 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         eo.skin_tone = t;
                     }
                 }
-                // as the viewer colours a part: its stored flat colour (ARGB),
-                // else its garment preset (with the preset's fabric), else its tint
-                if let Some(c) = p.colour {
-                    eo.part_flat_colours.insert(p.drawable.clone(), [c[1], c[2], c[3]]);
-                } else if p.preset_colours.iter().any(|c| c.is_some()) {
+                // as the viewer colours a part: its garment preset (with the
+                // preset's fabric) wins over the stored swatch/average flat
+                // colour (`46d26d93`), else flat colour, else its tint palette
+                if p.preset_colours.iter().any(|c| c.is_some()) {
                     eo.part_colours.insert(p.drawable.clone(), p.preset_colours.clone());
                     if let Some(h) = p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
                         eo.part_presets.insert(p.drawable.clone(), h);
                     }
+                } else if let Some(c) = p.colour {
+                    eo.part_flat_colours.insert(p.drawable.clone(), [c[1], c[2], c[3]]);
                 }
                 if let Some((pal, t)) = p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t))) {
                     eo.ped_tints.insert(p.drawable.clone(), (pal, t.rows));

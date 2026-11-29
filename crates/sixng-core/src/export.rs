@@ -1339,34 +1339,25 @@ fn bake_ped_tint(st: &ShaderTextures, part: Option<&str>, o: &ExportOptions, tdi
     };
     let shade = o.out.join(src["png"].as_str()?);
     let stem = format!("{}_g", shade.file_stem()?.to_string_lossy());
-    // A stored flat colour (the item state's own colour) wins over the
-    // preset and the tint palette, as in the viewer.
-    if let Some(c) = part.and_then(|p| o.part_flat_colours.get(p)).copied() {
-        let p = tdir.join(format!("{stem}_flat_{:02x}{:02x}{:02x}.png", c[0], c[1], c[2]));
-        if !p.exists() {
-            let mut img = image::open(&shade).ok()?.to_rgba8();
-            let (w, h) = img.dimensions();
-            for t in img.pixels_mut() {
-                // the fabric shade is mid grey (about 125) on plain cloth
-                let g = t.0[1] as f32 / 125.0;
-                t.0 = [(c[0] as f32 * g).min(255.0) as u8, (c[1] as f32 * g).min(255.0) as u8, (c[2] as f32 * g).min(255.0) as u8, 255];
-            }
-            texture::save_png(&p, img.as_raw(), w, h).ok()?;
-        }
-        let rec = serde_json::json!({"shade_texture": src["png"], "shade_source": source, "png": rel(&o.out, &p), "flat_colour": c,
-            "applied": "base colour = the item's stored flat colour times the fabric shade (G / 125)"});
-        return Some((p, rec));
-    }
-    // Garment preset colours: one base colour per sub-material, the
-    // sub-material of a texel from the material's `materialid` texture
-    // (red x 63, as the clothing shader reads it).
-    if let Some(subs) = part.and_then(|p| o.part_colours.get(p)).filter(|s| s.iter().any(|c| c.is_some())) {
+    // Garment preset colours win over the stored swatch/average flat colour
+    // (`46d26d93`): one base colour per sub-material, the sub-material of a
+    // texel from the material's `materialid` texture (red x 63, as the
+    // clothing shader reads it).
+    let part_get_colours = part.and_then(|p| o.part_colours.get(p).or_else(|| o.part_colours.get(&p.to_ascii_lowercase())));
+    if let Some(subs) = part_get_colours.filter(|s| s.iter().any(|c| c.is_some())) {
         let first = subs.iter().flatten().next().copied()?;
         let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
-        let ids = st.entries.iter().find(|x| x["param_hash"] == idp.as_str() && x["png"].is_string()).and_then(|x| image::open(o.out.join(x["png"].as_str()?)).ok()).map(|i| i.to_luma8());
-        let key = crate::meta7a::joaat(&format!("{subs:?}{}", ids.is_some()));
+        let ids = st.entries.iter().find(|x| x["param_hash"] == idp.as_str() && x["png"].is_string()).and_then(|x| image::open(o.out.join(x["png"].as_str()?)).ok()).map(|i| i.to_rgba8());
+        let key = crate::meta7a::joaat(&format!("v2:{subs:?}{}", ids.is_some()));
         let p = tdir.join(format!("{stem}_preset_{key:08x}.png"));
-        if !p.exists() {
+        // Skip writing the intermediate flat-colour PNG when `bake_fabric` is
+        // about to replace it with the full fabric bake (avoids dead white
+        // intermediate PNGs on per-vertex garments like bandanas & lenses).
+        let will_bake = part
+            .and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase())))
+            .copied()
+            .is_some_and(|preset| crate::fabric::fabric(game, preset).is_some());
+        if !will_bake && (o.force || !p.exists()) {
             let mut img = image::open(&shade).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
             for (x, y, t) in img.enumerate_pixels_mut() {
@@ -1385,6 +1376,25 @@ fn bake_ped_tint(st: &ShaderTextures, part: Option<&str>, o: &ExportOptions, tdi
         }
         let rec = serde_json::json!({"shade_texture": src["png"], "shade_source": source, "png": rel(&o.out, &p), "preset_colours": subs, "per_vertex": ids.is_none(),
             "applied": if ids.is_some() { "base colour = the garment preset's colour of each texel's sub-material (materialid texture, red x 63), times the fabric shade (G / 125); the preset's gradient stops and fabric weave are not applied" } else { "base colour = the fabric shade (G / 125) only; GLB COLOR_0 holds each vertex's garment preset colour (linear), multiplied in: this material has no materialid texture and its parts are numbered per vertex (raw vertex colour green = 4 x id + 2, kept in _COLOR0). The preset's gradient stops and fabric weave are not applied" }});
+        return Some((p, rec));
+    }
+    // A stored flat colour (the item state's own swatch/fallback colour) when
+    // the item has no garment preset.
+    let part_get_flat = part.and_then(|p| o.part_flat_colours.get(p).or_else(|| o.part_flat_colours.get(&p.to_ascii_lowercase()))).copied();
+    if let Some(c) = part_get_flat {
+        let p = tdir.join(format!("{stem}_flat_{:02x}{:02x}{:02x}.png", c[0], c[1], c[2]));
+        if o.force || !p.exists() {
+            let mut img = image::open(&shade).ok()?.to_rgba8();
+            let (w, h) = img.dimensions();
+            for t in img.pixels_mut() {
+                // the fabric shade is mid grey (about 125) on plain cloth
+                let g = t.0[1] as f32 / 125.0;
+                t.0 = [(c[0] as f32 * g).min(255.0) as u8, (c[1] as f32 * g).min(255.0) as u8, (c[2] as f32 * g).min(255.0) as u8, 255];
+            }
+            texture::save_png(&p, img.as_raw(), w, h).ok()?;
+        }
+        let rec = serde_json::json!({"shade_texture": src["png"], "shade_source": source, "png": rel(&o.out, &p), "flat_colour": c,
+            "applied": "base colour = the item's stored flat colour times the fabric shade (G / 125)"});
         return Some((p, rec));
     }
     let tint = part.and_then(|p| o.ped_tints.get(p)).copied();
@@ -2111,10 +2121,12 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
         bake_decorations(a, &mut shader_tex, names, dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
     }
-    // garment fabric, once the meshes are decoded: the preset's tiles and
-    // tint-mask layers (prints, trims) over its colours, laid out in UV0
-    if let Some(preset) = e.name.as_deref().and_then(|n| o.part_presets.get(n)).copied().filter(|_| o.png) {
-        let baked = bake_fabric(a, &mut shader_tex, &info.shaders, preset, e.name.as_deref().unwrap_or(""), dir, o, &|si| fabric_triangles(&lod_groups, si));
+    // garment fabric, once the meshes are decoded: the preset's tiles,
+    // patterns, tint-mask layers and `speculartex` R/G/B shading over its
+    // colours, laid out in UV0
+    let part_preset = e.name.as_deref().and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase()))).copied();
+    if let Some(preset) = part_preset.filter(|_| o.png) {
+        let baked = bake_fabric(a, &mut shader_tex, &info.shaders, preset, e.name.as_deref().unwrap_or(""), dir, o, &mut item.warnings, &|si| fabric_triangles(&lod_groups, si));
         // the colour is in the texture now: no per-vertex preset colour on top
         for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
             if p.material.is_some_and(|m| baked.contains(&m)) {
@@ -2295,29 +2307,86 @@ fn fabric_triangles(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize) -
 /// triangle's part number. A lens (`ped_standard_muv_alpha`) takes the
 /// tile's material map alpha as its alpha. Returns the shaders baked.
 #[allow(clippy::too_many_arguments)]
-fn bake_fabric(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], preset: u32, part: &str, dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize) -> Vec<crate::fabric::Tri>) -> Vec<usize> {
+fn bake_fabric(
+    a: &ArchiveInfo,
+    shader_tex: &mut [ShaderTextures],
+    shaders: &[crate::drawable::Shader],
+    preset: u32,
+    part: &str,
+    dir: &Path,
+    o: &ExportOptions,
+    warnings: &mut Vec<String>,
+    triangles: &dyn Fn(usize) -> Vec<crate::fabric::Tri>,
+) -> Vec<usize> {
     let mut done = Vec::new();
-    let Some(fab) = crate::fabric::fabric(&game_root(a), preset) else { return done };
+    let root = game_root(a);
+    let Some(fab) = crate::fabric::fabric(&root, preset) else {
+        if let Some(err) = crate::fabric::library_error(&root) {
+            warnings.push(format!("fabric bake skipped for {part} (preset {preset:08x}): {err}"));
+        } else {
+            warnings.push(format!("fabric bake skipped for {part}: preset {preset:08x} not found in layered-material library"));
+        }
+        return done;
+    };
     let tdir = o.out.join("textures").join("ttpf");
     let up = dir.strip_prefix(&o.out).map(|r| r.components().count()).unwrap_or(3);
     let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let Some(rec) = st.ped_tint.as_mut().filter(|r| r["preset_colours"].is_array()) else { continue };
         let Some(shade) = rec["shade_texture"].as_str().and_then(|p| image::open(o.out.join(p)).ok()).map(|i| i.to_rgba8()) else { continue };
+        let spec_img = if rec["shade_source"] == "speculartex.g" {
+            Some(shade.clone())
+        } else {
+            st.entries
+                .iter()
+                .find(|x| x["param_hash"] == crate::fabric::SPECULAR_PARAM && x["png"].is_string())
+                .and_then(|x| image::open(o.out.join(x["png"].as_str()?)).ok())
+                .map(|i| i.to_rgba8())
+        };
         let glass = shaders.get(si).is_some_and(|s| s.name_hash == "1c43a65b");
         let mut tris = triangles(si);
         tris.iter_mut().for_each(|t| t.glass = glass);
         let ids_png = st.entries.iter().find(|x| x["param_hash"] == idp.as_str()).and_then(|x| x["png"].as_str()).map(|p| o.out.join(p));
         let ids = |w: u32, h: u32| -> Option<Vec<u8>> {
-            let m = image::open(ids_png.as_ref()?).ok()?.to_luma8();
+            let m = image::open(ids_png.as_ref()?).ok()?.to_rgba8();
             let m = image::imageops::resize(&m, w, h, image::imageops::FilterType::Nearest);
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
-        let key = crate::meta7a::joaat(&format!("{part}/{si}/{preset:08x}/{}", ids_png.is_some()));
+        let key = crate::meta7a::joaat(&format!("v2:{part}/{si}/{preset:08x}/{}/{}", ids_png.is_some(), spec_img.is_some()));
         let p = tdir.join(format!("fabric_{preset:08x}_{key:08x}.png"));
-        if !p.exists() {
+        if o.force || !p.exists() {
             let (w, h) = shade.dimensions();
-            let Some(b) = crate::fabric::bake(w, h, shade.as_raw(), &tris, &fab, &ids, false) else { continue };
+            let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+            let Some(b) = crate::fabric::bake(w, h, shade.as_raw(), spec_arg, &tris, &fab, &ids, false) else {
+                // `bake_ped_tint` deferred writing the fallback PNG when `fab` loaded;
+                // write it now so the GLB never references a missing file if no UV1 tris exist.
+                if let Some(fp) = rec["png"].as_str().map(|s| o.out.join(s)).filter(|fp| o.force || !fp.exists()) {
+                    let mut fb = shade.clone();
+                    let subs = rec["preset_colours"].as_array();
+                    let idm = ids_png.as_ref().and_then(|ip| image::open(ip).ok()).map(|i| i.to_rgba8());
+                    let first = subs
+                        .into_iter()
+                        .flatten()
+                        .find_map(|v| Some([v[0].as_u64()? as u8, v[1].as_u64()? as u8, v[2].as_u64()? as u8]))
+                        .unwrap_or([255; 3]);
+                    for (x, y, t) in fb.enumerate_pixels_mut() {
+                        let c = match (&idm, subs) {
+                            (Some(m), Some(ss)) => {
+                                let (iw, ih) = m.dimensions();
+                                let s = ((m.get_pixel((x * iw / w).min(iw - 1), (y * ih / h).min(ih - 1)).0[0] as u32 * 63 + 127) / 255).min(7) as usize;
+                                ss.get(s)
+                                    .and_then(|v| Some([v[0].as_u64()? as u8, v[1].as_u64()? as u8, v[2].as_u64()? as u8]))
+                                    .unwrap_or(first)
+                            }
+                            _ => [255; 3],
+                        };
+                        let g = t.0[1] as f32 / 125.0;
+                        t.0 = [(c[0] as f32 * g).min(255.0) as u8, (c[1] as f32 * g).min(255.0) as u8, (c[2] as f32 * g).min(255.0) as u8, 255];
+                    }
+                    let _ = texture::save_png(&fp, fb.as_raw(), w, h);
+                }
+                continue;
+            };
             if texture::save_png(&p, &b.px, b.w, b.h).is_err() {
                 continue;
             }
@@ -2326,7 +2395,7 @@ fn bake_fabric(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[cr
         rec["png"] = rel(&o.out, &p).into();
         rec["per_vertex"] = false.into();
         rec["preset"] = format!("{preset:08x}").into();
-        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, then its tint-mask layers (prints, trims), times the fabric shade (G / 125); the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: colour set B, layer flags other than invert, the tile normal map, stitches, dirt and sheen".into();
+        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), and speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light); the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, the tile normal map, stitches, dirt and sheen".into();
         done.push(si);
     }
     done

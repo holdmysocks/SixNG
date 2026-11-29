@@ -13,7 +13,18 @@ pub use sixng_core::fabric::{fabric, transmission, Fabric};
 /// take the tile's material map alpha as their alpha. None (and nothing
 /// changed) when no triangle maps into the texture; else the sub-material
 /// whose weave is left to the shader (with `detail`).
-pub fn bake(m: &mut glb::Model, mats: &[usize], by_vertex: &[usize], glass: &[usize], image: usize, fab: &Fabric, ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>, detail: bool) -> Option<Option<usize>> {
+#[allow(clippy::too_many_arguments)]
+pub fn bake(
+    m: &mut glb::Model,
+    mats: &[usize],
+    by_vertex: &[usize],
+    glass: &[usize],
+    image: usize,
+    spec: Option<(u32, u32, &[u8])>,
+    fab: &Fabric,
+    ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
+    detail: bool,
+) -> Option<Option<usize>> {
     let (sw, sh) = (m.images[image].mips[0].0, m.images[image].mips[0].1);
     let mut tris = Vec::new();
     for me in m.meshes.iter().filter(|me| me.material.is_some_and(|k| mats.contains(&k)) && me.uv_sets >= 2) {
@@ -24,7 +35,7 @@ pub fn bake(m: &mut glb::Model, mats: &[usize], by_vertex: &[usize], glass: &[us
             tris.push(sixng_core::fabric::Tri { uv0: v.map(|v| v.uv0), uv1: v.map(|v| v.uv1), sub: (v[0].col[1] >> 2) & 7, per_vertex, glass });
         }
     }
-    let b = sixng_core::fabric::bake(sw, sh, &m.images[image].mips[0].2, &tris, fab, ids, detail)?;
+    let b = sixng_core::fabric::bake(sw, sh, &m.images[image].mips[0].2, spec, &tris, fab, ids, detail)?;
     m.images[image].mips = glb::mip_chain(b.w, b.h, b.px);
     Some(b.main)
 }

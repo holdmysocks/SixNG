@@ -62,9 +62,24 @@
 //! ```
 //!
 //! `tintmasktint[4 + L]` is layer L's colour in the second colour set
-//! (the one built on `tiletint[2..3]`). The other colour parameters are
-//! `tintablepatterntint`, `stitchtint` (3, per preset), `dirttint`,
-//! `sheencolor`, `engravingcolor`; their composition is not decoded.
+//! (the one built on `tiletint[2..3]`). Over the tile's base colour, a
+//! sub-material may also apply `tintablepatternmap` (`f4f6bfcc`): either
+//! a full-colour overlay print (when `tintablepatterntint[0]` alpha is 0)
+//! or a 3-channel tinted pattern (`tintablepatterntint[0..2]` for set A,
+//! `[3..5]` for set B), blended by `tintablepatternopacity * pattern.a`.
+//!
+//! `speculartex` (`c6f46e79`) then modulates linear albedo in three stages
+//! (decoded from `ped_standard_muv` and the `0xF00` block builder):
+//! 1. **R (colour set B):** `lerp(col_A, col_B, albedovariationblendamount * R)`.
+//! 2. **G (curvature):** symmetric gain S-curve with `curvaturemultiplier`,
+//!    sRGB→linear, then pivoted Overlay against `srgb_to_linear(curvatureblendmidtone)`
+//!    (`8d9c4984`) with weight `curvatureblendamount`.
+//! 3. **B (abrasion linear light):** `saturate(c + 2 * (B - abrasionmapblendmidtone))`
+//!    (`7d578005`) with weight `abrasionmapblendamount` (`2830b00c`).
+//! (`speculartex2`, `739e3d0d`, carries dirt / roughness / sheen / micro-normal
+//! masks on `ped_standard_muv`, not albedo.)
+//! The other colour parameters are `stitchtint` (3, per preset), `dirttint`,
+//! `sheencolor`, `engravingcolor`.
 //!
 //! Defaults ([`Defaults`]): a parameter that neither a preset nor its base
 //! material sets takes the game's default, from the file
@@ -232,6 +247,59 @@ pub struct Tile {
     pub rotation: Option<f32>,
 }
 
+/// Preset-level `speculartex` (`c6f46e79`) wear/detail parameters (decoded from
+/// `ped_standard_muv` and the `0xF00` clothing block builder).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresetWear {
+    /// `albedovariationblendamount` (`8dffd2cd`, block `+0xe20`, default 0.0):
+    /// weight of Colour Set B (`tiletint[2]` + `tintmasktint[4..7]`) × `speculartex.R`.
+    pub albedo_var: f32,
+    /// `curvatureblendmidtone` (`8d9c4984`, block `+0xe18`, default 0.5 sRGB):
+    /// curvature Overlay pivot (converted sRGB → linear on CPU before upload).
+    pub curv_pivot: f32,
+    /// `abrasionmapblendmidtone` (`7d578005`, block `+0xe1c`, default 0.5):
+    /// Linear Light pivot for `speculartex.B`.
+    pub detail_pivot: f32,
+}
+
+impl Default for PresetWear {
+    fn default() -> Self {
+        Self { albedo_var: 0.0, curv_pivot: 0.5, detail_pivot: 0.5 }
+    }
+}
+
+/// Per-sub-material `speculartex` (`c6f46e79`) wear/detail parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubWear {
+    /// `curvatureblendamount` (`58645355`, block `+0x114`, default 0.0).
+    pub curv_blend: f32,
+    /// `curvaturemultiplier` (`fb7f02d8`, block `+0x94`, default 1.0).
+    pub curv_mult: f32,
+    /// `abrasionmapblendamount` (`2830b00c`, block `+0x118`, default 0.0):
+    /// Linear Light weight for `speculartex.B`.
+    pub detail_blend: f32,
+}
+
+impl Default for SubWear {
+    fn default() -> Self {
+        Self { curv_blend: 0.0, curv_mult: 1.0, detail_blend: 0.0 }
+    }
+}
+
+/// Per-sub-material `tintablepatternmap` (`f4f6bfcc`) pattern overlay.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pattern {
+    /// `tintablepatternmap` 64-bit texture hash (hex).
+    pub map: String,
+    pub opacity: f32,
+    pub scale: [Option<f32>; 2],
+    pub rotation: Option<f32>,
+    pub translation: [Option<f32>; 2],
+    /// `tintablepatterntint[0..2]` (Colour Set A) and `[3..5]` (Colour Set B), sRGB RGBA.
+    pub tints: [Option<[u8; 4]>; 3],
+    pub tints2: [Option<[u8; 4]>; 3],
+}
+
 fn params<T>(v: &Value, list: u32, val: impl Fn(&Value) -> Option<T>) -> Vec<Param<T>> {
     let sub = field_name(0xaade_b53e);
     v[field_name(list)]
@@ -395,6 +463,83 @@ impl Library {
             own.or_else(|| base?.floats.iter().find(|x| x.0 == j(n))).or_else(|| t.floats.iter().find(|x| x.0 == j(n))).map(|x| x.3).or_else(|| self.defaults.float(j(n)))
         };
         Some(Tile { tile: format!("{id:08x}"), material_map: tex("tilematerialmap"), normal_map: tex("tilenormalmap"), scale: num("tilescale"), rotation: num("tilerotation") })
+    }
+
+    /// Preset-level `speculartex` (`c6f46e79`) wear/detail parameters (at wear = 0).
+    pub fn preset_wear(&self, preset: u32) -> PresetWear {
+        let Some(p) = self.presets.get(&preset) else { return PresetWear::default() };
+        let j = crate::meta7a::joaat;
+        let pick_scalar = |name: u32, def: f32| {
+            p.floats
+                .iter()
+                .find(|x| x.0 == name && (x.1 == 0 || x.1 == 255) && x.2 == 255)
+                .map(|x| x.3)
+                .or_else(|| self.defaults.float(name))
+                .unwrap_or(def)
+        };
+        PresetWear {
+            albedo_var: pick_scalar(j("albedovariationblendamount"), 0.0),
+            curv_pivot: pick_scalar(0x8d9c_4984, 0.5),
+            detail_pivot: pick_scalar(0x7d57_8005, 0.5),
+        }
+    }
+
+    /// Per-sub-material `speculartex` (`c6f46e79`) wear/detail parameters (at wear = 0):
+    /// preset entry for `sub` (else preset sub 255), else base material, else defaults.
+    pub fn sub_wear(&self, preset: u32, sub: usize) -> SubWear {
+        let Some(p) = self.presets.get(&preset) else { return SubWear::default() };
+        let base = p.bases.get(sub).and_then(|b| self.base.get(b));
+        let j = crate::meta7a::joaat;
+        let pick = |name: u32, def: f32| {
+            p.floats
+                .iter()
+                .find(|x| x.0 == name && (x.1 == 0 || x.1 == 255) && x.2 as usize == sub)
+                .or_else(|| p.floats.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255) && x.2 == 255))
+                .or_else(|| base?.floats.iter().find(|x| x.0 == name && (x.1 == 0 || x.1 == 255)))
+                .map(|x| x.3)
+                .or_else(|| self.defaults.float(name))
+                .unwrap_or(def)
+        };
+        SubWear {
+            curv_blend: pick(j("curvatureblendamount"), 0.0),
+            curv_mult: pick(j("curvaturemultiplier"), 1.0),
+            detail_blend: pick(0x2830_b00c, 0.0),
+        }
+    }
+
+    /// Per-sub-material `tintablepatternmap` (`f4f6bfcc`) pattern overlay, when
+    /// a non-zero pattern texture and non-zero opacity are resolved.
+    pub fn pattern(&self, preset: u32, sub: usize) -> Option<Pattern> {
+        let j = crate::meta7a::joaat;
+        let p = self.presets.get(&preset)?;
+        let base = p.bases.get(sub).and_then(|b| self.base.get(b));
+        fn pick<T: Copy>(own: &[Param<T>], base: Option<&[Param<T>]>, name: u32, index: u8, sub: usize) -> Option<T> {
+            let ok_idx = |x: &Param<T>| x.1 == index || (index == 255 && x.1 == 0) || (index == 0 && x.1 == 255);
+            own.iter()
+                .find(|x| x.0 == name && ok_idx(x) && x.2 as usize == sub)
+                .or_else(|| own.iter().find(|x| x.0 == name && ok_idx(x) && x.2 == 255))
+                .or_else(|| base?.iter().find(|x| x.0 == name && ok_idx(x)))
+                .map(|x| x.3)
+        }
+        let d = &self.defaults;
+        let map = pick(&p.textures, base.map(|b| &b.textures[..]), j("tintablepatternmap"), 255, sub)
+            .or_else(|| d.texture(j("tintablepatternmap")))
+            .filter(|&h| h != 0)?;
+        let f = |n: &str, i: u8| pick(&p.floats, base.map(|b| &b.floats[..]), j(n), i, sub).or_else(|| d.float(j(n)));
+        let opacity = f("tintablepatternopacity", 255).unwrap_or(1.0);
+        if opacity <= 0.0 {
+            return None;
+        }
+        let c = |i: u8| pick(&p.colours, base.map(|b| &b.colours[..]), j("tintablepatterntint"), i, sub).map(rgba);
+        Some(Pattern {
+            map: format!("{map:016x}"),
+            opacity,
+            scale: [f("tintablepatternscale", 0), f("tintablepatternscale", 1)],
+            rotation: f("tintablepatternrotation", 255),
+            translation: [f("tintablepatterntranslation", 0), f("tintablepatterntranslation", 1)],
+            tints: [c(0), c(1), c(2)],
+            tints2: [c(3), c(4), c(5)],
+        })
     }
 }
 
@@ -940,5 +1085,60 @@ mod tests {
         assert!(ix.weapon_finishes("w_pi_other_01_slide_01").is_none());
         assert!(ix.weapon_finishes("w_ar_adb_01_barrel_01").is_none());
         assert_eq!((part_type_name(&format!("{:08x}", jj("sight_rear"))), part_type_name("12345678")), (Some("sight_rear"), None));
+    }
+
+    #[test]
+    fn wear_and_pattern_resolve_preset_then_base_then_defaults() {
+        let j = crate::meta7a::joaat;
+        let mut lib = Library::default();
+        lib.defaults.floats.insert(format!("{:08x}", j("curvaturemultiplier")), 1.0);
+        lib.defaults.floats.insert(format!("{:08x}", j("curvatureblendamount")), 0.0);
+        lib.defaults.floats.insert("2830b00c".into(), 0.0);
+        lib.defaults.floats.insert("8d9c4984".into(), 0.5);
+        lib.defaults.floats.insert("7d578005".into(), 0.5);
+        lib.defaults.floats.insert(format!("{:08x}", j("tintablepatternopacity")), 1.0);
+        let mut base = Record::default();
+        base.floats.push((j("curvaturemultiplier"), 255, 255, 5.1));
+        base.floats.push((j("curvatureblendamount"), 0, 255, 0.635));
+        base.floats.push((0x2830_b00c, 0, 255, 0.136));
+        base.floats.push((0x2830_b00c, 1, 255, 0.737));
+        base.textures.push((j("tintablepatternmap"), 255, 255, 0x212c_05bd_1206_da4f));
+        base.floats.push((j("tintablepatternscale"), 0, 255, 25.0));
+        base.floats.push((j("tintablepatternscale"), 1, 255, 25.0));
+        lib.base.insert(0x11, base);
+        let mut preset = Record::default();
+        preset.bases[0] = 0x11;
+        preset.bases[1] = 0x11;
+        // Preset overrides curvatureblendamount[0] on sub 0, and ONLY sets 2830b00c[1] (wear=1)
+        preset.floats.push((j("curvatureblendamount"), 0, 0, 0.313));
+        preset.floats.push((0x2830_b00c, 1, 0, 0.454));
+        preset.floats.push((0x8d9c_4984, 255, 255, 0.503));
+        preset.floats.push((0x7d57_8005, 255, 255, 0.402));
+        preset.floats.push((j("albedovariationblendamount"), 0, 255, 0.026));
+        preset.floats.push((j("albedovariationblendamount"), 1, 255, 1.0));
+        // Disable pattern on sub 1 via opacity 0
+        preset.floats.push((j("tintablepatternopacity"), 255, 1, 0.0));
+        lib.presets.insert(0x22, preset);
+
+        let pw = lib.preset_wear(0x22);
+        assert!((pw.albedo_var - 0.026).abs() < 1e-6);
+        assert!((pw.curv_pivot - 0.503).abs() < 1e-6);
+        assert!((pw.detail_pivot - 0.402).abs() < 1e-6);
+
+        // Sub 0: preset curv_blend (0.313), base curv_mult (5.1), base detail_blend[0] (0.136, not preset [1]=0.454)
+        let sw0 = lib.sub_wear(0x22, 0);
+        assert!((sw0.curv_blend - 0.313).abs() < 1e-6);
+        assert!((sw0.curv_mult - 5.1).abs() < 1e-6);
+        assert!((sw0.detail_blend - 0.136).abs() < 1e-6);
+
+        // Sub 1 falls back to base curv_blend (0.635)
+        let sw1 = lib.sub_wear(0x22, 1);
+        assert!((sw1.curv_blend - 0.635).abs() < 1e-6);
+
+        // Pattern present on sub 0 (default opacity 1.0), suppressed on sub 1 (opacity 0.0)
+        let pat0 = lib.pattern(0x22, 0).expect("sub 0 pattern");
+        assert_eq!(pat0.map, "212c05bd1206da4f");
+        assert_eq!(pat0.scale, [Some(25.0), Some(25.0)]);
+        assert!(lib.pattern(0x22, 1).is_none());
     }
 }
