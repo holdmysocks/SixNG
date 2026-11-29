@@ -24,8 +24,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum TLAS instances per frame.
 pub const MAX_TLAS_INSTANCES: u32 = 16_384;
-/// Frames an unseen BLAS stays cached before being reclaimed.
-const PRUNE_FRAMES: u64 = 180;
+/// Frames an unseen BLAS stays cached before being reclaimed (~10 s at 60 fps)
+/// so turning 180° and back reuses BLASes with zero rebuild cost.
+const PRUNE_FRAMES: u64 = 600;
+/// Maximum new BLASes built in a single frame (nearest camera first) so fast
+/// streaming bursts never cause a frame-time hitch.
+const MAX_BLAS_BUILDS_PER_FRAME: usize = 24;
 
 static NEXT_RT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -103,10 +107,15 @@ fn sun_shadow_n(p: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>) -> f32 {
     if (!hdr() || SH.params.x < 0.5) { return 1.0; }
     if (SH.params.x > 1.5) {
         if (ndl <= 0.0) { return 0.0; }
-        let sun_dir = normalize(F.sun_dir.xyz);
+        let sun_len = length(F.sun_dir.xyz);
+        if (sun_len < 1e-5) { return 1.0; }
+        let sun_dir = F.sun_dir.xyz / sun_len;
         let dist = length(p - F.cam_pos.xyz);
         let bias = max(0.08, dist * 0.0005) + (1.0 - ndl) * 0.14;
-        let org = p + n * bias + sun_dir * (bias * 0.35);
+        let n_ok = all(n == n) && dot(n, n) > 1e-8;
+        let ns = select(vec3<f32>(0.0, 1.0, 0.0), n, n_ok);
+        let org = p + ns * bias + sun_dir * (bias * 0.35);
+        if (!all(org == org) || !all(sun_dir == sun_dir)) { return 1.0; }
         // 0x05u = RAY_FLAG_FORCE_OPAQUE (0x01) | RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04)
         var rq: ray_query;
         rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.001, 4500.0, org, sun_dir));
@@ -231,7 +240,7 @@ impl RtScene {
             Model(u64),
             Cell(u64, u16),
         }
-        let mut pending: Vec<(PendingKey, wgpu::Blas, Vec<PendingGeo>)> = Vec::new();
+        let mut candidates: Vec<(f32, PendingKey, Vec<PendingGeo>)> = Vec::new();
         let v_stride = std::mem::size_of::<crate::glb::Vertex>() as u64;
         let cv_stride = std::mem::size_of::<crate::cells::CellV>() as u64;
 
@@ -297,24 +306,19 @@ impl RtScene {
                 );
                 continue;
             }
-            let size_descs: Vec<_> = geos.iter().map(|g| g.size.clone()).collect();
-            let blas = device.create_blas(
-                &wgpu::CreateBlasDescriptor {
-                    label: Some("model shadow blas"),
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                },
-                wgpu::BlasGeometrySizeDescriptors::Triangles {
-                    descriptors: size_descs,
-                },
-            );
-            pending.push((PendingKey::Model(gm.rt_id), blas, geos));
+            let d2 = gm
+                .rt_transforms
+                .iter()
+                .map(|x| Vec3::new(x[3], x[7], x[11]).distance_squared(eye))
+                .fold(f32::INFINITY, f32::min);
+            candidates.push((d2, PendingKey::Model(gm.rt_id), geos));
         }
 
         for (cell, active) in cells {
             if cell.n_verts == 0 {
                 continue;
             }
+            let c_d2 = Vec3::from(cell.origin).distance_squared(eye);
             for &gidx in active {
                 let key = (cell.rt_id, gidx);
                 if let Some(entry) = self.cell_blases.get_mut(&key) {
@@ -370,10 +374,28 @@ impl RtScene {
                     );
                     continue;
                 }
+                candidates.push((c_d2, PendingKey::Cell(cell.rt_id, gidx), geos));
+            }
+        }
+
+        let deferred_remaining = candidates.len() > MAX_BLAS_BUILDS_PER_FRAME;
+        if deferred_remaining {
+            candidates.select_nth_unstable_by(MAX_BLAS_BUILDS_PER_FRAME, |a, b| {
+                a.0.total_cmp(&b.0)
+            });
+            candidates.truncate(MAX_BLAS_BUILDS_PER_FRAME);
+        }
+        let pending: Vec<(PendingKey, wgpu::Blas, Vec<PendingGeo>)> = candidates
+            .into_iter()
+            .map(|(_, key, geos)| {
+                let label = match key {
+                    PendingKey::Model(_) => Some("model shadow blas"),
+                    PendingKey::Cell(_, _) => Some("cell shadow blas"),
+                };
                 let size_descs: Vec<_> = geos.iter().map(|g| g.size.clone()).collect();
                 let blas = device.create_blas(
                     &wgpu::CreateBlasDescriptor {
-                        label: Some("cell shadow blas"),
+                        label,
                         flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
                         update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                     },
@@ -381,9 +403,9 @@ impl RtScene {
                         descriptors: size_descs,
                     },
                 );
-                pending.push((PendingKey::Cell(cell.rt_id, gidx), blas, geos));
-            }
-        }
+                (key, blas, geos)
+            })
+            .collect();
 
         let need_tlas = !pending.is_empty() || scene_hash != self.last_scene_hash;
         if !need_tlas {
@@ -449,7 +471,9 @@ impl RtScene {
             self.tlas[i] = None;
         }
         self.prev_instances = n;
-        self.last_scene_hash = scene_hash;
+        // If more unseen BLASes remain beyond MAX_BLAS_BUILDS_PER_FRAME, clear
+        // `last_scene_hash` so the next frame smoothly picks up the next batch.
+        self.last_scene_hash = if deferred_remaining { 0 } else { scene_hash };
         self.stats_instances = n;
         self.stats_rebuilds += 1;
         self.stats_blases = self.model_blases.values().filter(|e| e.blas.is_some()).count()

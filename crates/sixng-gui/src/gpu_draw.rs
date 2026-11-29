@@ -884,8 +884,8 @@ impl Shared {
         for w in writes {
             w(&self.queue);
         }
-        let mut g = self.lock(22);
-        let g = &mut *g;
+        let mut guard = self.lock(22);
+        let g = &mut *guard;
         g.frame += 1;
         watch::FRAMES.store(g.frame, std::sync::atomic::Ordering::Relaxed);
         let f = g.frame;
@@ -978,7 +978,16 @@ impl Shared {
             g.rebuilds.0 += 1;
             g.rebuilds.1 += t.elapsed().as_micros() as u64;
         }
-        Snapshot { built: g.built, bg: g.bg.clone(), mats_bg: self.mats_bg.clone(), g: g.g.snapshot(), n: g.n.snapshot() }
+        let snap = Snapshot { built: g.built, bg: g.bg.clone(), mats_bg: self.mats_bg.clone(), g: g.g.snapshot(), n: g.n.snapshot() };
+        drop(guard);
+        // Drain any texture-layer writes queued by worker threads between the
+        // initial drain and `g.built = g.gen` so no newly published array or
+        // reused layer can ever be sampled unwritten for a frame.
+        let tail_writes = std::mem::take(&mut *self.writes.lock().unwrap_or_else(|e| e.into_inner()));
+        for w in tail_writes {
+            w(&self.queue);
+        }
+        snap
     }
 
     /// Pool and table use for the tick line.
