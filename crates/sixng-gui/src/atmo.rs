@@ -52,6 +52,79 @@ const CLOUD_SIGMA: f32 = 0.004;
 const CLOUD_SCALE: f32 = 2500.0;
 /// Wind speed that moves the clouds at a wind velocity scale of 1 (m/s).
 const CLOUD_WIND: f32 = 12.0;
+/// Cloud cover noise texture: 512² RG16F (1 MiB, L2-resident), tiling every
+/// `CLOUD_PERIOD` coarse cells (40 km at `CLOUD_SCALE`).
+///
+/// Channel R stores the two coarse octaves (0 and 1, 32 and 16 texels/cell).
+/// Channel G stores three finer octaves (2, 3 and 4, 32/16/8 texels/cell),
+/// sampled in `shader.wgsl` at a rotated incommensurate scale (`2.03^2`) so
+/// coarse and fine never tile together and fine cloud detail stays sharp.
+const CLOUD_TEX: u32 = 512;
+const CLOUD_PERIOD: u32 = 16;
+
+/// Uniform 2D integer hash in [0, 1) with no diagonal lattice correlation.
+fn cloud_ihash(ix: i32, iy: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x27d4_eb2d)
+        ^ (iy as u32).wrapping_mul(0x1656_67b1)
+        ^ seed.wrapping_mul(0x9e37_79b9);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    h as f32 * (1.0 / 4294967296.0)
+}
+
+/// Smooth value noise with lattice wrapped every `period` cells (tiles cleanly).
+fn cloud_vnoise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let x0 = ix.rem_euclid(period);
+    let x1 = (ix + 1).rem_euclid(period);
+    let y0 = iy.rem_euclid(period);
+    let y1 = (iy + 1).rem_euclid(period);
+    let a = cloud_ihash(x0, y0, seed) + (cloud_ihash(x1, y0, seed) - cloud_ihash(x0, y0, seed)) * ux;
+    let b = cloud_ihash(x0, y1, seed) + (cloud_ihash(x1, y1, seed) - cloud_ihash(x0, y1, seed)) * ux;
+    a + (b - a) * uy
+}
+
+/// Evaluates the baked (coarse, fine) cloud noise channels at `qx, qy` in
+/// `[0, CLOUD_PERIOD)`. `coarse + 0.25 * fine` has weight sum `0.9375` and
+/// mean `0.46875`, matching the four-octave procedural noise's threshold range.
+fn cloud_noise_pair(qx: f32, qy: f32) -> (f32, f32) {
+    let p = CLOUD_PERIOD as i32;
+    let coarse = 0.5 * cloud_vnoise(qx, qy, p, 1)
+        + 0.25 * cloud_vnoise(qx * 2.0 + 5.3, qy * 2.0 + 2.7, p * 2, 2);
+    // Three fine octaves normalized to weight sum 0.75 (0.75 / 0.875 = 6/7)
+    // so `coarse + 0.25 * fine` keeps the exact [0, 0.9375] distribution while
+    // retaining crisp high-frequency puffs under both fair weather and overcast.
+    const FINE_NORM: f32 = 6.0 / 7.0;
+    let fine = FINE_NORM
+        * (0.5 * cloud_vnoise(qx, qy, p, 3)
+            + 0.25 * cloud_vnoise(qx * 2.0 + 7.1, qy * 2.0 + 4.3, p * 2, 4)
+            + 0.125 * cloud_vnoise(qx * 4.0 + 13.7, qy * 4.0 + 9.9, p * 4, 5));
+    (coarse, fine)
+}
+
+/// RG16F texels for the 512² cloud cover noise texture.
+fn cloud_noise_texels() -> Vec<u16> {
+    use rayon::prelude::*;
+    let n = CLOUD_TEX as usize;
+    let per = CLOUD_PERIOD as f32;
+    (0..n * n)
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let qx = ((i % n) as f32 + 0.5) / n as f32 * per;
+            let qy = ((i / n) as f32 + 0.5) / n as f32 * per;
+            let (c, f) = cloud_noise_pair(qx, qy);
+            [f16_bits(c), f16_bits(f)]
+        })
+        .collect()
+}
 /// Depth of the aerial-perspective volume (km) near the ground; from
 /// higher up it reaches the horizon (`ap_depth`).
 const AP_DEPTH: f32 = 40.0;
@@ -355,6 +428,10 @@ pub struct SceneBinds {
     /// The placed lights near the camera and their grid (lights.rs).
     pub lights: wgpu::Buffer,
     pub light_grid: wgpu::Buffer,
+    /// Two-channel cloud cover noise (coarse + fine octaves, `cloud_noise_texels`)
+    /// and the repeating linear sampler it is read with.
+    pub cloud_noise: wgpu::TextureView,
+    pub repeat: wgpu::Sampler,
 }
 
 /// Bind group layout entries 6 to 14, 22 and 23 of the mesh shaders' group 0.
@@ -430,6 +507,13 @@ pub fn frame_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         tex(25, wgpu::TextureViewDimension::D2),
         storage_fs(22),
         storage_fs(23),
+        tex(26, wgpu::TextureViewDimension::D2),
+        wgpu::BindGroupLayoutEntry {
+            binding: 27,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ]
 }
 
@@ -447,7 +531,7 @@ fn storage_fs(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 impl SceneBinds {
-    pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 13] {
+    pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 15] {
         [
             wgpu::BindGroupEntry { binding: 6, resource: self.scene_ub.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.trans) },
@@ -462,6 +546,8 @@ impl SceneBinds {
             wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&self.water_b) },
             wgpu::BindGroupEntry { binding: 22, resource: self.lights.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 23, resource: self.light_grid.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&self.cloud_noise) },
+            wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::Sampler(&self.repeat) },
         ]
     }
 }
@@ -798,6 +884,35 @@ impl Atmosphere {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
+                cloud_noise: {
+                    use wgpu::util::DeviceExt;
+                    let texels = cloud_noise_texels();
+                    device
+                        .create_texture_with_data(
+                            queue,
+                            &wgpu::TextureDescriptor {
+                                label: Some("cloud noise"),
+                                size: wgpu::Extent3d { width: CLOUD_TEX, height: CLOUD_TEX, depth_or_array_layers: 1 },
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: wgpu::TextureFormat::Rg16Float,
+                                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                                view_formats: &[],
+                            },
+                            wgpu::util::TextureDataOrder::LayerMajor,
+                            bytemuck::cast_slice(&texels),
+                        )
+                        .create_view(&Default::default())
+                },
+                repeat: device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("repeat"),
+                    address_mode_u: wgpu::AddressMode::Repeat,
+                    address_mode_v: wgpu::AddressMode::Repeat,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                }),
             },
             _ms: ms,
             hist,
@@ -1132,5 +1247,60 @@ mod water_map_tests {
         assert_eq!(f16_bits(-300.0), 0xdcb0);
         // smallest subnormal
         assert_eq!(f16_bits(5.96e-8), 1);
+    }
+
+    #[test]
+    fn cloud_noise_tiles_and_preserves_detail() {
+        use super::{cloud_noise_pair, cloud_noise_texels, CLOUD_PERIOD, CLOUD_TEX};
+        let per = CLOUD_PERIOD as f32;
+        for k in 0..50 {
+            let (x, y) = (k as f32 * 0.613, k as f32 * 0.371);
+            let (c0, f0) = cloud_noise_pair(x, y);
+            let (cx, fx) = cloud_noise_pair(x + per, y);
+            let (cy, fy) = cloud_noise_pair(x, y + per);
+            assert!((c0 - cx).abs() < 1e-5 && (c0 - cy).abs() < 1e-5, "coarse did not tile");
+            assert!((f0 - fx).abs() < 1e-5 && (f0 - fy).abs() < 1e-5, "fine did not tile");
+        }
+        let t = cloud_noise_texels();
+        assert_eq!(t.len(), (CLOUD_TEX * CLOUD_TEX * 2) as usize);
+        let decode = |h: u16| -> f32 {
+            let s = (h >> 15) as u32;
+            let e = ((h >> 10) & 0x1f) as i32;
+            let m = (h & 0x3ff) as u32;
+            if e == 0 {
+                (m as f32) * 2f32.powi(-24) * if s != 0 { -1.0 } else { 1.0 }
+            } else {
+                f32::from_bits((s << 31) | (((e + 127 - 15) as u32) << 23) | (m << 13))
+            }
+        };
+        // Check combined v2 distribution (matching shader.wgsl's cloud_density)
+        // and early-out upper bound.
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut fine_sum = 0.0f64;
+        let mut fine_sq = 0.0f64;
+        let (mut lo, mut hi) = (1.0f32, 0.0f32);
+        let mut n = 0usize;
+        for i in (0..(CLOUD_TEX * CLOUD_TEX) as usize).step_by(997) {
+            let c = decode(t[2 * i]);
+            let f = decode(t[2 * i + 1]);
+            let v = (c - 0.375) * 1.05 + (f - 0.375) * 0.32 + 0.46875;
+            assert!(v <= c * 1.05 + 0.195 + 1e-3, "early-out bound violated: {v} > {}", c * 1.05 + 0.195);
+            lo = lo.min(v);
+            hi = hi.max(v);
+            sum += v as f64;
+            sum_sq += (v as f64) * (v as f64);
+            fine_sum += f as f64;
+            fine_sq += (f as f64) * (f as f64);
+            n += 1;
+        }
+        let mean = sum / n as f64;
+        let std = (sum_sq / n as f64 - mean * mean).max(0.0).sqrt();
+        let fmean = fine_sum / n as f64;
+        let fstd = (fine_sq / n as f64 - fmean * fmean).max(0.0).sqrt();
+        assert!(lo > 0.0 && lo < 0.28 && hi > 0.68 && hi < 0.95, "range {lo}..{hi}");
+        assert!((mean - 0.46875).abs() < 0.03, "mean {mean}");
+        assert!(std > 0.11, "combined std too narrow: {std}");
+        assert!(fstd > 0.10, "fine octaves std too low: {fstd}");
     }
 }

@@ -263,28 +263,39 @@ fn cloud_hash(p: vec2<f32>) -> f32 {
     return fract((q.x + q.y) * (q.x + d));
 }
 
-fn cloud_vnoise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(cloud_hash(i), cloud_hash(i + vec2(1.0, 0.0)), u.x),
-               mix(cloud_hash(i + vec2(0.0, 1.0)), cloud_hash(i + vec2(1.0, 1.0)), u.x), u.y);
-}
+// Two-channel cloud cover noise baked once in atmo.rs (512² RG16F, tiling
+// every CLOUD_PERIOD coarse cells): R = octaves 0–1, G = octaves 2–4.
+// Channel G is sampled at a rotated incommensurate frequency (2.03^2) so
+// coarse and fine never tile together and fine cloud detail stays crisp.
+@group(0) @binding(26) var t_cloud_noise: texture_2d<f32>;
+@group(0) @binding(27) var rep_lin: sampler;
+const CLOUD_PERIOD: f32 = 16.0;
 
 // Cloud density (0 to 1) of the column over world (x, z).
 fn cloud_density(xz: vec2<f32>) -> f32 {
     let cover = S.cloud0.x;
     if (cover <= 0.01) { return 0.0; }
-    var q = (xz - S.cloud1.xy * S.water4.w) / S.cloud1.w;
-    var f = 0.0;
-    var a = 0.5;
-    for (var k = 0; k < 4; k++) {
-        f += a * cloud_vnoise(q);
-        q = q * 2.03 + vec2(17.1, 9.2);
-        a *= 0.5;
-    }
     // more cover lowers the threshold; the noise sum is about 0.2 to 0.8
     let t = mix(0.74, 0.18, cover);
+    let q = (xz - S.cloud1.xy * S.water4.w) / S.cloud1.w;
+    let coarse = textureSampleLevel(t_cloud_noise, rep_lin, q / CLOUD_PERIOD, 0.0).r;
+    // fine is in [0, 0.75], so f <= coarse * 1.05 + 0.195; skip the fine tap in clear sky
+    if (coarse * 1.05 + 0.195 <= t) { return 0.0; }
+    let qf = vec2(0.8 * q.x - 0.6 * q.y, 0.6 * q.x + 0.8 * q.y) * 4.1209 + vec2(3.7, 1.9);
+    let fine = textureSampleLevel(t_cloud_noise, rep_lin, qf / CLOUD_PERIOD, 0.0).g;
+    // centred at 0.46875 with matched variance (std ~0.126) and crisp fine octaves
+    let f = (coarse - 0.375) * 1.05 + (fine - 0.375) * 0.32 + 0.46875;
+    return smoothstep(t, t + 0.3, f);
+}
+
+// Single-tap coarse cloud density for volumetric self-shadowing above a step.
+fn cloud_density_coarse(xz: vec2<f32>) -> f32 {
+    let cover = S.cloud0.x;
+    if (cover <= 0.01) { return 0.0; }
+    let t = mix(0.74, 0.18, cover);
+    let q = (xz - S.cloud1.xy * S.water4.w) / S.cloud1.w;
+    let coarse = textureSampleLevel(t_cloud_noise, rep_lin, q / CLOUD_PERIOD, 0.0).r;
+    let f = (coarse - 0.375) * 1.05 + 0.46875;
     return smoothstep(t, t + 0.3, f);
 }
 
@@ -350,6 +361,7 @@ fn clouds_along(o: vec3<f32>, d: vec3<f32>, tmax: f32, max_steps: i32, px: vec2<
     let g = 0.6;
     let ph = 0.7 * (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * c, 1.5)) + 0.3 / (4.0 * PI);
     let amb = sky_ambient(vec3(0.0, 1.0, 0.0));
+    let sun_key = key_e(vec3(o.x, 0.5 * (y0 + y1), o.z));
     let sig = S.cloud0.w;
     var tr = 1.0;
     var lit = vec3(0.0);
@@ -374,10 +386,10 @@ fn clouds_along(o: vec3<f32>, d: vec3<f32>, tmax: f32, max_steps: i32, px: vec2<
         // the key light through the cloud above this point (towards the
         // light, to the column's top), darker in a deep cloud's base
         let h = clamp((p.y - y0) / max(y1 - y0, 1.0), 0.0, 1.0);
-        let above = cloud_density(p.xz + l.xz * ((y1 - p.y) * 0.5 / max(l.y, 0.08)));
+        let above = cloud_density_coarse(p.xz + l.xz * ((y1 - p.y) * 0.5 / max(l.y, 0.08)));
         let t_key = exp(-above * sig * (y1 - y0) * (1.0 - h) * 0.6 / max(l.y, 0.08)) * lup;
         let powder = 1.0 - exp(-2.0 * od * 4.0);
-        let s_in = key_e(p) * t_key * ph * (0.5 + 0.5 * powder) * 4.0 + amb * (0.45 + 0.35 * h + 0.2 * t_key);
+        let s_in = sun_key * t_key * ph * (0.5 + 0.5 * powder) * 4.0 + amb * (0.45 + 0.35 * h + 0.2 * t_key);
         lit += tr * s_in * (1.0 - st);
         tr *= st;
         if (tr < 0.01) { break; }
@@ -708,9 +720,12 @@ fn map_finish(col0: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     let c = F.view_proj * vec4(p, 1.0);
     let ndc = c.xy / max(c.w, 1e-6);
     let uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    // clouds between the eye and the surface
-    let cl = clouds_along(o, v / max(length(v), 1e-3), length(v), CLOUD_STEPS_GROUND, uv * F.frame.yz);
-    col = col * cl.a + cl.rgb;
+    // clouds between the eye and the surface (skip when segment never enters the cloud layer)
+    if (S.cloud0.x > 0.01 && max(o.y, p.y) > S.cloud0.y && min(o.y, p.y) < S.cloud0.z) {
+        let len_v = length(v);
+        let cl = clouds_along(o, v / max(len_v, 1e-3), len_v, CLOUD_STEPS_GROUND, uv * F.frame.yz);
+        col = col * cl.a + cl.rgb;
+    }
     let z = sqrt(clamp(d_km / max(S.radii.w, 0.001), 0.0, 1.0));
     var ap = textureSampleLevel(t_ap, lin_clamp, vec3(uv, max(z - 0.5 / AP_N, 0.5 / AP_N)), 0.0);
     // nearer than the first slice: fade in from nothing
@@ -2620,7 +2635,9 @@ struct SOut {
 fn vs_sky(@builtin(vertex_index) i: u32) -> SOut {
     let p = vec2(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
     var o: SOut;
-    o.clip = vec4(p, 1.0, 1.0);
+    // reversed Z: 0.0 is the cleared far plane, so Equal depth-testing skips
+    // every pixel and MSAA sample already covered by opaque geometry
+    o.clip = vec4(p, 0.0, 1.0);
     o.ndc = p;
     return o;
 }

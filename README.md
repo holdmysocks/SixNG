@@ -1520,9 +1520,14 @@ baked map (`entities.bin`; bake first with `--bake-map`):
   noise (no slices; less grain); a cloud thins out at its rim. A cloud is lit by
   the sun or moon through the cloud above it (forward-peaked) and by the
   sky. Our choices: the noise (2.5 km features), the extinction (0.004 per
-  m at full density) and the drift speed (12 m/s at scale 1); the game's
-  cloud map and noise textures are not used. `--no-clouds`, or the
-  **clouds** checkbox, turns them off.
+  m at full density) and the drift speed (12 m/s at scale 1); the cover
+  noise is baked once into a 512² two-channel half-float texture (coarse
+  octaves in red, three finer octaves in green sampled at a rotated
+  incommensurate scale so fine detail stays sharp without tiling), and the
+  sky pass draws after opaque geometry with reversed-Z depth testing so
+  covered pixels skip the cloud march. The game's cloud map and noise
+  textures are not used. `--no-clouds`, or the **clouds** checkbox, turns
+  them off.
 - **Terrain ground** (HDR map): the baked map tiles hold only a colour by
   height with their own hill shading (the bake's terrain layer), and cells
   the bake left out are filled flat green from the game's height map. The

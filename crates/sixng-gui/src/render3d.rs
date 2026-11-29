@@ -1630,7 +1630,7 @@ impl Renderer3D {
             &[],
             wgpu::PrimitiveTopology::TriangleList,
             None,
-            depth(false, wgpu::CompareFunction::Always),
+            depth(false, wgpu::CompareFunction::Equal),
         );
         let gattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2];
         let pipe_ground = mk(
@@ -4413,11 +4413,6 @@ impl Renderer3D {
                 multiview_mask: None,
             });
             crate::gpu_draw::watch::at(0, 5);
-            if look.mode == 0 || look.mode == 7 {
-                pass.set_pipeline(&self.pipe_sky);
-                pass.set_bind_group(0, &self.default_frame_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
             // opaque + mask
             // no render bundles: wgpu 24 never frees a bundle, and with it
             // everything it draws (evicted models stayed in GPU memory)
@@ -4474,6 +4469,14 @@ impl Renderer3D {
             );
             self.fb_draws = [fm, fc];
             draws += fm + fc;
+            // sky: drawn after all opaque geometry at reversed-Z 0.0 with Equal
+            // depth testing so early-Z skips covered pixels before any blended
+            // or ground-shadow draw runs over the sky
+            if look.mode == 0 || look.mode == 7 {
+                pass.set_pipeline(&self.pipe_sky);
+                pass.set_bind_group(0, &self.default_frame_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
             // on the far ground behind the model, under everything see-through
             if let (Some(gb), Some(gv)) = (&gb, &gv) {
                 pass.set_pipeline(&self.pipe_ground);
