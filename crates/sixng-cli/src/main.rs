@@ -1472,8 +1472,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let dir = po.join("script_code");
             std::fs::create_dir_all(&dir)?;
             let r = script_code::write(&scripts, &dir, |id| *all || want.contains(&id), &find)?;
-            out.print(&json!({"ok": errors.is_empty() && r.undecoded == 0, "scripts": scripts.len(), "functions": r.functions, "instructions": r.instructions,
-                "undecoded": r.undecoded, "disassembled": r.written, "found": r.found, "errors": errors, "out": dir, "seconds": t.elapsed().as_secs_f64()}));
+            out.print(&json!({"ok": errors.is_empty() && r.undecoded == 0 && r.bad_switch_targets == 0, "scripts": scripts.len(), "functions": r.functions, "instructions": r.instructions,
+                "undecoded": r.undecoded, "switches": r.switches, "switch_targets": r.switch_targets, "bad_switch_targets": r.bad_switch_targets,
+                "disassembled": r.written, "found": r.found, "errors": errors, "out": dir, "seconds": t.elapsed().as_secs_f64()}));
         }
         Cmd::List { archive, filter, ndjson, streams } => {
             let a = ws.resolve(archive)?;
