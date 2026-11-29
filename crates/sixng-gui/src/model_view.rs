@@ -760,9 +760,11 @@ fn detail_label(name: &str) -> String {
 pub static BODY_SHAPE: Mutex<BodyShape> = Mutex::new(NEUTRAL_BODY);
 /// Set by `--body`: outfits keep that shape instead of their preset.
 static BODY_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The outfit whose preset was applied last (query up to the look), so a
-/// reload of the same outfit keeps the sliders.
-static BODY_PRESET_FOR: Mutex<String> = Mutex::new(String::new());
+/// The outfit whose preset was applied last (query up to the look, and whether
+/// its preset was readable), so a reload of the same outfit keeps the sliders
+/// once loaded, while indexing `anim.rpf` mid-session still applies the preset
+/// on the next reload.
+static BODY_PRESET_FOR: Mutex<(String, bool)> = Mutex::new((String::new(), false));
 
 /// The `--body-shape` spec of a shape (non-zero controls only).
 pub fn body_spec(s: &BodyShape) -> String {
@@ -2504,8 +2506,9 @@ impl ModelView {
         if shape != before {
             *BODY_SHAPE.lock().unwrap() = shape;
         }
-        // reload when a drag ends (or a value was typed), not on every step
-        if (released || !ui.ctx().input(|i| i.pointer.any_down())) && shape != self.body_shape_shown {
+        // reload when a drag ends (or a value was typed), not on every step,
+        // and never while a background character load is already updating BODY_SHAPE
+        if !self.loading && (released || !ui.ctx().input(|i| i.pointer.any_down())) && shape != self.body_shape_shown {
             self.body_shape_shown = shape;
             reload = reload.or_else(|| Some(self.query.clone()));
         }
@@ -8686,9 +8689,10 @@ fn load_query_sel(
                 // the same outfit keeps the sliders; `--body` keeps its shape)
                 info.body_preset = preset_shape(&ws.game, o.body_shape.as_deref(), &o.body_preset_items);
                 let key = format!("{archive}#outfit:{prefix}#look={k}");
+                let has_preset = info.body_preset.is_some();
                 let mut last = BODY_PRESET_FOR.lock().unwrap();
-                if *last != key {
-                    *last = key;
+                if last.0 != key || (!last.1 && has_preset) {
+                    *last = (key, has_preset);
                     if !BODY_PINNED.load(std::sync::atomic::Ordering::Relaxed) {
                         *BODY_SHAPE.lock().unwrap() = info.body_preset.unwrap_or(NEUTRAL_BODY);
                     }

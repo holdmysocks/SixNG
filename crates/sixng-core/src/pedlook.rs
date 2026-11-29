@@ -2220,7 +2220,8 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
     // their own. Each goes on the part with its category's item category,
     // else on the part in that category's slot (whole-body meshes added below
     // included). Garment prints are not applied yet.
-    let decorations = crate::peddeco::get(&crate::export::game_root(a));
+    let game_root = crate::export::game_root(a);
+    let decorations = crate::peddeco::get(&game_root);
     let assign_decorations = |parts: &mut Vec<LookPart>, cats: &HashMap<String, u32>, vs: &[&Variation]| {
         let Some(cat) = decorations else { return };
         // a name is a record or a set of records ([`crate::peddeco::SET`])
@@ -2249,33 +2250,15 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
         let mut parts: Vec<LookPart> = Vec::new();
         let mut unresolved = Vec::new();
         let mut not_shown = Vec::new();
-        let mut body_shape = None;
         // the game applies the kits in include order (each kit's items
-        // gathered from its own parent chain in key order, fn 0x3e47f90)
-        // and sets each rig input to the item's value, so a later item wins
-        // (fn 0x4f95310)
-        let mut body_preset_items: Vec<String> = Vec::new();
+        // gathered from its own parent chain in key order) and sets each rig
+        // input to the item's value, so a later item wins
+        let (body_shape, body_preset_items) = collect_body_preset_items(&vs, |h| crate::bodyshape::item_sets_body_shape(&game_root, h));
         let mut strand_colours: Vec<(String, String)> = Vec::new();
         for v in &vs {
             for c in v.parts.iter().filter_map(|p| p.strand_colour.clone()) {
                 if !strand_colours.iter().any(|x| x.0 == c.0) {
                     strand_colours.push(c);
-                }
-            }
-            // the preset's profile word (e.g. `Average`) is the tag under key
-            // c2cfc00a; other tags of a preset variation are its gender and
-            // flags (`female`, `true`), not a shape
-            if v.tags.values().flatten().any(|w| w == "BodyShapePreset") {
-                if let Some(w) = v.tags.get("c2cfc00a").and_then(|w| w.first()) {
-                    body_shape = Some(w.clone());
-                }
-                // the shape itself: the preset items its body-shape kits
-                // name (the word above is only a label: Lucia's and
-                // Jason's `Skinny` presets set weight -0.2 and -0.4)
-                for p in &v.parts {
-                    for k in crate::bodyshape::PRESET_ITEM_KEYS {
-                        body_preset_items.extend(p.tags.get(&format!("{k:08x}")).into_iter().flatten().cloned());
-                    }
                 }
             }
             for p in &v.parts {
@@ -2419,6 +2402,59 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
         }
     }
     Ok(Look { model: model.to_string(), resource: format!("{}@{:x}", a.id, row.resource), fit, outfits, other_variations, note: None })
+}
+
+/// Gather an outfit's body-shape profile word (`c2cfc00a`) and `anim.rpf`
+/// preset item hashes from its flattened variations:
+/// 1. Included `BodyShapePreset` variations contribute their profile word and
+///    all `PRESET_ITEM_KEYS` tags on their parts in include order.
+/// 2. Any variation's own `PropertyTags` or non-`BodyShapePreset` parts can
+///    also carry `PRESET_ITEM_KEYS` (specifically `179c8d5c`) setting
+///    body-shape controls (such as `gcheadscale` or per-outfit body overrides).
+///    Those are filtered by `sets_body` so non-body-shape (garment/accessory)
+///    rig presets are excluded, and appended after included `BodyShapePreset`
+///    items so outfit-level overrides win.
+fn collect_body_preset_items(vs: &[&Variation], sets_body: impl Fn(&str) -> bool) -> (Option<String>, Vec<String>) {
+    let mut body_shape = None;
+    let mut items: Vec<String> = Vec::new();
+    let mut extra: Vec<String> = Vec::new();
+    let keys: [String; 5] = crate::bodyshape::PRESET_ITEM_KEYS.map(|k| format!("{k:08x}"));
+    for v in vs {
+        let is_bsp = v.tags.values().flatten().any(|w| w == "BodyShapePreset");
+        if is_bsp {
+            if let Some(w) = v.tags.get("c2cfc00a").and_then(|w| w.first()) {
+                body_shape = Some(w.clone());
+            }
+            for p in &v.parts {
+                for k in &keys {
+                    items.extend(p.tags.get(k).into_iter().flatten().cloned());
+                }
+            }
+        } else {
+            for p in &v.parts {
+                for k in &keys {
+                    for h in p.tags.get(k).into_iter().flatten() {
+                        if sets_body(h) && !extra.contains(h) {
+                            extra.push(h.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for k in &keys {
+            for h in v.tags.get(k).into_iter().flatten() {
+                if sets_body(h) && !extra.contains(h) {
+                    extra.push(h.clone());
+                }
+            }
+        }
+    }
+    for h in extra {
+        if !items.contains(&h) {
+            items.push(h);
+        }
+    }
+    (body_shape, items)
 }
 
 #[cfg(test)]
@@ -2688,5 +2724,60 @@ mod tests {
         assert_eq!(cast.get(&joaat("beta")), Some(&(0x1111_2222, 2)));
         assert_eq!(cast.get(&joaat("gamma")), Some(&(0x3333_4444, 1)));
         assert!(!cast.contains_key(&joaat("gone")));
+    }
+
+    #[test]
+    fn collect_body_preset_items_includes_variation_and_non_bsp_body_overrides() {
+        let empty_part = |tags: BTreeMap<String, Vec<String>>| crate::wardrobe::Part {
+            item: "1".into(),
+            category: None,
+            name: None,
+            drawable: None,
+            tex_remap: vec![],
+            tags,
+            tint: None,
+            named: None,
+            guid: None,
+            colour: None,
+            colour_tag: None,
+            hair_preset: None,
+            layer_set: None,
+            strand_colour: None,
+            preset: None,
+            state: "0".into(),
+            skins: vec![],
+            decorations: vec![],
+            category_hash: 0,
+            candidates: BTreeMap::new(),
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            state_guids: vec![],
+        };
+        // Root outfit variation carries an outfit-level 179c8d5c body override (6fa91f56)
+        // plus an unrelated garment rig preset (deadbeef), and a non-BSP part with gcheadscale (ed10e0d7).
+        let root = Variation {
+            id: "5d262bb0".into(),
+            scale: serde_json::Value::Null,
+            tags: BTreeMap::from([("179c8d5c".into(), vec!["deadbeef".into(), "6fa91f56".into()])]),
+            parts: vec![empty_part(BTreeMap::from([("179c8d5c".into(), vec!["ed10e0d7".into(), "cafebabe".into()])]))],
+            includes: vec!["9a87447a".into()],
+        };
+        // Included BodyShapePreset variation carries base preset 63c708e9.
+        let bsp = Variation {
+            id: "9a87447a".into(),
+            scale: serde_json::Value::Null,
+            tags: BTreeMap::from([
+                ("2d497cdb".into(), vec!["BodyShapePreset".into()]),
+                ("c2cfc00a".into(), vec!["Average".into()]),
+            ]),
+            parts: vec![empty_part(BTreeMap::from([("36313cc7".into(), vec!["63c708e9".into()])]))],
+            includes: vec![],
+        };
+        let sets_body = |h: &str| matches!(h, "6fa91f56" | "ed10e0d7");
+        let (word, items) = collect_body_preset_items(&[&root, &bsp], sets_body);
+        assert_eq!(word.as_deref(), Some("Average"));
+        // Base BodyShapePreset comes first; outfit-level overrides follow so they win; non-body presets are excluded.
+        assert_eq!(items, vec!["63c708e9".to_string(), "ed10e0d7".to_string(), "6fa91f56".to_string()]);
     }
 }

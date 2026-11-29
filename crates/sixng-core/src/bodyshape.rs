@@ -27,6 +27,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+/// Process-wide cache that stores `Ok(T)` permanently but never caches `Err`,
+/// so indexing `anim.rpf` or `common.rpf` mid-session takes effect on the next
+/// call without restarting.
+struct RetryOnce<T: 'static>(Mutex<Option<&'static T>>);
+
+impl<T: 'static> RetryOnce<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get_or_try_init(&self, f: impl FnOnce() -> Result<T, String>) -> Result<&'static T, String> {
+        let mut guard = self.0.lock().unwrap();
+        if let Some(v) = *guard {
+            return Ok(v);
+        }
+        let v = f()?;
+        let leaked: &'static T = Box::leak(Box::new(v));
+        *guard = Some(leaked);
+        Ok(leaked)
+    }
+}
+
 /// A bone channel of a rig's input or output list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
@@ -473,17 +495,17 @@ pub const CONTROLS: &[(&str, u32, Option<u32>)] = &[
     ("gchipwidth", 0x6c83d62b, None),
     ("gchipheight", 0xa64a2b22, Some(0xee16a69c)),
     // the rig scales BM_Head by 1 + v on both sides: 2.0 at 1 (9c978205),
-    // 0.01 at -1 (5ebebbe7); no preset item sets either side. Values stop
-    // at HEAD_SCALE_MIN (`control_min`).
+    // 0.01 at -1 (5ebebbe7). Several wardrobe variations/items set positive
+    // values (0.0225..0.25) via tag 179c8d5c. Negative values stop at
+    // HEAD_SCALE_MIN (`control_min`).
     ("gcheadscale", 0x9c978205, Some(0x5ebebbe7)),
     ("gcmusclebiceps", 0xc0fd5915, None),
     ("gcmuscletriceps", 0xa981e727, None),
 ];
 
 /// Lowest head scale (`gcheadscale`): the rig scales the head by 1 + v, so
-/// -1 shrinks it to 1 % (out of sight) and +1 doubles it. No preset sets
-/// head scale; the range stops at half size, as far below normal as +1 is
-/// above it (x 0.5 against x 2).
+/// -1 shrinks it to 1 % (out of sight) and +1 doubles it. The negative range
+/// stops at half size, as far below normal as +1 is above it (x 0.5 against x 2).
 pub const HEAD_SCALE_MIN: f32 = -0.5;
 
 /// Lowest value of a shape control: -1, or 0 for controls with no input
@@ -598,14 +620,35 @@ pub fn preset_items(game_root: &Path, items: &[String]) -> Result<Vec<(String, f
 }
 
 /// An outfit's body-shape preset: its preset items (`Outfit::body_preset_items`)
-/// when it has any, else its profile word through the body-type XML
-/// (`preset_controls`); `None` when it has neither.
+/// when it has any (falling back to its profile word through the body-type XML
+/// if `anim.rpf` is not indexed yet), else its profile word (`preset_controls`);
+/// `None` when it has neither.
 pub fn outfit_preset(game_root: &Path, word: Option<&str>, items: &[String]) -> Option<Result<Vec<(String, f32)>, String>> {
     if !items.is_empty() {
-        Some(preset_items(game_root, items))
+        match preset_items(game_root, items) {
+            Ok(v) => Some(Ok(v)),
+            Err(e) => match word.map(|w| preset_controls(game_root, w)) {
+                Some(Ok(v)) => Some(Ok(v)),
+                _ => Some(Err(e)),
+            },
+        }
     } else {
         word.map(|w| preset_controls(game_root, w))
     }
+}
+
+/// True when a preset item's control list sets at least one control in [`CONTROLS`].
+pub fn item_list_sets_body_shape(controls: &[(u32, f32)]) -> bool {
+    controls.iter().any(|(n, _)| CONTROLS.iter().any(|c| crate::meta7a::joaat(c.0) == *n))
+}
+
+/// True when the preset item hash (8-digit hex) in `anim.rpf`'s `890b5009` PSO
+/// sets at least one control in [`CONTROLS`]. Returns `false` if `anim.rpf` is
+/// not indexed or the item only drives non-body-shape (garment/accessory) rigs.
+pub fn item_sets_body_shape(game_root: &Path, item_hex: &str) -> bool {
+    let Ok(h) = u32::from_str_radix(item_hex, 16) else { return false };
+    let Ok(table) = preset_item_table(game_root) else { return false };
+    table.get(&h).is_some_and(|list| item_list_sets_body_shape(list))
 }
 
 /// `preset_items` on a table of item hash -> (control hash, value).
@@ -632,10 +675,10 @@ pub fn preset_from_items(table: &HashMap<u32, Vec<(u32, f32)>>, items: &[String]
 }
 
 /// Preset items of the body-shape preset PSO in `anim.rpf` (the PSO holding
-/// struct 890b5009; read once): item hash -> (control hash, value).
+/// struct 890b5009; read once on success): item hash -> (control hash, value).
 fn preset_item_table(game_root: &Path) -> Result<&'static HashMap<u32, Vec<(u32, f32)>>, String> {
-    static T: OnceLock<Result<HashMap<u32, Vec<(u32, f32)>>, String>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: RetryOnce<HashMap<u32, Vec<(u32, f32)>>> = RetryOnce::new();
+    T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
         let ix = crate::scan::load_index(&ixp).map_err(|e| format!("anim.rpf index ({}): {e}; index anim.rpf first", ixp.display()))?;
@@ -658,8 +701,6 @@ fn preset_item_table(game_root: &Path) -> Result<&'static HashMap<u32, Vec<(u32,
         }
         Ok(t)
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// Map entries (struct 00000100) whose item is a preset (struct 890b5009).
@@ -680,10 +721,10 @@ fn preset_items_of(v: &serde_json::Value, out: &mut HashMap<u32, Vec<(u32, f32)>
     }
 }
 
-/// The body-type XML of `common.rpf` (read once).
+/// The body-type XML of `common.rpf` (read once on success).
 fn body_type_xml(game_root: &Path) -> Result<&'static str, String> {
-    static X: OnceLock<Result<String, String>> = OnceLock::new();
-    X.get_or_init(|| {
+    static X: RetryOnce<String> = RetryOnce::new();
+    X.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let ixp = crate::scan::index_path(&work.join("index"), "common.rpf");
         let ix = crate::scan::load_index(&ixp).map_err(|e| format!("common.rpf index ({}): {e}; index common.rpf first", ixp.display()))?;
@@ -698,8 +739,7 @@ fn body_type_xml(game_root: &Path) -> Result<&'static str, String> {
         }
         Err("body-type XML (CPedVariationBodyTypeManager) not found in common.rpf".into())
     })
-    .as_deref()
-    .map_err(|e| e.clone())
+    .map(String::as_str)
 }
 
 /// Rig input values (hash -> value) for control values.
@@ -1021,12 +1061,12 @@ pub fn dict_rig<'a>(r: &'a Resource, path: &str) -> Option<&'a [u8]> {
     None
 }
 
-/// The rig dictionary resource of `anim.rpf` (found once by probing the
-/// large resources in the anim.rpf index; the id is cached in the work
+/// The rig dictionary resource of `anim.rpf` (found once on success by probing
+/// the large resources in the anim.rpf index; the id is cached in the work
 /// directory as `index/anim.rigdict`).
 fn rig_dict(game_root: &Path) -> Result<&'static Resource, String> {
-    static D: OnceLock<Result<Resource, String>> = OnceLock::new();
-    D.get_or_init(|| {
+    static D: RetryOnce<Resource> = RetryOnce::new();
+    D.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
         let ix = crate::scan::load_index(&ixp).map_err(|e| format!("anim.rpf index ({}): {e}; index anim.rpf first", ixp.display()))?;
@@ -1054,8 +1094,6 @@ fn rig_dict(game_root: &Path) -> Result<&'static Resource, String> {
         }
         Err("body-shape rig dictionary not found in anim.rpf (index it again with this version)".into())
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 /// Rig path of the garment surface rig, which poses clothing helper bones
@@ -1074,20 +1112,20 @@ fn load(game_root: &Path, path: &str) -> Result<Rig, String> {
     parse_rig(blob).ok_or_else(|| format!("{path}: unexpected RIG0 layout"))
 }
 
-/// The LOD0 body-shape rig for a body (cached).
+/// The LOD0 body-shape rig for a body (cached on success).
 pub fn get(game_root: &Path, female: bool) -> Result<&'static Rig, String> {
-    static F: OnceLock<Result<Rig, String>> = OnceLock::new();
-    static M: OnceLock<Result<Rig, String>> = OnceLock::new();
+    static F: RetryOnce<Rig> = RetryOnce::new();
+    static M: RetryOnce<Rig> = RetryOnce::new();
     let cell = if female { &F } else { &M };
-    cell.get_or_init(|| load(game_root, rig_path(female))).as_ref().map_err(|e| e.clone())
+    cell.get_or_try_init(|| load(game_root, rig_path(female)))
 }
 
-/// The garment surface rig for a body (cached).
+/// The garment surface rig for a body (cached on success).
 pub fn get_garment(game_root: &Path, female: bool) -> Result<&'static Rig, String> {
-    static F: OnceLock<Result<Rig, String>> = OnceLock::new();
-    static M: OnceLock<Result<Rig, String>> = OnceLock::new();
+    static F: RetryOnce<Rig> = RetryOnce::new();
+    static M: RetryOnce<Rig> = RetryOnce::new();
     let cell = if female { &F } else { &M };
-    cell.get_or_init(|| load(game_root, garment_rig_path(female))).as_ref().map_err(|e| e.clone())
+    cell.get_or_try_init(|| load(game_root, garment_rig_path(female)))
 }
 
 /// Rig path of the canonical human mouth rig (`Mouth_Shapes_Male`), which
@@ -1108,11 +1146,11 @@ pub fn face_shapes_rig_path(female: bool) -> &'static str {
     }
 }
 
-/// The canonical face/mouth rig dictionary resource of `anim.rpf` (cached as
-/// `index/anim.facerigdict`).
+/// The canonical face/mouth rig dictionary resource of `anim.rpf` (cached on
+/// success as `index/anim.facerigdict`).
 fn face_rig_dict(game_root: &Path) -> Result<&'static Resource, String> {
-    static D: OnceLock<Result<Resource, String>> = OnceLock::new();
-    D.get_or_init(|| {
+    static D: RetryOnce<Resource> = RetryOnce::new();
+    D.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
         let ix = crate::scan::load_index(&ixp).map_err(|e| format!("anim.rpf index ({}): {e}; index anim.rpf first", ixp.display()))?;
@@ -1140,8 +1178,6 @@ fn face_rig_dict(game_root: &Path) -> Result<&'static Resource, String> {
         }
         Err("face rig dictionary (anim.facerigdict) not found in anim.rpf".into())
     })
-    .as_ref()
-    .map_err(|e| e.clone())
 }
 
 fn load_face(game_root: &Path, path: &str) -> Result<Rig, String> {
@@ -1150,18 +1186,18 @@ fn load_face(game_root: &Path, path: &str) -> Result<Rig, String> {
     parse_rig(blob).ok_or_else(|| format!("{path}: unexpected RIG0 layout"))
 }
 
-/// The canonical human mouth rig (`Mouth_Shapes_Male`, cached).
+/// The canonical human mouth rig (`Mouth_Shapes_Male`, cached on success).
 pub fn get_mouth(game_root: &Path) -> Result<&'static Rig, String> {
-    static R: OnceLock<Result<Rig, String>> = OnceLock::new();
-    R.get_or_init(|| load_face(game_root, mouth_rig_path())).as_ref().map_err(|e| e.clone())
+    static R: RetryOnce<Rig> = RetryOnce::new();
+    R.get_or_try_init(|| load_face(game_root, mouth_rig_path()))
 }
 
-/// The canonical LOD0 face-shapes rig for a male or female ped (cached).
+/// The canonical LOD0 face-shapes rig for a male or female ped (cached on success).
 pub fn get_face_shapes(game_root: &Path, female: bool) -> Result<&'static Rig, String> {
-    static F: OnceLock<Result<Rig, String>> = OnceLock::new();
-    static M: OnceLock<Result<Rig, String>> = OnceLock::new();
+    static F: RetryOnce<Rig> = RetryOnce::new();
+    static M: RetryOnce<Rig> = RetryOnce::new();
     let cell = if female { &F } else { &M };
-    cell.get_or_init(|| load_face(game_root, face_shapes_rig_path(female))).as_ref().map_err(|e| e.clone())
+    cell.get_or_try_init(|| load_face(game_root, face_shapes_rig_path(female)))
 }
 
 /// Asset-registry property (`20e0f6ed` / wardrobe tag `12f85293`):
@@ -1679,5 +1715,26 @@ mod tests {
         // GM_Chest_Child inherited Y = 0.15 and sits at Z = 1.1 + 0.2 = 1.3
         let m1 = mats[1].expect("GM_Chest_Child inherited movement");
         assert!((m1[13] - 0.15).abs() < 1e-5 && (m1[14] - 1.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn retry_once_does_not_cache_errors() {
+        static CACHE: RetryOnce<u32> = RetryOnce::new();
+        let mut calls = 0u32;
+        assert!(CACHE.get_or_try_init(|| { calls += 1; Err("not indexed yet".into()) }).is_err());
+        assert_eq!(calls, 1);
+        assert_eq!(CACHE.get_or_try_init(|| { calls += 1; Ok(42) }).unwrap(), &42);
+        assert_eq!(calls, 2);
+        assert_eq!(CACHE.get_or_try_init(|| { calls += 1; Ok(99) }).unwrap(), &42);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn item_list_sets_body_shape_filters_non_body_presets() {
+        let j = crate::meta7a::joaat;
+        assert!(item_list_sets_body_shape(&[(j("gcheadscale"), 0.25)]));
+        assert!(item_list_sets_body_shape(&[(0x1234_5678, 1.0), (j("gcweightbelly"), 0.7)]));
+        assert!(!item_list_sets_body_shape(&[(0x0637_2b92, 0.0), (0x9ffe_dedc, 1.0)]));
+        assert!(!item_list_sets_body_shape(&[]));
     }
 }
