@@ -1,43 +1,61 @@
-//! Face compute graphs: the expression shape keys of ped heads and the
-//! expression formula solvers that drive them from facial clip controls.
+//! Face compute graphs: the expression shape keys of ped heads, the expression
+//! formula solvers that drive them from facial clip controls, and the neural
+//! graph-MLP facial deformers used on protagonist hero heads.
 //!
-//! Heads store no morph targets. The game deforms a face in two GPU stages run
-//! by the `compute_graph_ops` shaders:
+//! Heads store no morph targets. The game deforms a face on the GPU via the
+//! `compute_graph_ops` shaders in one of two pipelines described by each head's
+//! pipeline PSO (struct `051c6b17`, matched by `a280e9bd == joaat(<head>)` or
+//! `<head>_lod1`):
 //!
-//! 1. **Expression formula solver** (`ComputeScheme` TOC type 99 + `Formula`
-//!    `ComputeGraph` TOC type 95 / `ComputeGraphConstants` type 114, paired by
-//!    identical 64-bit TOC file id): a head's pipeline PSO (struct `051c6b17`,
-//!    matched by `a280e9bd == joaat(<head>)` or `<head>_lod1`) names its
-//!    primary solver scheme in field `5d3ccc68`. The `ComputeScheme` packs the
-//!    clip's `facialtranslation` (1-D float and 2-D `Vector2`) controls into a
-//!    flat input buffer, and the `Formula` graph (`op 0x4e`, optionally
-//!    followed by `op 0x0c` Clamp `[0, 1]`) runs a Wave32 expression bytecode
-//!    VM (`CS_FormulaOperation`) to compute one corrective weight per linear
-//!    network input.
-//! 2. **Linear blendshape network** (TOC types 95 and 114, paired by the
-//!    64-bit id at graph sys+0x48 / constants sys+0x20): expression weights in,
-//!    one xyz translation per driven face vertex out.
-//!    `ped_standard_head_cs:CS_BlendshapeTranslationsHSSGraphOutputExtract`
-//!    adds the output to the vertex (`pos = base + out[3 * gv ..]`, after the
-//!    identity delta) and `CS_ReconstructBlendshapeNormals` rebuilds normals.
+//! 1. **Two-stage linear blendshape pipeline** (all human heads):
+//!    - **Expression formula solver** (`ComputeScheme` TOC type 99 + `Formula`
+//!      `ComputeGraph` TOC type 95 / `ComputeGraphConstants` type 114, paired by
+//!      identical 64-bit TOC file id): `5d3ccc68` names the primary solver
+//!      scheme (`e61e77fb` names a secondary 78-input solver used on `*_full`
+//!      294/275-input networks). The `ComputeScheme` packs `facialtranslation`
+//!      controls into a flat input buffer, and the `Formula` graph (`op 0x4e`,
+//!      optionally followed by `op 0x0c` Clamp `[0, 1]`) runs a Wave32 bytecode
+//!      VM (`CS_FormulaOperation`) to compute one weight per linear basis input.
+//!    - **Linear blendshape network** (TOC types 95 and 114, paired by the
+//!      64-bit id at graph sys+0x48 / constants sys+0x20): expression weights in,
+//!      one xyz translation per driven face vertex out.
+//!      `ped_standard_head_cs:CS_BlendshapeTranslationsHSSGraphOutputExtract`
+//!      adds the output to the vertex (`pos = base + out[3 * gv ..]`, after the
+//!      identity delta) and `CS_ReconstructBlendshapeNormals` rebuilds normals.
+//! 2. **Single-stage neural graph-MLP deformer** (`051c6b17.c88c1a0e`, on
+//!    protagonist hero head variants at LOD0 = 5,154 verts / LOD1 = 1,287
+//!    verts): a 40-stage, 110-op FP16 hierarchical 11-region spatial graph-MLP
+//!    (`MatMul 0x2e`, `AddBroadcast 0x19`, `SiLU 0x0a`, `Gather 0x3c`,
+//!    `Mul 0x13`, `Add 0x11`, `Scatter 0x3d`, `Concat 0x35`) mapping the 158
+//!    facial rig controls directly to per-vertex xyz displacements.
 //!
 //! Graph system page: u32 0x10 = byte length of the op records, ptr 0x18 =
 //! first record (0x60). A record is u32 `stage << 8 | op` and a fixed number
 //! of u32 fields per op; a header whose op byte is 0 (`0xff00`) ends the
-//! list. Buffer handles end in 0x03 / 0x83; handle 3 is the output scratch
-//! buffer. A constant field holds `(offset / 16) << 7 | 2` into the
-//! constants' graphics page. Op ids are the exe's op enum (names by joaat):
+//! list. Buffer handles encode storage kind in the low 3 bits (`0` = input,
+//! `2` = constants, `3` = scratch/work, `5` = output) and byte offset in
+//! `handle >> 3` (16-byte aligned constants satisfy `(offset / 16) << 7 | 2`).
+//! Op ids are the engine's compute-graph op enum:
 //!
-//! | op   | name             | fields used                                   |
-//! |------|------------------|-----------------------------------------------|
-//! | 0x0b | (input upload)   | out                                           |
-//! | 0x2e | MatMul           | out, in, const, 1, K, N (fp16 K x N, no bias) |
-//! | 0x2f | Transpose_MatMul | out, in, const, 1, K, N (fp16 N x K)          |
-//! | 0x35 | Concat           | out, 2, 18, 1, 1, a, b                        |
-//! | 0x36 | Slice_Copy       | out, in, 2, width .. offset at 14, len at 19  |
-//! | 0x3c | Gather           | out, in, const (u32 indices), 2, 1, count     |
-//! | 0x43 | Place            | dst, src, dst offset, src offset, len         |
-//! | 0x44 | Place_Add        | the same, added                               |
+//! | op   | name             | fields used                                          |
+//! |------|------------------|------------------------------------------------------|
+//! | 0x01 | Zero             | dst, src, count (follows 0x0b Clamp on linear nets)  |
+//! | 0x08 | ReLU             | dst, src, count (used in spline/remapper graphs)     |
+//! | 0x0a | SiLU             | dst, src, count (`x / (1 + exp(-x))`)                |
+//! | 0x0b | Clamp (fp16)     | dst, src, count, min_f32, max_f32                    |
+//! | 0x0c | Clamp (fp32)     | dst, src, count, min_f32, max_f32                    |
+//! | 0x11 | Add              | dst, a, b, count                                     |
+//! | 0x13 | Mul              | dst, a, b, count                                     |
+//! | 0x19 | AddBroadcast     | dst, a `[rows, cols]`, b `[1, cols]`, rows, cols     |
+//! | 0x2e | MatMul           | dst, a, b, M, K, N (fp16 row-major K x N, no bias)   |
+//! | 0x2f | Transpose_MatMul | dst, a, b, M, K, N (fp16 N x K)                      |
+//! | 0x35 | Concat           | dst, .. a, b (row concatenation)                     |
+//! | 0x36 | Slice_Copy       | dst, src, 2, width .. offset at 14, len at 19        |
+//! | 0x3c | Gather           | dst, src, const (u32 indices), shapes, total, row_w  |
+//! | 0x3d | Scatter          | dst, base, const (u32 row indices), val, shapes      |
+//! | 0x43 | Place            | dst, src, dst offset, src offset, len                |
+//! | 0x44 | Place_Add        | the same, added                                      |
+//! | 0x4e | Formula          | Wave32 expression bytecode VM                        |
 //!
 //! There are no activation ops and no biases, so a face network is linear in
 //! its controls: control `i` at weight `w` moves the face by `w * basis[i]`,
@@ -498,6 +516,12 @@ const PSO_HEAD_PIPELINE: u32 = 0x051c_6b17;
 const FIELD_HEAD_NET: u32 = 0xa280_e9bd;
 /// Head pipeline field: primary `Formula` `ComputeScheme` id hash (`+0x10`).
 const FIELD_PRIMARY_FORMULA: u32 = 0x5d3c_cc68;
+/// Head pipeline field: secondary 78-input `Formula` `ComputeScheme` id hash
+/// (`0x339174cf` -> 294 outputs, `0x45dc9969` -> 275 outputs, `0x22e1f477` ->
+/// 265 outputs, `0xdc4bc645` -> 267 outputs), driving the `*_full` networks.
+const FIELD_SECONDARY_FORMULA: u32 = 0xe61e_77fb;
+/// Head pipeline field: protagonist neural graph-MLP `ComputeScheme` id hash.
+const FIELD_NEURAL_MLP: u32 = 0xc88c_1a0e;
 
 fn u16le(b: &[u8], o: usize) -> Option<u16> {
     b.get(o..o + 2).map(|x| u16::from_le_bytes(x.try_into().unwrap()))
@@ -942,11 +966,486 @@ impl FaceSolver {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Neural graph-MLP facial deformer (051c6b17.c88c1a0e, ComputeGraph op 0x2e)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MlpLoc {
+    Input(usize),
+    Const(usize),
+    Work(usize),
+    Output(usize),
+}
+
+impl MlpLoc {
+    fn parse(handle: u32) -> Option<Self> {
+        let byte_off = (handle >> 3) as usize;
+        if byte_off % 2 != 0 {
+            return None;
+        }
+        let elem = byte_off / 2;
+        match handle & 7 {
+            0 => Some(Self::Input(elem)),
+            2 => Some(Self::Const(elem)),
+            3 => Some(Self::Work(elem)),
+            5 => Some(Self::Output(elem)),
+            _ => None,
+        }
+    }
+
+    fn check_read(self, count: usize, in_len: usize, const_len: usize, work_len: usize, out_len: usize) -> Option<()> {
+        let end = match self {
+            Self::Input(o) => o.checked_add(count)? <= in_len,
+            Self::Const(o) => o.checked_add(count)? <= const_len,
+            Self::Work(o) => o.checked_add(count)? <= work_len,
+            Self::Output(o) => o.checked_add(count)? <= out_len,
+        };
+        end.then_some(())
+    }
+
+    fn check_write(self, count: usize, work_len: usize, out_len: usize) -> Option<()> {
+        let ok = match self {
+            Self::Work(o) => o.checked_add(count)? <= work_len,
+            Self::Output(o) => o.checked_add(count)? <= out_len,
+            Self::Input(_) | Self::Const(_) => false,
+        };
+        ok.then_some(())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MlpOp {
+    Silu { dst: MlpLoc, src: MlpLoc, count: usize },
+    Add { dst: MlpLoc, a: MlpLoc, b: MlpLoc, count: usize },
+    Mul { dst: MlpLoc, a: MlpLoc, b: MlpLoc, count: usize },
+    AddBroadcast { dst: MlpLoc, a: MlpLoc, b: MlpLoc, rows: usize, cols: usize },
+    MatMul { dst: MlpLoc, a: MlpLoc, b: MlpLoc, m: usize, k: usize, n: usize },
+    Concat { dst: MlpLoc, a: MlpLoc, b: MlpLoc, a_elems: usize, b_elems: usize },
+    Gather { dst: MlpLoc, src: MlpLoc, indices: Vec<u32>, row_w: usize },
+    Scatter { dst: MlpLoc, base: MlpLoc, indices: Vec<u32>, val: MlpLoc, dst_rows: usize, row_w: usize },
+}
+
+fn mlp_record_len(op: u8) -> Option<usize> {
+    Some(match op {
+        0x0a => 4,
+        0x11 | 0x13 => 5,
+        0x19 => 15,
+        0x2e => 24,
+        0x35 => 12,
+        0x3c => 25,
+        0x3d => 20,
+        _ => return None,
+    })
+}
+
+/// Decoded neural graph-MLP facial deformer (`051c6b17.c88c1a0e`).
+///
+/// Evaluates the 40-stage, 110-op FP16 hierarchical 11-region spatial graph-MLP
+/// used on protagonist hero head variants (`5,154` vertices at LOD0, `1,287` at
+/// LOD1), mapping facial rig controls directly to per-vertex xyz displacements.
+#[derive(Clone, Debug)]
+pub struct FaceMlp {
+    /// Pairs the graph with its constants resource (`sys+0x48` / `consts+0x20`).
+    pub id: u64,
+    /// Number of scalar input slots read by the network (e.g. `158`).
+    pub inputs: usize,
+    /// Number of output vertices (`outputs / 3`, e.g. `5,154` LOD0 or `1,287` LOD1).
+    pub vertices: usize,
+    /// Scratch/work buffer size in `f32` elements.
+    work_elems: usize,
+    /// Pre-decoded FP16 constants graphics page as `f32`s (indexed by `byte_off / 2`).
+    const_f32: Vec<f32>,
+    ops: Vec<MlpOp>,
+}
+
+/// Paired [`ComputeScheme`] + [`FaceMlp`] neural facial deformer for one head.
+#[derive(Clone, Debug)]
+pub struct MlpSolver {
+    pub scheme: ComputeScheme,
+    pub mlp: FaceMlp,
+}
+
+impl MlpSolver {
+    /// Pack clip `facialtranslation` controls into the neural MLP input buffer
+    /// and evaluate per-vertex 3D xyz displacements (`[f32; 3]` per vertex).
+    pub fn eval_controls(&self, controls: &HashMap<u32, [f32; 2]>) -> Vec<[f32; 3]> {
+        let mut buf = vec![0.0f32; self.scheme.total_inputs.max(self.mlp.inputs)];
+        for inp in &self.scheme.facial_inputs {
+            if inp.track != crate::facecontrols::FACIAL_TRANSLATION {
+                continue;
+            }
+            let Some(&vals) = controls.get(&inp.hash) else { continue };
+            for (c, &slot) in inp.slots.iter().enumerate() {
+                if let (Some(&v), Some(dst)) = (vals.get(c), buf.get_mut(slot as usize)) {
+                    *dst = v;
+                }
+            }
+        }
+        self.mlp.eval(&buf[..self.mlp.inputs])
+    }
+}
+
+/// Parse a neural graph-MLP `ComputeGraph` (starting with `op 0x2e`) together
+/// with its `ComputeGraphConstants` graphics page.
+pub fn parse_mlp(sys: &[u8], constants: &[u8]) -> Option<FaceMlp> {
+    if sys.len() < 0xc0 || u64le(sys, 0x18)? != 0x5000_0060 {
+        return None;
+    }
+    let n_bytes = u32le(sys, 0x10)? as usize;
+    let end = (0x60 + n_bytes).min(sys.len());
+    if end < 0xc0 || (u32le(sys, 0x60)? & 0xff) != 0x2e {
+        return None;
+    }
+    let id = u64le(sys, 0x48)?;
+    let work_bytes = u32le(sys, 0x34)? as usize;
+    let in_bytes = u32le(sys, 0x38)? as usize;
+    let out_bytes = u32le(sys, 0x40)? as usize;
+    if in_bytes == 0 || in_bytes % 2 != 0 || out_bytes == 0 || out_bytes % 6 != 0 {
+        return None;
+    }
+    let inputs = in_bytes / 2;
+    let out_elems = out_bytes / 2;
+    let vertices = out_elems / 3;
+    let const_elems = constants.len() / 2;
+
+    // First pass: decode op records and compute required work buffer length.
+    let n_words = (end - 0x60) / 4;
+    let mut words = Vec::with_capacity(n_words);
+    for k in 0..n_words {
+        words.push(u32le(sys, 0x60 + 4 * k)?);
+    }
+
+    let mut work_elems = work_bytes / 2;
+    let mut raw_ops: Vec<(u8, &[u32])> = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let op = (words[i] & 0xff) as u8;
+        if op == 0 {
+            break;
+        }
+        let len = mlp_record_len(op)?;
+        if i + len > words.len() {
+            return None;
+        }
+        raw_ops.push((op, &words[i..i + len]));
+        i += len;
+    }
+    if raw_ops.is_empty() {
+        return None;
+    }
+
+    let read_u32s = |handle: u32, count: usize| -> Option<Vec<u32>> {
+        if (handle & 7) != 2 {
+            return None;
+        }
+        let off = (handle >> 3) as usize;
+        let bytes = constants.get(off..off.checked_add(count.checked_mul(4)?)?)?;
+        Some(bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    };
+
+    // Grow work_elems if any op references a slightly padded tail element (e.g. aligned Mul/Add).
+    let bump_work = |loc: MlpLoc, cnt: usize, work_elems: &mut usize| -> Option<()> {
+        if let MlpLoc::Work(o) = loc {
+            *work_elems = (*work_elems).max(o.checked_add(cnt)?);
+        }
+        Some(())
+    };
+
+    // First scan to finalize work_elems, then build & bounds-check every MlpOp.
+    for &(op, w) in &raw_ops {
+        match op {
+            0x0a => {
+                let cnt = w[3] as usize;
+                bump_work(MlpLoc::parse(w[1])?, cnt, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[2])?, cnt, &mut work_elems)?;
+            }
+            0x11 | 0x13 => {
+                let cnt = w[4] as usize;
+                bump_work(MlpLoc::parse(w[1])?, cnt, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[2])?, cnt, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[3])?, cnt, &mut work_elems)?;
+            }
+            0x19 => {
+                let rows = (w[13] >> 16) as usize;
+                let cols = w[14] as usize;
+                let tot = rows.checked_mul(cols)?;
+                bump_work(MlpLoc::parse(w[1])?, tot, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[2])?, tot, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[3])?, cols, &mut work_elems)?;
+            }
+            0x2e => {
+                let (m, k, n) = (w[4] as usize, w[5] as usize, w[6] as usize);
+                bump_work(MlpLoc::parse(w[1])?, m.checked_mul(n)?, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[2])?, m.checked_mul(k)?, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[3])?, k.checked_mul(n)?, &mut work_elems)?;
+            }
+            0x35 => {
+                let (rw, r0, r1) = (w[9] as usize, w[10] as usize, w[11] as usize);
+                let (ae, be) = (r0.checked_mul(rw)?, r1.checked_mul(rw)?);
+                bump_work(MlpLoc::parse(w[1])?, ae.checked_add(be)?, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[6])?, ae, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[7])?, be, &mut work_elems)?;
+            }
+            0x3c => {
+                let (sr, dr, rw) = (w[5] as usize, w[11] as usize, w[24] as usize);
+                bump_work(MlpLoc::parse(w[1])?, dr.checked_mul(rw)?, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[2])?, sr.checked_mul(rw)?, &mut work_elems)?;
+            }
+            0x3d => {
+                let (dr, rw, vt) = (w[6] as usize, w[7] as usize, w[18] as usize);
+                bump_work(MlpLoc::parse(w[1])?, dr.checked_mul(rw)?, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[2])?, dr.checked_mul(rw)?, &mut work_elems)?;
+                bump_work(MlpLoc::parse(w[4])?, vt, &mut work_elems)?;
+            }
+            _ => return None,
+        }
+    }
+
+    // Cap scratch allocation defensively against corrupted headers.
+    if work_elems > 4 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut ops = Vec::with_capacity(raw_ops.len());
+    for &(op, w) in &raw_ops {
+        match op {
+            0x0a => {
+                let (dst, src, count) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[2])?, w[3] as usize);
+                dst.check_write(count, work_elems, out_elems)?;
+                src.check_read(count, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::Silu { dst, src, count });
+            }
+            0x11 => {
+                let (dst, a, b, count) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[2])?, MlpLoc::parse(w[3])?, w[4] as usize);
+                dst.check_write(count, work_elems, out_elems)?;
+                a.check_read(count, inputs, const_elems, work_elems, out_elems)?;
+                b.check_read(count, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::Add { dst, a, b, count });
+            }
+            0x13 => {
+                let (dst, a, b, count) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[2])?, MlpLoc::parse(w[3])?, w[4] as usize);
+                dst.check_write(count, work_elems, out_elems)?;
+                a.check_read(count, inputs, const_elems, work_elems, out_elems)?;
+                b.check_read(count, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::Mul { dst, a, b, count });
+            }
+            0x19 => {
+                let (dst, a, b) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[2])?, MlpLoc::parse(w[3])?);
+                let rows = (w[13] >> 16) as usize;
+                let cols = w[14] as usize;
+                let tot = rows.checked_mul(cols)?;
+                if tot == 0 {
+                    return None;
+                }
+                dst.check_write(tot, work_elems, out_elems)?;
+                a.check_read(tot, inputs, const_elems, work_elems, out_elems)?;
+                b.check_read(cols, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::AddBroadcast { dst, a, b, rows, cols });
+            }
+            0x2e => {
+                let (dst, a, b) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[2])?, MlpLoc::parse(w[3])?);
+                let (m, k, n) = (w[4] as usize, w[5] as usize, w[6] as usize);
+                if m == 0 || k == 0 || n == 0 {
+                    return None;
+                }
+                dst.check_write(m.checked_mul(n)?, work_elems, out_elems)?;
+                a.check_read(m.checked_mul(k)?, inputs, const_elems, work_elems, out_elems)?;
+                b.check_read(k.checked_mul(n)?, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::MatMul { dst, a, b, m, k, n });
+            }
+            0x35 => {
+                let (dst, a, b) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[6])?, MlpLoc::parse(w[7])?);
+                let (rw, r0, r1) = (w[9] as usize, w[10] as usize, w[11] as usize);
+                let (a_elems, b_elems) = (r0.checked_mul(rw)?, r1.checked_mul(rw)?);
+                dst.check_write(a_elems.checked_add(b_elems)?, work_elems, out_elems)?;
+                a.check_read(a_elems, inputs, const_elems, work_elems, out_elems)?;
+                b.check_read(b_elems, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::Concat { dst, a, b, a_elems, b_elems });
+            }
+            0x3c => {
+                let (dst, src) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[2])?);
+                let (src_rows, dst_rows, row_w) = (w[5] as usize, w[11] as usize, w[24] as usize);
+                if row_w == 0 {
+                    return None;
+                }
+                let indices = read_u32s(w[3], dst_rows)?;
+                if indices.iter().any(|&idx| idx as usize >= src_rows) {
+                    return None;
+                }
+                dst.check_write(dst_rows.checked_mul(row_w)?, work_elems, out_elems)?;
+                src.check_read(src_rows.checked_mul(row_w)?, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::Gather { dst, src, indices, row_w });
+            }
+            0x3d => {
+                let (dst, base, val) = (MlpLoc::parse(w[1])?, MlpLoc::parse(w[2])?, MlpLoc::parse(w[4])?);
+                let (dst_rows, row_w, val_tot) = (w[6] as usize, w[7] as usize, w[18] as usize);
+                if row_w == 0 || val_tot % row_w != 0 {
+                    return None;
+                }
+                let indices = read_u32s(w[3], val_tot)?;
+                if indices.iter().any(|&idx| idx as usize >= dst_rows) {
+                    return None;
+                }
+                let dst_elems = dst_rows.checked_mul(row_w)?;
+                dst.check_write(dst_elems, work_elems, out_elems)?;
+                base.check_read(dst_elems, inputs, const_elems, work_elems, out_elems)?;
+                val.check_read(val_tot, inputs, const_elems, work_elems, out_elems)?;
+                ops.push(MlpOp::Scatter { dst, base, indices, val, dst_rows, row_w });
+            }
+            _ => return None,
+        }
+    }
+
+    let const_f32: Vec<f32> = constants
+        .chunks_exact(2)
+        .map(|c| crate::groom::f16(u16::from_le_bytes([c[0], c[1]])))
+        .collect();
+
+    Some(FaceMlp { id, inputs, vertices, work_elems, const_f32, ops })
+}
+
+impl FaceMlp {
+    /// Evaluate the neural graph-MLP on a flat input slice (`inputs` floats)
+    /// and return per-vertex 3D xyz displacements (`vertices` entries).
+    pub fn eval(&self, inputs: &[f32]) -> Vec<[f32; 3]> {
+        let mut inp = vec![0.0f32; self.inputs];
+        let copy_n = inputs.len().min(self.inputs);
+        inp[..copy_n].copy_from_slice(&inputs[..copy_n]);
+        let mut work = vec![0.0f32; self.work_elems];
+        let mut out = vec![0.0f32; self.vertices * 3];
+        let mut tmp: Vec<f32> = Vec::new();
+
+        fn read_slice<'a>(loc: MlpLoc, len: usize, inp: &'a [f32], c: &'a [f32], w: &'a [f32], o: &'a [f32]) -> &'a [f32] {
+            match loc {
+                MlpLoc::Input(off) => &inp[off..off + len],
+                MlpLoc::Const(off) => &c[off..off + len],
+                MlpLoc::Work(off) => &w[off..off + len],
+                MlpLoc::Output(off) => &o[off..off + len],
+            }
+        }
+        fn write_slice(loc: MlpLoc, src: &[f32], w: &mut [f32], o: &mut [f32]) {
+            match loc {
+                MlpLoc::Work(off) => w[off..off + src.len()].copy_from_slice(src),
+                MlpLoc::Output(off) => o[off..off + src.len()].copy_from_slice(src),
+                MlpLoc::Input(_) | MlpLoc::Const(_) => {}
+            }
+        }
+
+        for op in &self.ops {
+            match op {
+                MlpOp::Silu { dst, src, count } => {
+                    tmp.clear();
+                    tmp.extend(
+                        read_slice(*src, *count, &inp, &self.const_f32, &work, &out)
+                            .iter()
+                            .map(|&x| {
+                                let xc = x.clamp(-20.0, 20.0);
+                                x / (1.0 + (-xc).exp())
+                            }),
+                    );
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+                MlpOp::Add { dst, a, b, count } => {
+                    let sa = read_slice(*a, *count, &inp, &self.const_f32, &work, &out);
+                    let sb = read_slice(*b, *count, &inp, &self.const_f32, &work, &out);
+                    tmp.clear();
+                    tmp.extend(sa.iter().zip(sb.iter()).map(|(&x, &y)| x + y));
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+                MlpOp::Mul { dst, a, b, count } => {
+                    let sa = read_slice(*a, *count, &inp, &self.const_f32, &work, &out);
+                    let sb = read_slice(*b, *count, &inp, &self.const_f32, &work, &out);
+                    tmp.clear();
+                    tmp.extend(sa.iter().zip(sb.iter()).map(|(&x, &y)| x * y));
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+                MlpOp::AddBroadcast { dst, a, b, rows, cols } => {
+                    let sa = read_slice(*a, rows * cols, &inp, &self.const_f32, &work, &out);
+                    let sb = read_slice(*b, *cols, &inp, &self.const_f32, &work, &out);
+                    tmp.clear();
+                    tmp.reserve(rows * cols);
+                    for row in sa.chunks_exact(*cols) {
+                        for (&x, &y) in row.iter().zip(sb.iter()) {
+                            tmp.push(x + y);
+                        }
+                    }
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+                MlpOp::MatMul { dst, a, b, m, k, n } => {
+                    let sa = read_slice(*a, m * k, &inp, &self.const_f32, &work, &out);
+                    let sb = read_slice(*b, k * n, &inp, &self.const_f32, &work, &out);
+                    tmp.clear();
+                    tmp.resize(m * n, 0.0);
+                    for row in 0..*m {
+                        let a_row = &sa[row * k..(row + 1) * k];
+                        let c_row = &mut tmp[row * n..(row + 1) * n];
+                        for (kk, &av) in a_row.iter().enumerate() {
+                            if av == 0.0 {
+                                continue;
+                            }
+                            let b_row = &sb[kk * n..(kk + 1) * n];
+                            for (dst_v, &bv) in c_row.iter_mut().zip(b_row.iter()) {
+                                *dst_v += av * bv;
+                            }
+                        }
+                    }
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+                MlpOp::Concat { dst, a, b, a_elems, b_elems } => {
+                    let sa = read_slice(*a, *a_elems, &inp, &self.const_f32, &work, &out);
+                    let sb = read_slice(*b, *b_elems, &inp, &self.const_f32, &work, &out);
+                    tmp.clear();
+                    tmp.reserve(a_elems + b_elems);
+                    tmp.extend_from_slice(sa);
+                    tmp.extend_from_slice(sb);
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+                MlpOp::Gather { dst, src, indices, row_w } => {
+                    let max_src = indices.iter().map(|&i| i as usize + 1).max().unwrap_or(0) * row_w;
+                    let ss = read_slice(*src, max_src, &inp, &self.const_f32, &work, &out);
+                    tmp.clear();
+                    tmp.reserve(indices.len() * row_w);
+                    for &idx in indices {
+                        let base = idx as usize * row_w;
+                        tmp.extend_from_slice(&ss[base..base + row_w]);
+                    }
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+                MlpOp::Scatter { dst, base, indices, val, dst_rows, row_w } => {
+                    let sb = read_slice(*base, dst_rows * row_w, &inp, &self.const_f32, &work, &out);
+                    let sv = read_slice(*val, indices.len(), &inp, &self.const_f32, &work, &out);
+                    tmp.clear();
+                    tmp.extend_from_slice(sb);
+                    for (e, (&row_idx, &v)) in indices.iter().zip(sv.iter()).enumerate() {
+                        let col = e % row_w;
+                        tmp[row_idx as usize * row_w + col] = v;
+                    }
+                    write_slice(*dst, &tmp, &mut work, &mut out);
+                }
+            }
+        }
+
+        out.chunks_exact(3)
+            .map(|c| {
+                let f = |v: f32| if v.is_finite() { v } else { 0.0 };
+                [f(c[0]), f(c[1]), f(c[2])]
+            })
+            .collect()
+    }
+}
+
 struct SolverIndex {
-    /// `joaat(<head_name>)` (or `<head_name>_lod1`) -> `ComputeScheme.id` hash.
+    /// `joaat(<head_name>)` (or `<head_name>_lod1`) -> primary `5d3ccc68` `ComputeScheme.id`.
     head_to_scheme: HashMap<u32, u32>,
+    /// `joaat(<head_name>)` -> secondary `e61e77fb` `ComputeScheme.id` (78-in `Formula`).
+    head_to_secondary: HashMap<u32, u32>,
+    /// `joaat(<head_name>)` -> neural graph-MLP `c88c1a0e` `ComputeScheme.id`.
+    head_to_mlp: HashMap<u32, u32>,
     /// `ComputeScheme.id` hash -> `(scheme_off, formula_graph_off, consts_off)`.
     scheme_triples: HashMap<u32, (u64, u64, u64)>,
+    /// `ComputeScheme.id` hash -> `(scheme_off, mlp_graph_off, consts_off)`.
+    mlp_triples: HashMap<u32, (u64, u64, u64)>,
 }
 
 fn pso_field_u32(p: &crate::pso::Pso, def: &crate::meta7a::StructDef, base: usize, hash: u32) -> Option<u32> {
@@ -968,6 +1467,8 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
 
             // 1. Scan small PSOs for head expression pipeline structs (`051c6b17`).
             let mut head_to_scheme: HashMap<u32, u32> = HashMap::new();
+            let mut head_to_secondary: HashMap<u32, u32> = HashMap::new();
+            let mut head_to_mlp: HashMap<u32, u32> = HashMap::new();
             for e in &ix.entries {
                 if e.kind != crate::classify::Kind::Pso || e.usize > 4096 {
                     continue;
@@ -977,65 +1478,86 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                 let Some(def) = p.structs.get(&PSO_HEAD_PIPELINE) else { continue };
                 for off in p.meta().objects(PSO_HEAD_PIPELINE) {
                     let net = pso_field_u32(&p, def, off, FIELD_HEAD_NET).unwrap_or(0);
+                    if net == 0 {
+                        continue;
+                    }
                     let scheme = pso_field_u32(&p, def, off, FIELD_PRIMARY_FORMULA).unwrap_or(0);
-                    if net != 0 && scheme != 0 {
+                    if scheme != 0 {
                         head_to_scheme.entry(net).or_insert(scheme);
+                    }
+                    let sec = pso_field_u32(&p, def, off, FIELD_SECONDARY_FORMULA).unwrap_or(0);
+                    if sec != 0 {
+                        head_to_secondary.entry(net).or_insert(sec);
+                    }
+                    let mlp = pso_field_u32(&p, def, off, FIELD_NEURAL_MLP).unwrap_or(0);
+                    if mlp != 0 {
+                        head_to_mlp.entry(net).or_insert(mlp);
                     }
                 }
             }
 
-            // 2. Index TOC asset_id groups holding a (ComputeScheme, Formula, Constants) triple.
+            // 2. Index TOC asset_id groups holding (ComputeScheme, Formula|MLP, Constants) triples.
             let mut scheme_triples: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+            let mut mlp_triples: HashMap<u32, (u64, u64, u64)> = HashMap::new();
             for offs in ids.values() {
                 if offs.len() < 3 {
                     continue;
                 }
                 let mut scheme_hit: Option<(u32, u64)> = None;
                 let mut formula_hit: Option<(u64, u64)> = None;
+                let mut mlp_hit: Option<(u64, u64)> = None;
                 let mut consts: HashMap<u64, u64> = HashMap::new();
                 for &o in offs {
                     let Some(e) = small.get(&o) else { continue };
                     let Ok(r) = crate::resource::Resource::load_sys(&a.path, e) else { continue };
                     if let Some(id) = constants_id(&r.sys) {
                         consts.insert(id, o);
-                    } else if r.sys.len() >= 0x78 && u64le(&r.sys, 0x18) == Some(0x5000_0060) && (u32le(&r.sys, 0x60).unwrap_or(0) & 0xff) == 0x4e {
-                        if let Some(gid) = u64le(&r.sys, 0x48) {
-                            formula_hit = Some((gid, o));
+                    } else if r.sys.len() >= 0x78 && u64le(&r.sys, 0x18) == Some(0x5000_0060) {
+                        let op0 = (u32le(&r.sys, 0x60).unwrap_or(0) & 0xff) as u8;
+                        if op0 == 0x4e {
+                            if let Some(gid) = u64le(&r.sys, 0x48) {
+                                formula_hit = Some((gid, o));
+                            }
+                        } else if op0 == 0x2e {
+                            if let Some(gid) = u64le(&r.sys, 0x48) {
+                                mlp_hit = Some((gid, o));
+                            }
                         }
                     } else if let Some(sc) = parse_scheme(&r.sys) {
                         scheme_hit = Some((sc.id, o));
                     }
                 }
-                if let (Some((sid, so)), Some((gid, fo))) = (scheme_hit, formula_hit) {
-                    if let Some(&co) = consts.get(&gid) {
-                        scheme_triples.insert(sid, (so, fo, co));
+                if let Some((sid, so)) = scheme_hit {
+                    if let Some((gid, fo)) = formula_hit {
+                        if let Some(&co) = consts.get(&gid) {
+                            scheme_triples.insert(sid, (so, fo, co));
+                        }
+                    }
+                    if let Some((gid, mo)) = mlp_hit {
+                        if let Some(&co) = consts.get(&gid) {
+                            mlp_triples.insert(sid, (so, mo, co));
+                        }
                     }
                 }
             }
 
-            Some(Arc::new(SolverIndex { head_to_scheme, scheme_triples }))
+            Some(Arc::new(SolverIndex {
+                head_to_scheme,
+                head_to_secondary,
+                head_to_mlp,
+                scheme_triples,
+                mlp_triples,
+            }))
         })
         .clone()
 }
 
-/// The facial expression formula solver for a ped head drawable (LOD0 or LOD1).
-/// Returns `None` when the head has no `051c6b17` pipeline PSO or `Formula`
-/// solver, or when the archive TOC cannot be read on this platform.
-pub fn solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
+fn load_formula_solver(a: &crate::game::ArchiveInfo, scheme_id: u32) -> Option<std::sync::Arc<FaceSolver>> {
     use std::sync::{Arc, Mutex, OnceLock};
     static SOLVERS: OnceLock<Mutex<HashMap<(String, u32), Option<Arc<FaceSolver>>>>> = OnceLock::new();
     let idx = solver_index(a)?;
     let t = archive_tables(a)?;
     let small = &t.1;
-    let lo = head_name.to_ascii_lowercase();
-    let scheme_id = if lod1 {
-        idx.head_to_scheme
-            .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
-            .or_else(|| idx.head_to_scheme.get(&crate::meta7a::joaat(&lo)))
-            .copied()?
-    } else {
-        *idx.head_to_scheme.get(&crate::meta7a::joaat(&lo))?
-    };
     let mut cache = SOLVERS.get_or_init(Default::default).lock().ok()?;
     cache
         .entry((a.id.clone(), scheme_id))
@@ -1049,6 +1571,78 @@ pub fn solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool
             Some(Arc::new(FaceSolver { scheme, formula }))
         })
         .clone()
+}
+
+/// The primary facial expression formula solver (`051c6b17.5d3ccc68`) for a ped
+/// head drawable (LOD0 or LOD1).
+pub fn solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
+    let idx = solver_index(a)?;
+    let lo = head_name.to_ascii_lowercase();
+    let scheme_id = if lod1 {
+        idx.head_to_scheme
+            .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
+            .or_else(|| idx.head_to_scheme.get(&crate::meta7a::joaat(&lo)))
+            .copied()?
+    } else {
+        *idx.head_to_scheme.get(&crate::meta7a::joaat(&lo))?
+    };
+    load_formula_solver(a, scheme_id)
+}
+
+/// The secondary 78-input facial formula solver (`051c6b17.e61e77fb`, e.g.
+/// `0x339174cf` 294-out / `0x45dc9969` 275-out) for a ped head drawable.
+pub fn secondary_solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
+    let idx = solver_index(a)?;
+    let lo = head_name.to_ascii_lowercase();
+    let scheme_id = if lod1 {
+        idx.head_to_secondary
+            .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
+            .or_else(|| idx.head_to_secondary.get(&crate::meta7a::joaat(&lo)))
+            .copied()?
+    } else {
+        *idx.head_to_secondary.get(&crate::meta7a::joaat(&lo))?
+    };
+    load_formula_solver(a, scheme_id)
+}
+
+/// Load a neural graph-MLP facial deformer by its `ComputeScheme.id` hash
+/// (`051c6b17.c88c1a0e`, e.g. `0x017fd0aa`, `0x9fd7fa79`, `0x8169507b`,
+/// `0xacae8ce2`).
+pub fn mlp_by_scheme_id(a: &crate::game::ArchiveInfo, scheme_id: u32) -> Option<std::sync::Arc<MlpSolver>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static MLPS: OnceLock<Mutex<HashMap<(String, u32), Option<Arc<MlpSolver>>>>> = OnceLock::new();
+    let idx = solver_index(a)?;
+    let t = archive_tables(a)?;
+    let small = &t.1;
+    let mut cache = MLPS.get_or_init(Default::default).lock().ok()?;
+    cache
+        .entry((a.id.clone(), scheme_id))
+        .or_insert_with(|| {
+            let &(so, mo, co) = idx.mlp_triples.get(&scheme_id)?;
+            let sr = crate::resource::Resource::load_sys(&a.path, small.get(&so)?).ok()?;
+            let mr = crate::resource::Resource::load_sys(&a.path, small.get(&mo)?).ok()?;
+            let cr = crate::resource::Resource::load(&a.path, small.get(&co)?).ok()?;
+            let scheme = parse_scheme(&sr.sys)?;
+            let mlp = parse_mlp(&mr.sys, &cr.gfx)?;
+            Some(Arc::new(MlpSolver { scheme, mlp }))
+        })
+        .clone()
+}
+
+/// The neural graph-MLP facial deformer (`051c6b17.c88c1a0e`) for a hero head
+/// drawable (LOD0 or LOD1), when one is attached in its `051c6b17` PSO.
+pub fn mlp_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<MlpSolver>> {
+    let idx = solver_index(a)?;
+    let lo = head_name.to_ascii_lowercase();
+    let scheme_id = if lod1 {
+        idx.head_to_mlp
+            .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
+            .or_else(|| idx.head_to_mlp.get(&crate::meta7a::joaat(&lo)))
+            .copied()?
+    } else {
+        *idx.head_to_mlp.get(&crate::meta7a::joaat(&lo))?
+    };
+    mlp_by_scheme_id(a, scheme_id)
 }
 
 #[cfg(test)]
@@ -1370,5 +1964,178 @@ mod tests {
         assert_eq!(labels[1].as_deref(), Some("face_jaw[1]"));
         assert_eq!(morph_index("face_042"), Some(42));
         assert_eq!(morph_index("pose_001"), None);
+    }
+
+    fn mlp_rec(out: &mut Vec<u32>, stage: u32, op: u8, fields: &[u32]) {
+        let len = mlp_record_len(op).unwrap();
+        out.push(stage << 8 | op as u32);
+        let mut f = fields.to_vec();
+        f.resize(len - 1, 0);
+        out.extend(f);
+    }
+
+    fn build_test_mlp() -> (Vec<u8>, Vec<u8>) {
+        // Constants layout (all 16-byte aligned byte offsets, encoded as (off << 3) | 2):
+        //   0x00: W0 [2x3] fp16 = [[1, 0, 0], [0, 2, 0]] (row-major: 1,0,0, 0,2,0)
+        //   0x10: bias_bcast [2x3] fp16 = [[0, 0, 1], [1, 0, 0]]
+        //   0x20: scale_mul [2x3] fp16 = [[2, 2, 2], [2, 2, 2]]
+        //   0x30: add_const [2x3] fp16 = [[0, 0, 0], [0, 0, 0.5]]
+        //   0x40: gather_idx [2] u32 = [1, 0] (swap rows 0 and 1)
+        //   0x50: scatter_base [2x3] fp16 = all zeros
+        //   0x60: scatter_idx [6] u32 = [1, 1, 1, 0, 0, 0] (scatter row 0->1, row 1->0)
+        //   0x80: zero_row [1x3] fp16 = [0, 0, 0]
+        //   0x90: final_gather_idx [2] u32 = [0, 1] (pick zero row + scattered row 0)
+        let mut c = vec![0u8; 0xa0];
+        let put_f16 = |buf: &mut [u8], off: usize, vals: &[u16]| {
+            for (i, &h) in vals.iter().enumerate() {
+                buf[off + 2 * i..off + 2 * i + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        };
+        let put_u32 = |buf: &mut [u8], off: usize, vals: &[u32]| {
+            for (i, &v) in vals.iter().enumerate() {
+                buf[off + 4 * i..off + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        // fp16: 0.0=0x0000, 0.5=0x3800, 1.0=0x3c00, 2.0=0x4000
+        put_f16(&mut c, 0x00, &[0x3c00, 0x0000, 0x0000, 0x0000, 0x4000, 0x0000]);
+        put_f16(&mut c, 0x10, &[0x0000, 0x0000, 0x3c00, 0x3c00, 0x0000, 0x0000]);
+        put_f16(&mut c, 0x20, &[0x4000; 6]);
+        put_f16(&mut c, 0x30, &[0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x3800]);
+        put_u32(&mut c, 0x40, &[1, 0]);
+        put_f16(&mut c, 0x50, &[0x0000; 6]);
+        put_u32(&mut c, 0x60, &[1, 1, 1, 0, 0, 0]);
+        put_f16(&mut c, 0x80, &[0x0000; 3]);
+        put_u32(&mut c, 0x90, &[0, 1]);
+
+        let hc = |off: u32| (off << 3) | 2;
+        let hw = |off: u32| (off << 3) | 3;
+
+        let mut ops = Vec::new();
+        // Stage 0: MatMul(1, 2, 3) -> work[0x00] = [in0, 2*in1, 0]
+        mlp_rec(&mut ops, 0, 0x2e, &[hw(0x00), 0, hc(0x00), 1, 2, 3, 2]);
+        // Stage 1: AddBroadcast [2, 3] = bias_bcast + work[0x00] -> work[0x10]
+        mlp_rec(&mut ops, 1, 0x19, &[hw(0x10), hc(0x10), hw(0x00), 0, 0, 0, 3, 0, 0, 0, 0, 0x1_0001, (2 << 16) | 1, 3]);
+        // Stage 2: SiLU in-place on work[0x10] (6 elems)
+        mlp_rec(&mut ops, 2, 0x0a, &[hw(0x10), hw(0x10), 6]);
+        // Stage 3: Gather swap rows [1, 0] -> work[0x20]
+        mlp_rec(&mut ops, 3, 0x3c, &[hw(0x20), hw(0x10), hc(0x40), 2, 2, 3, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 2, 3, 0, 0, 0, 0, 6, 3]);
+        // Stage 4: Mul by 2.0 -> work[0x20]
+        mlp_rec(&mut ops, 4, 0x13, &[hw(0x20), hw(0x20), hc(0x20), 6]);
+        // Stage 5: Add add_const -> work[0x20]
+        mlp_rec(&mut ops, 5, 0x11, &[hw(0x20), hw(0x20), hc(0x30), 6]);
+        // Stage 6: Scatter row 0->1, row 1->0 into work[0x30] (2x3)
+        mlp_rec(&mut ops, 6, 0x3d, &[hw(0x30), hc(0x50), hc(0x60), hw(0x20), 2, 2, 3, 0, 0, 0, 2, 2, 3, 0, 0, 0, 0, 6, 6]);
+        // Stage 7: Concat zero_row (1x3) + work[0x30] (2x3) -> work[0x40] (3x3)
+        mlp_rec(&mut ops, 7, 0x35, &[hw(0x40), 2, 2, 3, 1, hc(0x80), hw(0x30), 3, 3, 1, 2]);
+        // Stage 8: Final Gather [0, 1] -> output (handle 5, 2x3 = 2 vertices)
+        mlp_rec(&mut ops, 8, 0x3c, &[5, hw(0x40), hc(0x90), 2, 3, 3, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 2, 3, 0, 0, 0, 0, 6, 3]);
+        ops.push(0xff00);
+
+        let mut sys = vec![0u8; 0x60];
+        sys[0x10..0x14].copy_from_slice(&((ops.len() * 4) as u32).to_le_bytes());
+        sys[0x18..0x20].copy_from_slice(&0x5000_0060u64.to_le_bytes());
+        sys[0x34..0x38].copy_from_slice(&0x80u32.to_le_bytes()); // work_bytes
+        sys[0x38..0x3c].copy_from_slice(&4u32.to_le_bytes()); // 2 inputs * 2B
+        sys[0x40..0x44].copy_from_slice(&12u32.to_le_bytes()); // 2 verts * 3 * 2B
+        sys[0x48..0x50].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        sys.extend(ops.iter().flat_map(|w| w.to_le_bytes()));
+        (sys, c)
+    }
+
+    #[test]
+    fn parse_and_eval_mlp_exercises_all_8_ops() {
+        let (sys, c) = build_test_mlp();
+        let mlp = parse_mlp(&sys, &c).unwrap();
+        assert_eq!((mlp.id, mlp.inputs, mlp.vertices), (0xdead_beef, 2, 2));
+        // Input [1.0, 0.5]:
+        //   MatMul -> [1.0, 1.0, 0.0]
+        //   AddBroadcast -> row0=[1, 1, 1], row1=[2, 1, 0]
+        //   SiLU -> row0=[s1, s1, s1], row1=[s2, s1, 0]
+        //   Gather [1,0] -> row0=[s2, s1, 0], row1=[s1, s1, s1]
+        //   Mul 2 + Add [0,0,0; 0,0,0.5] -> row0=[2*s2, 2*s1, 0], row1=[2*s1, 2*s1, 2*s1+0.5]
+        //   Scatter [1,0] swaps back -> row0=[2*s1, 2*s1, 2*s1+0.5], row1=[2*s2, 2*s1, 0]
+        //   Concat zero + Gather [0, 1] -> vert0=[0,0,0], vert1=[2*s1, 2*s1, 2*s1+0.5]
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        let s1 = silu(1.0);
+        let out = mlp.eval(&[1.0, 0.5]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], [0.0, 0.0, 0.0]);
+        assert!((out[1][0] - 2.0 * s1).abs() < 1e-5);
+        assert!((out[1][1] - 2.0 * s1).abs() < 1e-5);
+        assert!((out[1][2] - (2.0 * s1 + 0.5)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mlp_solver_packs_facial_controls_into_mlp_inputs() {
+        let (sys, c) = build_test_mlp();
+        let mlp = parse_mlp(&sys, &c).unwrap();
+        let h_jaw = crate::meta7a::joaat("face_jaw");
+        let sc = parse_scheme(&build_test_scheme(0x017f_d0aa, &[(h_jaw, 2)])).unwrap();
+        let solver = MlpSolver { scheme: sc, mlp };
+        let mut ctrls = HashMap::new();
+        ctrls.insert(h_jaw, [1.0, 0.5]);
+        let out = solver.eval_controls(&ctrls);
+        let s1 = 1.0f32 / (1.0 + (-1.0f32).exp());
+        assert_eq!(out[0], [0.0, 0.0, 0.0]);
+        assert!((out[1][2] - (2.0 * s1 + 0.5)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parse_mlp_rejects_non_mlp_graphs_and_oob_indices() {
+        let (sys, mut c) = build_test_mlp();
+        // Non-0x2e first op rejected
+        let mut bad_sys = sys.clone();
+        bad_sys[0x60] = 0x4e;
+        assert!(parse_mlp(&bad_sys, &c).is_none());
+        // Out-of-bounds Gather index rejected (src_rows == 2, index 5 invalid)
+        c[0x40..0x44].copy_from_slice(&5u32.to_le_bytes());
+        assert!(parse_mlp(&sys, &c).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires retail game archives via SIXNG_GAME and SIXNG_WORK env vars"]
+    fn retail_protagonist_mlps_and_secondary_solvers_evaluate_cleanly() {
+        let game = std::path::PathBuf::from(std::env::var("SIXNG_GAME").expect("set SIXNG_GAME"));
+        let work = std::path::PathBuf::from(std::env::var("SIXNG_WORK").expect("set SIXNG_WORK"));
+        crate::names::set_work_dir(&work);
+        let archives = crate::game::discover(&game);
+        let packs = archives
+            .iter()
+            .find(|a| a.path.file_name().and_then(|s| s.to_str()) == Some("packs.rpf"))
+            .expect("packs.rpf archive");
+
+        for (sid, expected_verts) in [
+            (0x017f_d0aa, 5154usize),
+            (0x9fd7_fa79, 1287),
+            (0x8169_507b, 5154),
+            (0xacae_8ce2, 1287),
+        ] {
+            let t0 = std::time::Instant::now();
+            let solver = mlp_by_scheme_id(packs, sid).unwrap_or_else(|| panic!("MLP 0x{sid:08x} missing"));
+            assert_eq!(solver.mlp.inputs, 158);
+            assert_eq!(solver.mlp.vertices, expected_verts);
+            let neutral = solver.mlp.eval(&vec![0.0; 158]);
+            assert_eq!(neutral.len(), expected_verts);
+            let rms = (neutral.iter().map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sum::<f32>() / expected_verts as f32).sqrt();
+            assert!(rms < 1e-4, "MLP 0x{sid:08x} neutral rms {rms}");
+            let mut active = vec![0.0f32; 158];
+            for idx in [14, 20, 29, 33, 36, 41, 42, 44] {
+                active[idx] = 0.7;
+            }
+            let posed = solver.mlp.eval(&active);
+            let max_d = posed
+                .iter()
+                .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                .fold(0.0f32, f32::max);
+            assert!(max_d > 0.005 && max_d < 0.1, "MLP 0x{sid:08x} unexpected max displacement {max_d}");
+            eprintln!("MLP 0x{sid:08x}: verts={expected_verts} neutral_rms={rms:.6}m posed_max={:.2}mm elapsed={:?}", max_d * 1000.0, t0.elapsed());
+        }
+
+        let sec = secondary_solver_for_head(packs, "player_story000_00_head_fr1_lat_000_m", false)
+            .expect("secondary e61e77fb solver for player_story000_00");
+        assert_eq!((sec.scheme.id, sec.formula.inputs, sec.formula.outputs), (0x3391_74cf, 78, 294));
+        let sec2 = secondary_solver_for_head(packs, "player_story000_01_head_mr1_cau_000_m", false)
+            .expect("secondary e61e77fb solver for player_story000_01");
+        assert_eq!((sec2.scheme.id, sec2.formula.inputs, sec2.formula.outputs), (0x3391_74cf, 78, 294));
     }
 }
