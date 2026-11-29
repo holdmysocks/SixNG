@@ -140,6 +140,86 @@ impl Palette {
         let (a, b) = (px(x0), px(x0 + 1));
         [0, 1, 2].map(|k| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * f).round() as u8)
     }
+
+    /// Row `row` at direct texture coordinate `u = v / 255` across the full
+    /// palette width (clamp-to-edge bilinear, linear RGB), matching the game's
+    /// `ped_standard_animal` hardware sRGB palette sample (`v = (row + 0.5)/H`,
+    /// no `2..=55` remapping).
+    pub fn sample_direct(&self, row: u8, v: u8) -> [f32; 3] {
+        let y = (row as usize).min(self.h - 1);
+        let x = ((v as f32 / 255.0) * self.w as f32 - 0.5).clamp(0.0, (self.w - 1) as f32);
+        let x0 = x.floor() as usize;
+        let x1 = (x0 + 1).min(self.w - 1);
+        let f = x - x0 as f32;
+        let px = |xx: usize| {
+            let o = (y * self.w + xx) * 4;
+            [
+                srgb_to_linear(self.rgba[o]),
+                srgb_to_linear(self.rgba[o + 1]),
+                srgb_to_linear(self.rgba[o + 2]),
+            ]
+        };
+        let (a, b) = (px(x0), px(x1));
+        [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * f)
+    }
+}
+
+fn srgb_to_linear(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Colour an animal coat tint-mask texture (`diffusetex`, linear RGBA8) through
+/// a tint palette and its three row indices `[r0, r1, r2]` (`255` = off),
+/// matching `ped_standard_animal`:
+/// 1. If `r0 == 255`, skip all tinting and return `mask` unchanged.
+/// 2. `col = palette(G, r0)` (linear RGB, direct `u = G` in `[0, 1]`).
+/// 3. If `r1 != 255 && r1 != r0`, `col = lerp(col, palette(G, r1), R)`.
+/// 4. If `r2 != 255`, `col = lerp(col, palette(G, r2), B)`.
+///
+/// Outputs sRGB RGBA8, preserving the mask's alpha channel.
+pub fn bake_animal_tint(mask: &[u8], pal: &Palette, rows: [u8; 3]) -> Vec<u8> {
+    if rows[0] == 255 {
+        return mask.to_vec();
+    }
+    let build_lut = |row: u8| -> [[f32; 3]; 256] {
+        std::array::from_fn(|g| pal.sample_direct(row, g as u8))
+    };
+    let lut0 = build_lut(rows[0]);
+    let lut1 = (rows[1] != 255 && rows[1] != rows[0]).then(|| build_lut(rows[1]));
+    let lut2 = (rows[2] != 255).then(|| build_lut(rows[2]));
+    let mut out = Vec::with_capacity(mask.len());
+    for px in mask.chunks_exact(4) {
+        let g = px[1] as usize;
+        let mut c = lut0[g];
+        if let Some(l1) = &lut1 {
+            let w = px[0] as f32 / 255.0;
+            let c1 = l1[g];
+            for k in 0..3 {
+                c[k] += (c1[k] - c[k]) * w;
+            }
+        }
+        if let Some(l2) = &lut2 {
+            let w = px[2] as f32 / 255.0;
+            let c2 = l2[g];
+            for k in 0..3 {
+                c[k] += (c2[k] - c[k]) * w;
+            }
+        }
+        out.extend_from_slice(&[
+            linear_to_srgb(c[0]),
+            linear_to_srgb(c[1]),
+            linear_to_srgb(c[2]),
+            px[3],
+        ]);
+    }
+    out
 }
 
 /// Untile a palette texture (Gfx10 `SW_4KB_S`, one mip, 4-byte texels).
@@ -306,5 +386,49 @@ mod tests {
         let lin = untile(&raw, w, h).unwrap();
         let at = |x: usize, y: usize| lin[(y * w as usize + x) * 4];
         assert_eq!([at(0, 0), at(1, 0), at(2, 0), at(3, 0), at(0, 1)], [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn bake_animal_tint_follows_r0_r1_r2_order() {
+        // 4 x 3 palette: row 0 = pure red, row 1 = pure green, row 2 = pure blue (constant across u)
+        // except texel 3 of row 0 is white to verify direct u = G sampling past RAMP.1.
+        let (w, h) = (4, 3);
+        let mut rgba = vec![0u8; w * h * 4];
+        for x in 0..w {
+            let o0 = x * 4;
+            rgba[o0..o0 + 4].copy_from_slice(&[255, 0, 0, 255]);
+            let o1 = (w + x) * 4;
+            rgba[o1..o1 + 4].copy_from_slice(&[0, 255, 0, 255]);
+            let o2 = (2 * w + x) * 4;
+            rgba[o2..o2 + 4].copy_from_slice(&[0, 0, 255, 255]);
+        }
+        rgba[3 * 4..3 * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+        let p = Palette { w, h, rgba };
+
+        // 5 pixels:
+        // 0: R=0,   G=0,   B=0,   A=200 -> row 0 at u=0 (red, alpha preserved)
+        // 1: R=255, G=0,   B=0,   A=255 -> row 1 (green)
+        // 2: R=0,   G=0,   B=255, A=128 -> row 2 (blue, alpha preserved)
+        // 3: R=255, G=0,   B=255, A=255 -> r2 lerps after r1, so row 2 wins (blue)
+        // 4: R=0,   G=255, B=0,   A=255 -> row 0 at u=1 hits rightmost texel (white)
+        let mask = [
+            0, 0, 0, 200,
+            255, 0, 0, 255,
+            0, 0, 255, 128,
+            255, 0, 255, 255,
+            0, 255, 0, 255,
+        ];
+        assert_eq!(
+            bake_animal_tint(&mask, &p, [0, 1, 2]),
+            vec![
+                255, 0, 0, 200,
+                0, 255, 0, 255,
+                0, 0, 255, 128,
+                0, 0, 255, 255,
+                255, 255, 255, 255,
+            ]
+        );
+        // r0 == 255 skips all tinting
+        assert_eq!(bake_animal_tint(&mask, &p, [255, 1, 2]), mask.to_vec());
     }
 }

@@ -10059,9 +10059,14 @@ fn export_load_shaped(
     let stale_cloth = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| j.contains("739e3d0d") && !j.contains("shade_source"));
     // Cached character glow layers from before they stopped lighting by their colour map.
     let stale_glow = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| (j.contains("b8916043") || j.contains("2e920e9f")) && j.contains("\"colour_map\""));
-    // Cached animal parts from before part skins (eyes, tint-mask coats).
+    // Cached animal parts from before part skins (eyes, tint-mask coats, fish palettes).
     let stale_animal = e.name.as_deref().is_some_and(|n| sixng_core::partskin::animal_root(n).is_some())
-        && std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| !j.contains("\"part_skin\""));
+        && std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| {
+            !j.contains("\"part_skin\"")
+                || j.contains("not decoded: show G as grey")
+                || (j.contains("d00219c7") && j.contains("\"part_skin\": null"))
+                || (j.contains("295b85a9") && j.contains("\"part_skin\": null") && j.contains("BC1_UNORM\""))
+        });
     // Skin meshes are shared by many characters: baked decorations of an
     // earlier outfit must not stay in the cached export.
     let stale_deco = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| j.contains("\"decorations\""));

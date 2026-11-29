@@ -631,6 +631,8 @@ struct ShaderTextures {
     tint_palette: Option<Vec<[u8; 4]>>,
     /// Ped clothing colour baked from the shade map (`bake_ped_tint`).
     ped_tint: Option<serde_json::Value>,
+    /// Animal coat colour baked from a linear tint mask (`bake_animal_tint_png`).
+    animal_tint: Option<serde_json::Value>,
     /// `weapon` shaders: the model's layered-material preset and the base
     /// colour (sRGB) of each sub-material (`weapon_preset`); the preset is
     /// null when the weapon library names none for the model.
@@ -748,15 +750,17 @@ fn classify_shader(s: &crate::drawable::Shader, st: &ShaderTextures) -> serde_js
             c["alpha_note"] = format!("colour texture alpha is constant ({lo}-{hi}), not opacity: drawn opaque").into();
         }
     }
-    // Animal coats (`ped_standard_animal`) whose colour texture is in a
-    // linear format hold a tint mask, not a colour: R and B are patch masks
-    // and G the shading (cattle). The game colours it from the material
-    // preset's tint bytes; without them only G is usable.
-    let mask = s.name_hash == "295b85a9"
+    // Animal coats (`ped_standard_animal`, `ped_standard_iridescence`) whose
+    // colour texture is in a linear format hold a tint mask, not a colour:
+    // R and B are patch masks and G the palette u coordinate. When a matching
+    // preset palette was baked (`st.animal_tint`), `st.base` is already sRGB
+    // colour; only an unbaked mask stays flagged here.
+    let mask = st.animal_tint.is_none()
+        && (s.name_hash == "295b85a9" || s.name_hash == "d00219c7")
         && st.entries.iter().any(|e| e["role_guess"] == "base_color" && e["status"].as_str().is_some_and(|x| x.starts_with("ok")) && e["format"].as_str().is_some_and(|f| !f.ends_with("_SRGB")));
     if mask {
         c["tint_mask"] = true.into();
-        c["tint_mask_note"] = "the colour texture is a tint mask (R, B: patch masks; G: shading), coloured in game through a tint palette that is not decoded: show G as grey".into();
+        c["tint_mask_note"] = "the colour texture is a linear tint mask (R, B: patch masks; G: palette u), with no matching animal tint preset available: show G as grey".into();
     }
     // The two-layer vehicle shaders cover the whole car (body panels,
     // interior, mechanical parts). What colours each part is not decoded:
@@ -870,7 +874,16 @@ fn is_paint(s: &crate::drawable::Shader, st: &ShaderTextures) -> bool {
 
 /// Resolve each shader's texture references in the ttpf stores, write the
 /// decodable ones as shared PNGs, and pick base-colour and normal maps.
-fn link_textures(a: &ArchiveInfo, shaders: &[crate::drawable::Shader], r: &Resource, embedded: &[texture::TexInfo], model_dir: &Path, o: &ExportOptions, part: Option<&str>) -> Vec<ShaderTextures> {
+fn link_textures(
+    a: &ArchiveInfo,
+    shaders: &[crate::drawable::Shader],
+    r: &Resource,
+    embedded: &[texture::TexInfo],
+    model_dir: &Path,
+    o: &ExportOptions,
+    part: Option<&str>,
+    animal_tints: &[Option<(u32, [u8; 3])>],
+) -> Vec<ShaderTextures> {
     let set = crate::ttpf::global(&game_root(a));
     // Textures embedded in the model itself (tint palettes), by store key.
     let emb: std::collections::HashMap<u64, &texture::TexInfo> = embedded.iter().filter_map(|t| texture::embedded_hash(r, t).map(|h| (h, t))).collect();
@@ -882,7 +895,8 @@ fn link_textures(a: &ArchiveInfo, shaders: &[crate::drawable::Shader], r: &Resou
     };
     let mut out: Vec<ShaderTextures> = shaders
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(si, s)| {
             let mut st = ShaderTextures::default();
             let mut srgb_fallback: Option<Option<String>> = None; // first sRGB slot only
             let mut srgb_alpha = None;
@@ -1075,6 +1089,14 @@ fn link_textures(a: &ArchiveInfo, shaders: &[crate::drawable::Shader], r: &Resou
                 if let Some((p, rec)) = bake_ped_tint(&st, part, o, &tdir, &game_root(a)) {
                     st.base = Some(uri_of(&p));
                     st.ped_tint = Some(rec);
+                }
+            }
+            if o.png {
+                if let Some((pal_hash, rows)) = animal_tints.get(si).copied().flatten() {
+                    if let Some((p, rec)) = bake_animal_tint_png(&st, pal_hash, rows, o, &tdir, &game_root(a)) {
+                        st.base = Some(uri_of(&p));
+                        st.animal_tint = Some(rec);
+                    }
                 }
             }
             st
@@ -1426,6 +1448,48 @@ fn bake_ped_tint(st: &ShaderTextures, part: Option<&str>, o: &ExportOptions, tdi
     Some((p, rec))
 }
 
+/// Animal coat tint mask (`diffusetex`, linear RGBA8): colour through the
+/// material preset's `animal_tint_*` palette and three rows `[r0, r1, r2]`
+/// (`pedtint::bake_animal_tint`, matching `ped_standard_animal`). Writes
+/// `<mask>_atint_<palette>_<r0>_<r1>_<r2>.png` next to the store textures.
+fn bake_animal_tint_png(
+    st: &ShaderTextures,
+    pal_hash: u32,
+    rows: [u8; 3],
+    o: &ExportOptions,
+    tdir: &Path,
+    game: &Path,
+) -> Option<(PathBuf, serde_json::Value)> {
+    if rows[0] == 255 {
+        return None;
+    }
+    let src = st.entries.iter().find(|e| {
+        e["role_guess"] == "base_color"
+            && e["status"].as_str().is_some_and(|x| x.starts_with("ok"))
+            && e["png"].is_string()
+    })?;
+    let pals = crate::pedtint::palettes(game).ok()?;
+    let pal = pals.get(&pal_hash)?;
+    let mask_path = o.out.join(src["png"].as_str()?);
+    let stem = mask_path.file_stem()?.to_string_lossy();
+    let p = tdir.join(format!("{stem}_atint_{pal_hash:08x}_{:02x}_{:02x}_{:02x}.png", rows[0], rows[1], rows[2]));
+    if !p.exists() || (o.force && crate::ttpf::first_write_this_run(&p)) {
+        let img = image::open(&mask_path).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let baked = crate::pedtint::bake_animal_tint(img.as_raw(), pal, rows);
+        texture::save_png(&p, &baked, w, h).ok()?;
+    }
+    let rec = serde_json::json!({
+        "mask_texture": src["png"],
+        "png": rel(&o.out, &p),
+        "palette": format!("{pal_hash:08x}"),
+        "palette_name": crate::pedtint::palette_name(pal_hash),
+        "rows": rows,
+        "applied": "ped_standard_animal tint mask: col = palette(G, r0), lerp toward palette(G, r1) by R (if r1 != 255 and r1 != r0), lerp toward palette(G, r2) by B (if r2 != 255), sampled at direct u = G in linear space",
+    });
+    Some((p, rec))
+}
+
 fn rel(out: &Path, p: &Path) -> String {
     p.strip_prefix(out).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
@@ -1747,6 +1811,9 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                     if let Some(d) = &st.decorations {
                         m["decorations"] = d.clone();
                     }
+                    if let Some(t) = &st.animal_tint {
+                        m["animal_tint"] = t.clone();
+                    }
                     if st.base_uv != 0 {
                         m["base_uv"] = st.base_uv.into();
                     }
@@ -1780,7 +1847,7 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
             }
             if let Some((_, rec)) = head.as_ref().filter(|h| !h.1["preset"].is_null()) {
                 j["part_skin"] = rec.clone();
-                j["part_skin_note"] = "Animal parts: the colour texture comes from the part's material preset (packs.rpf meta, struct f795e8ba) when the drawable's own one is in no store or is a tint mask (cattle: R and B patch masks, G shading, coloured in game by the preset's tint bytes through a palette that is not decoded). preset: name hash of the preset used; slot_presets: how many presets (variations) the part has; replaced: the texture the drawable binds.".into();
+                j["part_skin_note"] = "Animal parts: the colour texture comes from the part's material preset (packs.rpf meta, struct f795e8ba) when the drawable's own one is in no store or is a linear tint mask. Ready-painted sRGB presets are linked directly; tint-mask presets are baked through their animal_tint_* palette using the ped_standard_animal formula (col = palette(G, r0), lerp toward palette(G, r1) by R, lerp toward palette(G, r2) by B at direct u = G). preset: name hash of the preset used; slot_presets: how many presets (variations) the part has; replaced: the texture the drawable binds.".into();
             } else if e.name.as_deref().is_some_and(|n| crate::partskin::animal_root(n).is_some()) {
                 // null: an animal part that needed no preset (dates the export)
                 j["part_skin"] = serde_json::Value::Null;
@@ -1866,8 +1933,14 @@ pub(crate) struct BuiltDrawable {
 /// `o.out`. `member`: `info` is one drawable-dictionary member
 /// (`drawable::select_member`), so geometries outside its models are left out.
 pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::DrawableInfo, dir: &Path, member: bool, o: &ExportOptions, item: &mut ExportedItem) -> BuiltDrawable {
-    let head = head_skin_shaders(a, e, &info.shaders, o, item).or_else(|| part_skin_shaders(a, e, &info.shaders, item));
-    let mut shader_tex = link_textures(a, head.as_ref().map_or(&info.shaders[..], |h| &h.0[..]), r, &info.embedded_textures, dir, o, e.name.as_deref());
+    let (head, animal_tints) = match head_skin_shaders(a, e, &info.shaders, o, item) {
+        Some(h) => (Some(h), Vec::new()),
+        None => match part_skin_shaders(a, e, &info.shaders, item) {
+            Some((sh, rec, tints)) => (Some((sh, rec)), tints),
+            None => (None, Vec::new()),
+        },
+    };
+    let mut shader_tex = link_textures(a, head.as_ref().map_or(&info.shaders[..], |h| &h.0[..]), r, &info.embedded_textures, dir, o, e.name.as_deref(), &animal_tints);
     // Weapons: the `weapon` shader binds no colour map; a part's colours are
     // those of its layered-material preset, one per sub-material, and a
     // vertex names its sub-material in the green byte of the raw colour
@@ -2194,6 +2267,9 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             }
             if let Some(t) = &st.ped_tint {
                 x["ped_tint"] = t.clone();
+            }
+            if let Some(t) = &st.animal_tint {
+                x["animal_tint"] = t.clone();
             }
             if let Some(w) = &st.weapon_preset {
                 x["weapon_preset"] = w.clone();
@@ -2680,8 +2756,14 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
 
 /// Shaders of an animal part with the colour texture of its material preset
 /// (`partskin`), where the drawable's own one is in no store or is a tint
-/// mask (a linear format), with the choice record for model.json.
-fn part_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Shader], item: &mut ExportedItem) -> Option<(Vec<crate::drawable::Shader>, serde_json::Value)> {
+/// mask (a linear format), with the choice record for model.json and per-shader
+/// `(palette, rows)` tints to bake when the chosen preset is a tint mask.
+fn part_skin_shaders(
+    a: &ArchiveInfo,
+    e: &Entry,
+    shaders: &[crate::drawable::Shader],
+    item: &mut ExportedItem,
+) -> Option<(Vec<crate::drawable::Shader>, serde_json::Value, Vec<Option<(u32, [u8; 3])>>)> {
     let name = e.name.as_deref()?;
     crate::partskin::animal_root(name)?;
     let set = crate::ttpf::global(&game_root(a));
@@ -2697,13 +2779,28 @@ fn part_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             return None;
         }
     };
+    let pals = crate::pedtint::palettes(&game_root(a)).ok();
+    let tintable = |p: &crate::partskin::Preset| {
+        !p.untinted()
+            && p.tint[0] != 255
+            && set.get(p.albedo).is_some()
+            && pals.as_ref().is_some_and(|ps| ps.contains_key(&p.palette))
+    };
     let mut recs = Vec::new();
+    let mut tints = Vec::with_capacity(shaders.len());
     let sh = shaders
         .iter()
         .map(|s| {
             let mut s = s.clone();
-            let Some(b) = bound(&s).filter(|&h| !painted(h)) else { return s };
-            let Some(c) = t.choose(name, b, painted) else { return s };
+            let Some(b) = bound(&s).filter(|&h| !painted(h)) else {
+                tints.push(None);
+                return s;
+            };
+            let Some(c) = t.choose_skin(name, b, painted, tintable) else {
+                tints.push(None);
+                return s;
+            };
+            tints.push(c.tinted.then_some((c.palette, c.tint)));
             for tx in s.textures.iter_mut() {
                 let new = if ALBEDO_PARAMS.contains(&tx.param_hash.as_str()) {
                     c.albedo
@@ -2720,15 +2817,16 @@ fn part_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                 "albedo": format!("{:016x}", c.albedo), "normal": format!("{:016x}", c.normal), "replaced": format!("{b:016x}"),
                 "replaced_was": if set.get(b).is_some() { "a tint mask (linear format)" } else { "in no store" },
                 "tint": c.tint, "tint_palette": format!("{:08x}", c.palette),
+                "tint_baked": c.tinted,
             }));
             s
         })
         .collect();
     if recs.is_empty() {
-        item.warnings.push("part skin: no preset with a painted colour texture for this part".into());
+        item.warnings.push("part skin: no preset with a painted or tint-mask colour texture for this part".into());
         return None;
     }
-    Some((sh, serde_json::json!({"preset": recs[0]["preset"], "shaders": recs})))
+    Some((sh, serde_json::json!({"preset": recs[0]["preset"], "shaders": recs}), tints))
 }
 
 /// Skin joints for a drawable. Normally the drawable's own skeleton, bone k =
