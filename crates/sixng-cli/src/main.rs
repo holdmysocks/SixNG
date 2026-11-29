@@ -1383,6 +1383,17 @@ fn game_root(cli: &Cli) -> Result<PathBuf> {
 }
 
 fn run(cli: &Cli, out: &Out) -> Result<()> {
+    // Standalone commands that operate solely on local files do not require a game directory.
+    if !cli.bench.bench {
+        if let Some(Cmd::RawDecode { input, dxgi, width, height, output }) = &cli.cmd {
+            let d = std::fs::read(input)?;
+            let f = sixng_core::texture::Fmt::from_dxgi(*dxgi);
+            let rgba = sixng_core::texture::to_rgba(f, &d, *width, *height)?;
+            sixng_core::texture::save_png(output, &rgba, *width, *height)?;
+            out.print(&json!({"ok": true}));
+            return Ok(());
+        }
+    }
     let game = game_root(cli)?;
     let ws = Workspace::new(&game, &cli.work);
     let pr = progress(cli.quiet);
@@ -3802,13 +3813,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             pr("export", banks.len() as u64, banks.len() as u64);
             out.print(&json!({"ok": true, "files": files.len(), "first": files.iter().take(20).collect::<Vec<_>>(), "errors": errors.len(), "first_errors": errors.iter().take(10).collect::<Vec<_>>(), "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::RawDecode { input, dxgi, width, height, output } => {
-            let d = std::fs::read(input)?;
-            let f = sixng_core::texture::Fmt::from_dxgi(*dxgi);
-            let rgba = sixng_core::texture::to_rgba(f, &d, *width, *height)?;
-            sixng_core::texture::save_png(output, &rgba, *width, *height)?;
-            out.print(&json!({"ok": true}));
-        }
+        Cmd::RawDecode { .. } => unreachable!("handled before game_root"),
         Cmd::Inspect { id } => {
             let (aid, _) = id.rsplit_once('@').ok_or_else(|| anyhow!("id must be <archive>@<hexoffset>"))?;
             let a = ws.resolve(aid)?;
