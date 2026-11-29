@@ -740,6 +740,17 @@ const BODY_BREASTS: usize = 25;
 /// shown under "Shape details".
 const BODY_DETAILS: usize = 26;
 
+/// Human-readable explanation when a character's full outfit list could not be
+/// loaded and the viewer fell back to its own parts (often head + hair only).
+pub(crate) fn outfit_fallback_hint(outfit_err: &str) -> String {
+    if outfit_err.contains("texture-users") || outfit_err.contains("texture_users") {
+        "Full character outfits need the texture-users index first: open the Textures tab → Build index (or Settings → Run setup again), then reopen this character. Showing this character's own parts only.".to_string()
+    } else {
+        let reason = outfit_err.strip_prefix("not used: ").unwrap_or(outfit_err);
+        format!("Full outfits could not be loaded ({reason}). Showing this character's own parts only.")
+    }
+}
+
 /// A body shape as `--body-shape` takes it: every control, `name=value`,
 /// comma separated.
 pub(crate) fn body_shape_spec(shape: &BodyShape) -> String {
@@ -2416,7 +2427,21 @@ impl ModelView {
 
     fn look_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let l = self.loaded.as_ref()?;
-        let look = l.look.as_ref()?;
+        let Some(look) = l.look.as_ref() else {
+            if let Some((_, p)) = l.base.split_once("#outfit:") {
+                if let Some(err) = l.info.get("outfit_list").and_then(|v| v.as_str()) {
+                    ui.horizontal(|ui| {
+                        ui.heading("Character");
+                        if ui.button("🎬 Open in scenes").on_hover_text("The Scenes tab, filtered to every cutscene with this character in the cast").clicked() {
+                            self.open_scenes = Some(p.split('#').next().unwrap_or(p).to_string());
+                        }
+                    });
+                    ui.colored_label(egui::Color32::from_rgb(230, 175, 95), outfit_fallback_hint(err));
+                    ui.separator();
+                }
+            }
+            return None;
+        };
         let mut reload = None;
         ui.horizontal(|ui| {
             ui.heading("Character");
@@ -2426,6 +2451,9 @@ impl ModelView {
                 }
             }
         });
+        if let Some(err) = l.info.get("outfit_list").and_then(|v| v.as_str()) {
+            ui.colored_label(egui::Color32::from_rgb(230, 175, 95), outfit_fallback_hint(err));
+        }
         egui::Grid::new("look_grid").num_columns(2).show(ui, |ui| {
             ui.label("Outfit");
             let text = |k: usize| format!("{}: {}", k + 1, look.labels.get(k).map(String::as_str).unwrap_or("?"));
@@ -8737,7 +8765,9 @@ fn load_query_sel(
                 // placeholders, and their grooms are linked by the
                 // placeholder's name, so they are drawn the same way.
                 if let Ok(t) = sixng_core::hairlink::get(&ws.work, &a, &ix.entries) {
-                    let mut info = LookInfo { model: prefix.to_string(), labels: vec!["own parts (not in the game's outfit list)".into()], ..Default::default() };
+                    let missing_tu = e.contains("texture-users") || e.contains("texture_users");
+                    let label = if missing_tu { "own parts (build texture-users index for full outfits)" } else { "own parts (not in the game's outfit list)" };
+                    let mut info = LookInfo { model: prefix.to_string(), labels: vec![label.into()], ..Default::default() };
                     for o in opts.iter().filter(|o| o.default) {
                         let Some(l) = t.by_placeholder(&o.name.to_ascii_lowercase()) else { continue };
                         let slot = sixng_core::pedlook::slot_of(&l.placeholder);
@@ -8745,7 +8775,11 @@ fn load_query_sel(
                         info.hair.push(HairPick { slot, placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown, colour: None, tone: None });
                     }
                     if !info.hair.is_empty() {
-                        info.notes.push("Not in the game's outfit list: its own parts, with the strand hair linked to its hair parts by name. No hair colour is stored for it here: the hair takes the picker's colour.".into());
+                        if missing_tu {
+                            info.notes.push(outfit_fallback_hint(&e));
+                        } else {
+                            info.notes.push("Not in the game's outfit list: its own parts, with the strand hair linked to its hair parts by name. No hair colour is stored for it here: the hair takes the picker's colour.".into());
+                        }
                         look_info = Some(info);
                     }
                 }
@@ -10846,6 +10880,14 @@ mod tests {
         let idx = aall.iter().position(|x| x == "--lod").unwrap();
         assert_eq!(aall[idx + 1], "all");
         assert!(!aall.iter().any(|x| x == "--obj"));
+    }
+
+    #[test]
+    fn outfit_fallback_hint_guides_missing_texture_users() {
+        let tu = super::outfit_fallback_hint("not used: texture-users index (work/index/texture_users.jsonl.gz) not found");
+        assert!(tu.contains("Textures tab") && tu.contains("Build index") && tu.contains("Run setup again"));
+        let other = super::outfit_fallback_hint("not used: no outfits for cs_nobody");
+        assert!(other.contains("no outfits for cs_nobody") && !other.contains("not used:"));
     }
 
     #[test]

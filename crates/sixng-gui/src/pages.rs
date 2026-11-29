@@ -12,6 +12,7 @@ pub struct Setup {
     pub open: bool,
     pub step: u8,
     pub index_all: bool,
+    pub tex_users: bool,
     pub link: bool,
     pub world: bool,
     pub bake: bool,
@@ -271,6 +272,10 @@ impl App {
                 let ws = self.ws();
                 let missing = self.rpf_archives().filter(|a| !ws.is_indexed(a)).count();
                 self.setup.index_all = missing > 0;
+                self.setup.tex_users = !Path::new(&self.work)
+                    .join("index")
+                    .join("texture_users.jsonl.gz")
+                    .exists();
                 self.setup.link = !Path::new(&self.work)
                     .join("index")
                     .join("archetype_links.json")
@@ -298,6 +303,10 @@ impl App {
         let indexed = self.rpf_archives().filter(|a| ws.is_indexed(a)).count();
         let (req, opt) = crate::bakejob::BakeJob::missing_inputs(&self.work);
         let baked = Path::new(&self.work).join("map").join("meta.json").exists();
+        let tex_users = Path::new(&self.work)
+            .join("index")
+            .join("texture_users.jsonl.gz")
+            .exists();
         let links = Path::new(&self.work)
             .join("index")
             .join("archetype_links.json")
@@ -305,6 +314,8 @@ impl App {
         let s = &mut self.setup;
         ui.checkbox(&mut s.index_all, format!("Index the archives ({indexed} of {total} done)"))
             .on_hover_text("Finds every file inside the archives and recovers names. Needed for everything else. About 10–30 minutes the first time, ~1 GB.");
+        ui.checkbox(&mut s.tex_users, format!("Index character outfits & texture links{}", if tex_users { " (done)" } else { "" }))
+            .on_hover_text("Builds texture_users.jsonl.gz (sixng texture-users): maps textures to models. Required for full character outfits, clothes, and the Textures tab's 'used by' lookup. A few minutes.");
         ui.checkbox(&mut s.link, format!("Link unnamed buildings to their models{}", if links { " (done)" } else { "" }))
             .on_hover_text("Matches map entries whose model name is unknown to the right model by shape. Optional; makes more of the map show up. A few minutes.");
         ui.checkbox(&mut s.world, format!("Export world data{}", if req.is_empty() { " (done)".to_string() } else { format!(" (missing: {})", req.join(", ")) }))
@@ -338,7 +349,7 @@ impl App {
                 self.setup.step = 0;
             }
             let any =
-                self.setup.index_all || self.setup.link || self.setup.world || self.setup.bake;
+                self.setup.index_all || self.setup.tex_users || self.setup.link || self.setup.world || self.setup.bake;
             if ui.add_enabled(any, egui::Button::new("Start ▶")).clicked() {
                 self.start_setup_jobs();
                 self.setup.step = 2;
@@ -361,6 +372,13 @@ impl App {
                 self.jobs
                     .enqueue("Index all archives", vec!["index".into()]),
                 "Index all archives".to_string(),
+            ));
+        }
+        if self.setup.tex_users {
+            ids.push((
+                self.jobs
+                    .enqueue("Index character outfits & texture links", vec!["texture-users".into()]),
+                "Index character outfits & texture links".to_string(),
             ));
         }
         if self.setup.link {
