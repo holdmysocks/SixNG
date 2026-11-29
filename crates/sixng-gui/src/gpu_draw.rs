@@ -36,7 +36,7 @@ use crate::render3d::Instance;
 /// Texture arrays one bind group may hold (array 0 is a white layer).
 pub const ARRAYS: u32 = 2048;
 /// Materials in the shared table.
-const MAT_CAP: u64 = 1 << 16;
+const MAT_CAP: u64 = 1 << 17;
 /// Frames a freed range or layer waits before it is handed out again (a
 /// frame recorded before the free may not be submitted yet).
 const HOLD_FRAMES: u64 = 3;
@@ -51,7 +51,7 @@ const ARRAY_BYTES: u64 = 64 << 20;
 /// Larger textures stay textures of their own (and their models draw the old way).
 const LAYER_MAX: u64 = 16 << 20;
 /// Layers of a class's first array; each later one doubles, up to the caps.
-const FIRST_LAYERS: u32 = 4;
+const FIRST_LAYERS: u32 = 16;
 
 /// Where the threads that touch the table are (hang diagnosis): one slot
 /// per thread kind, each holding an index into `SITES`.
@@ -418,6 +418,8 @@ struct Inner {
     rebuilds: (u32, u64),
     /// Models compact moved and their bytes, since the stats were last taken.
     moved: (u32, u64),
+    /// Empty texture arrays freed and their bytes, since the stats were last taken.
+    freed_arrays: (u32, u64),
 }
 
 /// The shared tables. Created with the map's renderer when the device can
@@ -535,6 +537,30 @@ impl Handle {
         if (k as u32) < self.n_mats && m.len() as u64 == self.shared.mat_bytes {
             let at = (self.mid0 as u64 + k as u64) * self.shared.row;
             self.shared.queue.write_buffer(&self.shared.mats, at, m);
+        }
+    }
+
+    /// Rewrite the eight texture slots of material `k` in place (texture
+    /// resolution upgrade without re-uploading geometry or instances).
+    #[allow(dead_code)]
+    pub fn write_tex_slots(&mut self, k: usize, slots: [u32; 8], need: u64) {
+        if (k as u32) < self.n_mats {
+            let at = (self.mid0 as u64 + k as u64) * self.shared.row + self.shared.mat_bytes;
+            self.shared.queue.write_buffer(&self.shared.mats, at, bytemuck::cast_slice(&slots));
+            self.need = self.need.max(need);
+        }
+    }
+
+    /// Rewrite both the uniform part and the eight texture slots of material `k`
+    /// in a single buffer write (e.g. upgrading from `base_only` to full PBR maps).
+    pub fn write_mat_and_slots(&mut self, k: usize, mat_u: &[u8], slots: [u32; 8], need: u64) {
+        if (k as u32) < self.n_mats && mat_u.len() as u64 == self.shared.mat_bytes {
+            let mut row = Vec::with_capacity(self.shared.row as usize);
+            row.extend_from_slice(mat_u);
+            row.extend_from_slice(bytemuck::cast_slice(&slots));
+            let at = (self.mid0 as u64 + k as u64) * self.shared.row;
+            self.shared.queue.write_buffer(&self.shared.mats, at, &row);
+            self.need = self.need.max(need);
         }
     }
     /// Write the model's instances (normal ones first, then fallbacks), each
@@ -731,6 +757,7 @@ impl Shared {
                 bg: None,
                 rebuilds: (0, 0),
                 moved: (0, 0),
+                freed_arrays: (0, 0),
             }),
         }))
     }
@@ -879,6 +906,42 @@ impl Shared {
         let (hg, hn) = (held(0), held(2));
         g.g.trim(&hg);
         g.n.trim(&hn);
+        // Reclaim empty texture arrays (all layers returned after HOLD_FRAMES
+        // and no pending Held::Layer referencing them) so VRAM is actually
+        // freed on eviction and texture resolution upgrades.
+        let held_arrs: Vec<usize> = g
+            .held
+            .iter()
+            .filter_map(|(_, h)| match h {
+                Held::Layer(s) => Some((*s >> 8) as usize),
+                _ => None,
+            })
+            .collect();
+        let mut reclaimed = false;
+        for a in 1..g.arrays.len() {
+            let empty = g.arrays[a]
+                .as_ref()
+                .is_some_and(|arr| arr.free.len() as u32 == arr.cap && !held_arrs.contains(&a));
+            if empty {
+                if let Some(arr) = g.arrays[a].take() {
+                    if let Some(list) = g.classes.get_mut(&arr.class) {
+                        list.retain(|&idx| idx != a);
+                        if list.is_empty() {
+                            g.classes.remove(&arr.class);
+                        }
+                    }
+                    g.freed_arrays.0 += 1;
+                    g.freed_arrays.1 += arr.class.layer_bytes() * arr.cap as u64;
+                    reclaimed = true;
+                }
+            }
+        }
+        while g.arrays.len() > 1 && g.arrays.last().is_some_and(|a| a.is_none()) {
+            g.arrays.pop();
+        }
+        if reclaimed {
+            g.gen += 1;
+        }
         if g.built != g.gen || g.bg.is_none() {
             let t = std::time::Instant::now();
             let n = g.arrays.len();
@@ -914,8 +977,10 @@ impl Shared {
         let (n_live, n_classes, n_mats) = (live.len(), g.classes.values().filter(|l| !l.is_empty()).count(), g.mats.used());
         drop(live);
         let r = std::mem::take(&mut g.rebuilds);
+        let fa = std::mem::take(&mut g.freed_arrays);
+        let freed = if fa.0 > 0 { format!(" ({} freed, {:.0} MB)", fa.0, mb(fa.1)) } else { String::new() };
         format!(
-            "pool {gn}+{nn} chunks {:.0}/{:.0} MB used ({} models moved, {:.0} MB), {} arrays ({} classes) {used}/{layers} layers {:.0}/{:.0} MB, {} materials, {} table rebuilds {:.1} ms",
+            "pool {gn}+{nn} chunks {:.0}/{:.0} MB used ({} models moved, {:.0} MB), {} arrays ({} classes) {used}/{layers} layers {:.0}/{:.0} MB{freed}, {} materials, {} table rebuilds {:.1} ms",
             mb(gu + nu),
             mb(gb + nb),
             moved.0,
@@ -1205,6 +1270,13 @@ mod tests {
         let c = Class { format: wgpu::TextureFormat::Bc1RgbaUnorm, w: 8, h: 8, mips: 2 };
         // 2x2 blocks of 8 bytes, then one block
         assert_eq!(c.layer_bytes(), 32 + 8);
+        let c7 = Class { format: wgpu::TextureFormat::Bc7RgbaUnormSrgb, w: 8, h: 8, mips: 2 };
+        // 2x2 blocks of 16 bytes, then one block
+        assert_eq!(c7.layer_bytes(), 64 + 16);
+        let c5 = Class { format: wgpu::TextureFormat::Bc5RgUnorm, w: 8, h: 8, mips: 2 };
+        assert_eq!(c5.layer_bytes(), 64 + 16);
+        let c4 = Class { format: wgpu::TextureFormat::Bc4RUnorm, w: 8, h: 8, mips: 2 };
+        assert_eq!(c4.layer_bytes(), 32 + 8);
         let c = Class { format: wgpu::TextureFormat::Rgba8Unorm, w: 4, h: 2, mips: 3 };
         assert_eq!(c.layer_bytes(), 32 + 8 + 4);
     }

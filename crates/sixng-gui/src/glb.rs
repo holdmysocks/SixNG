@@ -710,14 +710,68 @@ pub const BC_TEX: u32 = 64;
 pub static BC64_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub const BC64_CAP: u64 = 1 << 30;
 
-/// Read a `bc64` copy: "SXB1", alpha u8, level count u8, then per level
-/// width u32, height u32, byte length u32 and the blocks.
+/// Native GPU BCn textures streamed directly from `.ttpf` stores (bypassing PNG decode).
+pub static TEX_TTPF_BC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Extract the 64-bit `.ttpf` texture hash from a path like `.../ttpf/<16-hex>.png`.
+fn ttpf_hash_from_path(p: &Path) -> Option<u64> {
+    if p.parent()?.file_name()?.to_str()? != "ttpf" {
+        return None;
+    }
+    let stem = p.file_stem()?.to_str()?;
+    if stem.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(stem, 16).ok()
+}
+
+/// Stream native GPU block-compressed mips directly from `.ttpf` stores when
+/// `opts.bc` is enabled, skipping PNG decode, RGBA8 mipgen and CPU BC re-compression.
+///
+/// Accepts BC1/BC3/BC7 for any slot and BC5 for linear normal maps (where both
+/// WGSL and Metal 4 reconstruct tangent Z from XY). BC4 falls back to PNG so
+/// single-channel masks keep grayscale `(r, r, r, 1)` semantics.
+fn try_load_ttpf_bc(
+    p: &Path,
+    srgb: bool,
+    allow_bc5: bool,
+    opts: &LoadOpts,
+    ttpf: Option<&sixng_core::ttpf::TtpfSet>,
+) -> Option<(Vec<(u32, u32, Vec<u8>)>, crate::bc::Bc)> {
+    use crate::bc::BcFormat;
+    if !opts.bc {
+        return None;
+    }
+    let set = ttpf?;
+    let hash = ttpf_hash_from_path(p)?;
+    let (store, tx) = set.get(hash)?;
+    let (core_fmt, mips) = sixng_core::ttpf::decode_bc_mips(store, tx, opts.max_tex)?;
+    let fmt = BcFormat::from_core(core_fmt)?;
+    let ok = match fmt {
+        BcFormat::Bc1 | BcFormat::Bc3 | BcFormat::Bc7 => true,
+        BcFormat::Bc5 => allow_bc5 && !srgb,
+        BcFormat::Bc4 => false,
+    };
+    if !ok {
+        return None;
+    }
+    let mut dims = Vec::with_capacity(mips.len());
+    let mut levels = Vec::with_capacity(mips.len());
+    for (w, h, blocks) in mips {
+        dims.push((w, h, Vec::new()));
+        levels.push(blocks);
+    }
+    Some((dims, crate::bc::Bc { fmt, levels }))
+}
+
+/// Read a `bc64` copy: "SXB1", format tag u8 (0=BC1, 1=BC3, 2=BC4, 3=BC5, 4=BC7),
+/// level count u8, then per level width u32, height u32, byte length u32 and the blocks.
 fn read_bc(sp: &Path) -> Option<(Vec<(u32, u32, Vec<u8>)>, crate::bc::Bc)> {
     let b = std::fs::read(sp).ok()?;
     if b.len() < 6 || &b[..4] != b"SXB1" {
         return None;
     }
-    let alpha = b[4] != 0;
+    let fmt = crate::bc::BcFormat::from_tag(b[4])?;
     let n = b[5] as usize;
     let (mut o, mut dims, mut levels) = (6usize, Vec::with_capacity(n), Vec::with_capacity(n));
     let u =
@@ -729,12 +783,12 @@ fn read_bc(sp: &Path) -> Option<(Vec<(u32, u32, Vec<u8>)>, crate::bc::Bc)> {
         o += len;
         dims.push((w, h, Vec::new()));
     }
-    (n > 0).then_some((dims, crate::bc::Bc { alpha, levels }))
+    (n > 0).then_some((dims, crate::bc::Bc { fmt, levels }))
 }
 
 fn write_bc(sp: &Path, mips: &[(u32, u32, Vec<u8>)], bc: &crate::bc::Bc) {
     let mut out = b"SXB1".to_vec();
-    out.push(bc.alpha as u8);
+    out.push(bc.fmt.tag());
     out.push(bc.levels.len() as u8);
     for (m, l) in mips.iter().zip(&bc.levels) {
         for v in [m.0, m.1, l.len() as u32] {
@@ -807,132 +861,175 @@ pub struct LoadOpts {
     pub bc: bool,
 }
 
-pub fn load(path: &Path, out_root: &Path) -> Result<Model> {
-    load_with(path, out_root, &LoadOpts::default())
+/// Materials and images loaded from a GLB without reading its binary geometry chunk,
+/// used for in-place texture upgrades on resident GPU models.
+#[allow(dead_code)]
+pub struct ModelTextures {
+    pub images: Vec<Image>,
+    pub materials: Vec<Material>,
 }
 
-pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model> {
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let (j, bin) = split_glb(&bytes)?;
-    let d = Doc { j, bin };
-    let dir = path.parent().unwrap_or(Path::new("."));
-    // images
+/// Read only the JSON chunk of a GLB file without reading the binary geometry chunk.
+fn read_glb_json(path: &Path) -> Result<Value> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr)
+        .with_context(|| format!("read GLB header {}", path.display()))?;
+    if &hdr[0..4] != b"glTF" {
+        return Err(anyhow!("not a GLB"));
+    }
+    let jl = u32::from_le_bytes(hdr[12..16].try_into()?) as usize;
+    let mut jbuf = vec![0u8; jl];
+    f.read_exact(&mut jbuf)
+        .with_context(|| format!("read GLB json {}", path.display()))?;
+    Ok(serde_json::from_slice(&jbuf)?)
+}
+
+fn load_materials_and_images(
+    j: &Value,
+    dir: &Path,
+    out_root: &Path,
+    opts: &LoadOpts,
+    ttpf: Option<&sixng_core::ttpf::TtpfSet>,
+) -> (Vec<Image>, Vec<Material>) {
     let mut images: Vec<Image> = Vec::new();
     let mut img_by_key: HashMap<String, usize> = HashMap::new();
-    let mut add_img = |p: PathBuf, srgb: bool, images: &mut Vec<Image>| -> Option<usize> {
-        // the size cap is part of the key: a sharper copy is a separate texture
-        let key = format!("{}|{}|{}", p.display(), srgb, opts.max_tex);
-        if let Some(&i) = img_by_key.get(&key) {
-            return Some(i);
-        }
-        if opts.no_textures {
-            return None;
-        }
-        if opts
-            .skip_keys
-            .as_ref()
-            .is_some_and(|s| s.lock().unwrap().contains(&key))
-        {
-            images.push(Image {
-                key: key.clone(),
-                mips: Vec::new(),
-                srgb,
-                bc: None,
-            });
-            img_by_key.insert(key, images.len() - 1);
-            return Some(images.len() - 1);
-        }
-        use std::sync::atomic::Ordering::Relaxed;
-        let t_img = std::time::Instant::now();
-        let spbc = (opts.bc && opts.small_cache && opts.max_tex == BC_TEX)
-            .then(|| small_path_in(out_root, "bc64", &p).with_extension("bc"));
-        if let Some((mips, bc)) = spbc.as_ref().and_then(|sp| read_bc(sp)) {
-            TEX_T[0].fetch_add(1, Relaxed);
-            TEX_T[4].fetch_add(t_img.elapsed().as_micros() as u64, Relaxed);
-            images.push(Image {
+    let mut add_img =
+        |p: PathBuf, srgb: bool, allow_bc5: bool, images: &mut Vec<Image>| -> Option<usize> {
+            // the size cap is part of the key: a sharper copy is a separate texture
+            let key = format!("{}|{}|{}", p.display(), srgb, opts.max_tex);
+            if let Some(&i) = img_by_key.get(&key) {
+                return Some(i);
+            }
+            if opts.no_textures {
+                return None;
+            }
+            if opts
+                .skip_keys
+                .as_ref()
+                .is_some_and(|s| s.lock().unwrap().contains(&key))
+            {
+                images.push(Image {
+                    key: key.clone(),
+                    mips: Vec::new(),
+                    srgb,
+                    bc: None,
+                });
+                img_by_key.insert(key, images.len() - 1);
+                return Some(images.len() - 1);
+            }
+            use std::sync::atomic::Ordering::Relaxed;
+            let t_img = std::time::Instant::now();
+            let spbc = (opts.bc && opts.small_cache && opts.max_tex == BC_TEX)
+                .then(|| small_path_in(out_root, "bc64", &p).with_extension("bc"));
+            if let Some((mips, bc)) = spbc.as_ref().and_then(|sp| read_bc(sp)) {
+                TEX_T[0].fetch_add(1, Relaxed);
+                TEX_T[4].fetch_add(t_img.elapsed().as_micros() as u64, Relaxed);
+                images.push(Image {
+                    key: key.clone(),
+                    mips,
+                    srgb,
+                    bc: Some(bc),
+                });
+                img_by_key.insert(key, images.len() - 1);
+                return Some(images.len() - 1);
+            }
+            // Fast path: stream native BC1/BC3/BC5/BC7 mip chains directly from `.ttpf`
+            // without decoding PNG to RGBA8 or re-compressing on CPU.
+            if let Some((mips, bc)) = try_load_ttpf_bc(&p, srgb, allow_bc5, opts, ttpf) {
+                if let Some(sp) = spbc.as_ref() {
+                    if BC64_BYTES.load(Relaxed) < BC64_CAP {
+                        write_bc(sp, &mips, &bc);
+                    }
+                }
+                TEX_TTPF_BC.fetch_add(1, Relaxed);
+                TEX_T[0].fetch_add(1, Relaxed);
+                TEX_T[4].fetch_add(t_img.elapsed().as_micros() as u64, Relaxed);
+                images.push(Image {
+                    key: key.clone(),
+                    mips,
+                    srgb,
+                    bc: Some(bc),
+                });
+                img_by_key.insert(key, images.len() - 1);
+                return Some(images.len() - 1);
+            }
+            // reduced copies: <= 128 px (lowtex128) for small requests, <= 256 px
+            // (lowtex) otherwise; a 256 px copy also feeds the 128 px one
+            let small = opts.small_cache && opts.max_tex > 0 && opts.max_tex <= SMALL_TEX;
+            let tiny = small && opts.max_tex <= TINY_TEX;
+            let sp128 = tiny.then(|| small_path_in(out_root, "lowtex128", &p));
+            let sp256 = small.then(|| small_path_in(out_root, "lowtex", &p));
+            let mut img = None;
+            let mut tier = 0u32; // size cap of the copy read (0 = original file)
+            if let Some(v) = sp128.as_ref().and_then(|sp| load_png(sp)) {
+                img = Some(v);
+                tier = TINY_TEX;
+            } else if let Some(v) = sp256.as_ref().and_then(|sp| load_png(sp)) {
+                img = Some(v);
+                tier = SMALL_TEX;
+            }
+            let mut cur = match img {
+                Some(v) => {
+                    TEX_T[0].fetch_add(1, Relaxed);
+                    v
+                }
+                None => {
+                    let t = std::time::Instant::now();
+                    let v = load_png(&p)?;
+                    TEX_T[1].fetch_add(1, Relaxed);
+                    TEX_T[2].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                    TEX_T[3].fetch_add((v.0 as u64 * v.1 as u64) >> 10, Relaxed);
+                    v
+                }
+            };
+            let orig = cur.0.max(cur.1);
+            if tier == 0 && small && orig > SMALL_TEX {
+                cur = reduce_to(cur, SMALL_TEX);
+                if LOWTEX_BYTES.load(Relaxed) < LOWTEX_CAP {
+                    write_small(sp256.as_ref().unwrap(), &cur, &LOWTEX_BYTES);
+                }
+            }
+            if tier != TINY_TEX && tiny && cur.0.max(cur.1) > TINY_TEX {
+                cur = reduce_to(cur, TINY_TEX);
+                if LOWTEX128_BYTES.load(Relaxed) < LOWTEX128_CAP {
+                    write_small(sp128.as_ref().unwrap(), &cur, &LOWTEX128_BYTES);
+                }
+            }
+            // drop the levels above the size cap before building the chain
+            if opts.max_tex > 0 {
+                cur = reduce_to(cur, opts.max_tex);
+            }
+            let mips = mip_chain(cur.0, cur.1, cur.2);
+            let mut im = Image {
                 key: key.clone(),
                 mips,
                 srgb,
-                bc: Some(bc),
-            });
-            img_by_key.insert(key, images.len() - 1);
-            return Some(images.len() - 1);
-        }
-        // reduced copies: <= 128 px (lowtex128) for small requests, <= 256 px
-        // (lowtex) otherwise; a 256 px copy also feeds the 128 px one
-        let small = opts.small_cache && opts.max_tex > 0 && opts.max_tex <= SMALL_TEX;
-        let tiny = small && opts.max_tex <= TINY_TEX;
-        let sp128 = tiny.then(|| small_path_in(out_root, "lowtex128", &p));
-        let sp256 = small.then(|| small_path_in(out_root, "lowtex", &p));
-        let mut img = None;
-        let mut tier = 0u32; // size cap of the copy read (0 = original file)
-        if let Some(v) = sp128.as_ref().and_then(|sp| load_png(sp)) {
-            img = Some(v);
-            tier = TINY_TEX;
-        } else if let Some(v) = sp256.as_ref().and_then(|sp| load_png(sp)) {
-            img = Some(v);
-            tier = SMALL_TEX;
-        }
-        let mut cur = match img {
-            Some(v) => {
-                TEX_T[0].fetch_add(1, Relaxed);
-                v
-            }
-            None => {
-                let t = std::time::Instant::now();
-                let v = load_png(&p)?;
-                TEX_T[1].fetch_add(1, Relaxed);
-                TEX_T[2].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-                TEX_T[3].fetch_add((v.0 as u64 * v.1 as u64) >> 10, Relaxed);
-                v
-            }
-        };
-        let orig = cur.0.max(cur.1);
-        if tier == 0 && small && orig > SMALL_TEX {
-            cur = reduce_to(cur, SMALL_TEX);
-            if LOWTEX_BYTES.load(Relaxed) < LOWTEX_CAP {
-                write_small(sp256.as_ref().unwrap(), &cur, &LOWTEX_BYTES);
-            }
-        }
-        if tier != TINY_TEX && tiny && cur.0.max(cur.1) > TINY_TEX {
-            cur = reduce_to(cur, TINY_TEX);
-            if LOWTEX128_BYTES.load(Relaxed) < LOWTEX128_CAP {
-                write_small(sp128.as_ref().unwrap(), &cur, &LOWTEX128_BYTES);
-            }
-        }
-        // drop the levels above the size cap before building the chain
-        if opts.max_tex > 0 {
-            cur = reduce_to(cur, opts.max_tex);
-        }
-        let mips = mip_chain(cur.0, cur.1, cur.2);
-        let mut im = Image {
-            key: key.clone(),
-            mips,
-            srgb,
-            bc: None,
-        };
-        if opts.bc {
-            im.compress();
-            if let (Some(sp), Some(bc)) = (spbc.as_ref(), im.bc.as_ref()) {
-                if BC64_BYTES.load(Relaxed) < BC64_CAP {
-                    write_bc(sp, &im.mips, bc);
+                bc: None,
+            };
+            if opts.bc {
+                im.compress();
+                if let (Some(sp), Some(bc)) = (spbc.as_ref(), im.bc.as_ref()) {
+                    if BC64_BYTES.load(Relaxed) < BC64_CAP {
+                        write_bc(sp, &im.mips, bc);
+                    }
                 }
             }
-        }
-        TEX_T[4].fetch_add(t_img.elapsed().as_micros() as u64, Relaxed);
-        images.push(im);
-        img_by_key.insert(key, images.len() - 1);
-        Some(images.len() - 1)
-    };
+            TEX_T[4].fetch_add(t_img.elapsed().as_micros() as u64, Relaxed);
+            images.push(im);
+            img_by_key.insert(key, images.len() - 1);
+            Some(images.len() - 1)
+        };
     let uri_of = |tex: &Value| -> Option<PathBuf> {
         let t = tex["index"].as_u64()? as usize;
-        let src = d.j["textures"][t]["source"].as_u64()? as usize;
-        let uri = d.j["images"][src]["uri"].as_str()?;
+        let src = j["textures"][t]["source"].as_u64()? as usize;
+        let uri = j["images"][src]["uri"].as_str()?;
         Some(dir.join(uri))
     };
     // materials
     let mut materials = Vec::new();
-    for m in d.j["materials"].as_array().cloned().unwrap_or_default() {
+    for m in j["materials"].as_array().cloned().unwrap_or_default() {
         let ex = &m["extras"];
         let class = ex["classification"]["class"]
             .as_str()
@@ -966,11 +1063,11 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
         let placeholder_only =
             !with_png.is_empty() && with_png.iter().all(|t| tiny_png(t).is_some());
         let base = uri_of(&m["pbrMetallicRoughness"]["baseColorTexture"])
-            .and_then(|p| add_img(p, true, &mut images));
+            .and_then(|p| add_img(p, true, false, &mut images));
         let base_uv = m["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"].as_u64().unwrap_or(0) as u32;
         let normal = uri_of(&m["normalTexture"])
             .filter(|p| !opts.base_only && !is_tiny(p))
-            .and_then(|p| add_img(p, false, &mut images));
+            .and_then(|p| add_img(p, false, true, &mut images));
         let mut slots = Vec::new();
         let mut packed = None;
         let mut occlusion_only = false;
@@ -980,7 +1077,7 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
         // texture too.
         let lit = lights(&class, &m);
         let mut emissive = if lit {
-            uri_of(&m["emissiveTexture"]).and_then(|p| add_img(p, true, &mut images))
+            uri_of(&m["emissiveTexture"]).and_then(|p| add_img(p, true, false, &mut images))
         } else {
             None
         };
@@ -995,7 +1092,7 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
         let mut skin_spec = None;
         if skin && !opts.base_only {
             if let Some(t) = tex_list.iter().find(|t| t["param_hash"] == "c6f46e79" && t["png"].is_string() && tiny_png(t).is_none()) {
-                packed = add_img(out_root.join(t["png"].as_str().unwrap()), false, &mut images);
+                packed = add_img(out_root.join(t["png"].as_str().unwrap()), false, false, &mut images);
                 if packed.is_some() {
                     skin_spec = Some(
                         m["extensions"]["KHR_materials_specular"]["specularFactor"]
@@ -1013,9 +1110,9 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
                 .iter()
                 .find(|t| t["param_hash"] == "739e3d0d" && t["png"].is_string() && tiny_png(t).is_none())
                 .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, &mut images));
-            let normal = d["normal_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, &mut images));
-            let control = d["control_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, &mut images));
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images));
+            let normal = d["normal_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, true, &mut images));
+            let control = d["control_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, false, &mut images));
             SkinDetail {
                 spec2,
                 normal,
@@ -1033,7 +1130,7 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
             if role == "packed_rma" && !skin && packed.is_none() && !opts.base_only && tiny_png(&t).is_none()
             {
                 if let Some(p) = &png {
-                    packed = add_img(out_root.join(p), false, &mut images);
+                    packed = add_img(out_root.join(p), false, false, &mut images);
                 }
             }
             // A vehicle layer's material map (`lyr0materialatex`): its blue
@@ -1044,7 +1141,7 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
             // reads a packed map as roughness / metalness.
             if t["param_hash"] == "2bb2ede8" && packed.is_none() && !opts.base_only && tiny_png(&t).is_none() && status == "ok" && !crate::METAL4_BUILD {
                 if let Some(p) = &png {
-                    packed = add_img(out_root.join(p), false, &mut images);
+                    packed = add_img(out_root.join(p), false, false, &mut images);
                     occlusion_only = packed.is_some();
                 }
             }
@@ -1056,7 +1153,7 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
                 && (role == "colour" || role == "base_colour")
             {
                 if let Some(p) = &png {
-                    emissive = add_img(out_root.join(p), true, &mut images);
+                    emissive = add_img(out_root.join(p), true, false, &mut images);
                 }
             }
             slots.push(Slot {
@@ -1122,23 +1219,23 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "346394ea" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, &mut images)),
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
             ramp: None,
             wear_mask: (ex["classification"]["stand_in"] == "parts" && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "b9f4bdac" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, &mut images)),
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
             primer_mask: (ex["classification"]["stand_in"] == "parts" && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "640111c6" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, &mut images)),
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
             dust_mask: (ex["classification"]["stand_in"] == "parts" && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "fb03ae36" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
                 .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, &mut images)),
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
             parts: ex["classification"]["stand_in"] == "parts",
             occlusion_only,
             skin_spec,
@@ -1153,6 +1250,44 @@ pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model>
             glass: None,
         });
     }
+    (images, materials)
+}
+
+pub fn load(path: &Path, out_root: &Path) -> Result<Model> {
+    load_with(path, out_root, &LoadOpts::default())
+}
+
+pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model> {
+    load_with_ttpf(path, out_root, opts, sixng_core::ttpf::try_global())
+}
+
+/// Load only the materials and images of an exported GLB (reading only the JSON
+/// chunk from disk, skipping binary vertex/index geometry) for in-place texture
+/// upgrades on an already-uploaded `GpuModel`.
+#[allow(dead_code)]
+pub fn load_textures(
+    path: &Path,
+    out_root: &Path,
+    opts: &LoadOpts,
+    ttpf: Option<&sixng_core::ttpf::TtpfSet>,
+) -> Result<ModelTextures> {
+    let j = read_glb_json(path)?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let (images, materials) = load_materials_and_images(&j, dir, out_root, opts, ttpf);
+    Ok(ModelTextures { images, materials })
+}
+
+pub fn load_with_ttpf(
+    path: &Path,
+    out_root: &Path,
+    opts: &LoadOpts,
+    ttpf: Option<&sixng_core::ttpf::TtpfSet>,
+) -> Result<Model> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let (j, bin) = split_glb(&bytes)?;
+    let d = Doc { j, bin };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let (images, materials) = load_materials_and_images(&d.j, dir, out_root, opts, ttpf);
     // skeleton
     let mut joints = Vec::new();
     if let Some(skin) = d.j["skins"].get(0) {
@@ -1992,5 +2127,83 @@ mod slot_status_tests {
         loaded[0].morphs[0].sample(1.0, &mut out);
         assert!((out[0].1 - 0.5).abs() < 1e-5);
         assert!((out[1].1 - 0.9).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sxb1_bc_round_trip_all_formats() {
+        use crate::bc::{Bc, BcFormat};
+        let dir = std::env::temp_dir().join("sixng_sxb1_bc_roundtrip");
+        let _ = std::fs::create_dir_all(&dir);
+        for fmt in [BcFormat::Bc1, BcFormat::Bc3, BcFormat::Bc4, BcFormat::Bc5, BcFormat::Bc7] {
+            let p = dir.join(format!("test_{}.bc", fmt.tag()));
+            let bb = fmt.block_bytes();
+            let dims = vec![(8, 8, Vec::new()), (4, 4, Vec::new())];
+            let bc = Bc {
+                fmt,
+                levels: vec![vec![0xAB; 4 * bb], vec![0xCD; bb]],
+            };
+            write_bc(&p, &dims, &bc);
+            let (rd_dims, rd_bc) = read_bc(&p).expect("read_bc must succeed");
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(rd_bc.fmt, fmt);
+            assert_eq!(rd_bc.levels, bc.levels);
+            assert_eq!(rd_dims.len(), 2);
+            assert_eq!((rd_dims[0].0, rd_dims[0].1), (8, 8));
+            assert_eq!((rd_dims[1].0, rd_dims[1].1), (4, 4));
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn ttpf_hash_from_path_parses_16_hex() {
+        assert_eq!(
+            ttpf_hash_from_path(Path::new("cache/textures/ttpf/0123456789abcdef.png")),
+            Some(0x0123_4567_89ab_cdef)
+        );
+        assert_eq!(
+            ttpf_hash_from_path(Path::new("cache/textures/other/0123456789abcdef.png")),
+            None
+        );
+        assert_eq!(
+            ttpf_hash_from_path(Path::new("cache/textures/ttpf/short.png")),
+            None
+        );
+    }
+
+    #[test]
+    fn load_textures_reads_json_without_bin() {
+        let prim = sixng_core::gltf::TriPrim {
+            name: "p".into(),
+            positions: vec![[0.0; 3]; 3],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: Some(0),
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let groups = vec![sixng_core::gltf::NodeGroup { name: "g".into(), prims: vec![prim] }];
+        let mats = vec![sixng_core::gltf::Material {
+            name: "wall".into(),
+            base_color_uri: None,
+            normal_uri: None,
+            gltf: serde_json::json!({}),
+            extras: serde_json::json!({}),
+        }];
+        let bytes = sixng_core::gltf::mesh_glb_with("m", &groups, &mats, &[], serde_json::json!({}), &Default::default());
+        let tmp = std::env::temp_dir().join("sixng_load_textures_test.glb");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let mt = load_textures(&tmp, Path::new("."), &LoadOpts::default(), None).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(mt.materials.len(), 1);
+        assert_eq!(mt.materials[0].name, "wall");
     }
 }

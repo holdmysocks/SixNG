@@ -1,30 +1,85 @@
-//! Fast BC1 / BC3 block compression of RGBA8 mip chains, so the 3D map's
-//! textures take a quarter (BC3) or an eighth (BC1) of the GPU memory.
+//! Block-compressed texture representation (`BC1`/`BC3`/`BC4`/`BC5`/`BC7`) and
+//! fast CPU BC1/BC3 fallback compression for RGBA8 mip chains.
 //!
-//! Colour endpoints come from the block's bounding box, inset by 1/16 of its
-//! range, with each texel taking the nearest of the four palette colours.
-//! Alpha (BC3) uses the block's min / max with the eight-value palette. The
-//! quality is a little below an offline encoder, which is fine for a map
-//! viewer and costs about a millisecond per 512 px texture.
+//! Native GPU-compressed textures from `.ttpf` stores (`BC1`, `BC3`, `BC4`,
+//! `BC5`, `BC7`) pass through directly without RGBA8 decode or CPU re-encoding.
+//! When an image only exists as RGBA8 (e.g. baked/embedded PNGs), `compress`
+//! encodes it to BC1 (opaque) or BC3 (alpha) in ~1 ms per 512 px texture.
 
-/// Block-compressed mip chain: `alpha` = BC3, else BC1; one byte vector per
-/// level, blocks in row order.
-pub struct Bc {
-    pub alpha: bool,
-    pub levels: Vec<Vec<u8>>,
+/// Supported GPU block-compressed formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BcFormat {
+    Bc1,
+    Bc3,
+    Bc4,
+    Bc5,
+    Bc7,
 }
 
-/// Bytes per 4x4 block.
-pub fn block_bytes(alpha: bool) -> usize {
-    if alpha {
-        16
-    } else {
-        8
+impl BcFormat {
+    /// Bytes per 4x4 block.
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Self::Bc1 | Self::Bc4 => 8,
+            Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
+        }
+    }
+
+    /// Encode as a single format tag byte for on-disk `SXB1` caches
+    /// (0 = BC1, 1 = BC3 preserves full compatibility with older caches).
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Bc1 => 0,
+            Self::Bc3 => 1,
+            Self::Bc4 => 2,
+            Self::Bc5 => 3,
+            Self::Bc7 => 4,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Bc1,
+            1 => Self::Bc3,
+            2 => Self::Bc4,
+            3 => Self::Bc5,
+            4 => Self::Bc7,
+            _ => return None,
+        })
+    }
+
+    pub fn from_core(fmt: sixng_core::texture::Fmt) -> Option<Self> {
+        use sixng_core::texture::Fmt;
+        Some(match fmt {
+            Fmt::Bc1 => Self::Bc1,
+            Fmt::Bc3 => Self::Bc3,
+            Fmt::Bc4 => Self::Bc4,
+            Fmt::Bc5 => Self::Bc5,
+            Fmt::Bc7 => Self::Bc7,
+            _ => return None,
+        })
+    }
+
+    pub fn to_core(self) -> sixng_core::texture::Fmt {
+        use sixng_core::texture::Fmt;
+        match self {
+            Self::Bc1 => Fmt::Bc1,
+            Self::Bc3 => Fmt::Bc3,
+            Self::Bc4 => Fmt::Bc4,
+            Self::Bc5 => Fmt::Bc5,
+            Self::Bc7 => Fmt::Bc7,
+        }
     }
 }
 
+/// Block-compressed mip chain: one byte vector per level, blocks in row order.
+pub struct Bc {
+    pub fmt: BcFormat,
+    pub levels: Vec<Vec<u8>>,
+}
+
 /// Compress a mip chain (level 0 must be a multiple of 4 on both sides).
-/// Images with any alpha below 250 use BC3.
+/// Images with any alpha below 250 use BC3, else BC1.
 pub fn compress(mips: &[(u32, u32, Vec<u8>)]) -> Option<Bc> {
     let (w0, h0, px0) = mips.first()?;
     if w0 % 4 != 0 || h0 % 4 != 0 || px0.len() < (*w0 as usize * *h0 as usize * 4) {
@@ -35,13 +90,14 @@ pub fn compress(mips: &[(u32, u32, Vec<u8>)]) -> Option<Bc> {
         .iter()
         .map(|(w, h, px)| compress_level(*w, *h, px, alpha))
         .collect();
-    Some(Bc { alpha, levels })
+    Some(Bc { fmt: if alpha { BcFormat::Bc3 } else { BcFormat::Bc1 }, levels })
 }
 
 fn compress_level(w: u32, h: u32, px: &[u8], alpha: bool) -> Vec<u8> {
     let (w, h) = (w as usize, h as usize);
     let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
-    let mut out = Vec::with_capacity(bw * bh * block_bytes(alpha));
+    let bb = if alpha { 16 } else { 8 };
+    let mut out = Vec::with_capacity(bw * bh * bb);
     let mut blk = [[0u8; 4]; 16];
     for by in 0..bh {
         for bx in 0..bw {
@@ -72,18 +128,24 @@ pub fn compress_bc3(mips: &[(u32, u32, Vec<u8>)]) -> Vec<Vec<u8>> {
 
 /// Decode level 0 of a block-compressed image back to RGBA8.
 pub fn decode(bc: &Bc, w: u32, h: u32) -> Vec<u8> {
-    let (w, h) = (w as usize, h as usize);
-    let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
-    let bb = block_bytes(bc.alpha);
+    let (wi, hi) = (w as usize, h as usize);
+    let (bw, bh) = (wi.div_ceil(4), hi.div_ceil(4));
+    let bb = bc.fmt.block_bytes();
     let src = match bc.levels.first() {
         Some(l) if l.len() >= bw * bh * bb => l,
-        _ => return vec![255; w * h * 4],
+        _ => return vec![255; wi * hi * 4],
     };
+    if !matches!(bc.fmt, BcFormat::Bc1 | BcFormat::Bc3) {
+        return sixng_core::texture::to_rgba(bc.fmt.to_core(), src, w, h)
+            .unwrap_or_else(|_| vec![255; wi * hi * 4]);
+    }
+    let alpha = bc.fmt == BcFormat::Bc3;
+    let (w, h) = (wi, hi);
     let mut out = vec![0u8; w * h * 4];
     for by in 0..bh {
         for bx in 0..bw {
             let b = &src[(by * bw + bx) * bb..(by * bw + bx + 1) * bb];
-            let (ab, cb) = if bc.alpha {
+            let (ab, cb) = if alpha {
                 (Some(&b[..8]), &b[8..])
             } else {
                 (None, b)
@@ -92,7 +154,7 @@ pub fn decode(bc: &Bc, w: u32, h: u32) -> Vec<u8> {
             let c1 = u16::from_le_bytes([cb[2], cb[3]]);
             let idx = u32::from_le_bytes([cb[4], cb[5], cb[6], cb[7]]);
             let (a, b2) = (from565(c0), from565(c1));
-            let four = c0 > c1 || bc.alpha;
+            let four = c0 > c1 || alpha;
             let pal: [[i32; 4]; 4] = if four {
                 [
                     [a[0], a[1], a[2], 255],
@@ -341,7 +403,7 @@ mod tests {
             }
         }
         let bc = compress(&[(8, 8, px.clone())]).unwrap();
-        assert!(!bc.alpha);
+        assert_eq!(bc.fmt, BcFormat::Bc1);
         assert_eq!(bc.levels[0].len(), 4 * 8);
         let blk0 = decode_bc1(&bc.levels[0][..8]);
         for y in 0..4 {
@@ -364,12 +426,30 @@ mod tests {
             p[3] = 10;
         }
         let bc = compress(&[(4, 4, px), (2, 2, vec![0; 16]), (1, 1, vec![0; 4])]).unwrap();
-        assert!(bc.alpha);
+        assert_eq!(bc.fmt, BcFormat::Bc3);
         assert_eq!(bc.levels.len(), 3);
         assert!(bc.levels.iter().all(|l| l.len() == 16));
         // flat colour: both endpoints equal, indices 0
         assert_eq!(&bc.levels[0][12..16], &[0, 0, 0, 0]);
         assert_eq!(bc.levels[0][0], 10);
+    }
+
+    #[test]
+    fn format_tags_and_block_sizes_round_trip() {
+        for fmt in [BcFormat::Bc1, BcFormat::Bc3, BcFormat::Bc4, BcFormat::Bc5, BcFormat::Bc7] {
+            assert_eq!(BcFormat::from_tag(fmt.tag()), Some(fmt));
+            assert_eq!(BcFormat::from_core(fmt.to_core()), Some(fmt));
+            assert_eq!(fmt.block_bytes(), fmt.to_core().bytes_per_elem() as usize);
+        }
+        // BC4/BC5 decode through sixng-core without panicking.
+        let bc4 = Bc { fmt: BcFormat::Bc4, levels: vec![vec![0x80, 0x80, 0, 0, 0, 0, 0, 0]] };
+        let rgba = decode(&bc4, 4, 4);
+        assert_eq!(rgba.len(), 64);
+        assert_eq!(rgba[0], 0x80);
+        let bc5 = Bc { fmt: BcFormat::Bc5, levels: vec![vec![0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0, 0, 0, 0, 0, 0]] };
+        let nrm = decode(&bc5, 4, 4);
+        assert_eq!(nrm.len(), 64);
+        assert!(nrm[2] > 240);
     }
 
     #[test]

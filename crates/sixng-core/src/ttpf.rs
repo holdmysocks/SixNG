@@ -630,6 +630,71 @@ pub fn decode_rgba_slice(t: &TtpfTex, data: &[u8], m: u32, sl: u32) -> Result<(V
     Ok((tx::to_rgba(fmt, &lin, mw, mh)?, mw, mh))
 }
 
+/// Extract a native GPU block-compressed mip chain (`BC1`/`BC3`/`BC4`/`BC5`/`BC7`)
+/// directly from a `ttpf` store without decoding to RGBA8, starting at the largest
+/// mip whose dimensions fit within `max_tex` (or mip 0 when `max_tex == 0`).
+///
+/// Reads only the smallest-first byte prefix needed for mips `start_mip..n_mips`,
+/// skipping larger mips completely. Returns `None` for non-BC formats, 3D/cube
+/// textures, undecodable BCPack chunks, or dimensions not divisible by 4.
+pub fn decode_bc_mips(store: &Ttpf, t: &TtpfTex, max_tex: u32) -> Option<(crate::texture::Fmt, Vec<(u32, u32, Vec<u8>)>)> {
+    use crate::texture::Fmt;
+    if t.is_3d() || t.tile_mode() > 3 {
+        return None;
+    }
+    let fmt = Fmt::from_dxgi(t.dxgi_format);
+    if !matches!(fmt, Fmt::Bc1 | Fmt::Bc3 | Fmt::Bc4 | Fmt::Bc5 | Fmt::Bc7) {
+        return None;
+    }
+    let l = t.layout()?;
+    if l.slice_major || l.mips.is_empty() {
+        return None;
+    }
+    let first_ok = store.best_mip(t)? as usize;
+    let mut start_mip = first_ok;
+    if max_tex > 0 {
+        while start_mip + 1 < l.mips.len() {
+            let (mw, mh) = ((t.width >> start_mip).max(1), (t.height >> start_mip).max(1));
+            if mw.max(mh) <= max_tex {
+                break;
+            }
+            // Don't drop below a 4x4 multiple if the next mip would be non-multiple-of-4.
+            let (nw, nh) = ((t.width >> (start_mip + 1)).max(1), (t.height >> (start_mip + 1)).max(1));
+            if nw < 4 || nh < 4 || nw % 4 != 0 || nh % 4 != 0 {
+                break;
+            }
+            start_mip += 1;
+        }
+    }
+    let (w0, h0) = ((t.width >> start_mip).max(1), (t.height >> start_mip).max(1));
+    if w0 < 4 || h0 < 4 || w0 % 4 != 0 || h0 % 4 != 0 {
+        return None;
+    }
+    if max_tex > 0 && w0.max(h0) > max_tex {
+        return None;
+    }
+    let max_end = (start_mip..l.mips.len()).map(|m| l.mip_span(m).1).max()?;
+    if max_end == 0 || max_end > t.size.min(64 << 20) {
+        return None;
+    }
+    let (data, undecoded) = store.read_ex(t.virt, max_end).ok()?;
+    if undecoded != 0 {
+        return None;
+    }
+    let bpe = fmt.bytes_per_elem() as usize;
+    let mut levels = Vec::with_capacity(l.mips.len() - start_mip);
+    for m in start_mip..l.mips.len() {
+        let (mw, mh) = ((t.width >> m).max(1), (t.height >> m).max(1));
+        let lin = l.untile_slice(&data, m, 0);
+        let expect = mw.div_ceil(4) as usize * mh.div_ceil(4) as usize * bpe;
+        if lin.len() != expect {
+            return None;
+        }
+        levels.push((mw, mh, lin));
+    }
+    (!levels.is_empty()).then_some((fmt, levels))
+}
+
 /// The unclamped values of slice `sl` of mip `m` of a float-format ttpf
 /// texture: (values, channels, width, height), channels interleaved.
 pub fn decode_float_slice(t: &TtpfTex, data: &[u8], m: u32, sl: u32) -> Result<(Vec<f32>, u32, u32, u32)> {
@@ -695,11 +760,12 @@ impl TtpfTex {
     }
 }
 
+static GLOBAL_TTPF: std::sync::OnceLock<TtpfSet> = std::sync::OnceLock::new();
+
 /// The stores under `<game root>/data/ttdb` and `<game root>/pack/*/data/ttdb`,
 /// opened once per process.
 pub fn global(game_root: &Path) -> &'static TtpfSet {
-    static SET: std::sync::OnceLock<TtpfSet> = std::sync::OnceLock::new();
-    SET.get_or_init(|| {
+    GLOBAL_TTPF.get_or_init(|| {
         let mut set = TtpfSet::open_dir(&game_root.join("data").join("ttdb"));
         // Content packs keep their own stores (`pack/<name>/data/ttdb`), used
         // by the models in that pack's archive (story000 map models, ...).
@@ -712,6 +778,11 @@ pub fn global(game_root: &Path) -> &'static TtpfSet {
         set.root = Some(game_root.to_path_buf());
         set
     })
+}
+
+/// The global `.ttpf` store set if already opened by [`global`].
+pub fn try_global() -> Option<&'static TtpfSet> {
+    GLOBAL_TTPF.get()
 }
 
 /// Mean colour of a decoded texture and whether it looks like a tangent-space
@@ -991,5 +1062,57 @@ mod tests {
         let dupes2 = load_dupes(&game, &work);
         assert_eq!(dupes2, dupes);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore]
+    fn retail_decode_bc_mips_matches_decode_rgba() {
+        use crate::texture::{to_rgba, Fmt};
+        let game = std::env::var("SIXNG_GAME").expect("set SIXNG_GAME to game root");
+        let set = global(Path::new(&game));
+        assert!(!set.stores.is_empty(), "no ttpf stores found");
+        let mut checked = [0usize; 5]; // BC1, BC3, BC4, BC5, BC7
+        for store in &set.stores {
+            for t in &store.textures {
+                let fmt = Fmt::from_dxgi(t.dxgi_format);
+                let idx = match fmt {
+                    Fmt::Bc1 => 0,
+                    Fmt::Bc3 => 1,
+                    Fmt::Bc4 => 2,
+                    Fmt::Bc5 => 3,
+                    Fmt::Bc7 => 4,
+                    _ => continue,
+                };
+                if checked[idx] >= 5 || t.width < 128 || t.height < 128 || t.mips() < 4 {
+                    continue;
+                }
+                let Some((got_fmt, levels)) = decode_bc_mips(store, t, 256) else {
+                    continue;
+                };
+                assert_eq!(got_fmt, fmt);
+                assert!(!levels.is_empty());
+                let (w0, h0, ref blocks0) = levels[0];
+                assert!(w0.max(h0) <= 256 && w0 >= 4 && h0 >= 4);
+                // Find the matching mip index in the full chain and compare decoded RGBA bit-for-bit.
+                let start_mip = (0..t.mips())
+                    .find(|&m| (t.width >> m).max(1) == w0 && (t.height >> m).max(1) == h0)
+                    .expect("start mip exists");
+                let (full_data, undec) = store.read_ex(t.virt, t.size).unwrap();
+                assert_eq!(undec, 0);
+                let (ref_rgba, rw, rh) = decode_rgba(t, &full_data, start_mip).unwrap();
+                assert_eq!((rw, rh), (w0, h0));
+                let got_rgba = to_rgba(fmt, blocks0, w0, h0).unwrap();
+                assert_eq!(got_rgba, ref_rgba, "format {:?} hash {:016x} mip {}", fmt, t.hash, start_mip);
+                checked[idx] += 1;
+                if checked.iter().all(|&c| c >= 5) {
+                    break;
+                }
+            }
+            if checked.iter().all(|&c| c >= 5) {
+                break;
+            }
+        }
+        eprintln!("verified retail decode_bc_mips counts [BC1, BC3, BC4, BC5, BC7]: {:?}", checked);
+        assert!(checked[0] > 0 && checked[3] > 0 && checked[4] > 0, "expected retail BC1/BC5/BC7 samples: {:?}", checked);
     }
 }

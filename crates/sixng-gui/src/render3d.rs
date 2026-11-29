@@ -585,13 +585,44 @@ pub struct GpuMesh {
     pub shadow_slot: std::sync::atomic::AtomicU32,
 }
 
+/// Context needed to materialize legacy per-material bind groups on demand.
+#[derive(Clone, Copy)]
+struct MatCtx<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    bgl: &'a wgpu::BindGroupLayout,
+    white: &'a wgpu::TextureView,
+}
+
+/// Prepared replacement textures for a resident [`GpuModel`], uploaded on a
+/// background worker thread via [`Uploader::prepare_textures`] and applied on
+/// the render thread via [`GpuModel::apply_textures`] without touching geometry
+/// or instance buffers.
+#[allow(dead_code)]
+pub struct PreparedTextures {
+    img_tex: Vec<Option<Tex>>,
+    mat_src: Vec<[Option<usize>; 8]>,
+    mat_has: Vec<u32>,
+    mat_flags_w: Vec<u32>,
+    mat_tile: Vec<[f32; 4]>,
+    mat_strand: Vec<[f32; 4]>,
+    slots_of: Vec<Option<(u32, u64)>>,
+    /// Total pixel/block bytes of the loaded images.
+    pub tex_bytes: usize,
+    /// `(image_key, bytes)` pairs for texture-cache reference counting.
+    pub keys: Vec<(String, usize)>,
+}
+
 pub struct GpuModel {
     pub meshes: Vec<GpuMesh>,
     /// Mesh indices in the order their indices sit in the shared buffer
     /// (`draw_order`): drawing in this order puts meshes of one material
     /// next to each other, so they join into one draw.
     pub order: Vec<usize>,
-    pub mat_bg: Vec<wgpu::BindGroup>,
+    /// Legacy per-material uniform buffer and bind groups. Populated eagerly
+    /// for non-pooled models (viewer, skinned, strand hair) and lazily on first
+    /// old-path draw (glass, wireframe, debug view) for pooled map models.
+    old_mats: std::sync::OnceLock<(wgpu::Buffer, Vec<wgpu::BindGroup>)>,
     pub mat_alpha: Vec<u32>,
     pub mat_class: Vec<u32>,
     /// Decal layer order per material (None = not a decal).
@@ -599,10 +630,11 @@ pub struct GpuModel {
     /// Ped glass per material: drawn with the tinted-glass blend when the
     /// device has dual-source blending.
     pub mat_glass: Vec<bool>,
-    /// All material uniforms in one buffer, MAT_STRIDE bytes apart.
-    mat_ub: wgpu::Buffer,
     mat_cpu: Vec<MatU>,
-    _textures: Vec<Tex>,
+    /// Per-material image indices bound to slots 0..8 (None: white).
+    mat_src: Vec<[Option<usize>; 8]>,
+    /// Uploaded textures indexed 1:1 by model image index (holds `gpu_draw::Layer` refs).
+    img_tex: Vec<Option<Tex>>,
     /// The map's material table (gpu_draw.rs): the model's place in the
     /// shared pools and table; None: it draws the old way only.
     pub gd: Option<crate::gpu_draw::Handle>,
@@ -610,6 +642,8 @@ pub struct GpuModel {
     /// addresses its own vertices from its first one there (0: own buffers).
     pub base_vertex: i32,
     pub joints_buf: wgpu::Buffer,
+    /// Whether `joints_buf` is owned by this model (false when sharing `dummy_joints`).
+    has_joints: bool,
     pub frame_bg: wgpu::BindGroup,
     /// The model's own sticker records, once it has stickers (`set_stickers`).
     pub sticker_buf: Option<wgpu::Buffer>,
@@ -666,6 +700,109 @@ impl GpuModel {
     /// The meshes in buffer order (see `order`).
     pub fn ordered(&self) -> impl Iterator<Item = &GpuMesh> {
         self.order.iter().filter_map(|&i| self.meshes.get(i))
+    }
+
+    fn build_old_mats(
+        mat_cpu: &[MatU],
+        mat_src: &[[Option<usize>; 8]],
+        img_tex: &[Option<Tex>],
+        ctx: MatCtx<'_>,
+    ) -> (wgpu::Buffer, Vec<wgpu::BindGroup>) {
+        let n = mat_cpu.len().max(1);
+        let mat_ub = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mat ub"),
+            size: MAT_STRIDE * n as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut mat_bytes = vec![0u8; (MAT_STRIDE as usize) * n];
+        let view = |i: Option<usize>| {
+            i.and_then(|i| img_tex.get(i))
+                .and_then(|t| t.as_ref())
+                .map(|t| &t.view)
+                .unwrap_or(ctx.white)
+        };
+        let mut mat_bg = Vec::with_capacity(mat_cpu.len());
+        for (k, (u, src)) in mat_cpu.iter().zip(mat_src).enumerate() {
+            let o = k * MAT_STRIDE as usize;
+            mat_bytes[o..o + std::mem::size_of::<MatU>()].copy_from_slice(bytemuck::bytes_of(u));
+            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mat bg"),
+                layout: ctx.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &mat_ub,
+                            offset: o as u64,
+                            size: wgpu::BufferSize::new(std::mem::size_of::<MatU>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view(src[0])) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view(src[1])) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(src[2])) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(src[3])) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(src[4])) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(view(src[5])) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(view(src[6])) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(view(src[7])) },
+                ],
+            });
+            mat_bg.push(bg);
+        }
+        ctx.queue.write_buffer(&mat_ub, 0, &mat_bytes);
+        (mat_ub, mat_bg)
+    }
+
+    fn ensure_old_mats(&self, ctx: MatCtx<'_>) -> &(wgpu::Buffer, Vec<wgpu::BindGroup>) {
+        self.old_mats
+            .get_or_init(|| Self::build_old_mats(&self.mat_cpu, &self.mat_src, &self.img_tex, ctx))
+    }
+
+    /// Apply prepared replacement textures in place without touching vertex,
+    /// index or instance buffers. Returns `false` if the material count does
+    /// not match or a pooled model received a non-array texture (in which case
+    /// `self` is left untouched and the caller can fall back to a full upload).
+    #[allow(dead_code)]
+    pub fn apply_textures(&mut self, p: PreparedTextures) -> bool {
+        if p.mat_src.len() != self.mat_cpu.len() {
+            return false;
+        }
+        // Validate pooled slot compatibility before mutating state.
+        let mut gd_updates: Vec<([u32; 8], u64)> = Vec::new();
+        if self.gd.is_some() {
+            gd_updates.reserve(p.mat_src.len());
+            for src in &p.mat_src {
+                let mut slots = [0u32; 8];
+                let mut need = 0u64;
+                for (si, img_idx) in src.iter().enumerate() {
+                    let (s, n) = match img_idx.and_then(|i| p.slots_of.get(i)) {
+                        None => (0, 0),
+                        Some(None) => return false,
+                        Some(Some(x)) => *x,
+                    };
+                    slots[si] = s;
+                    need = need.max(n);
+                }
+                gd_updates.push((slots, need));
+            }
+        }
+        for (k, u) in self.mat_cpu.iter_mut().enumerate() {
+            // Preserve bit 4 (secondary paint toggle) in flags[0].
+            u.flags[0] = (u.flags[0] & 16) | (p.mat_has[k] & !16);
+            u.flags[3] = p.mat_flags_w[k];
+            u.tile = p.mat_tile[k];
+            u.strand = p.mat_strand[k];
+            if let Some(h) = &mut self.gd {
+                let (slots, need) = gd_updates[k];
+                h.write_mat_and_slots(k, bytemuck::bytes_of(u), slots, need);
+            }
+        }
+        self.img_tex = p.img_tex;
+        self.mat_src = p.mat_src;
+        // Drop any cached legacy bind groups; rebuilt lazily if ever drawn the old way.
+        let _ = self.old_mats.take();
+        true
     }
 }
 
@@ -1113,14 +1250,19 @@ impl Tex {
 
 /// The texture class an image uploads as: format, size, mip count.
 fn tex_class(img: &glb::Image) -> crate::gpu_draw::Class {
+    use crate::bc::BcFormat;
     let (w, h, _) = &img.mips[0];
     let (format, mips) = match &img.bc {
         Some(bc) => (
-            match (bc.alpha, img.srgb) {
-                (false, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
-                (false, true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
-                (true, false) => wgpu::TextureFormat::Bc3RgbaUnorm,
-                (true, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+            match (bc.fmt, img.srgb) {
+                (BcFormat::Bc1, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
+                (BcFormat::Bc1, true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+                (BcFormat::Bc3, false) => wgpu::TextureFormat::Bc3RgbaUnorm,
+                (BcFormat::Bc3, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+                (BcFormat::Bc4, _) => wgpu::TextureFormat::Bc4RUnorm,
+                (BcFormat::Bc5, _) => wgpu::TextureFormat::Bc5RgUnorm,
+                (BcFormat::Bc7, false) => wgpu::TextureFormat::Bc7RgbaUnorm,
+                (BcFormat::Bc7, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
             },
             bc.levels.len() as u32,
         ),
@@ -1134,7 +1276,7 @@ fn tex_class(img: &glb::Image) -> crate::gpu_draw::Class {
 fn tex_copies(img: &glb::Image) -> Vec<(u32, &[u8], wgpu::TexelCopyBufferLayout, wgpu::Extent3d)> {
     if let Some(bc) = &img.bc {
         let (w, h, _) = &img.mips[0];
-        let bb = crate::bc::block_bytes(bc.alpha) as u32;
+        let bb = bc.fmt.block_bytes() as u32;
         return bc
             .levels
             .iter()
@@ -1738,7 +1880,7 @@ impl Renderer3D {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let wt = tex_rgba(
@@ -1773,7 +1915,7 @@ impl Renderer3D {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                anisotropy_clamp: 8,
+                anisotropy_clamp: 16,
                 ..Default::default()
             }),
         };
@@ -2256,6 +2398,8 @@ impl Renderer3D {
             bgl_mat: self.bgl_mat.clone(),
             bgl_frame: self.bgl_frame.clone(),
             frame_ub: self.frame_ub.clone(),
+            dummy_joints: self.dummy_joints.clone(),
+            default_frame_bg: self.default_frame_bg.clone(),
             sampler: self.sampler.clone(),
             white: self.white.clone(),
             bgl_cell: self.bgl_cell.clone(),
@@ -2287,6 +2431,8 @@ pub struct Uploader {
     bgl_mat: wgpu::BindGroupLayout,
     bgl_frame: wgpu::BindGroupLayout,
     frame_ub: wgpu::Buffer,
+    dummy_joints: wgpu::Buffer,
+    default_frame_bg: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     bgl_cell: wgpu::BindGroupLayout,
@@ -2438,208 +2584,45 @@ impl Uploader {
         overrides: &[Option<[f32; 4]>],
         get_tex: &mut dyn FnMut(&glb::Image) -> Option<Tex>,
     ) -> GpuModel {
-        let mut textures: Vec<Tex> = Vec::new();
-        let mut views: Vec<Option<wgpu::TextureView>> = Vec::new();
+        let mut img_tex: Vec<Option<Tex>> = Vec::with_capacity(m.images.len());
         // per image its slot in the map's texture arrays and the table
         // generation that shows it ((0, 0): white; None: a texture of its
         // own, which the table cannot read)
-        let mut slots_of: Vec<Option<(u32, u64)>> = Vec::new();
+        let mut slots_of: Vec<Option<(u32, u64)>> = Vec::with_capacity(m.images.len());
         for i in &m.images {
             let t = get_tex(i);
-            views.push(t.as_ref().map(|t| t.view.clone()));
             slots_of.push(match &t {
                 None => Some((0, 0)),
                 Some(t) => t.layer.as_ref().map(|l| (l.slot, l.need)),
             });
-            if let Some(t) = t {
-                textures.push(t);
-            }
+            img_tex.push(t);
         }
-        let view = |i: Option<usize>| {
-            i.and_then(|i| views.get(i))
-                .and_then(|v| v.as_ref())
-                .unwrap_or(&self.white)
-        };
-        let mut mat_bg = Vec::new();
         let mut mat_cpu = Vec::new();
         let mut mat_alpha = Vec::new();
         let mut mat_glass = Vec::new();
         let mut mat_class = Vec::new();
         let mut mat_decal = Vec::new();
         let mut mat_src: Vec<[Option<usize>; 8]> = Vec::new();
-        let default = glb::Material {
-            name: "default".into(),
-            class: "opaque".into(),
-            alpha_mode: "OPAQUE".into(),
-            base_factor: [0.7, 0.7, 0.7, 1.0],
-            base: None,
-            normal: None,
-            packed: None,
-            emissive: None,
-            mr: None,
-            tint_mask: false,
-            ped_shade: false,
-            detail: None,
-            ramp_u: None,
-            wear_mask: None,
-            primer_mask: None,
-            dust_mask: None,
-            base_uv: 0,
-            ramp: None,
-            parts: false,
-            occlusion_only: false,
-            skin_spec: None,
-            skin_detail: None,
-            glass: None,
-            emissive_scale: 1.0,
-            lit: false,
-            emissive_tint: [1.0; 3],
-            slots: vec![],
-            gap: "ok".into(),
-            shader_hash: String::new(),
-            decal: None,
-        };
+        let default = default_material();
         let mats: Vec<&glb::Material> = if m.materials.is_empty() {
             vec![&default]
         } else {
             m.materials.iter().collect()
         };
-        let mat_ub = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mat ub"),
-            size: MAT_STRIDE * mats.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut mat_bytes = vec![0u8; (MAT_STRIDE as usize) * mats.len()];
         for (k, mt) in mats.iter().enumerate() {
-            // bits 6 and 7: the base colour is laid out in the fourth or the
-            // second UV set
-            let has = (mt.base.is_some() as u32)
-                | ((mt.normal.is_some() as u32) << 1)
-                | ((mt.packed.is_some() as u32) << 2)
-                | ((mt.emissive.is_some() as u32) << 3)
-                | (((mt.base_uv == 3) as u32) << 6)
-                | (((mt.base_uv == 1) as u32) << 7);
-            let alpha = match mt.alpha_mode.as_str() {
-                "MASK" => 1,
-                "BLEND" => 2,
-                _ => 0,
-            };
-            let gap = match mt.gap.as_str() {
-                "flat" => 2,
-                "lowmip" => 1,
-                _ => 0,
-            };
             let base = overrides
                 .get(k)
                 .copied()
                 .flatten()
                 .unwrap_or(mt.base_factor);
-            // w: gap in bits 0-1; a stand-in surface adds bit 8 and its
-            // metallic / roughness factors in bits 16-23 / 24-31; bit 9 =
-            // the base texture is a tint mask
-            let mr = mt.mr.map_or(0, |[m, r]| {
-                let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-                0x100 | (q(m) << 16) | (q(r) << 24)
-            }) | if mt.tint_mask { 0x200 } else { 0 }
-                // bit 10: the vertex tint's alpha carries metalness and roughness
-                // (vehicle parts; weapon parts, by the `weapon` shader's hash)
-                | if mt.parts || mt.shader_hash == "e68a4a98" { 0x400 } else { 0 }
-                // bit 11: a lamp's emissive mesh (standard_vehicle_emissive_animated_bones)
-                | if mt.name.ends_with("29648098") { 0x800 } else { 0 }
-                // bit 12: an emissive shader outside the emissive class
-                // (a bulb's emissive layer, a neon tube): lit like class 7
-                | if mt.lit && mt.class != "emissive" { 0x1000 } else { 0 }
-                // bit 13: the packed map is a vehicle material map, blue = occlusion
-                | if mt.occlusion_only { 0x2000 } else { 0 }
-                // bit 5: the packed map is ped skin's spec map (green =
-                // roughness), with the specular factor x 100 in bits 16-23
-                | match (mt.skin_spec, mt.packed, mt.mr) {
-                    (Some(f), Some(_), None) => 0x20 | (((f.clamp(0.0, 2.55) * 100.0 + 0.5) as u32) << 16),
-                    _ => 0,
-                }
-                // bit 6: ped skin's engine detail is bound (bindings 6-8:
-                // speculartex2, the normal and control sheets); bit 7: skin
-                // occlusion (strength in tile.x)
-                | match (mt.skin_spec, mt.packed, mt.mr, mt.skin_detail) {
-                    (Some(_), Some(_), None, Some(d)) if d.spec2.is_some() && d.normal.is_some() && d.control.is_some() => 0x40,
-                    _ => 0,
-                }
-                | match (mt.skin_spec, mt.packed, mt.mr, mt.skin_detail) {
-                    (Some(_), Some(_), None, Some(d)) if d.occlusion > 0.0 => 0x80,
-                    _ => 0,
-                }
-                // bit 14: the emissive slot holds the part ramp image, whose
-                // rows 512.. are the parts' surfaces (low and high metalness
-                // and roughness)
-                | if mt.ramp.is_some() && mt.emissive.is_none() { 0x4000 } else { 0 }
-                // bit 15: the game's wear mask is bound (binding 6)
-                | if mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x8000 } else { 0 }
-                // bit 4: the game's dust and scratch mask is bound (binding 8)
-                | if mt.dust_mask.is_some() && mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x10 } else { 0 };
-            let u = MatU {
-                base,
-                flags: [has, class_id(&mt.class), alpha, gap | mr],
-                // w: 1 = fabric detail tile, 2 = vehicle part ramps (the
-                // palette column map in the tile slot, the rows in the
-                // emissive slot)
-                tile: match (mt.detail, mt.ramp_u.zip(mt.ramp).filter(|_| mt.emissive.is_none()), mt.skin_detail.filter(|_| mt.skin_spec.is_some())) {
-                    (Some(d), _, _) => [d.scale, d.rot, d.mean, 1.0],
-                    (None, Some(_), _) => [0.0, 0.0, 0.0, 2.0],
-                    // ped skin (w stays 0): x occlusion strength, y detail normal
-                    // strength, z 1 + translucency bias (0 = no translucency)
-                    (None, None, Some(s)) => [s.occlusion, s.strength[1], s.translucency.map_or(0.0, |b| 1.0 + b.clamp(0.0, 1.0)), 0.0],
-                    _ => [0.0; 4],
-                },
-                emis: [mt.emissive_scale, mt.emissive_tint[0], mt.emissive_tint[1], mt.emissive_tint[2]],
-                // ped skin: yz detail UV tiling, w detail colour strength
-                strand: match mt.skin_detail.filter(|_| mt.skin_spec.is_some()) {
-                    Some(s) => [1.0, s.uv_scale[0], s.uv_scale[1], s.strength[0]],
-                    None => [1.0, 0.0, 0.0, 0.0],
-                },
-                glass: mt.glass.map_or([[0.0; 4]; 4], |g| {
-                    [
-                        [g.absorption[0], g.absorption[1], g.absorption[2], g.absorption_albedo],
-                        [g.scattering[0], g.scattering[1], g.scattering[2], g.scattering_albedo],
-                        [g.thickness, g.path_cap, g.anisotropy, g.back_front],
-                        [g.alpha_divisor, g.opaque_from, g.thickness_mask, 1.0],
-                    ]
-                }),
-            };
-            let o = k * MAT_STRIDE as usize;
-            mat_bytes[o..o + std::mem::size_of::<MatU>()].copy_from_slice(bytemuck::bytes_of(&u));
-            let src = mat_sources(mt);
-            let bg =device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mat bg"),
-                layout: &self.bgl_mat,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &mat_ub,
-                            offset: o as u64,
-                            size: wgpu::BufferSize::new(std::mem::size_of::<MatU>() as u64),
-                        }),
-                    },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view(src[0])) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view(src[1])) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(src[2])) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(src[3])) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(src[4])) },
-                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(view(src[5])) },
-                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(view(src[6])) },
-                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(view(src[7])) },
-                ],
-            });
-            mat_src.push(src);
-            mat_bg.push(bg);
-            mat_cpu.push(u);
-            mat_alpha.push(alpha);
-            mat_class.push(class_id(&mt.class));
+            let u = build_mat_uniform(mt, base);
+            mat_src.push(mat_sources(mt));
+            mat_alpha.push(u.flags[2]);
+            mat_class.push(u.flags[1]);
             mat_decal.push(mt.decal);
             mat_glass.push(mt.glass.is_some());
+            mat_cpu.push(u);
         }
-        queue.write_buffer(&mat_ub, 0, &mat_bytes);
         let vsz = std::mem::size_of::<glb::Vertex>() as u64;
         let nv: u64 = m.meshes.iter().map(|me| me.verts.len() as u64).sum();
         let ni: u64 = m.meshes.iter().map(|me| me.indices.len() as u64).sum();
@@ -2666,6 +2649,13 @@ impl Uploader {
             crate::gpu_draw::watch::at(1, 13);
             g.place(&rows, nv, ni, need)
         });
+        // Pooled map models draw through the material table, so skip allocating
+        // legacy per-material uniform buffers and bind groups unless needed.
+        let old_mats = std::sync::OnceLock::new();
+        if gd.is_none() {
+            let ctx = MatCtx { device, queue, bgl: &self.bgl_mat, white: &self.white };
+            let _ = old_mats.set(GpuModel::build_old_mats(&mat_cpu, &mat_src, &img_tex, ctx));
+        }
         // one vertex and one index buffer for all meshes (fewer GPU objects:
         // creating them is what costs when a model has many parts); sizes
         // rounded up to 4 bytes, as mapped buffers need. A pooled model's
@@ -2769,19 +2759,25 @@ impl Uploader {
             vb.unmap();
             ib.unmap();
         }
-        let nj = m.joints.len().max(1);
-        let joints_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("joints"),
-            size: (nj * 64) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let ident: Vec<f32> = (0..nj)
-            .flat_map(|_| Mat4::IDENTITY.to_cols_array())
-            .collect();
-        queue.write_buffer(&joints_buf, 0, bytemuck::cast_slice(&ident));
-        let frame_bg = frame_bind_group(device, &self.bgl_frame, &self.frame_ub, &joints_buf, &self.sampler, &self.stickers.none, &self.stickers.view, &self.stickers.sampler, &self.scene, &self.hair_luts, &self.sun_map);
-        let inst = [Instance::new(Mat4::IDENTITY, !m.joints.is_empty())];
+        let has_joints = !m.joints.is_empty();
+        let (joints_buf, frame_bg) = if has_joints {
+            let nj = m.joints.len();
+            let jb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("joints"),
+                size: (nj * 64) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let ident: Vec<f32> = (0..nj)
+                .flat_map(|_| Mat4::IDENTITY.to_cols_array())
+                .collect();
+            queue.write_buffer(&jb, 0, bytemuck::cast_slice(&ident));
+            let fbg = frame_bind_group(device, &self.bgl_frame, &self.frame_ub, &jb, &self.sampler, &self.stickers.none, &self.stickers.view, &self.stickers.sampler, &self.scene, &self.hair_luts, &self.sun_map);
+            (jb, fbg)
+        } else {
+            (self.dummy_joints.clone(), self.default_frame_bg.clone())
+        };
+        let inst = [Instance::new(Mat4::IDENTITY, has_joints)];
         let instances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("inst"),
             contents: bytemuck::cast_slice(&inst),
@@ -2791,17 +2787,18 @@ impl Uploader {
         GpuModel {
             meshes,
             order,
-            mat_bg,
+            old_mats,
             mat_alpha,
             mat_glass,
             mat_class,
             mat_decal,
-            mat_ub,
             mat_cpu,
-            _textures: textures,
+            mat_src,
+            img_tex,
             gd,
             base_vertex,
             joints_buf,
+            has_joints,
             frame_bg,
             sticker_buf: None,
             instances,
@@ -2819,6 +2816,76 @@ impl Uploader {
                 .collect(),
             drawn: Default::default(),
         }
+    }
+
+    /// Upload replacement textures on a worker thread (using the caller's
+    /// shared texture cache closure) without touching geometry. Apply on the
+    /// render thread via [`GpuModel::apply_textures`].
+    #[allow(dead_code)]
+    pub fn prepare_textures(
+        &self,
+        mt: &glb::ModelTextures,
+        get_tex: &mut dyn FnMut(&glb::Image) -> Option<Tex>,
+    ) -> PreparedTextures {
+        let mut img_tex: Vec<Option<Tex>> = Vec::with_capacity(mt.images.len());
+        let mut slots_of: Vec<Option<(u32, u64)>> = Vec::with_capacity(mt.images.len());
+        let mut keys: Vec<(String, usize)> = Vec::with_capacity(mt.images.len());
+        let mut tex_bytes = 0usize;
+        for i in &mt.images {
+            let b = i.bytes();
+            tex_bytes += b;
+            keys.push((i.key.clone(), b));
+            let t = get_tex(i);
+            slots_of.push(match &t {
+                None => Some((0, 0)),
+                Some(t) => t.layer.as_ref().map(|l| (l.slot, l.need)),
+            });
+            img_tex.push(t);
+        }
+        let default = default_material();
+        let mats: Vec<&glb::Material> = if mt.materials.is_empty() {
+            vec![&default]
+        } else {
+            mt.materials.iter().collect()
+        };
+        let mut mat_src = Vec::with_capacity(mats.len());
+        let mut mat_has = Vec::with_capacity(mats.len());
+        let mut mat_flags_w = Vec::with_capacity(mats.len());
+        let mut mat_tile = Vec::with_capacity(mats.len());
+        let mut mat_strand = Vec::with_capacity(mats.len());
+        for m in &mats {
+            let u = build_mat_uniform(m, m.base_factor);
+            mat_src.push(mat_sources(m));
+            mat_has.push(u.flags[0]);
+            mat_flags_w.push(u.flags[3]);
+            mat_tile.push(u.tile);
+            mat_strand.push(u.strand);
+        }
+        PreparedTextures {
+            img_tex,
+            mat_src,
+            mat_has,
+            mat_flags_w,
+            mat_tile,
+            mat_strand,
+            slots_of,
+            tex_bytes,
+            keys,
+        }
+    }
+
+    /// Convenience helper: prepare and apply replacement textures to `gm` in
+    /// one call (returns `false` if material counts differ or a pooled model
+    /// got a non-array texture).
+    #[allow(dead_code)]
+    pub fn upgrade_model_textures(
+        &self,
+        gm: &mut GpuModel,
+        mt: &glb::ModelTextures,
+        get_tex: &mut dyn FnMut(&glb::Image) -> Option<Tex>,
+    ) -> bool {
+        let prepared = self.prepare_textures(mt, get_tex);
+        gm.apply_textures(prepared)
     }
 
     /// Upload with a texture cache shared between models (safe to call from a
@@ -2912,6 +2979,133 @@ pub fn set_instances_with(
     gm.world = world_sphere(gm.bbox, inst.iter().filter(|i| !i.is_fallback()));
 }
 
+fn default_material() -> glb::Material {
+    glb::Material {
+        name: "default".into(),
+        class: "opaque".into(),
+        alpha_mode: "OPAQUE".into(),
+        base_factor: [0.7, 0.7, 0.7, 1.0],
+        base: None,
+        normal: None,
+        packed: None,
+        emissive: None,
+        mr: None,
+        tint_mask: false,
+        ped_shade: false,
+        detail: None,
+        ramp_u: None,
+        wear_mask: None,
+        primer_mask: None,
+        dust_mask: None,
+        base_uv: 0,
+        ramp: None,
+        parts: false,
+        occlusion_only: false,
+        skin_spec: None,
+        skin_detail: None,
+        glass: None,
+        emissive_scale: 1.0,
+        lit: false,
+        emissive_tint: [1.0; 3],
+        slots: vec![],
+        gap: "ok".into(),
+        shader_hash: String::new(),
+        decal: None,
+    }
+}
+
+fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
+    // bits 6 and 7: the base colour is laid out in the fourth or the
+    // second UV set
+    let has = (mt.base.is_some() as u32)
+        | ((mt.normal.is_some() as u32) << 1)
+        | ((mt.packed.is_some() as u32) << 2)
+        | ((mt.emissive.is_some() as u32) << 3)
+        | (((mt.base_uv == 3) as u32) << 6)
+        | (((mt.base_uv == 1) as u32) << 7);
+    let alpha = match mt.alpha_mode.as_str() {
+        "MASK" => 1,
+        "BLEND" => 2,
+        _ => 0,
+    };
+    let gap = match mt.gap.as_str() {
+        "flat" => 2,
+        "lowmip" => 1,
+        _ => 0,
+    };
+    // w: gap in bits 0-1; a stand-in surface adds bit 8 and its
+    // metallic / roughness factors in bits 16-23 / 24-31; bit 9 =
+    // the base texture is a tint mask
+    let mr = mt.mr.map_or(0, |[m, r]| {
+        let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        0x100 | (q(m) << 16) | (q(r) << 24)
+    }) | if mt.tint_mask { 0x200 } else { 0 }
+        // bit 10: the vertex tint's alpha carries metalness and roughness
+        // (vehicle parts; weapon parts, by the `weapon` shader's hash)
+        | if mt.parts || mt.shader_hash == "e68a4a98" { 0x400 } else { 0 }
+        // bit 11: a lamp's emissive mesh (standard_vehicle_emissive_animated_bones)
+        | if mt.name.ends_with("29648098") { 0x800 } else { 0 }
+        // bit 12: an emissive shader outside the emissive class
+        // (a bulb's emissive layer, a neon tube): lit like class 7
+        | if mt.lit && mt.class != "emissive" { 0x1000 } else { 0 }
+        // bit 13: the packed map is a vehicle material map, blue = occlusion
+        | if mt.occlusion_only { 0x2000 } else { 0 }
+        // bit 5: the packed map is ped skin's spec map (green =
+        // roughness), with the specular factor x 100 in bits 16-23
+        | match (mt.skin_spec, mt.packed, mt.mr) {
+            (Some(f), Some(_), None) => 0x20 | (((f.clamp(0.0, 2.55) * 100.0 + 0.5) as u32) << 16),
+            _ => 0,
+        }
+        // bit 6: ped skin's engine detail is bound (bindings 6-8:
+        // speculartex2, the normal and control sheets); bit 7: skin
+        // occlusion (strength in tile.x)
+        | match (mt.skin_spec, mt.packed, mt.mr, mt.skin_detail) {
+            (Some(_), Some(_), None, Some(d)) if d.spec2.is_some() && d.normal.is_some() && d.control.is_some() => 0x40,
+            _ => 0,
+        }
+        | match (mt.skin_spec, mt.packed, mt.mr, mt.skin_detail) {
+            (Some(_), Some(_), None, Some(d)) if d.occlusion > 0.0 => 0x80,
+            _ => 0,
+        }
+        // bit 14: the emissive slot holds the part ramp image, whose
+        // rows 512.. are the parts' surfaces (low and high metalness
+        // and roughness)
+        | if mt.ramp.is_some() && mt.emissive.is_none() { 0x4000 } else { 0 }
+        // bit 15: the game's wear mask is bound (binding 6)
+        | if mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x8000 } else { 0 }
+        // bit 4: the game's dust and scratch mask is bound (binding 8)
+        | if mt.dust_mask.is_some() && mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x10 } else { 0 };
+    MatU {
+        base,
+        flags: [has, class_id(&mt.class), alpha, gap | mr],
+        // w: 1 = fabric detail tile, 2 = vehicle part ramps (the
+        // palette column map in the tile slot, the rows in the
+        // emissive slot)
+        tile: match (mt.detail, mt.ramp_u.zip(mt.ramp).filter(|_| mt.emissive.is_none()), mt.skin_detail.filter(|_| mt.skin_spec.is_some())) {
+            (Some(d), _, _) => [d.scale, d.rot, d.mean, 1.0],
+            (None, Some(_), _) => [0.0, 0.0, 0.0, 2.0],
+            // ped skin (w stays 0): x occlusion strength, y detail normal
+            // strength, z 1 + translucency bias (0 = no translucency)
+            (None, None, Some(s)) => [s.occlusion, s.strength[1], s.translucency.map_or(0.0, |b| 1.0 + b.clamp(0.0, 1.0)), 0.0],
+            _ => [0.0; 4],
+        },
+        emis: [mt.emissive_scale, mt.emissive_tint[0], mt.emissive_tint[1], mt.emissive_tint[2]],
+        // ped skin: yz detail UV tiling, w detail colour strength
+        strand: match mt.skin_detail.filter(|_| mt.skin_spec.is_some()) {
+            Some(s) => [1.0, s.uv_scale[0], s.uv_scale[1], s.strength[0]],
+            None => [1.0, 0.0, 0.0, 0.0],
+        },
+        glass: mt.glass.map_or([[0.0; 4]; 4], |g| {
+            [
+                [g.absorption[0], g.absorption[1], g.absorption[2], g.absorption_albedo],
+                [g.scattering[0], g.scattering[1], g.scattering[2], g.scattering_albedo],
+                [g.thickness, g.path_cap, g.anisotropy, g.back_front],
+                [g.alpha_divisor, g.opaque_from, g.thickness_mask, 1.0],
+            ]
+        }),
+    }
+}
+
 /// The images a material binds at bindings 1-8 of its group (None: white).
 fn mat_sources(mt: &glb::Material) -> [Option<usize>; 8] {
     [
@@ -2979,7 +3173,7 @@ impl Renderer3D {
     /// model uploaded for another skeleton (fewer joints) is left alone:
     /// the write would overrun its buffer (a wgpu validation panic).
     pub fn set_joints(&self, rs: &egui_wgpu::RenderState, gm: &GpuModel, mats: &[Mat4]) {
-        if !joints_fit(gm.joints_buf.size(), mats.len()) {
+        if !gm.has_joints || !joints_fit(gm.joints_buf.size(), mats.len()) {
             return;
         }
         let v: Vec<f32> = mats.iter().flat_map(|m| m.to_cols_array()).collect();
@@ -3018,8 +3212,10 @@ impl Renderer3D {
     ) {
         if let Some(u) = gm.mat_cpu.get_mut(k) {
             u.base = base;
-            rs.queue
-                .write_buffer(&gm.mat_ub, k as u64 * MAT_STRIDE, bytemuck::bytes_of(u));
+            if let Some((ub, _)) = gm.old_mats.get() {
+                rs.queue
+                    .write_buffer(ub, k as u64 * MAT_STRIDE, bytemuck::bytes_of(u));
+            }
             if let Some(h) = &gm.gd {
                 h.write_mat(k, bytemuck::bytes_of(u));
             }
@@ -3041,8 +3237,10 @@ impl Renderer3D {
             } else {
                 u.flags[0] & !16
             };
-            rs.queue
-                .write_buffer(&gm.mat_ub, k as u64 * MAT_STRIDE, bytemuck::bytes_of(u));
+            if let Some((ub, _)) = gm.old_mats.get() {
+                rs.queue
+                    .write_buffer(ub, k as u64 * MAT_STRIDE, bytemuck::bytes_of(u));
+            }
             if let Some(h) = &gm.gd {
                 h.write_mat(k, bytemuck::bytes_of(u));
             }
@@ -3218,7 +3416,7 @@ impl Renderer3D {
     /// with the main pass's frame group); the character viewer poses its
     /// parts on the CPU.
     /// `eye`: the camera depth pre-pass instead (the strands of the main pass, one frame group).
-    fn record_sun_map(pipe: &wgpu::RenderPipeline, frame_bg: &wgpu::BindGroup, extra: &[(wgpu::Buffer, wgpu::BindGroup)], be: &mut wgpu::RenderPass<'_>, models: &[&GpuModel], eye: bool) {
+    fn record_sun_map(pipe: &wgpu::RenderPipeline, frame_bg: &wgpu::BindGroup, extra: &[(wgpu::Buffer, wgpu::BindGroup)], be: &mut wgpu::RenderPass<'_>, models: &[&GpuModel], eye: bool, ctx: MatCtx<'_>) {
         be.set_pipeline(pipe);
         be.set_bind_group(0, Some(frame_bg), &[]);
         let mut slot = 0usize;
@@ -3228,6 +3426,7 @@ impl Renderer3D {
             }
             be.set_vertex_buffer(1, Some(gm.instances.slice(..)));
             let mut bound: Option<&wgpu::Buffer> = None;
+            let mat_bg = &gm.ensure_old_mats(ctx).1;
             for me in gm.ordered().filter(|m| m.visible && m.n_idx > 0) {
                 if gm.mat_alpha[me.material] == 2 || matches!(gm.mat_class[me.material], 5 | 6 | 8) || gm.mat_decal[me.material].is_some() {
                     continue;
@@ -3237,7 +3436,7 @@ impl Renderer3D {
                     be.set_bind_group(0, Some(if want == 0 { frame_bg } else { &extra[want - 1].1 }), &[]);
                     slot = want;
                 }
-                be.set_bind_group(1, Some(&gm.mat_bg[me.material]), &[]);
+                be.set_bind_group(1, Some(&mat_bg[me.material]), &[]);
                 if bound != Some(&me.vb) {
                     be.set_vertex_buffer(0, Some(me.vb.slice(..)));
                     be.set_index_buffer(me.ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -3254,7 +3453,7 @@ impl Renderer3D {
 
     /// The strand pieces of `models` as the main pass draws them (same frame groups, instances and strand
     /// counts), for the hair blur's mask. Returns the number of draws.
-    fn record_strand_mask(pipe: &wgpu::RenderPipeline, default_frame_bg: &wgpu::BindGroup, be: &mut wgpu::RenderPass<'_>, models: &[&GpuModel]) -> u32 {
+    fn record_strand_mask(pipe: &wgpu::RenderPipeline, default_frame_bg: &wgpu::BindGroup, be: &mut wgpu::RenderPass<'_>, models: &[&GpuModel], ctx: MatCtx<'_>) -> u32 {
         let mut n = 0u32;
         be.set_pipeline(pipe);
         for gm in models {
@@ -3265,11 +3464,12 @@ impl Renderer3D {
             let skinned = gm.meshes.iter().any(|m| m.skinned);
             be.set_bind_group(0, Some(if skinned { &gm.frame_bg } else { default_frame_bg }), &[]);
             be.set_vertex_buffer(1, Some(gm.instances.slice(..)));
+            let mat_bg = &gm.ensure_old_mats(ctx).1;
             for me in gm.meshes.iter().filter(|m| m.visible && m.n_idx > 0 && m.strand_lod.is_some()) {
                 if gm.mat_alpha[me.material] == 2 || matches!(gm.mat_class[me.material], 5 | 6 | 8) {
                     continue;
                 }
-                be.set_bind_group(1, Some(&gm.mat_bg[me.material]), &[]);
+                be.set_bind_group(1, Some(&mat_bg[me.material]), &[]);
                 be.set_vertex_buffer(0, Some(me.vb.slice(..)));
                 be.set_index_buffer(me.ib.slice(..), wgpu::IndexFormat::Uint32);
                 let first = me.first();
@@ -3294,6 +3494,7 @@ impl Renderer3D {
     fn record_joined<'a>(
         be: &mut wgpu::RenderPass<'_>,
         list: impl Iterator<Item = (&'a wgpu::RenderPipeline, usize, &'a GpuModel, &'a GpuMesh, bool)>,
+        ctx: MatCtx<'_>,
     ) -> u32 {
         let mut n = 0u32;
         let mut pipe: Option<&wgpu::RenderPipeline> = None;
@@ -3338,7 +3539,8 @@ impl Renderer3D {
                 base = gm.base_vertex;
             }
             if mat != me.material {
-                be.set_bind_group(1, Some(&gm.mat_bg[me.material]), &[]);
+                let mat_bg = &gm.ensure_old_mats(ctx).1;
+                be.set_bind_group(1, Some(&mat_bg[me.material]), &[]);
                 mat = me.material;
             }
             run = Some(first..first + me.n_idx);
@@ -3353,6 +3555,7 @@ impl Renderer3D {
 
     /// Opaque and cutout draws of `models` into a render pass.
     /// `fb`: draw the coverage-fallback instances instead of the normal ones.
+    #[allow(clippy::too_many_arguments)]
     fn record_opaque(
         pipe: &wgpu::RenderPipeline,
         default_frame_bg: &wgpu::BindGroup,
@@ -3363,6 +3566,7 @@ impl Renderer3D {
         fb: bool,
         cull: Option<&MeshCull>,
         only_decals: bool,
+        ctx: MatCtx<'_>,
     ) -> u32 {
         let mut n = 0u32;
         let mut culled = 0u32;
@@ -3448,7 +3652,8 @@ impl Renderer3D {
                     run = None;
                 }
                 if mat != me.material {
-                    be.set_bind_group(1, Some(&gm.mat_bg[me.material]), &[]);
+                    let mat_bg = &gm.ensure_old_mats(ctx).1;
+                    be.set_bind_group(1, Some(&mat_bg[me.material]), &[]);
                     mat = me.material;
                 }
                 if bound != Some(&me.vb) {
@@ -3484,6 +3689,7 @@ impl Renderer3D {
         be: &mut wgpu::RenderPass<'_>,
         models: &[&GpuModel],
         c: &crate::shadow::Cascade,
+        ctx: MatCtx<'_>,
     ) -> u32 {
         let mut n = 0u32;
         let mut culled = 0u32;
@@ -3556,7 +3762,8 @@ impl Renderer3D {
                     }
                 };
                 if rebind {
-                    be.set_bind_group(1, Some(&gm.mat_bg[me.material]), &[]);
+                    let mat_bg = &gm.ensure_old_mats(ctx).1;
+                    be.set_bind_group(1, Some(&mat_bg[me.material]), &[]);
                     mat = Some((me.material, cut));
                 }
                 if bound != Some(&me.vb) {
@@ -4011,7 +4218,7 @@ impl Renderer3D {
     /// Record a late list's runs. `scene`: the see-through pass's scene depth group (2).
     /// A table run binds only what differs from the run before it, unless
     /// old-path draws came in between.
-    fn record_late(&self, pass: &mut wgpu::RenderPass<'_>, f: Option<&GdFrame>, segs: &[LateSeg], scene: Option<&wgpu::BindGroup>) -> u32 {
+    fn record_late(&self, pass: &mut wgpu::RenderPass<'_>, f: Option<&GdFrame>, segs: &[LateSeg], scene: Option<&wgpu::BindGroup>, ctx: MatCtx<'_>) -> u32 {
         let mut n = 0;
         // the table's state bound now: (kind, geometry chunk, instance chunk); None after old-path draws
         let mut cur: Option<(u8, usize, usize)> = None;
@@ -4021,7 +4228,7 @@ impl Renderer3D {
                     if let Some(sb) = scene {
                         pass.set_bind_group(2, sb, &[]);
                     }
-                    n += Self::record_joined(pass, items.iter().map(|&(k, mi, gm, me, sh)| (self.late_pipe(k), mi, gm, me, sh)));
+                    n += Self::record_joined(pass, items.iter().map(|&(k, mi, gm, me, sh)| (self.late_pipe(k), mi, gm, me, sh)), ctx);
                     cur = None;
                 }
                 LateSeg::Gd(k, l) => {
@@ -4122,6 +4329,7 @@ impl Renderer3D {
     #[allow(clippy::too_many_arguments)]
     fn render_shadows(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
         cam: &Camera,
@@ -4174,7 +4382,8 @@ impl Renderer3D {
                 self.shadow_draws += Self::record_gd(&mut pass, &p[3], bg, f, &f.shadow_solid[i], a, false, Some(&f.snap.mats_bg), None);
                 self.shadow_draws += Self::record_gd(&mut pass, &p[2], bg, f, &f.shadow[i], a, false, None, None);
             }
-            self.shadow_draws += Self::record_shadow(&self.pipe_shadow, bg, &mut pass, models, &c);
+            let mat_ctx = MatCtx { device, queue, bgl: &self.bgl_mat, white: &self.white };
+            self.shadow_draws += Self::record_shadow(&self.pipe_shadow, bg, &mut pass, models, &c, mat_ctx);
             // map cells stand in for placements far from the camera: none
             // in the nearest cascade
             if i > 0 {
@@ -4388,7 +4597,8 @@ impl Renderer3D {
                     let n = l.indices(me.n_idx, f).max(1);
                     let k = (me.n_idx as f32 / n as f32).clamp(1.0, 50.0);
                     let at = me.material as u64 * MAT_STRIDE + std::mem::offset_of!(MatU, strand) as u64;
-                    queue.write_buffer(&gm.mat_ub, at, bytemuck::bytes_of(&[k, 0.0f32, 0.0, 0.0]));
+                    let mat_ctx = MatCtx { device, queue, bgl: &self.bgl_mat, white: &self.white };
+                    queue.write_buffer(&gm.ensure_old_mats(mat_ctx).0, at, bytemuck::bytes_of(&[k, 0.0f32, 0.0, 0.0]));
                 }
             }
         }
@@ -4505,8 +4715,9 @@ impl Renderer3D {
             self.gd_stats[1] += self.gd_late.iter().sum::<u32>();
         }
         crate::gpu_draw::watch::at(0, 4);
-        self.render_shadows(queue, &mut enc, cam, look, &fu, aspect, models, gdf.as_ref(), shadow_scene);
+        self.render_shadows(device, queue, &mut enc, cam, look, &fu, aspect, models, gdf.as_ref(), shadow_scene);
         gmark(&self.gpu_timer, &mut enc, 2);
+        let mat_ctx = MatCtx { device, queue, bgl: &self.bgl_mat, white: &self.white };
         let t = self.target.as_ref().unwrap();
         let mut draws = 0u32;
         let late_n: u32;
@@ -4530,7 +4741,7 @@ impl Renderer3D {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            Self::record_sun_map(&self.pipe_sun_map, &self.shadow_frame_bg, &self.shadow_extra, &mut sp, models, false);
+            Self::record_sun_map(&self.pipe_sun_map, &self.shadow_frame_bg, &self.shadow_extra, &mut sp, models, false, mat_ctx);
         }
         if shadow_fu.is_some() {
             // the camera depth pre-pass, into the corner of its texture (cleared to far; a view larger than the texture
@@ -4550,7 +4761,7 @@ impl Renderer3D {
             });
             if size[0] <= CAM_DEPTH_SIZE && size[1] <= CAM_DEPTH_SIZE {
                 dp.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-                Self::record_sun_map(&self.pipe_cam_depth, &self.depth_frame_bg, &[], &mut dp, models, true);
+                Self::record_sun_map(&self.pipe_cam_depth, &self.depth_frame_bg, &[], &mut dp, models, true, mat_ctx);
             }
         }
         {
@@ -4606,8 +4817,9 @@ impl Renderer3D {
                 false,
                 Some(&view_cull),
                 false,
+                mat_ctx,
             );
-            draws += Self::record_opaque(&self.pipe_opaque, &self.default_frame_bg, false, &mut pass, decals_of, look.mode, false, Some(&view_cull), true);
+            draws += Self::record_opaque(&self.pipe_opaque, &self.default_frame_bg, false, &mut pass, decals_of, look.mode, false, Some(&view_cull), true, mat_ctx);
             pass.set_stencil_reference(1);
             draws += Self::draw_cells(
                 &mut pass,
@@ -4634,8 +4846,9 @@ impl Renderer3D {
                 true,
                 Some(&view_cull),
                 false,
+                mat_ctx,
             );
-            fm += Self::record_opaque(&self.pipe_fb, &self.default_frame_bg, false, &mut pass, decals_of, 0, true, Some(&view_cull), true);
+            fm += Self::record_opaque(&self.pipe_fb, &self.default_frame_bg, false, &mut pass, decals_of, 0, true, Some(&view_cull), true, mat_ctx);
             pass.set_stencil_reference(0);
             let fc = Self::draw_cells(
                 &mut pass,
@@ -4696,7 +4909,7 @@ impl Renderer3D {
                 );
             }
             // decals: after all opaque surfaces, in `late_lists` order
-            let mut late = self.record_late(&mut pass, gdf.as_ref(), &decal_segs, None);
+            let mut late = self.record_late(&mut pass, gdf.as_ref(), &decal_segs, None, mat_ctx);
             drop(pass);
             crate::gpu_draw::watch::at(0, 6);
             // the blended pass: the depth is read only, so the blended draws
@@ -4724,7 +4937,7 @@ impl Renderer3D {
             });
             // blended, back to front by mesh centre
             if look.mode == 0 {
-                late += self.record_late(&mut pass, gdf.as_ref(), &blend_segs, Some(&t.scene_bg));
+                late += self.record_late(&mut pass, gdf.as_ref(), &blend_segs, Some(&t.scene_bg), mat_ctx);
             }
             MESH_CULLED[3].fetch_add(late_culled, std::sync::atomic::Ordering::Relaxed);
             draws += late;
@@ -4734,9 +4947,10 @@ impl Renderer3D {
                 for gm in models {
                     pass.set_bind_group(0, &gm.frame_bg, &[]);
                     pass.set_vertex_buffer(1, gm.instances.slice(..));
+                    let mat_bg = &gm.ensure_old_mats(mat_ctx).1;
                     for me in gm.meshes.iter().filter(|m| m.visible) {
                         if let Some(eb) = &me.eb {
-                            pass.set_bind_group(1, &gm.mat_bg[me.material], &[]);
+                            pass.set_bind_group(1, &mat_bg[me.material], &[]);
                             pass.set_vertex_buffer(0, me.vslice());
                             pass.set_index_buffer(eb.slice(..), wgpu::IndexFormat::Uint32);
                             pass.draw_indexed(0..me.n_edge, 0, 0..gm.n_normal());
@@ -4786,7 +5000,7 @@ impl Renderer3D {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                let n = Self::record_strand_mask(pm, &self.default_frame_bg, &mut mp, models);
+                let n = Self::record_strand_mask(pm, &self.default_frame_bg, &mut mp, models, mat_ctx);
                 drop(mp);
                 if n > 0 {
                     hb.run(device, queue, &mut enc, &t.resolve, &t.resolve_view, size, cam.near, cam.far);
@@ -5022,5 +5236,39 @@ mod cull_tests {
         cam.reset_view(Some([Vec3::splat(-1.0), Vec3::splat(1.0)]));
         assert_eq!(cam.target, Vec3::ZERO);
         assert_eq!((cam.yaw, cam.pitch), CameraPreset::ThreeQuarter.angles());
+    }
+
+    #[test]
+    fn tex_class_and_copies_support_all_bc_formats() {
+        use crate::bc::{Bc, BcFormat};
+        use crate::glb::Image;
+        let cases = [
+            (BcFormat::Bc1, false, wgpu::TextureFormat::Bc1RgbaUnorm, 8u32),
+            (BcFormat::Bc1, true, wgpu::TextureFormat::Bc1RgbaUnormSrgb, 8),
+            (BcFormat::Bc3, false, wgpu::TextureFormat::Bc3RgbaUnorm, 16),
+            (BcFormat::Bc3, true, wgpu::TextureFormat::Bc3RgbaUnormSrgb, 16),
+            (BcFormat::Bc4, false, wgpu::TextureFormat::Bc4RUnorm, 8),
+            (BcFormat::Bc5, false, wgpu::TextureFormat::Bc5RgUnorm, 16),
+            (BcFormat::Bc7, false, wgpu::TextureFormat::Bc7RgbaUnorm, 16),
+            (BcFormat::Bc7, true, wgpu::TextureFormat::Bc7RgbaUnormSrgb, 16),
+        ];
+        for (fmt, srgb, want_fmt, bb) in cases {
+            let img = Image {
+                key: "k".into(),
+                mips: vec![(16, 8, Vec::new()), (8, 4, Vec::new())],
+                srgb,
+                bc: Some(Bc {
+                    fmt,
+                    levels: vec![vec![0u8; 4 * 2 * bb as usize], vec![0u8; 2 * bb as usize]],
+                }),
+            };
+            let cls = super::tex_class(&img);
+            assert_eq!(cls.format, want_fmt);
+            assert_eq!((cls.w, cls.h, cls.mips), (16, 8, 2));
+            let copies = super::tex_copies(&img);
+            assert_eq!(copies.len(), 2);
+            assert_eq!(copies[0].2.bytes_per_row, Some(4 * bb));
+            assert_eq!(copies[1].2.bytes_per_row, Some(2 * bb));
+        }
     }
 }
