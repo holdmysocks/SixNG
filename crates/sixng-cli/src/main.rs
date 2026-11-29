@@ -848,6 +848,22 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// Scaleform UI movies (.gfx, data.rpf): list each movie's ActionScript 3
+    /// classes, packages, SymbolClass entries, and ExportAssets. With -o,
+    /// writes <out>/scaleform/movies.json.
+    Scaleform {
+        #[arg(default_value = "data")]
+        archive: String,
+        /// Regex on movie root class, class name, package, or symbol name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Summary counts only (omit per-movie class and symbol lists).
+        #[arg(long)]
+        summary: bool,
+        /// Optional output directory (writes <out>/scaleform/movies.json).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Bink videos in movies.rpf (stored uncompressed, so the stream index has none): lists every video with size, resolution, frame rate, duration and audio tracks in <out>/movies/movies.json. With --extract, writes the .bk2 files as they are (playable in any Bink 2 player); all of them take about 8.8 GB, so --only picks some.
     Movies {
         /// Archive (default movies).
@@ -3380,6 +3396,111 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 sixng_core::atomic::write(d.join("fonts.json"), serde_json::to_vec_pretty(&list)?)?;
             }
             out.print(&json!({"ok": true, "archive": a.id, "movies": movies.len(), "count": list.len(), "fonts": list}));
+        }
+        Cmd::Scaleform { archive, name, summary, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let re = name.as_deref().map(|n| regex::RegexBuilder::new(n).case_insensitive(true).build()).transpose()?;
+            use rayon::prelude::*;
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().filter(|e| e.kind == Kind::Gfx).collect();
+            let parsed: Vec<(String, Result<sixng_core::gfx::MovieInfo, String>)> = entries
+                .par_iter()
+                .map(|e| {
+                    let res = sixng_core::scan::read_entry(&a.path, e)
+                        .and_then(|b| sixng_core::gfx::parse(&b))
+                        .map_err(|err| format!("{err:#}"));
+                    (e.id.clone(), res)
+                })
+                .collect();
+            let mut ok_count = 0usize;
+            let mut failed = Vec::new();
+            let mut all_packages: std::collections::BTreeSet<String> = Default::default();
+            let mut unique_classes: std::collections::BTreeSet<String> = Default::default();
+            let (mut total_classes, mut total_symbols, mut total_exports) = (0usize, 0usize, 0usize);
+            let mut list = Vec::new();
+            for (id, res) in parsed {
+                match res {
+                    Ok(info) => {
+                        ok_count += 1;
+                        let matched = re.as_ref().is_none_or(|r| {
+                            info.root_class.as_deref().is_some_and(|s| r.is_match(s))
+                                || info.packages.iter().any(|p| r.is_match(p))
+                                || info.classes.iter().any(|c| r.is_match(&c.name))
+                                || info.symbols.iter().any(|s| r.is_match(&s.name))
+                                || info.exports.iter().any(|s| r.is_match(&s.name))
+                        });
+                        if !matched {
+                            continue;
+                        }
+                        total_classes += info.classes.len();
+                        total_symbols += info.symbols.len();
+                        total_exports += info.exports.len();
+                        for p in &info.packages {
+                            all_packages.insert(p.clone());
+                        }
+                        for c in &info.classes {
+                            unique_classes.insert(c.name.clone());
+                        }
+                        if *summary {
+                            list.push(json!({
+                                "id": id,
+                                "root_class": info.root_class,
+                                "magic": info.magic,
+                                "version": info.version,
+                                "width": info.width,
+                                "height": info.height,
+                                "frame_rate": info.frame_rate,
+                                "frame_count": info.frame_count,
+                                "packages": info.packages.len(),
+                                "classes": info.classes.len(),
+                                "symbols": info.symbols.len(),
+                                "exports": info.exports.len(),
+                            }));
+                        } else {
+                            list.push(json!({
+                                "id": id,
+                                "root_class": info.root_class,
+                                "magic": info.magic,
+                                "version": info.version,
+                                "width": info.width,
+                                "height": info.height,
+                                "frame_rate": info.frame_rate,
+                                "frame_count": info.frame_count,
+                                "tag_count": info.tag_count,
+                                "packages": info.packages,
+                                "classes": info.classes,
+                                "symbols": info.symbols,
+                                "exports": info.exports,
+                            }));
+                        }
+                    }
+                    Err(e) => failed.push(json!({"id": id, "error": e})),
+                }
+            }
+            let payload = json!({
+                "ok": failed.is_empty(),
+                "archive": a.id,
+                "movies": entries.len(),
+                "parsed": ok_count,
+                "failed": failed.len(),
+                "matched": list.len(),
+                "totals": {
+                    "classes": total_classes,
+                    "unique_classes": unique_classes.len(),
+                    "packages": all_packages.len(),
+                    "symbols": total_symbols,
+                    "exports": total_exports,
+                },
+                "packages": all_packages,
+                "list": list,
+                "errors": failed,
+            });
+            if let Some(p) = po {
+                let dir = p.join("scaleform");
+                std::fs::create_dir_all(&dir)?;
+                sixng_core::atomic::write(dir.join("movies.json"), serde_json::to_vec_pretty(&payload)?)?;
+            }
+            out.print(&payload);
         }
         Cmd::Movies { archive, out: po, extract, only } => {
             let a = ws.resolve(archive)?;
