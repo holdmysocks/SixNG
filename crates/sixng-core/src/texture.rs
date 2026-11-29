@@ -153,6 +153,7 @@ pub fn dxgi_name(f: u32) -> String {
     match f {
         2 => "R32G32B32A32_FLOAT".into(),
         10 => "R16G16B16A16_FLOAT".into(),
+        11 => "R16G16B16A16_UNORM".into(),
         24 => "R10G10B10A2_UNORM".into(),
         26 => "R11G11B10_FLOAT".into(),
         28 => "R8G8B8A8_UNORM".into(),
@@ -163,6 +164,7 @@ pub fn dxgi_name(f: u32) -> String {
         54 => "R16_FLOAT".into(),
         56 => "R16_UNORM".into(),
         61 => "R8_UNORM".into(),
+        65 => "A8_UNORM".into(),
         71 => "BC1_UNORM".into(),
         72 => "BC1_UNORM_SRGB".into(),
         74 => "BC2_UNORM".into(),
@@ -1164,6 +1166,8 @@ mod bc_colour_tests {
         for fmt in [Fmt::Rg16f, Fmt::Rgb10a2, Fmt::Unknown] {
             assert_eq!(fmt.swizzle_status(), "unverified", "{fmt:?}");
         }
+        assert_eq!(super::dxgi_name(11), "R16G16B16A16_UNORM");
+        assert_eq!(super::dxgi_name(65), "A8_UNORM");
     }
 }
 

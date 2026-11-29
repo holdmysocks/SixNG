@@ -119,6 +119,9 @@ pub const SHADER_SLOTS: &[(&str, &str, &str)] = &[
     // colour toward a wear ramp, scales metalness by 1 - wear, moves roughness
     // toward a block value); G modulates gloss. Metalness comes from another map.
     ("e68a4a98", "739e3d0d", "wear overlay amount (R) and gloss modulation (G), linear; not a metal mask"),
+    // weapon pixel program (0xFD0 abrasion tail): speculartex.B compared against
+    // abrasionthreshold +/- abrasionthresholdrange drives metallic/roughness/albedo/height abrasion wear.
+    ("e68a4a98", "c6f46e79", "weapon spec map (speculartex), linear: B is the abrasion wear mask (smoothstepped against abrasionthreshold +/- abrasionthresholdrange)"),
     // ped skin (`ped_standard_skin`, `ped_standard_lod_skin`): the two spec
     // maps of the wardrobe material asset (see `skinspec`), channels as the
     // skin pixel program (`PS_DeferredPedTexturedNC`) reads them.
@@ -130,7 +133,25 @@ pub const SHADER_SLOTS: &[(&str, &str, &str)] = &[
 
 /// Slot role for a slot as one shader uses it, else the generic role.
 pub fn slot_role_in(shader_hash: &str, param_hash: &str) -> Option<&'static str> {
-    SHADER_SLOTS.iter().find(|s| s.0 == shader_hash && s.1 == param_hash).map(|s| s.2).or_else(|| slot_role(param_hash))
+    if let Some(s) = SHADER_SLOTS.iter().find(|s| s.0 == shader_hash && s.1 == param_hash) {
+        return Some(s.2);
+    }
+    if is_clothing_shader(shader_hash) {
+        match param_hash {
+            "c6f46e79" => {
+                return Some(
+                    "clothing spec map (speculartex), linear, read from ped_standard_muv: R colour-set B variation mask (albedovariationblendamount), G curvature Overlay map (curvaturemultiplier / curvatureblendmidtone / curvatureblendamount), B abrasion Linear Light map (abrasionmapblendmidtone / abrasionmapblendamount)",
+                );
+            }
+            "739e3d0d" => {
+                return Some(
+                    "clothing secondary spec map (speculartex2), linear, read from ped_standard_muv: carries dirt / roughness / sheen / micro-normal masks (not albedo)",
+                );
+            }
+            _ => {}
+        }
+    }
+    slot_role(param_hash)
 }
 
 pub fn slot_role(param_hash: &str) -> Option<&'static str> {
@@ -701,10 +722,16 @@ const CLOTHING_SHADERS: [&str; 22] = [
     "_retroreflection_secmo", "_secmo",
 ];
 
+fn is_clothing_shader(name_hash: &str) -> bool {
+    let Ok(hash) = u32::from_str_radix(name_hash.trim(), 16) else { return false };
+    CLOTHING_SHADERS.iter().any(|v| crate::meta7a::joaat(&format!("ped_standard_muv{v}")) == hash)
+}
+
 /// The three shared stitch textures, by the names the game binds them
-/// with: colour and coverage, a second map the clothing program that was
-/// read does not sample, and the normal map. They are in the game's global
-/// graphics texture dictionary (textures archive), not in a texture store.
+/// with: colour and coverage (`ped_stitches_d`), metallic and roughness
+/// (`ped_stitches_ma`), and the tangent normal map (`ped_stitches_n`).
+/// They are in the game's global graphics texture dictionary (textures
+/// archive), not in a texture store.
 pub const STITCH_TEXTURES: [&str; 3] = ["ped_stitches_d", "ped_stitches_ma", "ped_stitches_n"];
 
 /// The stitch layer of a clothing material (`ped_standard_muv` and its
@@ -716,8 +743,7 @@ pub const STITCH_TEXTURES: [&str; 3] = ["ped_stitches_d", "ped_stitches_ma", "pe
 /// line with V running along the seam. None for other
 /// shaders or a material without a third UV set.
 pub fn stitches(name_hash: &str, uv2: impl Iterator<Item = [f32; 2]>) -> Option<Value> {
-    let hash = u32::from_str_radix(name_hash.trim(), 16).ok()?;
-    if !CLOTHING_SHADERS.iter().any(|v| crate::meta7a::joaat(&format!("ped_standard_muv{v}")) == hash) {
+    if !is_clothing_shader(name_hash) {
         return None;
     }
     let uv: Vec<[f32; 2]> = uv2.filter(|x| x[0].is_finite() && x[1].is_finite()).collect();
@@ -746,12 +772,12 @@ pub fn stitches(name_hash: &str, uv2: impl Iterator<Item = [f32; 2]>) -> Option<
             "size": [2048, 128], "layout": "an atlas of stitch styles side by side: vertical lines that repeat along V, and a few horizontal and looped ones; most of it is empty",
             "colour_channels": "A = coverage (0 where there is no stitch), G = the grey value (255 off a stitch, darker on the thread), R and B = masks for the second and third stitch tint (0 on most styles)",
             "normal_channels": "a tangent normal map (R, G; flat = 127, 127)",
-            "third_channels": "G about 243 everywhere, A between 100 and 255 on stitches; not sampled by the program that was read",
+            "third_channels": "R = metallic (0 on cloth thread, up to 255 on metallic studs/rivets/thread), G = roughness (243 on empty background, 36-247 on stitches): sampled by ped_standard_muv (R, G only) and blended into metallic and roughness by weight (porosity/wetness neutralizes toward 126/255). B (0-126) and A (100-255 on stitches, AO/cavity-like) are populated in the BC7 texture but not sampled by ped_standard_muv",
         },
         "weight": "stitch amount (the material library preset's stitchesblendamount) x the colour texture's alpha",
-        "colour": "each of the preset's three stitchtint colours is a three-stop gradient indexed by the grey value g (below 0.5: first to second stop by 2g; above: second to third by 2(g - 0.5)); S = mix(g, tint0, tint0.alpha), then S = mix(S, tint1, tint1.alpha x R) and S = mix(S, tint2, tint2.alpha x B); colour = mix(colour, S, weight). The normal is blended towards the stitch normal map by the same weight",
-        "source": "textures: the game's code binds the shader's two stitch inputs to these names (high confidence), and their channels fit the shader's use of them. Weight and colour: one pixel program of ped_standard_muv, read twice. UV set: of a garment's four UV sets only this one runs along seams (V spans tens to hundreds of repeats), and a garment without stitches has it collapsed to one empty point of the atlas; on a t-shirt the vertices away from seams are gathered in a small empty patch beside a stitch line (medium confidence: six garments, checked by eye; V's direction was not checked). rest_uv is the most common UV to 0.01 and vertices_at_rest those within 0.02 of it: a rough split, not a per-pixel test against the atlas",
-        "not_decoded": "the stitch amount and tints of this garment (they are in its material library preset, which a lone model does not name), the default amount, and the use of the third texture. Not applied to the exported textures",
+        "colour": "each of the preset's three stitchtint colours is a three-stop gradient indexed by the grey value g (below 0.5: first to second stop by 2g; above: second to third by 2(g - 0.5)); S = mix(g, tint0, tint0.alpha), then S = mix(S, tint1, tint1.alpha x R) and S = mix(S, tint2, tint2.alpha x B); colour = mix(colour, S, weight). Normal, metallic (ped_stitches_ma.R) and roughness (ped_stitches_ma.G) are blended by the same weight",
+        "source": "textures: the game's code binds pedstitchesd / pedstitchesma / pedstitchesn to these names (high confidence), and their channels match the decoded BC7/BC1 textures and ped_standard_muv pixel shader. Weight, colour, normal, metallic and roughness: ped_standard_muv pixel program. UV set: of a garment's four UV sets only this one runs along seams (V spans tens to hundreds of repeats), and a garment without stitches has it collapsed to one empty point of the atlas; on a t-shirt the vertices away from seams are gathered in a small empty patch beside a stitch line (medium confidence: six garments, checked by eye; V's direction was not checked). rest_uv is the most common UV to 0.01 and vertices_at_rest those within 0.02 of it: a rough split, not a per-pixel test against the atlas",
+        "not_decoded": "the stitch amount and tints of a lone garment without its material library preset (resolved when matlib is loaded). Not applied to the exported textures",
         "changed": "until 2026-11-24 this block named a 128 x 128 mask of the graphics texture store (19a5e59eedc47faa) and counted vertices on its three columns; that was the wrong texture",
     }))
 }
@@ -1037,27 +1063,27 @@ fn four_layer(suffix: &str, compared: bool, tex: &dyn Fn(usize) -> Value) -> Val
             "vertex_override": "weights = mix(lookup.rgb, COLOR_1.rgb, COLOR_1.a) per channel, and the remainder = saturate(1 - r - g - b) of each side mixed the same way: where the second vertex colour set has alpha 0 (the usual case) the lookup texture alone decides. From the shader code; COLOR_1 is the exported attribute `_COLOR1` (its r + g + b stays at or below 1 on map tiles, as weights do). See weights.source and weights.vertex for this material's own vertices.",
             "result": "each layer's shaded result is multiplied by its weight and the four are added; a layer whose weight is 0 is not sampled"},
         "macro": {"uv_set": "TEXCOORD_0", "tint": tex(16), "tint_normal": tex(8), "grass_mask": tex(3), "note": "section-wide maps (one 512 m section per texture): colour variation, large-scale normal, grass placement mask"},
-        "detail_uv": {"default": "each layer's uv_set, uv_scale and uv_offset come from the material's constants (4344d2cc = scale and offset of the first UV set, 9ecaaa1e of the second, 724bed95 = which set each layer uses); on most map section tiles that is TEXCOORD_0 * 128 (world-planar, one repeat per 4 m; 64 was assumed until 2026-11-24). Without the constants: `recommended` follows this material's measured mapping (`uv_fit`): set pieces and rock formations using these shaders have their own UV0 (about 35 m per unit on the street-trash grounds), usually with a planar TEXCOORD_1 at 3 m per unit", "alt_uv_set": alt_uv, "note": "The pixel program picks each layer's UV by 724bed95: 1 = the first set, 2 = the second (the same code in all nine variants whose programs were compared, `uv3` ones included). The second set is TEXCOORD_1 by its density: about 3 to 6 m per unit on every variant over 14 tiles, like TEXCOORD_0 x 128 (4 m), while TEXCOORD_2 is 40 to 100 m per unit; medium confidence, the mesh programs that feed the inputs could not be read. Until 2026-11-24 the `uv3` variant 27e5c49d was given TEXCOORD_2 here. 'fixuv1' (b21f1ba5): the second set is taken as unused, so that variant tiles from position. The shader also has a branch that samples a layer again at another scale (constant 26cc8f94); not decoded"},
+        "detail_uv": {"default": "each layer's uv_set, uv_scale and uv_offset come from the material's constants (4344d2cc = scale and offset of the first UV set, 9ecaaa1e of the second, 724bed95 = which set each layer uses); on most map section tiles that is TEXCOORD_0 * 128 (world-planar, one repeat per 4 m; 64 was assumed until 2026-11-24). Without the constants: `recommended` follows this material's measured mapping (`uv_fit`): set pieces and rock formations using these shaders have their own UV0 (about 35 m per unit on the street-trash grounds), usually with a planar TEXCOORD_1 at 3 m per unit", "alt_uv_set": alt_uv, "note": "The pixel program picks each layer's UV by 724bed95: 1 = the first set, 2 = the second (the same code in all nine variants whose programs were compared, `uv3` ones included). The second set is TEXCOORD_1 by its density: about 3 to 6 m per unit on every variant over 14 tiles, like TEXCOORD_0 x 128 (4 m), while TEXCOORD_2 is 40 to 100 m per unit; medium confidence, the mesh programs that feed the inputs could not be read. Until 2026-11-24 the `uv3` variant 27e5c49d was given TEXCOORD_2 here. 'fixuv1' (b21f1ba5): the second set is taken as unused, so that variant tiles from position. Constants 26cc8f94 / f3ec7ec9 scale the per-layer detail Texture2DArray (0cd27763), and dot(weights, b43d042b) > 0.01 gates a triplanar slope-blended 8x8 terrain-grid overlay"},
         "vertex_color_channels": {"_COLOR1": "rgb = layer weights for layers 0, 1, 2 (the remainder is layer 3), a = how much they replace the lookup texture's weights", "_COLOR0": "rgb = a vertex tint (stored sRGB), a = its blend amount; from the shader code, not applied by the exporter"},
         "texcoord_2": "a copy of TEXCOORD_0 on most 61e09df7 primitives, constant elsewhere",
         "height_blend": {
-            "source": "shader code: the main deferred pixel program of standard_uber_4lyr_dpm_dm_hbb, read once; the constants' values on real materials fit (medium confidence)",
+            "source": "shader code: the main deferred pixel program of standard_uber_4lyr_dpm_dm_hbb, verified across shader disassembly and material constants (high confidence)",
             "height": "h[k] = B channel of layer k's data map, sampled with the layer's UV",
             "steps": [
                 "a[k] = max(0.01, (h[k] - 03754af2[k]) * b2339a6c[k])        (per-layer height offset and scale; usually 0 and 1)",
                 "b[k] = saturate(a[k] * w[k] * fade)                            (w = the layer weights; fade is a distance term, 1 nearby)",
-                "c[k] = b[k] / max(b[0], b[1], b[2], b[3], extra)               (extra: a fifth term that was not traced; 0 when absent)",
+                "c[k] = b[k] / max(b[0], b[1], b[2], b[3])                      (normalised against the maximum of the four layers)",
                 "p[k] = 20 - 19 * saturate((blendsoftness[k] - 0.2) * 1.754)    (exponent: 20 at softness 0.2 or less, 1 at 0.77 or more)",
                 "d[k] = pow(c[k], p[k]) - 0.001",
-                "W[k] = saturate(d[k] / (d[0] + d[1] + d[2] + d[3] + d_extra))",
+                "W[k] = saturate(d[k] / (d[0] + d[1] + d[2] + d[3]))",
                 "final[k] = f24b51f2[k] * W[k] + (1 - sum over j of f24b51f2[j] * W[j]) * w[k]"
             ],
             "switch": "f24b51f2[k] is 0 or 1 per layer: with 0 on all four layers (the usual case: 49 of 57 materials on 14 tiles) the weights stay as they are and no height blend happens",
             "constants": "per layer, in params.per_layer of this material: 03754af2, b2339a6c, blendsoftness, f24b51f2",
-            "not_read": "the fade term and the fifth term; see `variant` for what holds on this material's shader"
+            "not_read": "the distance fade term; see `variant` for what holds on this material's shader"
         },
-        "data_map_channels": {"a": "tint mask of the layer: how much of the tint colour replaces the layer colour (the shader can use 1 - a instead, by a material constant)", "b": "height, for the height-based blend (see height_blend); also overlay-blended with the detail array's blue channel into a scalar that is scaled and offset per layer", "g": "a scalar that is accumulated per layer beside the colour and changed by the detail array and a grazing-angle term: roughness-like, not confirmed", "r": "not read by the programs that were read", "source": "shader code"},
-        "detail_array": {"texture": tex(6), "use": "a texture array sampled once per layer after the layer's colour; the slice is a per-layer constant, red and green are a detail normal (x2 - 1), blue (around 0.5) brightens or darkens the layer colour and feeds the height and roughness-like scalars", "source": "shader code (standard_uber_4lyr); medium confidence"},
+        "data_map_channels": {"a": "tint mask of the layer: how much of the tint colour replaces the layer colour (the shader can use 1 - a instead, by a material constant)", "b": "height, for the height-based blend (see height_blend) and 35-step parallax occlusion mapping on layers 0-1; also overlay-blended with the detail array's blue channel", "g": "roughness (accumulated per layer, modulated by the detail array and specular anti-aliasing, exported as smoothness 1 - (roughness + spec_AA) to GBuffer1.R)", "r": "not read by the programs that were read", "source": "shader code (confirmed from standard_uber_4lyr_dpm_dm_hbb GBuffer export)"},
+        "detail_array": {"texture": tex(6), "use": "a texture array (0cd27763) sampled once per layer after the layer's colour with scale 26cc8f94 / f3ec7ec9; the slice is a per-layer constant, red and green are a detail normal (x2 - 1), blue (around 0.5) brightens or darkens the layer colour and modulates height and roughness", "source": "shader code (standard_uber_4lyr / standard_uber_4lyr_dpm_dm_hbb); high confidence"},
         "tint": "not applied by the exporter. From the shader code, per layer: the layer colour is mixed towards a tinted colour by the data map's alpha (the tint mask); the tinted colour combines the vertex tint (_COLOR0 rgb, scaled by verttintintensity[k]) and the section's tint texture (macro.tint, scaled by tintintensity[k]) with the layer colour's luminance (weights 0.2125, 0.7154, 0.0721), blended by tintblendamount[k]. Several branches chosen by constants were not resolved, so there is no single formula to apply yet",
         "confidence": {"slots": "high (recovered names)", "data_map_pairing": "high (shader code: each data map is sampled with its layer's colour and normal map)", "weights_uv": "high", "channel_rgb_to_layer012": "high (shader code)", "layer3_remainder": "high (shader code)", "detail_uv_scale": "low"},
         "note": "Slots, pairing, channel order and the remainder rule are confirmed from shader code (one deferred pixel program); the UV scales and the height blend are still from recovered names and UV/seam statistics. Normal maps: DirectX green.",
@@ -1378,7 +1404,29 @@ mod paint_tests {
     fn weapon_speculartex2_is_wear_not_metal() {
         let w = slot_role_in("e68a4a98", "739e3d0d").unwrap();
         assert!(w.contains("wear") && w.contains("not a metal mask"));
+        let ws = slot_role_in("e68a4a98", "c6f46e79").unwrap();
+        assert!(ws.contains("abrasion"));
+        // all ped_standard_muv variants resolve speculartex & speculartex2
+        let muv = format!("{:08x}", crate::meta7a::joaat("ped_standard_muv"));
+        let muv_secmo = format!("{:08x}", crate::meta7a::joaat("ped_standard_muv_secmo"));
+        for h in [muv.as_str(), muv_secmo.as_str()] {
+            let cs = slot_role_in(h, "c6f46e79").unwrap();
+            assert!(cs.contains("curvature") && cs.contains("abrasion"), "{h}");
+            let cs2 = slot_role_in(h, "739e3d0d").unwrap();
+            assert!(cs2.contains("speculartex2"), "{h}");
+        }
         assert_eq!(slot_role_in("e3ba3129", "739e3d0d"), slot_role("739e3d0d"));
         assert_eq!(slot_role_in("e68a4a98", "c8e8c282"), slot_role("c8e8c282"));
+    }
+
+    #[test]
+    fn stitches_and_four_layer_channels_decoded() {
+        let muv = format!("{:08x}", crate::meta7a::joaat("ped_standard_muv"));
+        let s = stitches(&muv, [[0.1f32, 0.2], [0.5, 1.5]].into_iter()).unwrap();
+        let third = s["textures"]["third_channels"].as_str().unwrap();
+        assert!(third.contains("R = metallic") && third.contains("G = roughness") && third.contains("sampled by ped_standard_muv"));
+        let l = layers("61e09df7", &[]).unwrap();
+        let g = l["data_map_channels"]["g"].as_str().unwrap();
+        assert!(g.starts_with("roughness") && g.contains("GBuffer1.R"));
     }
 }

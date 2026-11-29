@@ -3,7 +3,11 @@
 //!
 //! Those shaders bind no colour texture. A material has up to 8
 //! sub-materials (picked per vertex or by the `materialid` texture) and the
-//! game builds one 0xF00-byte block per material from a **layered preset**.
+//! game builds one parameter block per material from a **layered preset**:
+//! `0xF00` bytes for clothing (`ped_standard_muv*`, tail holds preset wear
+//! pivots, stitches, dirt, sheen/anisotropy and cloth wind) and `0xFD0` bytes
+//! for weapons (`weapon`, tail holds per-sub-material abrasion colour,
+//! metallic/roughness/height/roughness-variation-blend and threshold range).
 //! The presets live in two PSO files of data.rpf with root struct
 //! `8419ab01`: a large one for clothing (7,994 base materials, 13,071
 //! presets) and a small one for weapons (556 / 2,635). The root holds four
@@ -38,8 +42,9 @@
 //!
 //! Colour (read from the game's block builder): parameter `tiletint`
 //! (`f574261b`) has four entries per sub-material. Entry 0 is the base colour; the game
-//! blends it towards entry 1 by a per-part byte whose source is not known
-//! (0 = entry 0; entry 1 is usually a greyer shade). The blended sRGB
+//! blends it towards entry 1 by a runtime entity wear/variation byte
+//! (0 = entry 0, 255 = entry 1; static/fallback builders pass 0, and a wardrobe
+//! item's `Tint0..2` bytes are unrelated). The blended sRGB
 //! colour is expanded to the three stops of the shader's gradient map
 //! ([`stops`]). Entries 2 and 3 give a second colour set the same way. A
 //! preset's own entry wins; without one the sub-material's base material
@@ -81,6 +86,26 @@
 //! The other colour parameters are `stitchtint` (3, per preset), `dirttint`,
 //! `sheencolor`, `engravingcolor`.
 //!
+//! Stitches, abrasion, sheen and anisotropy (decoded from `ped_standard_muv`,
+//! `ped_standard_muv_anisotropy_sheen` and `weapon` pixel shaders):
+//! - **Clothing stitches:** sampled on `TEXCOORD_2` from `ped_stitches_d`
+//!   (RGBA: tint1 mask, greyscale, tint2 mask, coverage), `ped_stitches_n`
+//!   (tangent normal) and `ped_stitches_ma` (`dmask:0x3`: R = metallic, G =
+//!   roughness), composited with weight `stitchesblendamount * ped_stitches_d.A`
+//!   (and wetness/porosity neutralized toward `126/255`).
+//! - **Weapon abrasion (`0xFD0` tail):** `speculartex.B` compared against
+//!   `abrasionthreshold` ± `abrasionthresholdrange` produces a smoothstep wear
+//!   mask that blends albedo toward `abrasioncolor`, metallic toward
+//!   `abrasionmetallic`, roughness toward `lerp(abrasionroughness,
+//!   Overlay(abrasionroughness, tile_roughness), abrasionroughnessvariationblendamount)`,
+//!   and height toward `abrasionheight`.
+//! - **Clothing sheen & anisotropy:** `ped_standard_muv_anisotropy_sheen`
+//!   writes `GBuffer5` with sheen-only (type 7, gated by `sheencutoffthreshold`,
+//!   colour `lerp(sqrt(albedo), sheencolor, sheenblend) * mask`, alpha
+//!   `sheenfallbackroughness + spec_AA`, albedo scaled by `sheenfadealbedo`),
+//!   anisotropy-only (type 2, tangent frame + signed anisotropy), or combined
+//!   (type 18, RG anisotropy + BA RGB555 sRGB sheen colour).
+//!
 //! Defaults ([`Defaults`]): a parameter that neither a preset nor its base
 //! material sets takes the game's default, from the file
 //! `$(target)/data/dynamic_art/muv_parameter_default_values` (content type
@@ -89,11 +114,6 @@
 //! same four lists as a record, as maps from parameter name to one value
 //! (no index or sub-material). The game builds its starting parameter
 //! blocks from them; a name missing from the file is 0.
-//!
-//! Not decoded: the remaining parameter names and how the layers above are
-//! composed. The item's
-//! `Tint0..2` bytes are not the blend byte: an item's colour tag fits
-//! entry 0 whatever they are.
 
 use crate::meta7a::{field_name, Meta};
 use serde::{Deserialize, Serialize};
@@ -118,6 +138,10 @@ pub const METALLIC: u32 = 0x0e55_5ef5;
 pub const ROUGHNESS: u32 = 0x8347_2381;
 /// Weapon abrasion height (`abrasionheight`, default `0.494118` = `126/255`).
 pub const ABRASION_HEIGHT: u32 = 0xc664_6f71;
+/// Weapon abrasion roughness variation blend
+/// (`abrasionroughnessvariationblendamount`, default `0.0`): blends flat
+/// `abrasionroughness` against `Overlay(abrasionroughness, tile_roughness)`.
+pub const ABRASION_ROUGHNESS_VARIATION_BLEND: u32 = 0x28b5_8568;
 /// Clothing `speculartex.R` colour-set A→B variation blend weight
 /// (`albedovariationblendamount`, preset-level, default `0.0`).
 pub const ALBEDO_VARIATION_BLEND: u32 = 0x8dff_d2cd;

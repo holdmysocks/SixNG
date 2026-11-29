@@ -129,14 +129,17 @@ pub const DERIVED: &[&str] = &[
     "transmissionroughness", "windscale",
     // additional layered-material library parameters (2026-11-29): weapon abrasion block
     // (abrasionthreshold, abrasionthresholdrange, abrasioncolor, abrasionroughness,
-    // abrasionmetallic, abrasionheight), clothing speculartex G/B blend & midtones
-    // (abrasionmapblendamount, abrasionmapblendmidtone, curvatureblendmidtone,
-    // roughnessmapblendmidtone), and transmission profile core fields (absorption,
-    // scattering, indexofrefraction) — each confirmed against its block-builder slot,
-    // shader usage, and default value.
+    // abrasionmetallic, abrasionheight, abrasionroughnessvariationblendamount), clothing
+    // speculartex G/B blend & midtones (abrasionmapblendamount, abrasionmapblendmidtone,
+    // curvatureblendmidtone, roughnessmapblendmidtone), transmission profile core fields
+    // (absorption, scattering, indexofrefraction), and global clothing stitch atlas texture
+    // and shader variable names (ped_stitches_d/ma/n, pedstitchesd/ma/n) — each confirmed
+    // against its block-builder slot, shader usage, and default value.
     "abrasioncolor", "abrasionheight", "abrasionmapblendamount", "abrasionmapblendmidtone",
-    "abrasionmetallic", "abrasionroughness", "abrasionthreshold", "abrasionthresholdrange",
-    "absorption", "curvatureblendmidtone", "indexofrefraction", "roughnessmapblendmidtone",
+    "abrasionmetallic", "abrasionroughness", "abrasionroughnessvariationblendamount",
+    "abrasionthreshold", "abrasionthresholdrange", "absorption", "curvatureblendmidtone",
+    "indexofrefraction", "ped_stitches_d", "ped_stitches_ma", "ped_stitches_n",
+    "pedstitchesd", "pedstitchesma", "pedstitchesn", "roughnessmapblendmidtone",
     "scattering",
     // more material parameter and shader constant names (meet-in-the-middle joaat search over domain and game-name words, 2026-11-26).
     // Each was checked beyond the hash: thinfilmior / thinfilmmaxthickness / thinfilmthicknessexponent / thinfilmuvset are the
@@ -1413,7 +1416,7 @@ mod tests {
         assert_eq!(lookup(0x6c3d_dabc, Ctx::Field).as_deref(), Some("detailMapsHash"));
         // derived names resolve without a dictionary file
         assert_eq!(lookup(0xc8e8_c282, Ctx::Param).as_deref(), Some("diffusetex"));
-        // weapon abrasion, clothing midtone/variation, and transmission profile names
+        // weapon abrasion, clothing midtone/variation, transmission profile, and stitch atlas names
         for (h, expected) in [
             (0x42a9_cc0c, "abrasionthreshold"),
             (0x4449_77ac, "abrasionthresholdrange"),
@@ -1421,13 +1424,21 @@ mod tests {
             (0x8347_2381, "abrasionroughness"),
             (0x0e55_5ef5, "abrasionmetallic"),
             (0xc664_6f71, "abrasionheight"),
+            (0x28b5_8568, "abrasionroughnessvariationblendamount"),
             (0x2830_b00c, "abrasionmapblendamount"),
             (0x7d57_8005, "abrasionmapblendmidtone"),
             (0x8d9c_4984, "curvatureblendmidtone"),
             (0x913f_3671, "roughnessmapblendmidtone"),
             (0x908e_b8d5, "absorption"),
             (0xd70d_0a52, "scattering"),
+            (0x0004_82aa, "scatteringalbedoblend"),
             (0xc0f5_1a84, "indexofrefraction"),
+            (0x778e_ffd4, "ped_stitches_d"),
+            (0xe70d_cee8, "ped_stitches_ma"),
+            (0xb8ee_0291, "ped_stitches_n"),
+            (0xbcc5_888e, "pedstitchesd"),
+            (0x35f6_ad2e, "pedstitchesma"),
+            (0x3418_f74b, "pedstitchesn"),
         ] {
             assert_eq!(joaat(expected), h, "hash mismatch for {expected}");
             assert_eq!(lookup(h, Ctx::Param).as_deref(), Some(expected));
