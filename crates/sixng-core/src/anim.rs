@@ -177,10 +177,75 @@ pub struct ClipDictionary {
     pub animations: Vec<Animation>,
 }
 
-/// Does this system page look like a clip dictionary? (pointers at +0x08,
-/// +0x38, +0x48, zeros at +0x10..+0x38, a name at +0x38.)
-pub fn is_clip_dictionary(b: &[u8]) -> bool {
+/// Common header check shared by `crClipDictionary`, `crMotionDictionary`,
+/// and `crMotionMatcherDictionary` resources in `anim.rpf`: pointers at +0x08,
+/// +0x38, +0x48, zeros at +0x10..+0x38, and a non-empty name at +0x38.
+fn has_dict_header(b: &[u8]) -> bool {
     b.len() > 0x88 && b[0x10..0x38].iter().all(|&x| x == 0) && ptr(b, 0x08).is_some() && ptr(b, 0x48).is_some() && str_field(b, 0x38).is_some_and(|s| !s.is_empty() && s.len() < 256)
+}
+
+/// First value offset stored in the dictionary's `+0x48` `atMap`, if any.
+fn first_map_value(b: &[u8]) -> Option<usize> {
+    let buckets = ptr(b, 0x48)?;
+    let n = u16_at(b, 0x50).ok()? as usize;
+    for i in 0..n {
+        let mut node = ptr(b, buckets + 8 * i);
+        let mut guard = 0;
+        while let Some(no) = node {
+            if no + 24 > b.len() || guard > 4096 {
+                break;
+            }
+            if let Some(v) = ptr(b, no + 8) {
+                return Some(v);
+            }
+            node = ptr(b, no + 16);
+            guard += 1;
+        }
+    }
+    None
+}
+
+/// Is this system page a `crMotionDictionary` (`.motion` entries at `+0x30`
+/// referencing external clip dictionaries via `{u64 0, u32 dict_hash, u32 0}`
+/// records at `+0x70/+0x78`)?
+pub fn is_motion_dictionary(b: &[u8]) -> bool {
+    has_dict_header(b) && first_map_value(b).and_then(|v| str_field(b, v + 0x30)).is_some_and(|s| s.ends_with(".motion"))
+}
+
+/// Is this system page a `crMotionMatcherDictionary` (`.motionmatcher`
+/// motion-matching config at `+0x38`, no inline clips or animations)?
+pub fn is_motion_matcher_dictionary(b: &[u8]) -> bool {
+    has_dict_header(b) && first_map_value(b).and_then(|v| str_field(b, v + 0x38)).is_some_and(|s| s.ends_with(".motionmatcher"))
+}
+
+/// External clip dictionary hashes referenced by a `crMotionDictionary`
+/// (`+0x70/+0x78`, 16-byte entries `{u64 0, u32 dict_hash, u32 0}`), in order,
+/// deduplicated.
+pub fn motion_dictionary_refs(b: &[u8]) -> Vec<u32> {
+    if !is_motion_dictionary(b) {
+        return Vec::new();
+    }
+    let Some(arr) = ptr(b, 0x70) else { return Vec::new() };
+    let Ok(n) = u16_at(b, 0x78) else { return Vec::new() };
+    let mut out = Vec::new();
+    for i in 0..n as usize {
+        let p = arr + 16 * i;
+        let Some(entry) = b.get(p..p + 12) else { break };
+        if u64::from_le_bytes(entry[0..8].try_into().unwrap()) == 0 {
+            let h = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+            if h != 0 && !out.contains(&h) {
+                out.push(h);
+            }
+        }
+    }
+    out
+}
+
+/// Does this system page look like a `crClipDictionary` (excluding
+/// `crMotionDictionary` `.motion` and `crMotionMatcherDictionary`
+/// `.motionmatcher` resources, which share the same base header)?
+pub fn is_clip_dictionary(b: &[u8]) -> bool {
+    has_dict_header(b) && !is_motion_dictionary(b) && !is_motion_matcher_dictionary(b)
 }
 
 /// Name of a clip dictionary (+0x38), without decoding it.
@@ -859,6 +924,43 @@ pub fn vehicle_clips(game_root: &std::path::Path, work: &std::path::Path, model:
     load_dictionary(game_root, work, &de.id).map(Some)
 }
 
+/// Combine the clips and animations of external `crClipDictionary` resources
+/// referenced by a `crMotionDictionary` into one playable `ClipDictionary`.
+/// Duplicate clip short names from later sub-dictionaries get the
+/// sub-dictionary's distinguishing suffix appended (`<clip>@<suffix>`) so
+/// every referenced clip stays selectable while the first keeps its plain name.
+pub fn merge_motion_dictionaries(name: String, parts: Vec<ClipDictionary>) -> ClipDictionary {
+    let mut animations = Vec::new();
+    let mut clips = Vec::new();
+    let mut seen_short: std::collections::HashSet<String> = Default::default();
+    let prefix = format!("{}@", name.to_ascii_lowercase());
+    for part in parts {
+        let base = animations.len();
+        let suffix = part
+            .name
+            .to_ascii_lowercase()
+            .strip_prefix(&prefix)
+            .map(str::to_string)
+            .unwrap_or_else(|| part.name.rsplit('@').next().unwrap_or(&part.name).to_ascii_lowercase());
+        animations.extend(part.animations);
+        for mut c in part.clips {
+            if c.bindings.is_empty() {
+                continue;
+            }
+            for bd in &mut c.bindings {
+                bd.animation += base;
+            }
+            let short = c.short_name().to_ascii_lowercase();
+            if !seen_short.insert(short.clone()) && !suffix.is_empty() {
+                c.name = format!("pack:/{short}@{suffix}.clip");
+            }
+            clips.push(c);
+        }
+    }
+    clips.sort_by(|a, b| a.name.cmp(&b.name));
+    ClipDictionary { name, clips, animations }
+}
+
 pub fn load_dictionary(game_root: &std::path::Path, work: &std::path::Path, q: &str) -> Result<(DictEntry, ClipDictionary)> {
     if let Some((arch, _)) = q.split_once(".rpf@").filter(|(a, _)| *a != "anim") {
         let arch = format!("{arch}.rpf");
@@ -870,15 +972,66 @@ pub fn load_dictionary(game_root: &std::path::Path, work: &std::path::Path, q: &
     }
     let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
     let ix = crate::scan::load_index(&ixp).map_err(|e| anyhow!("anim.rpf index ({}): {e}; run `sixng index anim` first", ixp.display()))?;
-    let id = if q.starts_with("anim.rpf@") {
-        q.to_string()
+    let anim_arc = game_root.join("anim.rpf");
+    let candidates: Vec<String> = if q.starts_with("anim.rpf@") {
+        vec![q.to_string()]
     } else {
         let all = dictionaries(game_root, work)?;
-        all.iter().find(|d| d.name.eq_ignore_ascii_case(q)).map(|d| d.id.clone()).ok_or_else(|| anyhow!("no clip dictionary named {q:?} (`sixng clips --name <regex>` lists them)"))?
+        let ids: Vec<String> = all.iter().filter(|d| d.name.eq_ignore_ascii_case(q)).map(|d| d.id.clone()).collect();
+        if ids.is_empty() {
+            bail!("no clip dictionary named {q:?} (`sixng clips --name <regex>` lists them)");
+        }
+        ids
     };
-    let e = ix.entries.iter().find(|e| e.id == id).ok_or_else(|| anyhow!("{id} is not in the anim.rpf index"))?;
-    let d = ClipDictionary::parse(&dictionary_bytes(&game_root.join("anim.rpf"), e)?)?;
-    Ok((DictEntry { name: d.name.clone(), id }, d))
+    let mut motion_fallback: Option<(String, Vec<u8>)> = None;
+    let mut matcher_name: Option<String> = None;
+    for id in &candidates {
+        let Some(e) = ix.entries.iter().find(|e| e.id == *id) else { continue };
+        let b = dictionary_bytes(&anim_arc, e)?;
+        if is_clip_dictionary(&b) {
+            let d = ClipDictionary::parse(&b)?;
+            return Ok((DictEntry { name: d.name.clone(), id: id.clone() }, d));
+        }
+        if is_motion_dictionary(&b) && motion_fallback.is_none() {
+            motion_fallback = Some((id.clone(), b));
+        } else if is_motion_matcher_dictionary(&b) && matcher_name.is_none() {
+            matcher_name = str_field(&b, 0x38);
+        }
+    }
+    if let Some((id, b)) = motion_fallback {
+        let name = str_field(&b, 0x38).unwrap_or_else(|| q.to_string());
+        let refs = motion_dictionary_refs(&b);
+        let all = dictionaries(game_root, work)?;
+        let mut by_hash: std::collections::HashMap<u32, Vec<&DictEntry>> = Default::default();
+        for de in &all {
+            by_hash.entry(crate::meta7a::joaat(&de.name)).or_default().push(de);
+        }
+        let mut parts = Vec::new();
+        for h in &refs {
+            let Some(list) = by_hash.get(h) else { continue };
+            for de in list {
+                let Some(e) = ix.entries.iter().find(|e| e.id == de.id) else { continue };
+                let Ok(rb) = dictionary_bytes(&anim_arc, e) else { continue };
+                if is_clip_dictionary(&rb) {
+                    if let Ok(d) = ClipDictionary::parse(&rb) {
+                        if !d.animations.is_empty() {
+                            parts.push(d);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            let merged = merge_motion_dictionaries(name.clone(), parts);
+            return Ok((DictEntry { name, id }, merged));
+        }
+        bail!("{name} is a motion dictionary (.motion) referencing {} clip dictionary/dictionaries, none of which decoded", refs.len());
+    }
+    if let Some(name) = matcher_name {
+        bail!("{name} is a motion-matcher config (.motionmatcher), not a clip dictionary; pick a species clip dictionary instead");
+    }
+    bail!("{q} is not a clip dictionary in anim.rpf")
 }
 
 /// The bytes a clip dictionary's system pointers address. Large
@@ -1156,5 +1309,79 @@ mod tests {
         for (a, b) in v.iter().zip(ints) {
             assert!((a - (1.0 + 0.5 * b as f32)).abs() < 1e-6, "{v:?}");
         }
+    }
+
+    fn synth_dict(dict_name: &str, entry_str_off: usize, entry_str: &str, refs: &[u32]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x300];
+        let set_ptr = |b: &mut [u8], o: usize, target: usize| {
+            let v = (5u64 << 28) | (target as u64);
+            b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_str = |b: &mut [u8], o: usize, s: &str| {
+            b[o..o + s.len()].copy_from_slice(s.as_bytes());
+            b[o + s.len()] = 0;
+        };
+        set_ptr(&mut b, 0x08, 0x90);
+        set_ptr(&mut b, 0x38, 0x100);
+        put_str(&mut b, 0x100, dict_name);
+        // 1-bucket atMap at 0x160 -> node at 0x170 -> value at 0x1a0
+        set_ptr(&mut b, 0x48, 0x160);
+        b[0x50..0x52].copy_from_slice(&1u16.to_le_bytes());
+        set_ptr(&mut b, 0x160, 0x170);
+        b[0x170..0x174].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        set_ptr(&mut b, 0x178, 0x1a0);
+        set_ptr(&mut b, 0x1a0 + entry_str_off, 0x220);
+        put_str(&mut b, 0x220, entry_str);
+        if !refs.is_empty() {
+            set_ptr(&mut b, 0x70, 0x260);
+            b[0x78..0x7a].copy_from_slice(&(refs.len() as u16).to_le_bytes());
+            for (i, &h) in refs.iter().enumerate() {
+                let p = 0x260 + 16 * i;
+                b[p + 8..p + 12].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn distinguishes_motion_and_motionmatcher_from_clip_dicts() {
+        let clip_b = synth_dict("gameplay@cat@walk@slow", 0x28, "pack:/move.clip", &[]);
+        assert!(is_clip_dictionary(&clip_b));
+        assert!(!is_motion_dictionary(&clip_b));
+        assert!(!is_motion_matcher_dictionary(&clip_b));
+
+        let mot_b = synth_dict("gameplay@cat@walk", 0x30, "pack:/walk.motion", &[0xfd82_14a1, 0xac88_e1aa, 0xfd82_14a1]);
+        assert!(!is_clip_dictionary(&mot_b));
+        assert!(is_motion_dictionary(&mot_b));
+        assert!(!is_motion_matcher_dictionary(&mot_b));
+        assert_eq!(motion_dictionary_refs(&mot_b), vec![0xfd82_14a1, 0xac88_e1aa]);
+
+        let mm_b = synth_dict("gameplay_creatures@air@bird@chicken", 0x38, "pack:/chicken.motionmatcher", &[]);
+        assert!(!is_clip_dictionary(&mm_b));
+        assert!(!is_motion_dictionary(&mm_b));
+        assert!(is_motion_matcher_dictionary(&mm_b));
+    }
+
+    #[test]
+    fn merge_motion_dictionaries_rebases_animations_and_disambiguates_clips() {
+        let mk_anim = |h: u32| Animation { hash: h, name: format!("{h}.anim"), frames: 2, duration: 1.0, tracks: Vec::new() };
+        let mk_clip = |n: &str, ai: usize| Clip {
+            hash: 1,
+            kind: 1,
+            name: format!("pack:/{n}.clip"),
+            duration: 1.0,
+            bindings: vec![Binding { animation: ai, start: 0.0, end: 1.0, rate: 1.0, offset: 0.0 }],
+            pending: Vec::new(),
+            sections: 1,
+        };
+        let slow = ClipDictionary { name: "gameplay@cat@walk@slow".into(), clips: vec![mk_clip("move", 0)], animations: vec![mk_anim(10)] };
+        let fast = ClipDictionary { name: "gameplay@cat@walk@fast".into(), clips: vec![mk_clip("move", 0), mk_clip("sprint", 1)], animations: vec![mk_anim(20), mk_anim(21)] };
+        let merged = merge_motion_dictionaries("gameplay@cat@walk".into(), vec![slow, fast]);
+        assert_eq!(merged.animations.len(), 3);
+        let names: Vec<&str> = merged.clips.iter().map(|c| c.short_name()).collect();
+        assert_eq!(names, vec!["move", "move@fast", "sprint"]);
+        assert_eq!(merged.clip("move").unwrap().bindings[0].animation, 0);
+        assert_eq!(merged.clip("move@fast").unwrap().bindings[0].animation, 1);
+        assert_eq!(merged.clip("sprint").unwrap().bindings[0].animation, 2);
     }
 }
