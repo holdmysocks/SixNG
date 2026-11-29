@@ -96,6 +96,12 @@ impl Drop for AtomicFile {
     }
 }
 
+/// Access denied, or on Windows a sharing/lock violation (os error 32/33),
+/// which another writer renaming over the same target can also cause.
+fn is_transient_rename_error(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
+}
+
 /// Rename `from` over `to`. On Windows the rename fails while a reader
 /// (the viewer, a game) has `to` open without delete sharing, so retry
 /// for a short while.
@@ -105,7 +111,7 @@ fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
     loop {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && start.elapsed() < Duration::from_secs(5) => {
+            Err(e) if is_transient_rename_error(&e) && start.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(wait);
                 wait = (wait * 2).min(Duration::from_millis(250));
             }
