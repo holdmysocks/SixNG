@@ -110,45 +110,60 @@ struct Light {
 
 fn hdr() -> bool { return S.flags.x == 1u; }
 
+// 9-tap Poisson disk for shadow PCF, rotated per pixel via `ign(px)`.
+const SHADOW_POISSON = array<vec2<f32>, 9>(
+    vec2( 0.0000,  0.0000),
+    vec2( 0.9455, -0.1563),
+    vec2(-0.8819,  0.3420),
+    vec2( 0.2588,  0.9397),
+    vec2(-0.3420, -0.8988),
+    vec2( 0.5000, -0.5000),
+    vec2(-0.5299, -0.2588),
+    vec2(-0.1736,  0.5736),
+    vec2( 0.4695,  0.4067),
+);
+
 // How lit p is in cascade c (1 lit, 0 shadowed; -1 outside the cascade).
-fn shadow_in(p: vec3<f32>, c: u32) -> f32 {
-    let q = SH.mats[c] * vec4(p, 1.0);
+// Uses receiver normal-offset bias (scaled by cascade texel size and slope)
+// plus a small depth bias, and a per-pixel rotated 9-tap Poisson disk PCF.
+fn shadow_in(p: vec3<f32>, n: vec3<f32>, ndl: f32, c: u32, rot: vec2<f32>) -> f32 {
+    let slope = clamp(1.0 - ndl, 0.0, 1.0);
+    let p_off = p + n * (SH.texel[c] * (0.45 + 0.95 * slope));
+    let q = SH.mats[c] * vec4(p_off, 1.0);
     let uv = vec2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
     if (any(uv < vec2(0.0)) || any(uv > vec2(1.0)) || q.z > 1.0) { return -1.0; }
-    let refd = q.z + SH.bias[c];
+    let refd = q.z + SH.bias[c] * 0.35;
     let px = 1.0 / f32(textureDimensions(t_shadow).x);
-    let rad = SH.params.y;
-    // 4x4 filter of bilinear compares, weights fall off from the centre
+    let scale = px * SH.params.y * 1.15;
     var lit = 0.0;
-    var wsum = 0.0;
-    for (var y = -1.5; y <= 1.5; y += 1.0) {
-        for (var x = -1.5; x <= 1.5; x += 1.0) {
-            let w = 1.0 - 0.15 * (abs(x) + abs(y));
-            let o = vec2(x, y) * px * rad * 0.67;
-            lit += w * textureSampleCompareLevel(t_shadow, samp_shadow, uv + o, i32(c), refd);
-            wsum += w;
-        }
+    for (var k = 0u; k < 9u; k++) {
+        let t = SHADOW_POISSON[k];
+        let o = vec2(t.x * rot.x - t.y * rot.y, t.x * rot.y + t.y * rot.x) * scale;
+        lit += textureSampleCompareLevel(t_shadow, samp_shadow, uv + o, i32(c), refd);
     }
-    return lit / wsum;
+    return lit * (1.0 / 9.0);
 }
 
-// How much of the sun (or moon) reaches world point p past the casters
-// in the shadow cascades; 1 beyond their range or with shadows off.
-fn sun_shadow(p: vec3<f32>) -> f32 {
+// How much of the sun (or moon) reaches world point p (with surface normal n
+// and N.L) past the casters in the shadow cascades; 1 beyond their range or
+// with shadows off.
+fn sun_shadow_n(p: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>) -> f32 {
     if (!hdr() || SH.params.x < 0.5) { return 1.0; }
+    let ang = ign(px) * 6.2831853;
+    let rot = vec2(cos(ang), sin(ang));
     // view depth: the cascades split the distance along the view axis
     let depth = (F.view_proj * vec4(p, 1.0)).w;
     for (var c = 0u; c < 4u; c++) {
         let far = SH.splits[c];
         if (depth < far) {
-            var s = shadow_in(p, c);
+            var s = shadow_in(p, n, ndl, c, rot);
             if (s < 0.0) { continue; }
             // last tenth of a cascade: blend into the next (or into lit)
             let fade = clamp((depth - far * 0.9) / (far * 0.1), 0.0, 1.0);
             if (fade > 0.0) {
                 var nxt = 1.0;
                 if (c < 3u) {
-                    let s2 = shadow_in(p, c + 1u);
+                    let s2 = shadow_in(p, n, ndl, c + 1u, rot);
                     if (s2 >= 0.0) { nxt = s2; }
                 }
                 s = mix(s, nxt, fade);
@@ -231,8 +246,8 @@ fn point_r(p: vec3<f32>) -> f32 {
 // Light of the sun (or the moon, whichever is the frame's light) that
 // reaches world point p through the air, in lux times pi (the callers
 // divide the Lambert term by pi); the model viewer's own light otherwise.
-fn sun_e(p: vec3<f32>) -> vec3<f32> {
-    return sun_e_shadowed(p, sun_shadow(p));
+fn sun_e_n(p: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>) -> vec3<f32> {
+    return sun_e_shadowed(p, sun_shadow_n(p, n, ndl, px));
 }
 
 // The light of `sun_e` with the shadow `sh` already looked up; the
@@ -606,7 +621,7 @@ var<private> scene_under: f32 = -1.0;
 var<private> glass_t: vec3<f32> = vec3(1.0);
 // `edge`: 0 to 1 on the coastline the caller knows (the terrain's land to
 // sea cells), where the sea surfs whatever the depth data says.
-fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32) -> vec3<f32> {
+fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32, px: vec2<f32>) -> vec3<f32> {
     let o = F.cam_pos.xyz;
     let dist = length(o - p);
     let v = (o - p) / max(dist, 1e-3);
@@ -644,7 +659,10 @@ fn water_shade(p: vec3<f32>, fp: f32, surf: f32, bed: f32, edge: f32) -> vec3<f3
     let kk = a2 * 0.5;
     let G = (ndl / (ndl * (1.0 - kk) + kk)) * (ndv / (ndv * (1.0 - kk) + kk));
     let fh = 0.02 + 0.98 * pow(1.0 - max(dot(h, v), 0.0), 5.0);
-    let sun = sun_e(p);
+    var sun = vec3(0.0);
+    if (l.y > 0.0 || ndl > 0.0) {
+        sun = sun_e_n(p, vec3(0.0, 1.0, 0.0), max(l.y, 0.0), px);
+    }
     let glint = D * G * fh / max(4.0 * ndl * ndv, 1e-3) * sun * ndl;
     // the water body: light going down, scattered back up (a third of
     // the single-scattering albedo, the usual ocean-colour rule).
@@ -2348,7 +2366,20 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let Fr = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
     let spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
     let kd = (1.0 - Fr) * (1.0 - metal);
-    var direct = (kd * albedo / 3.14159 + spec) * sun_e(i.world) * ndl + kd * albedo / 3.14159 * local_e(i.world, n);
+    // Terrain tiles (cls == 11), strands (cls == 12), and HDR water (cls == 8)
+    // replace `col` below: skip the redundant standard shadow + local-light pass
+    // for them, and skip directional shadow lookup when N.L == 0 (unless skin
+    // translucency needs the back-lit sun term).
+    let skip_std_lit = cls == 11u || cls == 12u || (hdr() && cls == 8u && F.mode.x == 0u);
+    var sun_lit = vec3(0.0);
+    if (!skip_std_lit && (ndl > 0.0 || sss_t > 0.0)) {
+        sun_lit = sun_e_n(i.world, n, ndl, i.clip.xy);
+    }
+    var loc_lit = vec3(0.0);
+    if (!skip_std_lit) {
+        loc_lit = local_e(i.world, n);
+    }
+    var direct = (kd * albedo / 3.14159 + spec) * sun_lit * ndl + kd * albedo / 3.14159 * loc_lit;
     // ped skin translucency, as the game's skin lighting adds it per light
     // (here the sun) to the diffuse light, with no N.L: 0.17182 T (2 + 0.75 /
     // (1.25 + L.V)^1.5), T = (e^3 + 3e) / 4, e = exp(-0.480898 s / d) per
@@ -2360,7 +2391,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let e = exp(-0.480898 * s_mm / vec3(1.5, 1.5 * 0.0167474, 1.5 * 0.0025990));
         let tr = 0.25 * (e * e * e + 3.0 * e);
         let ph = 2.0 + 0.75 / pow(1.25 + dot(l, v), 1.5);
-        direct = direct + kd * albedo * (0.17182 * ph) * tr * sun_e(i.world);
+        direct = direct + kd * albedo * (0.17182 * ph) * tr * sun_lit;
     }
     let amb_d = ambient(n);
     // The share of the surroundings a surface mirrors, as the game's standard lighting takes it: its
@@ -2425,8 +2456,8 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let d = max(0.0, d0 + abs(g2.z) * (min(g2.y, rr * d0) - d0));
         let tr = exp(-sig * d);
         glass_t = (1.0 - go) * (1.0 - ga + ga * tr * (1.0 - ga * fr_v));
-        let diffuse = (kd * albedo / 3.14159 * sun_e(i.world) * ndl + kd * albedo / 3.14159 * local_e(i.world, n)) * sh * ao_direct + kd * albedo * amb_d * ao;
-        let specular = spec * sun_e(i.world) * ndl * sh * ao_direct + env_s * fr_v * ao_s;
+        let diffuse = (kd * albedo / 3.14159 * sun_lit * ndl + kd * albedo / 3.14159 * loc_lit) * sh * ao_direct + kd * albedo * amb_d * ao;
+        let specular = spec * sun_lit * ndl * sh * ao_direct + env_s * fr_v * ao_s;
         col = go * diffuse + ga * specular;
     }
     // Sheen (velvet, suede): fibres standing on the surface catch light
@@ -2435,7 +2466,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     if (fin.y > 0.0) {
         let edge = pow(1.0 - ndv, 1.0 + 4.0 * fin2.x);
         let sheen = fin.y * (fin2.y + (1.0 - fin2.y) * edge);
-        col += sheen * (sun_e(i.world) * ndl / 3.14159 * sh * ao_direct + amb_d * ao);
+        col += sheen * (sun_lit * ndl / 3.14159 * sh * ao_direct + amb_d * ao);
     }
     // Clear coat: a second, glossy layer over the base coat (a dielectric,
     // 4 % at normal incidence). It mirrors the sun and the surroundings at
@@ -2451,7 +2482,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let cspec = ca2 / (3.14159 * cdd * cdd) * cG * cF / max(4.0 * ndl * ndv, 0.001);
         let cfv = 0.04 + (max(1.0 - cr, 0.04) - 0.04) * pow(1.0 - ndv, 5.0);
         col = (col - emissive) * (1.0 - coat.x * cfv) + emissive
-            + coat.x * (cspec * sun_e(i.world) * ndl * sh * ao_direct + environment(r, cr) * F.misc.w * cfv * ao_s);
+            + coat.x * (cspec * sun_lit * ndl * sh * ao_direct + environment(r, cr) * F.misc.w * cfv * ao_s);
     }
     col += pearl * pow(1.0 - ndv, 2.0) * 0.6;
     if (cls == 12u) {
@@ -2542,41 +2573,47 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     if (cls == 11u) {
         // baked map tiles (already hill-shaded): soft diffuse, no sky reflection
         if (hdr()) {
-            // the tiles carry the map's own light and hill shading: taken
-            // down to a ground's reflectance, half of the slope shading kept
-            // the terrain is drawn sunk under the placed ground meshes and
-            // shows where it rises through them; its shadow is looked up at
-            // its own height (and a little towards the light), so the meshes
-            // just under it don't blotch it at a low sun
-            let lsh = normalize(F.sun_dir.xyz);
-            let tsh = sun_shadow(i.world + vec3(0.0, TILE_SINK, 0.0) + lsh * 0.5);
-            // the baked tiles hold only a colour by height and their own hill
-            // shading (mapbake's terrain layer), and filled cells a flat
-            // green: the land is drawn as a ground made up from height, slope
-            // and noise instead, lit by the scene (the tiles' paint still
-            // marks the sea below)
-            let g = filled_ground(i.world + vec3(0.0, TILE_SINK, 0.0), n);
-            // the tiles' hill shading holds relief finer than the terrain
-            // mesh (embankments, pads): its share of the tile's brightness
-            // over the bake's colour for this height, at half strength
-            // (cells filled from the height map have no tile: none)
-            let rel = select(1.0, tile_relief(base.rgb, i.world.y + TILE_SINK), (M.flags.x & 1u) != 0u);
-            col = g * rel * ((sun_e_shadowed(i.world, tsh) * max(ndl, 0.0) + local_e(i.world, n)) / 3.14159 + amb_d);
             // the tiles' painted water (the map's water and no-data colour)
             // is shaded as the game's water on sea cells (no height, or deeper
             // than the beaches: vertex alpha 0, blending over a shore cell); on cells with a
-            // height the same paint marks wet sand and land, which stay ground
+            // height the same paint marks wet sand and land, which stay ground.
+            // Gate by height so steep coastal roof-to-sea slopes never paint
+            // sea-level water high up on skyscraper silhouettes.
+            let tbed = i.world.y + TILE_SINK;
             let painted = 1.0 - smoothstep(0.02, 0.07, length(base.rgb - TILE_SEA));
-            let wet = painted * (1.0 - i.col.a);
+            let sea_h = 1.0 - smoothstep(0.5, 4.0, tbed);
+            let wet = painted * (1.0 - i.col.a) * sea_h;
+            col = vec3(0.0);
+            if (wet < 0.999) {
+                // the terrain is drawn sunk under the placed ground meshes and
+                // shows where it rises through them; its shadow is looked up at
+                // its own height (and a little towards the light), so the meshes
+                // just under it don't blotch it at a low sun
+                let lsh = normalize(F.sun_dir.xyz);
+                var tsun = vec3(0.0);
+                if (ndl > 0.0) {
+                    let tsh = sun_shadow_n(i.world + vec3(0.0, TILE_SINK, 0.0) + lsh * 0.5, n, ndl, i.clip.xy);
+                    tsun = sun_e_shadowed(i.world, tsh) * ndl;
+                }
+                // the baked tiles hold only a colour by height and their own hill
+                // shading (mapbake's terrain layer), and filled cells a flat
+                // green: the land is drawn as a ground made up from height, slope
+                // and noise instead, lit by the scene (the tiles' paint still
+                // marks the sea below)
+                let g = filled_ground(i.world + vec3(0.0, TILE_SINK, 0.0), n);
+                // the tiles' hill shading holds relief finer than the terrain
+                // mesh (embankments, pads): its share of the tile's brightness
+                // over the bake's colour for this height, at half strength
+                // (cells filled from the height map have no tile: none)
+                let rel = select(1.0, tile_relief(base.rgb, tbed), (M.flags.x & 1u) != 0u);
+                col = g * rel * ((tsun + local_e(i.world, n)) / 3.14159 + amb_d);
+            }
             if (wet > 0.0) {
-                // the bed from the terrain's own heights (finer than the water
-                // height map); cells without a height stand at the land's
-                // fill height, so there the water height map's is taken
-                let tbed = i.world.y + TILE_SINK;
                 // the coastline: the cells' land-to-sea blend (vertex alpha
                 // 1 on land, 0 on sea) surfs on its sea side
                 let edge = smoothstep(0.0, 0.35, i.col.a) * (1.0 - smoothstep(0.35, 0.85, i.col.a));
-                col = mix(col, water_shade(i.world, fp, SEA_LEVEL, select(NO_BED - 1.0, tbed, tbed < TILE_NO_HEIGHT), edge), wet);
+                let wcol = water_shade(i.world, fp, SEA_LEVEL, select(NO_BED - 1.0, tbed, tbed < TILE_NO_HEIGHT), edge, i.clip.xy);
+                col = select(mix(col, wcol, wet), wcol, wet >= 0.999);
             }
         } else {
             col = albedo * (0.55 * F.sun_col.rgb * F.sun_dir.w * (0.35 + 0.65 * ndl) + 0.7 * amb_d);
@@ -2585,7 +2622,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
 
     if (hdr() && cls == 8u && F.mode.x == 0u) {
         // the map's water (the sea plane is opaque)
-        col = water_shade(i.world, fp, select(i.world.y, SEA_LEVEL, i.world.y < SEA_PLANE_BELOW), NO_BED - 1.0, 0.0);
+        col = water_shade(i.world, fp, select(i.world.y, SEA_LEVEL, i.world.y < SEA_PLANE_BELOW), NO_BED - 1.0, 0.0, i.clip.xy);
         alpha = select(0.92, 1.0, M.flags.z == 0u);
     }
     let mode = F.mode.x;
@@ -2610,7 +2647,11 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     else if (mode == 6u) { col = i.col.rgb; }
     else if (mode == 7u) {
         let w = vec3(0.8);
-        col = w / 3.14159 * sun_e(i.world) * ndl + w * amb_d;
+        var s = sun_lit;
+        if (skip_std_lit && ndl > 0.0) {
+            s = sun_e_n(i.world, n, ndl, i.clip.xy);
+        }
+        col = w / 3.14159 * s * ndl + w * amb_d;
     }
     // map tint (instance extra.z): 1 = selected, 2.. = gap heat
     if (i.extra.y > 0.5) { col = mix(col, vec3(1.0, 0.55, 0.1), 0.45); }
@@ -2859,14 +2900,20 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let Fr = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
     let spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
     let kd = 1.0 - Fr;
-    let direct = (kd * albedo / 3.14159 + spec) * sun_e(i.world) * ndl + kd * albedo / 3.14159 * local_e(i.world, n);
-    let amb_d = ambient(n);
-    let fr_v = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
-    let env = environment(reflect(-v, n), rough) * F.misc.w;
-    var col = direct + kd * albedo * amb_d + env * fr_v + emissive;
+    var col = vec3(0.0);
     if (hdr() && cls == 8u && F.mode.x == 0u) {
-        col = water_shade(i.world, fp, select(i.world.y, SEA_LEVEL, i.world.y < SEA_PLANE_BELOW), NO_BED - 1.0, 0.0);
+        col = water_shade(i.world, fp, select(i.world.y, SEA_LEVEL, i.world.y < SEA_PLANE_BELOW), NO_BED - 1.0, 0.0, i.clip.xy);
         alpha = select(0.92, 1.0, amode != 2u);
+    } else {
+        var csun = vec3(0.0);
+        if (ndl > 0.0) {
+            csun = sun_e_n(i.world, n, ndl, i.clip.xy);
+        }
+        let direct = (kd * albedo / 3.14159 + spec) * csun * ndl + kd * albedo / 3.14159 * local_e(i.world, n);
+        let amb_d = ambient(n);
+        let fr_v = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
+        let env = environment(reflect(-v, n), rough) * F.misc.w;
+        col = direct + kd * albedo * amb_d + env * fr_v + emissive;
     }
     let mode = F.mode.x;
     if (mode == 1u) { col = albedo; }
