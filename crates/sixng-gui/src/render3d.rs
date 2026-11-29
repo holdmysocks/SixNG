@@ -3492,10 +3492,11 @@ impl Renderer3D {
             if c.min_radius > 0.0 && (gm.bbox[1] - gm.bbox[0]).length() * 0.5 < c.min_radius {
                 continue;
             }
-            if let Some((wc, wr)) = gm.world {
-                if !crate::shadow::in_cascade(c, wc, wr) {
-                    continue;
-                }
+            let (wc, wr) = gm.world.unwrap_or_else(|| {
+                ((gm.bbox[0] + gm.bbox[1]) * 0.5, (gm.bbox[1] - gm.bbox[0]).length() * 0.5)
+            });
+            if !crate::shadow::in_cascade(c, wc, wr) {
+                continue;
             }
             be.set_vertex_buffer(1, Some(gm.instances.slice(..)));
             let mut bound: Option<&wgpu::Buffer> = None;
@@ -3744,10 +3745,11 @@ impl Renderer3D {
                     if !due[i] || (c.min_radius > 0.0 && (gm.bbox[1] - gm.bbox[0]).length() * 0.5 < c.min_radius) {
                         continue;
                     }
-                    if let Some((wc, wr)) = gm.world {
-                        if !crate::shadow::in_cascade(c, wc, wr) {
-                            continue;
-                        }
+                    let (wc, wr) = gm.world.unwrap_or_else(|| {
+                        ((gm.bbox[0] + gm.bbox[1]) * 0.5, (gm.bbox[1] - gm.bbox[0]).length() * 0.5)
+                    });
+                    if !crate::shadow::in_cascade(c, wc, wr) {
+                        continue;
                     }
                     let cc = MeshCull::Cascade(c);
                     runs.clear();
@@ -4134,6 +4136,7 @@ impl Renderer3D {
                     &self.cells,
                     crate::cells::PASS_OPAQUE,
                     false,
+                    Some(&c),
                 );
             }
             drop(pass);
@@ -4144,7 +4147,10 @@ impl Renderer3D {
         self.shadow.frame += 1;
     }
 
-    /// Draw the cell batches of one pass (see `cells::PASS_*`).
+    /// Draw the cell batches of one pass (see `cells::PASS_*`). When `cull`
+    /// is `Some(k)`, skips batches whose group bounding sphere lies outside
+    /// shadow cascade `k` (or is smaller than `k.min_radius`).
+    #[allow(clippy::too_many_arguments)]
     fn draw_cells(
         pass: &mut wgpu::RenderPass<'_>,
         pipe: &wgpu::RenderPipeline,
@@ -4152,6 +4158,7 @@ impl Renderer3D {
         cells: &[(std::sync::Arc<CellGpu>, Vec<u16>)],
         which: u8,
         fb: bool,
+        cull: Option<&crate::shadow::Cascade>,
     ) -> u32 {
         let mut n = 0;
         let mut set = false;
@@ -4182,6 +4189,18 @@ impl Renderer3D {
                 };
                 if b.pass != which || b.count == 0 || b.chunk as usize >= c.chunk_bg.len() {
                     continue;
+                }
+                if let Some(k) = cull {
+                    if let Some(g) = c.groups.get(b.group as usize) {
+                        let lo = Vec3::from(g.bb[0]);
+                        let hi = Vec3::from(g.bb[1]);
+                        let r = (hi - lo).length() * 0.5;
+                        if (k.min_radius > 0.0 && r < k.min_radius)
+                            || !crate::shadow::in_cascade(k, (lo + hi) * 0.5, r)
+                        {
+                            continue;
+                        }
+                    }
                 }
                 if !set {
                     pass.set_pipeline(pipe);
@@ -4544,6 +4563,7 @@ impl Renderer3D {
                 &self.cells,
                 crate::cells::PASS_OPAQUE,
                 false,
+                None,
             );
             // coverage fallbacks: after every real opaque surface, only on
             // pixels still showing far field or sky
@@ -4571,6 +4591,7 @@ impl Renderer3D {
                 &self.cells,
                 crate::cells::PASS_OPAQUE,
                 true,
+                None,
             );
             self.fb_draws = [fm, fc];
             draws += fm + fc;
@@ -4598,6 +4619,7 @@ impl Renderer3D {
                     &self.cells,
                     crate::cells::PASS_DECAL,
                     false,
+                    None,
                 );
                 draws += Self::draw_cells(
                     &mut pass,
@@ -4606,6 +4628,7 @@ impl Renderer3D {
                     &self.cells,
                     crate::cells::PASS_DECAL_BLEND,
                     false,
+                    None,
                 );
             }
             if look.mode == 0 {
@@ -4616,6 +4639,7 @@ impl Renderer3D {
                     &self.cells,
                     crate::cells::PASS_BLEND,
                     false,
+                    None,
                 );
             }
             // decals: after all opaque surfaces, in `late_lists` order
