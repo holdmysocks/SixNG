@@ -74,7 +74,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 const CACHE_VERSION: u32 = 6;
 const ITEM: u32 = 0xf795_e8ba;
@@ -210,38 +210,53 @@ impl HairLinks {
 /// (a table inferred once, by a version or on a setup that could not read
 /// it, would otherwise stay in use).
 pub fn get(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry]) -> Result<&'static HairLinks, String> {
-    static T: OnceLock<Result<HairLinks, String>> = OnceLock::new();
-    T.get_or_init(|| {
-        let cache = work.join("index").join("hair_links.json");
-        let ixp = crate::scan::index_path(&work.join("index"), &a.id);
-        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let save = |t: &HairLinks| {
-            if let Ok(b) = serde_json::to_vec(t) {
-                let _ = crate::atomic::write(&cache, b);
-            }
-        };
-        if let Ok(b) = std::fs::read(&cache) {
-            if let Ok(t) = serde_json::from_slice::<HairLinks>(&b) {
-                if t.version == CACHE_VERSION && stamp(&cache) >= stamp(&ixp) {
-                    if t.exact {
-                        return Ok(t);
-                    }
-                    return Ok(match build_exact(work, a, all) {
+    static T: Mutex<Option<&'static HairLinks>> = Mutex::new(None);
+    let mut guard = T.lock().unwrap();
+    if let Some(t) = *guard {
+        return Ok(t);
+    }
+    let cache = work.join("index").join("hair_links.json");
+    let ixp = crate::scan::index_path(&work.join("index"), &a.id);
+    let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let save = |t: &HairLinks| {
+        if let Ok(b) = serde_json::to_vec(t) {
+            let _ = crate::atomic::write(&cache, b);
+        }
+    };
+    let loaded = if let Ok(b) = std::fs::read(&cache) {
+        if let Ok(t) = serde_json::from_slice::<HairLinks>(&b) {
+            if t.version == CACHE_VERSION && stamp(&cache) >= stamp(&ixp) {
+                if t.exact {
+                    Some(t)
+                } else {
+                    Some(match build_exact(work, a, all) {
                         Ok(x) => {
                             save(&x);
                             x
                         }
                         Err(_) => t,
-                    });
+                    })
                 }
+            } else {
+                None
             }
+        } else {
+            None
         }
-        let t = build(work, a, all).map_err(|e| e.to_string())?;
-        save(&t);
-        Ok(t)
-    })
-    .as_ref()
-    .map_err(|e| e.clone())
+    } else {
+        None
+    };
+    let t = match loaded {
+        Some(t) => t,
+        None => {
+            let t = build(work, a, all).map_err(|e| e.to_string())?;
+            save(&t);
+            t
+        }
+    };
+    let leaked: &'static HairLinks = Box::leak(Box::new(t));
+    *guard = Some(leaked);
+    Ok(leaked)
 }
 
 /// A hair placeholder name taken apart.

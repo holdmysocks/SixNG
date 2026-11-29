@@ -740,6 +740,23 @@ const BODY_BREASTS: usize = 25;
 /// shown under "Shape details".
 const BODY_DETAILS: usize = 26;
 
+/// Key identifying a character outfit's resolved hair set so reopening the
+/// same character after indexing `texture_users` (when fallback own-parts hair
+/// upgrades to the full outfit's hair/brows/lashes) refreshes `Hair::selected`,
+/// while body-slider or part reloads of the same outfit keep user toggles.
+pub(crate) fn hair_look_key(look: &LookInfo) -> String {
+    use std::fmt::Write;
+    let mut key = format!("{}#{}", look.model, look.current);
+    if look.hair.is_empty() {
+        key.push_str("#none");
+    } else {
+        for h in &look.hair {
+            let _ = write!(&mut key, "#{}={}:{}", h.slot, h.placeholder, h.grooms.len());
+        }
+    }
+    key
+}
+
 /// Human-readable explanation when a character's full outfit list could not be
 /// loaded and the viewer fell back to its own parts (often head + hair only).
 pub(crate) fn outfit_fallback_hint(outfit_err: &str) -> String {
@@ -3116,7 +3133,7 @@ impl ModelView {
                     self.hair.collide = look.collide.clone();
                     self.hair.under_hat = look.hair.iter().filter(|h| h.slot == "hair").flat_map(|h| h.grooms.iter().copied()).collect();
                     // a character: its confident hair, grown to full density
-                    let key = format!("{}#{}", look.model, look.current);
+                    let key = hair_look_key(look);
                     if self.hair.look_key != key {
                         self.hair.look_key = key;
                         let want = self.auto.hair_style.clone();
@@ -5847,6 +5864,12 @@ impl ModelView {
             if !self.hair.selected.is_empty() {
                 let label = if self.hair.fur.is_some() { "fur guide strands" } else { "hair guide strands" };
                 ui.checkbox(&mut self.hair.show, label).on_hover_text("Show the strand grooms. These are the guide strands the game grows its hair and fur from, drawn as ribbons; the full coat is not decoded.");
+            }
+            if self.hair.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Loading hair / fur grooms …").weak().small());
+                });
             }
             self.hair_ui(ui);
             ui.separator();
@@ -10888,6 +10911,35 @@ mod tests {
         assert!(tu.contains("Textures tab") && tu.contains("Build index") && tu.contains("Run setup again"));
         let other = super::outfit_fallback_hint("not used: no outfits for cs_nobody");
         assert!(other.contains("no outfits for cs_nobody") && !other.contains("not used:"));
+    }
+
+    #[test]
+    fn hair_look_key_invalidates_when_hair_slots_change() {
+        let pick = |slot: &str, ph: &str, n: usize| super::HairPick {
+            slot: slot.into(),
+            placeholder: ph.into(),
+            confidence: 1.0,
+            exact: true,
+            grooms: (0..n as u64).collect(),
+            off_head: 0,
+            shown: true,
+            colour: None,
+            tone: None,
+        };
+        let fallback_empty = super::LookInfo { model: "char_a".into(), current: 0, ..Default::default() };
+        let fallback_own = super::LookInfo { model: "char_a".into(), current: 0, hair: vec![pick("hair", "char_a_hair", 5)], ..Default::default() };
+        let full_outfit = super::LookInfo {
+            model: "char_a".into(),
+            current: 0,
+            hair: vec![pick("hair", "char_a_hair", 5), pick("brows", "brows_0", 1), pick("lashes", "lashes_0", 1)],
+            ..Default::default()
+        };
+        let k_empty = super::hair_look_key(&fallback_empty);
+        let k_own = super::hair_look_key(&fallback_own);
+        let k_full = super::hair_look_key(&full_outfit);
+        assert_ne!(k_empty, k_own);
+        assert_ne!(k_own, k_full);
+        assert_eq!(k_full, super::hair_look_key(&full_outfit));
     }
 
     #[test]
