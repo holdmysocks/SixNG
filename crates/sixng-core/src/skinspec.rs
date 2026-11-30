@@ -284,8 +284,35 @@ pub fn get(game_root: &Path) -> Result<&'static SkinSpec, String> {
     })
 }
 
-/// The skin shaders: `ped_standard_skin`, `ped_standard_lod_skin`.
+/// The body skin shaders: `ped_standard_skin`, `ped_standard_lod_skin`.
 pub const SKIN_SHADERS: [&str; 2] = ["210fbc6a", "8d69edab"];
+/// The head skin shaders: `ped_standard_head`, `ped_standard_lod_head`.
+pub const HEAD_SHADERS: [&str; 2] = ["379efcef", "3f0e68ce"];
+/// The eye shaders: `ped_standard_eye`, `ped_standard_eye_emissive`,
+/// `ped_standard_eye_retroreflect`.
+pub const EYE_SHADERS: [&str; 3] = ["89a1cf72", "801d25b1", "1280e07f"];
+/// The eye tear-meniscus shaders: `ped_standard_eye_cap_decal`, `ped_standard_eye_cap`.
+pub const EYE_CAP_SHADERS: [&str; 2] = ["0b220a0d", "f74149b5"];
+
+/// Whether `shader_hash` is a ped body or head skin shader (`ped_standard_skin*` / `ped_standard_head*`).
+pub fn is_skin_shader(shader_hash: &str) -> bool {
+    SKIN_SHADERS.contains(&shader_hash) || HEAD_SHADERS.contains(&shader_hash)
+}
+
+/// Whether `shader_hash` is a ped/animal eyeball shader (`ped_standard_eye*`).
+pub fn is_eye_shader(shader_hash: &str) -> bool {
+    EYE_SHADERS.contains(&shader_hash)
+}
+
+/// Whether `shader_hash` is a ped eye tear-meniscus shader (`ped_standard_eye_cap*`).
+pub fn is_eye_cap_shader(shader_hash: &str) -> bool {
+    EYE_CAP_SHADERS.contains(&shader_hash)
+}
+
+/// Whether `shader_hash` is either an eyeball or eye tear-meniscus shader.
+pub fn is_eye_or_cap_shader(shader_hash: &str) -> bool {
+    is_eye_shader(shader_hash) || is_eye_cap_shader(shader_hash)
+}
 /// Lower bound of the engine's albedo window on skin F0 (sRGB 5 / 255, linear).
 pub const ALBEDO_LO: f32 = 0.0015176;
 /// Upper bound of the window (sRGB 20 / 255, linear).
@@ -489,7 +516,11 @@ pub struct SkinConsts {
 impl SkinConsts {
     pub fn of(consts: &[crate::drawable::ShaderConst]) -> SkinConsts {
         let one = |h: &str| consts.iter().find(|c| c.hash == h).and_then(|c| c.components()).and_then(|v| v.first().copied());
-        SkinConsts { fresnel: one(FRESNEL_PARAM), occlusion: one(OCCLUSION_PARAM), translucency_bias: one(TRANSLUCENCY_BIAS_PARAM) }
+        SkinConsts {
+            fresnel: one(FRESNEL_PARAM).or_else(|| one(SPECULAR_FRESNEL_PARAM)),
+            occlusion: one(OCCLUSION_PARAM),
+            translucency_bias: one(TRANSLUCENCY_BIAS_PARAM),
+        }
     }
 }
 
@@ -497,7 +528,7 @@ impl SkinConsts {
 /// tiling, and the two sheets (written under `tdir`, paths through `rel`).
 /// None for other shaders or without a region table.
 pub fn detail_json(shader_hash: &str, consts: &[crate::drawable::ShaderConst], game_root: &Path, tdir: &Path, rel: &dyn Fn(&Path) -> String) -> Option<Value> {
-    if !SKIN_SHADERS.contains(&shader_hash) {
+    if !is_skin_shader(shader_hash) {
         return None;
     }
     let c = |h: &str| consts.iter().find(|c| c.hash == h).and_then(|c| c.components()).map(|v| v.to_vec());
@@ -547,8 +578,10 @@ pub fn write_occlusion_png(out: &Path, spec: &str) -> Option<String> {
     Some(rel)
 }
 
-/// The skin material's `fresnel` constant (`specularfresnel`).
+/// The skin material's `fresnel` constant (`joaat("fresnel")`).
 pub const FRESNEL_PARAM: &str = "b5fe3acb";
+/// Alternate specular Fresnel constant (`joaat("specularfresnel")`).
+pub const SPECULAR_FRESNEL_PARAM: &str = "27b9b2fa";
 
 /// `KHR_materials_specular` factor for a skin `fresnel`: the game's F0 is
 /// `0.04 * (1 + fresnel)` and glTF's is `0.04 * factor`. Clamped so F0 stays
@@ -570,7 +603,7 @@ fn slot_png<'a>(entries: &'a [Value], slot: &str) -> Option<&'a str> {
 #[allow(clippy::too_many_arguments)]
 pub fn apply_gltf(g: &mut Value, extras: &mut Value, shader_hash: &str, entries: &[Value], k: &SkinConsts, detail: Option<Value>, occlusion_png: Option<&str>, translucency_png: Option<&str>) {
     let fresnel = k.fresnel;
-    if !SKIN_SHADERS.contains(&shader_hash) {
+    if !is_skin_shader(shader_hash) {
         return;
     }
     let Some(spec) = slot_png(entries, SLOT_SPEC) else { return };
@@ -585,7 +618,11 @@ pub fn apply_gltf(g: &mut Value, extras: &mut Value, shader_hash: &str, entries:
     if !g["extensions"].is_object() {
         g["extensions"] = serde_json::json!({});
     }
-    g["extensions"]["KHR_materials_specular"] = serde_json::json!({"specularFactor": specular_factor(f)});
+    // Avoid double-applying Fresnel when `KHR_materials_ior` is already set by
+    // `material::apply_pbr_extensions` (glTF multiplies IOR F0 by `specularFactor`).
+    if g["extensions"].get("KHR_materials_ior").is_none() {
+        g["extensions"]["KHR_materials_specular"] = serde_json::json!({"specularFactor": specular_factor(f)});
+    }
     let occ = k.occlusion.unwrap_or(0.0).clamp(0.0, 1.0);
     if let (true, Some(p)) = (occ > 0.0, occlusion_png) {
         g["occlusionTexture"] = serde_json::json!({"uri": p, "strength": occ});
@@ -619,6 +656,151 @@ pub fn apply_gltf(g: &mut Value, extras: &mut Value, shader_hash: &str, entries:
         },
         "gltf": "metallicRoughnessTexture = speculartex (G roughness; metallic 0, so B is not read), KHR_materials_specular.specularFactor = 1 + fresnel"
     });
+}
+
+/// `joaat("scleracolorvalue")`: base sclera tint RGB on `ped_standard_eye`.
+pub const SCLERA_COLOR_PARAM: &str = "e2936aad";
+/// Deep-red bloodshot sclera tint RGB (`0701602c`) blended by `speculartex2.B`.
+pub const BLOODSHOT_COLOR_PARAM: &str = "0701602c";
+/// Baseline sclera bloodshot intensity (`77df9bb4`, max'd with per-ped runtime weight).
+pub const BLOODSHOT_MIN_PARAM: &str = "77df9bb4";
+/// `joaat("eyewetness")`: scales `speculartex2.R` micro-detail roughness/normal strength.
+pub const EYE_WETNESS_PARAM: &str = "e1691203";
+/// Snell refraction ratio (`1 / 1.33`) used by `ped_standard_eye` cornea parallax.
+pub const CORNEA_REFRACTION_ETA: f32 = 1.0 / 1.33;
+
+/// Eye and tear-meniscus constants read from `ped_standard_eye*` / `ped_standard_eye_cap*`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EyeConsts {
+    pub fresnel: Option<f32>,
+    pub sclera_color: Option<[f32; 3]>,
+    pub bloodshot_color: Option<[f32; 3]>,
+    pub bloodshot_min: Option<f32>,
+    pub eye_wetness: Option<f32>,
+}
+
+impl EyeConsts {
+    pub fn of(consts: &[crate::drawable::ShaderConst]) -> EyeConsts {
+        let one = |h: &str| consts.iter().find(|c| c.hash == h).and_then(|c| c.components()).and_then(|v| v.first().copied());
+        let three = |h: &str| {
+            consts
+                .iter()
+                .find(|c| c.hash == h)
+                .and_then(|c| c.components())
+                .filter(|v| v.len() >= 3)
+                .map(|v| [v[0], v[1], v[2]])
+        };
+        EyeConsts {
+            fresnel: one(FRESNEL_PARAM).or_else(|| one(SPECULAR_FRESNEL_PARAM)),
+            sclera_color: three(SCLERA_COLOR_PARAM),
+            bloodshot_color: three(BLOODSHOT_COLOR_PARAM),
+            bloodshot_min: one(BLOODSHOT_MIN_PARAM),
+            eye_wetness: one(EYE_WETNESS_PARAM),
+        }
+    }
+}
+
+/// For `ped_standard_eye_cap*`, `speculartex.R` is metalness and `speculartex.G`
+/// is wetness roughness. Returns `Some("<stem>_mr.png")` packing `[255, G, R, 255]`
+/// when any pixel has non-zero metalness (`R > 0`), else `None` (pure dielectric:
+/// callers bind `speculartex` directly with `metallicFactor: 0.0`).
+pub fn write_eye_cap_mr_png(out: &Path, spec: &str) -> Option<String> {
+    let rel = spec.strip_suffix(".png")?.to_string() + "_eyecap_mr.png";
+    let dst = out.join(&rel);
+    let img = image::open(out.join(spec)).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let raw = img.as_raw();
+    if !raw.chunks_exact(4).any(|p| p[0] > 0) {
+        return None;
+    }
+    if !dst.exists() {
+        let mut px = vec![0u8; raw.len()];
+        for (dst_p, src_p) in px.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+            dst_p[0] = 255;
+            dst_p[1] = src_p[1]; // roughness
+            dst_p[2] = src_p[0]; // metalness
+            dst_p[3] = 255;
+        }
+        crate::texture::save_png(&dst, &px, w, h).ok()?;
+    }
+    Some(rel)
+}
+
+/// Apply glTF PBR channels and verified shader metadata for `ped_standard_eye*`
+/// and `ped_standard_eye_cap*` materials (`PS_DeferredPedTexturedNC` /
+/// `PS_DeferredPedDecalTextured`).
+pub fn apply_eye_gltf(
+    g: &mut Value,
+    extras: &mut Value,
+    shader_hash: &str,
+    entries: &[Value],
+    k: &EyeConsts,
+    eyecap_mr_png: Option<&str>,
+) {
+    if !is_eye_or_cap_shader(shader_hash) {
+        return;
+    }
+    let Some(spec) = slot_png(entries, SLOT_SPEC) else { return };
+    let f = k.fresnel.unwrap_or(0.0);
+    let sf = specular_factor(f);
+    if !g["pbrMetallicRoughness"].is_object() {
+        g["pbrMetallicRoughness"] = serde_json::json!({});
+    }
+    let pbr = &mut g["pbrMetallicRoughness"];
+    pbr["roughnessFactor"] = serde_json::json!(1.0);
+    if is_eye_cap_shader(shader_hash) {
+        if let Some(mr) = eyecap_mr_png {
+            pbr["metallicFactor"] = serde_json::json!(1.0);
+            pbr["metallicRoughnessTexture"] = serde_json::json!({"uri": mr});
+        } else {
+            pbr["metallicFactor"] = serde_json::json!(0.0);
+            pbr["metallicRoughnessTexture"] = serde_json::json!({"uri": spec});
+        }
+    } else {
+        // `ped_standard_eye*` samples only `speculartex.G` (roughness); R/B/A unread.
+        pbr["metallicFactor"] = serde_json::json!(0.0);
+        pbr["metallicRoughnessTexture"] = serde_json::json!({"uri": spec});
+    }
+    if !g["extensions"].is_object() {
+        g["extensions"] = serde_json::json!({});
+    }
+    // Avoid double-applying Fresnel when `KHR_materials_ior` is already set by
+    // `material::apply_pbr_extensions` (glTF multiplies IOR F0 by `specularFactor`).
+    if g["extensions"].get("KHR_materials_ior").is_none() {
+        g["extensions"]["KHR_materials_specular"] = serde_json::json!({"specularFactor": sf});
+    }
+    if is_eye_shader(shader_hash) {
+        extras["eye_shader"] = serde_json::json!({
+            "speculartex": spec,
+            "speculartex2": slot_png(entries, SLOT_SPEC2),
+            "fresnel": k.fresnel,
+            "f0": 0.04 * sf,
+            "cornea_refraction_eta": CORNEA_REFRACTION_ETA,
+            "sclera_color": k.sclera_color,
+            "bloodshot_color": k.bloodshot_color,
+            "bloodshot_min": k.bloodshot_min,
+            "eye_wetness": k.eye_wetness,
+            "channels": {
+                "diffusetex": "RGB eye albedo; A cornea dome height / iris mask (blend = saturate(2 * A), refraction active for A > 0.05)",
+                "speculartex": "G roughness only (R/B/A unread)",
+                "speculartex2": "R * eyewetness micro-detail mask, G * 16 detail region index, B sclera bloodshot vein mask"
+            },
+            "gltf": "metallicRoughnessTexture = speculartex (G roughness, metallic 0), KHR_materials_specular.specularFactor = 1 + fresnel (F0 = 0.02504 = cornea IOR 1.376 at fresnel -0.374)"
+        });
+    } else {
+        extras["eye_cap_shader"] = serde_json::json!({
+            "speculartex": spec,
+            "speculartex2": slot_png(entries, SLOT_SPEC2),
+            "metallic_roughness_png": eyecap_mr_png,
+            "fresnel": k.fresnel,
+            "f0": 0.04 * sf,
+            "channels": {
+                "diffusetex": "RGB tear-meniscus colour, A straight-alpha blend weight",
+                "speculartex": "R metalness, G wetness roughness, B porosity/cavity",
+                "speculartex2": "R micro-detail mask, G detail region index, B wetness mask"
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -702,6 +884,72 @@ mod tests {
         apply_gltf(&mut g2, &mut x2, "210fbc6a", &entries[1..], &SkinConsts { fresnel: None, ..Default::default() }, None, None, None);
         assert_eq!(g2, json!({}));
         assert_eq!(x2, json!({}));
+
+        // ped_standard_head (`379efcef`) uses the same skin PBR pipeline
+        let (mut gh, mut xh) = (json!({}), json!({}));
+        apply_gltf(&mut gh, &mut xh, "379efcef", &entries, &k, None, None, Some("textures/ttpf/a_sss.png"));
+        assert_eq!(gh["pbrMetallicRoughness"]["metallicRoughnessTexture"]["uri"], "textures/ttpf/a.png");
+        assert_eq!(gh["extensions"]["KHR_materials_diffuse_transmission"]["diffuseTransmissionTexture"]["uri"], "textures/ttpf/a_sss.png");
+    }
+
+    #[test]
+    fn eye_and_head_shader_hashes_match_joaat() {
+        for (&h, &name) in HEAD_SHADERS.iter().zip(&["ped_standard_head", "ped_standard_lod_head"]) {
+            assert_eq!(format!("{:08x}", crate::meta7a::joaat(name)), h, "{name}");
+            assert!(is_skin_shader(h));
+        }
+        for (&h, &name) in EYE_SHADERS.iter().zip(&["ped_standard_eye", "ped_standard_eye_emissive", "ped_standard_eye_retroreflect"]) {
+            assert_eq!(format!("{:08x}", crate::meta7a::joaat(name)), h, "{name}");
+            assert!(is_eye_shader(h));
+            assert!(is_eye_or_cap_shader(h));
+        }
+        for (&h, &name) in EYE_CAP_SHADERS.iter().zip(&["ped_standard_eye_cap_decal", "ped_standard_eye_cap"]) {
+            assert_eq!(format!("{:08x}", crate::meta7a::joaat(name)), h, "{name}");
+            assert!(is_eye_cap_shader(h));
+            assert!(is_eye_or_cap_shader(h));
+        }
+        assert_eq!(format!("{:08x}", crate::meta7a::joaat("scleracolorvalue")), SCLERA_COLOR_PARAM);
+        assert_eq!(format!("{:08x}", crate::meta7a::joaat("eyewetness")), EYE_WETNESS_PARAM);
+    }
+
+    #[test]
+    fn apply_eye_gltf_emits_cornea_roughness_and_fresnel() {
+        let entries = vec![
+            json!({"param_hash": SLOT_SPEC, "png": "textures/ttpf/eye_spec.png"}),
+            json!({"param_hash": SLOT_SPEC2, "png": "textures/ttpf/eye_spec2.png"}),
+        ];
+        let k = EyeConsts {
+            fresnel: Some(-0.374),
+            sclera_color: Some([1.0, 0.858, 0.858]),
+            bloodshot_color: Some([0.4117, 0.0, 0.0]),
+            bloodshot_min: Some(0.0),
+            eye_wetness: Some(0.0),
+        };
+        let (mut g, mut x) = (json!({}), json!({}));
+        apply_eye_gltf(&mut g, &mut x, "89a1cf72", &entries, &k, None);
+        assert_eq!(g["pbrMetallicRoughness"]["metallicRoughnessTexture"]["uri"], "textures/ttpf/eye_spec.png");
+        assert_eq!(g["pbrMetallicRoughness"]["metallicFactor"], 0.0);
+        assert_eq!(g["pbrMetallicRoughness"]["roughnessFactor"], 1.0);
+        let sf = g["extensions"]["KHR_materials_specular"]["specularFactor"].as_f64().unwrap();
+        assert!((sf - 0.626).abs() < 1e-5, "sf={sf}");
+        let f0 = x["eye_shader"]["f0"].as_f64().unwrap();
+        assert!((f0 - 0.02504).abs() < 1e-4, "cornea IOR 1.376 F0={f0}");
+        assert_eq!(x["eye_shader"]["sclera_color"], json!([1.0f32, 0.858f32, 0.858f32]));
+
+        // Eye cap decal with packed metal/roughness PNG sets metallicFactor = 1.0
+        let (mut gc, mut xc) = (json!({}), json!({}));
+        apply_eye_gltf(&mut gc, &mut xc, "0b220a0d", &entries, &EyeConsts::default(), Some("textures/ttpf/eye_spec_eyecap_mr.png"));
+        assert_eq!(gc["pbrMetallicRoughness"]["metallicRoughnessTexture"]["uri"], "textures/ttpf/eye_spec_eyecap_mr.png");
+        assert_eq!(gc["pbrMetallicRoughness"]["metallicFactor"], 1.0);
+        assert!(xc["eye_cap_shader"].is_object());
+
+        // When KHR_materials_ior is already populated (from specularfresnel), do not also
+        // emit KHR_materials_specular or glTF would double-apply the F0 reduction.
+        let mut g_ior = json!({"extensions": {"KHR_materials_ior": {"ior": 1.376}}});
+        let mut x_ior = json!({});
+        apply_eye_gltf(&mut g_ior, &mut x_ior, "89a1cf72", &entries, &k, None);
+        assert!(g_ior["extensions"].get("KHR_materials_specular").is_none());
+        assert_eq!(g_ior["extensions"]["KHR_materials_ior"]["ior"], 1.376);
     }
 
     #[test]
@@ -773,8 +1021,9 @@ mod tests {
 /// channels are not decoded (`FACE_MAP_ROLE`).
 pub const KEY_FACE_NORMAL: u32 = 0xaacc_d95c;
 pub const KEY_FACE_MAP: u32 = 0x7afa_fb01;
-/// What the export says of the face map (the material slot `7afafb01`).
-pub const FACE_MAP_ROLE: &str = "face map from the face's material asset (record key 7afafb01, paired with the face's normal map under key aaccd95c), linear; NOT DECODED: which shader slot reads it and what its channels mean are not traced (R appears to follow pores and wrinkles)";
+/// What the export says of the face map (the material slot `7afafb01`,
+/// decoded as `ped_standard_head` slot 0 `materialctexture`).
+pub const FACE_MAP_ROLE: &str = "ped_standard_head materialctexture (record key 7afafb01, paired with face normal aaccd95c), linear: R/G SSS/cavity modulation mask, B Photoshop Overlay micro-cavity contrast on diffusetex (0.5 = identity)";
 const FACE_MAPS_VERSION: u32 = 1;
 
 /// The (face normal map, face map) pair of one material record, when

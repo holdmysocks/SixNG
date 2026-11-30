@@ -1416,12 +1416,14 @@ fn load_materials_and_images(
         let mr = ex["classification"]["stand_in"].as_str().and_then(|_| {
             Some([pbr["metallicFactor"].as_f64()? as f32, pbr["roughnessFactor"].as_f64()? as f32])
         });
-        // Ped skin: its spec map (`speculartex`) is the packed map, read as
-        // the game's skin program reads it; `speculartex2` (detail strength
-        // and region) goes with the engine detail sheets (`skin_detail`).
-        let skin = matches!(shader_hash_str, "210fbc6a" | "8d69edab");
+        // Ped skin (`ped_standard_skin*`, `ped_standard_head*`) and eyes
+        // (`ped_standard_eye*`, `ped_standard_eye_cap*`): `speculartex.G` is
+        // roughness with dielectric `F0 = 0.04 * (1 + fresnel)`. Only skin/head
+        // shaders bind skin detail sheets, occlusion, and SSS (`skin_detail`).
+        let skin = sixng_core::skinspec::is_skin_shader(shader_hash_str);
+        let eye = sixng_core::skinspec::is_eye_or_cap_shader(shader_hash_str);
         let mut skin_spec = None;
-        if skin && !opts.base_only {
+        if (skin || eye) && !opts.base_only {
             if let Some(t) = tex_list.iter().find(|t| t["param_hash"] == "c6f46e79" && t["png"].is_string() && tiny_png(t).is_none()) {
                 packed = add_img(out_root.join(t["png"].as_str().unwrap()), false, false, &mut images);
                 if packed.is_some() {
@@ -1429,12 +1431,14 @@ fn load_materials_and_images(
                         m["extensions"]["KHR_materials_specular"]["specularFactor"]
                             .as_f64()
                             .or_else(|| ex["skin_spec"]["fresnel"].as_f64().map(|f| 1.0 + f))
+                            .or_else(|| ex["eye_shader"]["fresnel"].as_f64().map(|f| 1.0 + f))
+                            .or_else(|| ex["eye_cap_shader"]["fresnel"].as_f64().map(|f| 1.0 + f))
                             .unwrap_or(1.0) as f32,
                     );
                 }
             }
         }
-        let skin_detail = skin_spec.is_some().then(|| {
+        let skin_detail = (skin && skin_spec.is_some()).then(|| {
             let d = &ex["skin_spec"]["detail"];
             let f2 = |v: &serde_json::Value, z: f32| [v[0].as_f64().map_or(z, |x| x as f32), v[1].as_f64().map_or(z, |x| x as f32)];
             let spec2 = tex_list
@@ -1459,7 +1463,7 @@ fn load_materials_and_images(
             let (status, mip) = slot_status(&t);
             let png = t["png"].as_str().map(|s| s.to_string());
             let ph = t["param_hash"].as_str().unwrap_or("");
-            if role == "packed_rma" && !skin && packed.is_none() && !opts.base_only && !is_tiny_entry(&t) {
+            if role == "packed_rma" && !skin && !eye && packed.is_none() && !opts.base_only && !is_tiny_entry(&t) {
                 let verified_world = ph == "c6f46e79" && !parts && !is_ped && !is_weapon && !is_four_layer;
                 if let Some(p) = entry_path(&t) {
                     // Verified world RG metallic/roughness ignores B, so native BC5 is safe.

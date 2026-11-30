@@ -180,8 +180,12 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
     // peds, eyes, skin, clothing and animals
     ("e05f1a42", "distance_map", "decal", "road signs"),
     ("89a1cf72", "ped_standard_eye", "opaque", "ped eyes (cornea Snell refraction 1/1.33, iris parallax, sclera bloodshot, PBR model 21)"),
+    ("801d25b1", "ped_standard_eye_emissive", "emissive", "ped eyes (emissive, PBR model 21)"),
+    ("1280e07f", "ped_standard_eye_retroreflect", "opaque", "ped / animal eyes (retroreflective tapetum, PBR model 22)"),
     ("0b220a0d", "ped_standard_eye_cap_decal", "decal", "ped eye tear-meniscus straight-alpha wet overlay"),
+    ("f74149b5", "ped_standard_eye_cap", "alpha", "ped eye tear-meniscus straight-alpha wet overlay"),
     ("379efcef", "ped_standard_head", "opaque", "ped head / skin (materialctexture Overlay contrast, 3-channel dynamic wrinkle arrays, 0814a7fc bloodflow, PBR model 29)"),
+    ("3f0e68ce", "ped_standard_lod_head", "opaque", "ped head / skin, low LOD (PBR model 29)"),
     ("210fbc6a", "ped_standard_skin", "opaque", "ped body skin (PBR model 29)"),
     ("8d69edab", "ped_standard_lod_skin", "opaque", "ped body skin, low LOD (PBR model 29)"),
     ("295b85a9", "ped_standard_animal", "opaque", "animal body / coat surface"),
@@ -191,7 +195,6 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
     ("c78a3e26", "ped_standard_muv_cutout", "cutout", "ped clothing multi-UV layered fabric with alpha cutout"),
     ("7574b09b", "ped_standard", "opaque", "ped single-layer surface"),
     ("76c45dd8", "ped_standard_lod", "opaque", "ped single-layer surface, low LOD"),
-    ("3f0e68ce", "ped_standard_lod_head", "opaque", "ped head / skin, low LOD (PBR model 29)"),
     ("5ab0b830", "ped_standard_skin_tattoo_bake", "opaque", "ped skin tattoo bake surface (PBR model 29)"),
     ("84af5c61", "ped_standard_secmo", "opaque", "ped single-layer surface with secondary motion"),
     ("73055d06", "ped_standard_muv_blendshape", "opaque", "ped clothing multi-UV layered fabric with blendshapes"),
@@ -536,7 +539,8 @@ pub fn classify(name_hash: &str, flags: &[u8]) -> Value {
 /// for shaders that select a non-standard deferred BRDF.
 pub fn pbr_shading_model(shader_name: &str) -> Option<(u8, &'static str)> {
     match shader_name {
-        "ped_standard_eye" => Some((21, "EYE")),
+        "ped_standard_eye" | "ped_standard_eye_emissive" => Some((21, "EYE")),
+        "ped_standard_eye_retroreflect" => Some((22, "EYE_RETROREFLECTION")),
         "ped_standard_head" | "ped_standard_lod_head" | "ped_standard_skin" | "ped_standard_lod_skin" | "ped_standard_skin_tattoo_bake" => Some((29, "SKIN")),
         "standard_blur_transmission" => Some((28, "BLURTRANSMISSION")),
         "standard_clearcoat_glints" | "standard_clearcoat_glints_dirt" => Some((17, "CLEARCOAT_GLINTS")),

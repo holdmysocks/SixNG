@@ -2388,23 +2388,33 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             x
         },
     }).collect();
-    // Skin: the decoded spec maps as glTF channels (`skinspec::apply_gltf`).
+    // Skin, head, eye, and tear-meniscus: decoded spec maps as glTF PBR channels.
     let mut mats = mats;
     for (m, (s, st)) in mats.iter_mut().zip(info.shaders.iter().zip(shader_tex.iter())) {
         if !is_hidden(s, st) {
-            let k = crate::skinspec::SkinConsts::of(&s.constants);
-            let tdir = o.out.join("textures").join("ttpf");
-            let detail = if o.png { crate::skinspec::detail_json(&s.name_hash, &s.constants, &game_root(a), &tdir, &|p| rel(&o.out, p)) } else { None };
-            let occ = (o.png && k.occlusion.is_some_and(|x| x > 0.0))
-                .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
-                .flatten()
-                .and_then(|p| crate::skinspec::write_occlusion_png(&o.out, p));
-            // translucency through the skin_default profile (absent where no pixel is translucent)
-            let sss = (o.png && crate::skinspec::SKIN_SHADERS.contains(&s.name_hash.as_str()))
-                .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
-                .flatten()
-                .and_then(|p| crate::skinspec::write_translucency_png(&o.out, p, k.translucency_bias.unwrap_or(0.0), &crate::skinspec::SKIN_DEFAULT));
-            crate::skinspec::apply_gltf(&mut m.gltf, &mut m.extras, &s.name_hash, &st.entries, &k, detail, occ.as_deref(), sss.as_deref());
+            if crate::skinspec::is_skin_shader(&s.name_hash) {
+                let k = crate::skinspec::SkinConsts::of(&s.constants);
+                let tdir = o.out.join("textures").join("ttpf");
+                let detail = if o.png { crate::skinspec::detail_json(&s.name_hash, &s.constants, &game_root(a), &tdir, &|p| rel(&o.out, p)) } else { None };
+                let occ = (o.png && k.occlusion.is_some_and(|x| x > 0.0))
+                    .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
+                    .flatten()
+                    .and_then(|p| crate::skinspec::write_occlusion_png(&o.out, p));
+                // translucency through the skin_default profile (absent where no pixel is translucent)
+                let sss = o
+                    .png
+                    .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
+                    .flatten()
+                    .and_then(|p| crate::skinspec::write_translucency_png(&o.out, p, k.translucency_bias.unwrap_or(0.0), &crate::skinspec::SKIN_DEFAULT));
+                crate::skinspec::apply_gltf(&mut m.gltf, &mut m.extras, &s.name_hash, &st.entries, &k, detail, occ.as_deref(), sss.as_deref());
+            } else if crate::skinspec::is_eye_or_cap_shader(&s.name_hash) {
+                let k = crate::skinspec::EyeConsts::of(&s.constants);
+                let cap_mr = (o.png && crate::skinspec::is_eye_cap_shader(&s.name_hash))
+                    .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
+                    .flatten()
+                    .and_then(|p| crate::skinspec::write_eye_cap_mr_png(&o.out, p));
+                crate::skinspec::apply_eye_gltf(&mut m.gltf, &mut m.extras, &s.name_hash, &st.entries, &k, cap_mr.as_deref());
+            }
         }
     }
     if let (Some(o), Some(f)) = (part_looks.as_object_mut(), part_set.as_ref().and_then(|(_, parts)| crate::vehcolour::paint_finish(parts, mat_blend, &part_id_counts.borrow()))) {
@@ -2860,7 +2870,8 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             .map(|&(k, h)| {
                 let mut x = serde_json::json!({"key": format!("{k:08x}"), "texture": format!("{h:016x}"), "in_game_files": set.get(h).is_some(), "what": crate::material::slot_role(&format!("{k:08x}"))});
                 if k == crate::skinspec::KEY_FACE_MAP {
-                    x["decoded"] = false.into();
+                    x["decoded"] = true.into();
+                    x["shader_slot"] = "materialctexture".into();
                     x["paired_with"] = serde_json::json!({"key": format!("{:08x}", crate::skinspec::KEY_FACE_NORMAL), "texture": format!("{normal:016x}"), "is": "this face's normal map"});
                 }
                 x
@@ -2882,8 +2893,14 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
             let put_spec = |s: &mut crate::drawable::Shader| {
                 let Some(sp) = spec else { return };
+                let head_sh = crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str());
                 for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
-                    if h != 0 && set.get(h).is_some() && s.textures.iter().any(|t| t.param_hash == slot && !stored(t)) {
+                    let can_inject = if head_sh {
+                        !s.textures.iter().any(|t| t.param_hash == slot && stored(t))
+                    } else {
+                        s.textures.iter().any(|t| t.param_hash == slot && !stored(t))
+                    };
+                    if h != 0 && set.get(h).is_some() && can_inject {
                         s.textures.retain(|t| t.param_hash != slot);
                         s.textures.push(tex(slot, h));
                     }
@@ -2955,10 +2972,16 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     s.textures.push(tex("1e77bf4c", c.skin.normal));
                 }
                 s.textures.extend(extras(c.skin.albedo, c.skin.normal).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
-                // the face's material asset spec maps, over placeholders only
+                // the face's material asset spec maps (heads bind no textures of their own)
                 if let Some(sp) = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(c.skin.albedo)) {
+                    let head_sh = crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str());
                     for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
-                        if h != 0 && set.get(h).is_some() && s.textures.iter().any(|t| t.param_hash == slot && !stored(t)) {
+                        let can_inject = if head_sh {
+                            !s.textures.iter().any(|t| t.param_hash == slot && stored(t))
+                        } else {
+                            s.textures.iter().any(|t| t.param_hash == slot && !stored(t))
+                        };
+                        if h != 0 && set.get(h).is_some() && can_inject {
                             s.textures.retain(|t| t.param_hash != slot);
                             s.textures.push(tex(slot, h));
                         }
