@@ -62,11 +62,18 @@ fn is_license_plate_material(m: &crate::gltf::Material) -> bool {
 }
 
 /// Bind a composited retail license plate's albedo & embossed normal PNGs to
-/// every `standard_vehicle_2lyr_licenseplate` material in `materials`.
-fn apply_plate_materials(materials: &mut [crate::gltf::Material], plate: &crate::vehplates::CompositedPlate, dir: &Path) -> Result<usize> {
-    let mut matched = 0usize;
+/// every `standard_vehicle_2lyr_licenseplate` material in `materials`, and clear
+/// the charcoal part-palette `COLOR_0` tint on referencing primitives so exported
+/// GLB/OBJ plates display at full sRGB brightness in external viewers.
+fn apply_plate_materials(
+    groups: &mut [NodeGroup],
+    materials: &mut [crate::gltf::Material],
+    plate: &crate::vehplates::CompositedPlate,
+    dir: &Path,
+) -> Result<usize> {
+    let mut matched_idx = HashSet::new();
     let mut written = false;
-    for m in materials.iter_mut() {
+    for (idx, m) in materials.iter_mut().enumerate() {
         if !is_license_plate_material(m) {
             continue;
         }
@@ -78,10 +85,21 @@ fn apply_plate_materials(materials: &mut [crate::gltf::Material], plate: &crate:
         m.normal_uri = Some("textures/plate_normal.png".to_string());
         if let Some(pbr) = m.gltf.get_mut("pbrMetallicRoughness").and_then(|v| v.as_object_mut()) {
             pbr.insert("baseColorFactor".to_string(), json!([1.0, 1.0, 1.0, 1.0]));
+            pbr.insert("metallicFactor".to_string(), json!(0.12));
+            pbr.insert("roughnessFactor".to_string(), json!(0.28));
         }
-        matched += 1;
+        matched_idx.insert(idx);
     }
-    Ok(matched)
+    if !matched_idx.is_empty() {
+        for g in groups.iter_mut() {
+            for p in g.prims.iter_mut() {
+                if p.material.is_some_and(|mi| matched_idx.contains(&mi)) {
+                    p.tint = None;
+                }
+            }
+        }
+    }
+    Ok(matched_idx.len())
 }
 
 /// Normalize a model name to its lowercase stem without `_hi` / `_mid` LOD suffix.
@@ -806,7 +824,7 @@ pub fn export_vehicle_with<'x>(
     }
     let stickers = crate::vehlivery::add(&mut groups, &mut materials, livery);
     let plate_materials = match overrides.plate {
-        Some(plate) => apply_plate_materials(&mut materials, plate, &dir)?,
+        Some(plate) => apply_plate_materials(&mut groups, &mut materials, plate, &dir)?,
         None => 0,
     };
     let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));

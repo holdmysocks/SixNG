@@ -3255,7 +3255,9 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         | ((mt.packed.is_some() as u32) << 2)
         | ((mt.emissive.is_some() as u32) << 3)
         | (((mt.base_uv == 3) as u32) << 6)
-        | (((mt.base_uv == 1) as u32) << 7);
+        | (((mt.base_uv == 1) as u32) << 7)
+        // bit 9: `t_wear` (binding 6) holds vehicle window layer-2 (`1ab4ab97`, rear defroster)
+        | (((mt.glass.is_some() && mt.wear_mask.is_some()) as u32) << 9);
     let alpha = match mt.alpha_mode.as_str() {
         "MASK" => 1,
         "BLEND" => 2,
@@ -3594,7 +3596,16 @@ impl Renderer3D {
         put(1, nrm_tex);
         let u = &mut gm.mat_cpu[k];
         u.base = [1.0, 1.0, 1.0, 1.0];
-        u.flags[0] |= 1 | 2;
+        // Bit 8 (256) bypasses vertex-tint multiplication (`veh_plate_1_hi` carries dark
+        // charcoal `COLOR_0 = [1, 1, 1, 36]`); clear vehicle-part/ramp/wear overrides and set
+        // stamped painted-aluminum PBR (`metal = 0.12`, `rough = 0.28`), preserving `pbr2.x`
+        // retroreflection from `retail_pbr_params`.
+        u.flags[0] |= 1 | 2 | 256;
+        u.flags[3] = (u.flags[3] & !(0x400 | 0x2000 | 0x4000 | 0x8000 | 0x10 | 0xFFFF_0000))
+            | 0x100
+            | (31 << 16)
+            | (71 << 24);
+        u.tile[3] = 0.0;
         if let Some(h) = &gm.gd {
             h.write_mat(k, bytemuck::bytes_of(u));
         }
@@ -5952,5 +5963,16 @@ mod cull_tests {
         // plain standard: all zero
         let std_u = check("");
         assert_eq!((std_u.pbr0, std_u.pbr1, std_u.pbr2), ([0.0; 4], [0.0; 4], [0.0; 4]));
+
+        // standard_vehicle_glass with layer-2 defroster (`1ab4ab97` in wear_mask) sets has bit 9
+        // without enabling vehicle-part wear bits (0x8000 / 0x10).
+        let mut win = super::default_material();
+        win.shader_hash = "fa9cc069".into();
+        win.glass = Some(crate::glb::vehicle_glass_transmission(true, None));
+        win.wear_mask = Some(7);
+        let win_u = super::build_mat_uniform(&win, [1.0; 4]);
+        assert_ne!(win_u.flags[0] & 512, 0);
+        assert_eq!(win_u.flags[3] & (0x8000 | 0x10), 0);
+        assert_eq!(super::mat_sources(&win)[5], Some(7));
     }
 }

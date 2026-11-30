@@ -15,8 +15,9 @@ fn fs_mesh_glass(i: VOut, @builtin(front_facing) ff: bool) -> GlassOut {
     var o: GlassOut;
     let c = mesh_colour(i, ff);
     if (F.mode.x == 0u || F.mode.x == 7u) {
-        o.col = vec4(c.rgb, 0.0);
-        o.trans = vec4(glass_t, max(glass_t.r, max(glass_t.g, glass_t.b)));
+        let t_max = max(glass_t.r, max(glass_t.g, glass_t.b));
+        o.col = vec4(c.rgb, 1.0 - t_max);
+        o.trans = vec4(glass_t, t_max);
     } else {
         // the debug views: plain alpha blending
         o.col = vec4(c.rgb * c.a, c.a);

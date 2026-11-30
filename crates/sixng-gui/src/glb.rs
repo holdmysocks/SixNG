@@ -1659,11 +1659,18 @@ fn load_materials_and_images(
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
             ramp: None,
-            wear_mask: (parts && !opts.base_only)
-                .then(|| tex_list.iter().find(|t| t["param_hash"] == "b9f4bdac" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
-                .flatten()
-                .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
+            wear_mask: if parts && !opts.base_only {
+                tex_list.iter().find(|t| t["param_hash"] == "b9f4bdac" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
+                    .and_then(|t| t["png"].as_str())
+                    .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
+            } else if veh_win && !opts.base_only {
+                // `standard_vehicle_glass` layer 2 (`1ab4ab97`, rear-window copper defroster grid)
+                tex_list.iter().find(|t| t["param_hash"] == "1ab4ab97" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 16))
+                    .and_then(|t| t["png"].as_str())
+                    .and_then(|p| add_img(out_root.join(p), true, false, &mut images))
+            } else {
+                None
+            },
             primer_mask: (parts && !opts.base_only)
                 .then(|| tex_list.iter().find(|t| t["param_hash"] == "640111c6" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
                 .flatten()
@@ -1914,11 +1921,27 @@ pub fn load_with_ttpf(
                     v[i].zone = [v[i].col[0], 0, 1, 0];
                 }
             }
+            let veh_win_prim = p["material"]
+                .as_u64()
+                .and_then(|m| materials.get(m as usize))
+                .is_some_and(|m| is_vehicle_window_shader(&m.shader_hash) && m.alpha_mode == "BLEND")
+                && at["COLOR_0"].as_u64().is_none();
+            if veh_win_prim {
+                for i in 0..n {
+                    v[i].tint[3] = 0;
+                }
+            }
             if let Some(a) = at["_COLOR1"].as_u64() {
                 let c = d.u8x4(a as usize)?;
                 for i in 0..n.min(c.len()) {
                     if !col0 {
                         v[i].zone = [c[i][3], 0, 1, 0];
+                    }
+                    // Vehicle windows (`standard_vehicle_glass`, `fa9cc069`): `_COLOR1.b`
+                    // selects layer 2 (`1ab4ab97`, rear-window defroster) over layer 0
+                    // (`c8e8c282`, ceramic frit); carry in `tint.a` so skinned meshes work too.
+                    if veh_win_prim {
+                        v[i].tint[3] = c[i][2];
                     }
                     // Unskinned meshes never read skin weights; carry full `_COLOR1.rgba`
                     // (2-layer & 4-layer blend weights) without growing Vertex.

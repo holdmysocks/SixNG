@@ -1956,6 +1956,13 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         if (M.tile.w > 0.5 && M.tile.w < 1.5) { weave_w = bt.a; bt.a = 1.0; }
         base = base * bt;
     }
+    // Vehicle windows (`standard_vehicle_glass`, `fa9cc069`): `_COLOR1.b` (carried in
+    // `i.tint.a` so skinned meshes work too) blends `diffusetex2` (`1ab4ab97`, bound in
+    // `t_wear` — rear-window copper defroster grid on clear glass) over `diffusetex` (`c8e8c282`).
+    if (M.glass[3].w > 0.5 && (has & 512u) != 0u) {
+        let g2 = textureSample(t_wear, samp, i.uv0);
+        base = mix(base, M.base * g2, i.tint.a);
+    }
     if (!is_ml4 && M.flags.z == 1u) {
         // gently lower the alpha cutoff at coarser mip levels in the 3D map so distant
         // tree canopies and foliage keep their coverage instead of thinning into sticks;
@@ -2206,8 +2213,9 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         rough = 0.85;
         metal = 0.0;
     }
-    // the model's tint palette entry multiplies the base colour
-    if (F.misc3.x > 0.5) { albedo = albedo * i.tint.rgb; }
+    // the model's tint palette entry multiplies the base colour (bypassed when
+    // bit 8 marks a composited texture such as a live license plate)
+    if (F.misc3.x > 0.5 && (has & 256u) == 0u) { albedo = albedo * i.tint.rgb; }
     // ped skin's detail control (it can only darken)
     if (skin_det_on) { albedo = albedo * clamp(1.0 + M.strand.w * sd.mask * sd.c, 0.0, 1.0); }
     // close-up fabric weave: the baked colour was made at the tile's mean
