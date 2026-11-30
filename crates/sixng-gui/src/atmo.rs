@@ -391,6 +391,34 @@ impl Sky {
         }
     }
 
+    /// Rotate the sky's sun and moon azimuth around world Y by `deg` degrees
+    /// (matches `Look::turn_sun` so the Model Viewer's sun-direction slider
+    /// turns the real sky dome, sun disc, clouds, and shadows together).
+    pub fn with_turn(&self, deg: f32) -> Sky {
+        let mut s = *self;
+        if deg.abs() < 1e-5 {
+            return s;
+        }
+        let r = glam::Quat::from_rotation_y(deg.to_radians());
+        let rot = |v: [f32; 4]| {
+            let d = (r * Vec3::new(v[0], v[1], v[2])).normalize_or_zero();
+            [d.x, d.y, d.z, v[3]]
+        };
+        s.u.sun = rot(s.u.sun);
+        s.u.moon = rot(s.u.moon);
+        s.key_dir = (r * s.key_dir).normalize_or_zero();
+        s
+    }
+
+    /// Configure this sky for Model Viewer in-game sky & IBL mode (`flags.x = 2`),
+    /// normalizing the physical sky/ambient radiance to `target_amb` viewer units
+    /// so noon, sunset, overcast, and night match the Model Viewer's exposure.
+    pub fn for_viewer(mut self, target_amb: f32) -> Sky {
+        self.u.flags[0] = 2;
+        self.u.post2[3] = target_amb.clamp(0.06, 1.5);
+        self
+    }
+
     /// Values that change the transmittance and multiple-scattering tables.
     fn medium_key(&self) -> [f32; 23] {
         let u = &self.u;
@@ -984,7 +1012,8 @@ impl Atmosphere {
         u.radii[3] = ap_depth(u.radii[0], u.radii[2]);
         u.expo2[3] = dt.clamp(0.0, 0.25);
         u.post2[0] = if self.reset > 0 { 1.0 } else { 0.0 };
-        u.flags = [1, self.frame, size[0], size[1]];
+        let mode = if sky.u.flags[0] == 0 { 1 } else { sky.u.flags[0] };
+        u.flags = [mode, self.frame, size[0], size[1]];
         u.inv_vp = view_proj.inverse().to_cols_array_2d();
         u.cam = cam.extend(1.0).to_array();
         queue.write_buffer(&self.binds.scene_ub, 0, bytemuck::bytes_of(&u));

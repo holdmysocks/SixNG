@@ -109,6 +109,22 @@ struct Light {
 @group(0) @binding(23) var<storage, read> LG: array<u32>;
 
 fn hdr() -> bool { return S.flags.x == 1u; }
+fn viewer_sky() -> bool { return S.flags.x == 2u; }
+fn viewer_sky_scale() -> f32 {
+    let up = sky_ambient(vec3(0.0, 1.0, 0.0));
+    let lum = max(dot(up, vec3(0.2126, 0.7152, 0.0722)), 1.0e-5);
+    return clamp(S.post2.w / lum, 1.0e-6, 4.0);
+}
+fn viewer_sky_rad(d: vec3<f32>, blur: f32) -> vec3<f32> {
+    let sc = viewer_sky_scale();
+    // Upper hemisphere: physical timecycle sky radiance scaled into viewer units.
+    // Lower hemisphere: grounded neutral earth/tarmac bounce so looking down at
+    // a model or reflecting below the horizon never washes out to white haze.
+    let sky_up = mix(sky_radiance(vec3(d.x, max(d.y, 0.002), d.z)) * 0.42, sky_ambient(d) * 0.72, smoothstep(0.2, 0.85, blur)) * sc;
+    let gnd_base = neutral(sky_ambient(vec3(0.0, 1.0, 0.0)) * sc, 0.75) * (0.24 - 0.08 * clamp(-d.y, 0.0, 1.0));
+    let w = 0.012 + 0.35 * blur * blur;
+    return mix(gnd_base, sky_up, smoothstep(-w, w, d.y));
+}
 
 fn safe_norm(v: vec3<f32>, fb: vec3<f32>) -> vec3<f32> {
     let l2 = dot(v, v);
@@ -370,7 +386,7 @@ const CLOUD_DT_FAR: f32 = 0.04;
 // layer than for the sky); `px`: the pixel (target pixels), whose place in
 // a gradient pattern sets where in the first step the samples start.
 fn clouds_along(o: vec3<f32>, d: vec3<f32>, tmax: f32, max_steps: i32, px: vec2<f32>) -> vec4<f32> {
-    if (!hdr() || S.cloud0.x <= 0.01) { return vec4(0.0, 0.0, 0.0, 1.0); }
+    if (!(hdr() || viewer_sky()) || S.cloud0.x <= 0.01) { return vec4(0.0, 0.0, 0.0, 1.0); }
     let y0 = S.cloud0.y;
     let y1 = S.cloud0.z;
     var t0 = 0.0;
@@ -1190,6 +1206,9 @@ fn environment(d: vec3<f32>, blur: f32) -> vec3<f32> {
     if (hdr()) {
         return mix(sky_radiance(d), sky_ambient(d), smoothstep(0.15, 0.85, blur));
     }
+    if (viewer_sky()) {
+        return viewer_sky_rad(d, blur);
+    }
     let y = clamp(d.y, -1.0, 1.0);
     let t = mix(max(y, 0.0), 0.35, min(a * 1.5, 1.0));
     var c = mix(F.sky_hor.rgb, F.sky_top.rgb, pow(t, 0.6));
@@ -1204,6 +1223,10 @@ fn environment(d: vec3<f32>, blur: f32) -> vec3<f32> {
 // The surroundings as the camera sees them: with the sun's disc.
 fn sky(d: vec3<f32>) -> vec3<f32> {
     if (hdr()) { return sky_radiance(d) + sky_discs(d); }
+    if (viewer_sky()) {
+        let sc = viewer_sky_scale();
+        return viewer_sky_rad(d, 0.0) + sky_discs(d) * (sc * 0.42 * smoothstep(-0.01, 0.01, d.y));
+    }
     let s = max(dot(d, normalize(F.sun_dir.xyz)), 0.0);
     let disc = smoothstep(0.99972, 0.99984, s) * smoothstep(-0.006, 0.006, d.y);
     return environment(d, 0.0) + F.sun_col.rgb * (disc * 40.0 * F.sun_dir.w);
@@ -1229,6 +1252,7 @@ fn sky_light(n: vec3<f32>) -> vec3<f32> {
 // side, as the game does.
 fn ambient(n: vec3<f32>) -> vec3<f32> {
     if (hdr()) { return sky_ambient(n); }
+    if (viewer_sky()) { return sky_ambient(n) * (viewer_sky_scale() * F.misc.w); }
     let l = normalize(F.sun_dir.xyz);
     // the sun's light on the ground, / pi (sun_e's light on a level surface)
     let e_sun = F.sun_col.rgb * (F.sun_dir.w * 3.0 * max(l.y, 0.0) / PI);
@@ -1718,6 +1742,16 @@ fn model_sun_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> f32 {
         s += sun_shadow_tap(wp + d * 2.0, 0) + sun_shadow_tap(wp + d * 4.0, 0);
     }
     return s / 13.0;
+}
+
+// Model-viewer sun visibility on surfaces (patched by gpu_rt.rs on RT GPUs).
+fn model_sun_shadow_n(wp: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>) -> f32 {
+    return model_sun_shadow(wp, dx, dy);
+}
+
+// Model-viewer cast sun shadow on the ground plane (patched by gpu_rt.rs on RT GPUs).
+fn model_ground_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, px: vec2<f32>) -> f32 {
+    return model_sun_shadow(wp, dx, dy);
 }
 
 // The scene's depth for the blended draws (the opaque pass's, multisampled).
@@ -2656,8 +2690,14 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // accumulates and spatially denoises its hair shadow buffer before this read (kernels not read): here the
     // 13 taps reach three times as far on strands (12 pixels), which with the many-frame accumulation of the
     // turned shadow ribbons stands in for that denoise
-    let sh_k = select(1.0, 3.0, cls == 12u && i.uv1.y > 0.5);
-    let sh = model_sun_shadow(i.world, dpdx(i.world) * sh_k, dpdy(i.world) * sh_k);
+    let wp_dx = dpdx(i.world);
+    let wp_dy = dpdy(i.world);
+    var sh = 1.0;
+    if (cls == 12u && i.uv1.y > 0.5) {
+        sh = model_sun_shadow(i.world, wp_dx * 3.0, wp_dy * 3.0);
+    } else {
+        sh = model_sun_shadow_n(i.world, n, ndl, i.clip.xy, wp_dx, wp_dy);
+    }
     // ped skin with occlusion: the specular ambient takes its fourth root
     var ao_s = select(ao, sqrt(sqrt(ao)), (M.flags.w & 160u) == 160u);
     // strength = max(0, I - 2 x roughness), I = 1 (the game's value in every weather and hour): no effect from
@@ -3011,20 +3051,32 @@ fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
         let cl = clouds_along(F.cam_pos.xyz, d, 1e9, CLOUD_STEPS, i.clip.xy);
         return vec4(safe_hdr((sky(d) * cl.a + cl.rgb) * SCN.v[0].x), 1.0);
     }
+    if (viewer_sky()) {
+        let sc = viewer_sky_scale();
+        var c = viewer_sky_rad(d, 0.0);
+        if (d.y > -0.01) {
+            let cl = clouds_along(vec3(0.0, 2.0, 0.0), d, 1e9, 24, i.clip.xy);
+            let upper = (sky_radiance(d) + sky_discs(d)) * cl.a + cl.rgb;
+            let k = smoothstep(-0.01, 0.015, d.y);
+            c = mix(c, upper * (sc * 0.42), k);
+        }
+        return vec4(aces(c * F.sky_hor.w), 1.0);
+    }
     return vec4(aces(sky(d) * F.sky_hor.w), 1.0);
 }
 
-// ground shadow: soft dark blobs on the ground under a model (no shadow map;
-// rounded boxes from the model's bounds, see `GroundShadow`)
+// ground shadow: real cast sun shadow (RT or shadow map) plus a subtle
+// soft contact-occlusion blob right under tires/feet (see `GroundShadow`)
 struct GIn {
     @location(0) pos: vec3<f32>,
-    @location(1) box: vec4<f32>,  // xy place in the blob (m from its centre), zw its half size
-    @location(2) k: vec2<f32>,    // softness (m), darkness
+    @location(1) box: vec4<f32>,  // xy place in the quad (m from its centre), zw its half size
+    @location(2) k: vec2<f32>,    // softness (m), darkness (>0: contact AO blob, <0: cast shadow catcher)
 };
 struct GOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) box: vec4<f32>,
     @location(1) k: vec2<f32>,
+    @location(2) world: vec3<f32>,
 };
 
 @vertex
@@ -3033,17 +3085,26 @@ fn vs_ground(v: GIn) -> GOut {
     o.clip = F.view_proj * vec4(v.pos, 1.0);
     o.box = v.box;
     o.k = v.k;
+    o.world = v.pos;
     return o;
 }
 
 @fragment
 fn fs_ground(i: GOut) -> @location(0) vec4<f32> {
+    let wp_dx = dpdx(i.world);
+    let wp_dy = dpdy(i.world);
     // signed distance to the rounded box, then a smooth step across its edge
     let r = min(i.box.z, i.box.w) * 0.6;
     let q = abs(i.box.xy) - (i.box.zw - vec2(r));
     let d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-    let t = clamp(0.5 - d / (2.0 * i.k.x), 0.0, 1.0);
-    return vec4(0.0, 0.0, 0.0, i.k.y * t * t * (3.0 - 2.0 * t));
+    let t = clamp(0.5 - d / (2.0 * max(i.k.x, 1.0e-4)), 0.0, 1.0);
+    let mask = t * t * (3.0 - 2.0 * t);
+    if (i.k.y < 0.0) {
+        let vis = model_ground_shadow(i.world, wp_dx, wp_dy, i.clip.xy);
+        let dark = -i.k.y;
+        return vec4(0.0, 0.0, 0.0, dark * (1.0 - vis) * mask);
+    }
+    return vec4(0.0, 0.0, 0.0, i.k.y * mask);
 }
 
 // map cells: many placements merged per area (see cells.rs). Base colour

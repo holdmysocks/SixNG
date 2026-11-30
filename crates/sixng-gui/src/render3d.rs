@@ -136,9 +136,6 @@ pub struct GroundShadow {
 impl GroundShadow {
     fn verts(&self, sun: Vec3, sun_intensity: f32) -> Vec<GroundV> {
         let m = self.half[0].min(self.half[1]);
-        // away from the sun, by a part of the model's height (most of a
-        // model's bulk is low; a low sun must not throw the blob far off)
-        let off = -Vec3::new(sun.x, 0.0, sun.z) / sun.y.max(0.4) * self.height * 0.22;
         let mut out = Vec::with_capacity(12);
         let mut quad = |c: Vec3, half: [f32; 2], soft: f32, dark: f32| {
             let (ex, ez) = (half[0] + soft, half[1] + soft);
@@ -149,13 +146,32 @@ impl GroundShadow {
             };
             out.extend([v(-1.0, -1.0), v(1.0, -1.0), v(1.0, 1.0), v(-1.0, -1.0), v(1.0, 1.0), v(-1.0, 1.0)]);
         };
+        // Quad 0 (k.y < 0): real cast sun shadow catcher covering the model's
+        // footprint plus its projected sun shadow on the ground plane.
+        let sun_n = sun.normalize_or_zero();
+        let max_proj = (self.half[0].max(self.half[1]) + self.height).max(0.5) * 3.5;
+        let raw_proj = if sun_n.y > 0.02 {
+            -Vec3::new(sun_n.x, 0.0, sun_n.z) / sun_n.y.max(0.22) * self.height
+        } else {
+            Vec3::ZERO
+        };
+        let proj = if raw_proj.length() > max_proj {
+            raw_proj.normalize() * max_proj
+        } else {
+            raw_proj
+        };
+        let pad = (0.4 * m + 0.2 * self.height).clamp(0.25, 2.0);
         quad(
-            self.centre + off,
-            [self.half[0] + off.x.abs() * 0.5, self.half[1] + off.z.abs() * 0.5],
-            0.5 * m + 0.15 * self.height,
-            0.45 * sun_intensity.clamp(0.0, 1.0),
+            self.centre + proj * 0.5,
+            [
+                self.half[0] + proj.x.abs() * 0.5 + pad * 0.5,
+                self.half[1] + proj.z.abs() * 0.5 + pad * 0.5,
+            ],
+            pad,
+            -0.62 * sun_intensity.clamp(0.0, 1.0),
         );
-        quad(self.centre, self.half, 0.35 * m, 0.65);
+        // Quad 1 (k.y > 0): subtle soft contact AO directly under tires/feet.
+        quad(self.centre, self.half, 0.30 * m.max(0.1), 0.28);
         out
     }
 }
@@ -675,6 +691,9 @@ pub struct GpuModel {
     pub rt_id: u64,
     pub rt_n_verts: u32,
     pub rt_transforms: Vec<[f32; 12]>,
+    /// Content hash / version of posed joint matrices and morphed vertices
+    /// (drives zero-cost stationary reuse vs live GPU-skinned RT BLAS rebuilds).
+    pub joints_ver: std::sync::atomic::AtomicU64,
     pub bbox: [Vec3; 2],
     /// World bounding sphere of the normally drawn instances (centre,
     /// radius), set with the instances; None: unknown (always drawn).
@@ -1414,18 +1433,18 @@ impl Renderer3D {
         let shadow = crate::shadow::ShadowGpu::new(device, hdr, std::mem::size_of::<FrameU>() as u64);
         let atmo = crate::atmo::Atmosphere::new(device, &rs.queue, &shadow);
         let mut shader_src = format!("{}\n{}", include_str!("atmo_common.wgsl"), include_str!("shader.wgsl"));
-        let mut rt = (hdr && crate::gpu_rt::supported(device))
+        let mut rt = crate::gpu_rt::supported(device)
             .then(|| crate::gpu_rt::RtScene::new(device, &rs.queue));
         if hdr {
             // the map's renderer: no stickers there (see NO_STICKERS)
             let (from, to) = crate::gpu_draw::NO_STICKERS;
             shader_src = shader_src.replace(from, to);
-            if rt.is_some() {
-                if let Some(patched) = crate::gpu_rt::patch_shader(&shader_src) {
-                    shader_src = patched;
-                } else {
-                    rt = None;
-                }
+        }
+        if rt.is_some() {
+            if let Some(patched) = crate::gpu_rt::patch_shader(&shader_src) {
+                shader_src = patched;
+            } else {
+                rt = None;
             }
         }
         let rt_shadows = rt.is_some() && crate::gpu_rt::enabled_by_env();
@@ -1437,10 +1456,12 @@ impl Renderer3D {
             } else {
                 eprintln!("[map3d] hardware RT sun shadows: off (using 4-cascade CSM)");
             }
+        } else if rt_shadows {
+            eprintln!("[viewer] hardware RT shadows/reflections/AO: on (inline ray queries)");
         }
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sixng shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_src.as_str().into()),
         });
         let vis = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let bgl_frame = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1613,6 +1634,18 @@ impl Renderer3D {
             bind_group_layouts: &[Some(&bgl_frame)],
             immediate_size: 0,
         });
+        let layout_ground = match &rt {
+            Some(r) => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ground shadow (rt)"),
+                bind_group_layouts: &[Some(&bgl_frame), None, None, Some(&r.bgl)],
+                immediate_size: 0,
+            }),
+            None => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ground shadow"),
+                bind_group_layouts: &[Some(&bgl_frame)],
+                immediate_size: 0,
+            }),
+        };
         let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x2, 5 => Unorm8x4, 6 => Uint16x4, 7 => Unorm8x4, 13 => Unorm8x4, 14 => Uint8x4, 15 => Float16x4];
         let iattrs = wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4];
         let vbufs = [
@@ -1816,7 +1849,7 @@ impl Renderer3D {
         // dual-source blending still build the rest; only the model viewer
         // sets glass records, so only its renderer builds it
         let pipe_glass = (!hdr && device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING)).then(|| {
-            let src = format!("enable dual_source_blending;\n{}\n{}\n{}", include_str!("atmo_common.wgsl"), include_str!("shader.wgsl"), include_str!("glass.wgsl"));
+            let src = format!("enable dual_source_blending;\n{}\n{}", shader_src, include_str!("glass.wgsl"));
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("sixng glass shader"),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -1922,7 +1955,7 @@ impl Renderer3D {
         let gattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2];
         let pipe_ground = mk(
             "ground shadow",
-            &layout_frame,
+            &layout_ground,
             "vs_ground",
             "fs_ground",
             &[Some(wgpu::VertexBufferLayout {
@@ -2780,7 +2813,12 @@ impl Uploader {
         // creating them is what costs when a model has many parts); sizes
         // rounded up to 4 bytes, as mapped buffers need. A pooled model's
         // are its ranges of the pool's chunks.
-        let rt_flag = if crate::gpu_rt::supported(device) {
+        let rt_vb_flag = if crate::gpu_rt::supported(device) {
+            wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::empty()
+        };
+        let rt_ib_flag = if crate::gpu_rt::supported(device) {
             wgpu::BufferUsages::BLAS_INPUT
         } else {
             wgpu::BufferUsages::empty()
@@ -2792,13 +2830,13 @@ impl Uploader {
                     label: Some("vb"),
                     size: (nv * vsz).max(vsz).next_multiple_of(4),
                     // COPY_DST: morph targets (face expressions) rewrite a mesh's vertices
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | rt_flag,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | rt_vb_flag,
                     mapped_at_creation: true,
                 }),
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("ib"),
                     size: (ni * 4).max(4),
-                    usage: wgpu::BufferUsages::INDEX | rt_flag,
+                    usage: wgpu::BufferUsages::INDEX | rt_ib_flag,
                     mapped_at_creation: true,
                 }),
             ),
@@ -2938,6 +2976,7 @@ impl Uploader {
             rt_id: crate::gpu_rt::next_id(),
             rt_n_verts: nv as u32,
             rt_transforms: vec![crate::gpu_rt::mat4_to_tlas_3x4(&inst[0].m)],
+            joints_ver: std::sync::atomic::AtomicU64::new(0),
             bbox: [Vec3::from(m.bbox[0]), Vec3::from(m.bbox[1])],
             world: None,
             stencil: 1,
@@ -3338,9 +3377,19 @@ impl Renderer3D {
             return;
         }
         let v: Vec<f32> = mats.iter().flat_map(|m| m.to_cols_array()).collect();
-        rs.queue
-            .write_buffer(&gm.joints_buf, 0, bytemuck::cast_slice(&v));
-        self.bump_accum(bytemuck::cast_slice(&v));
+        let bytes: &[u8] = bytemuck::cast_slice(&v);
+        rs.queue.write_buffer(&gm.joints_buf, 0, bytes);
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        // Hash-based version so stationary/orbiting frames with unchanged joints
+        // keep 0.0 ms RT BLAS reuse while posed/animated frames update immediately.
+        let prev = gm.joints_ver.load(std::sync::atomic::Ordering::Relaxed);
+        let next = (h.finish() & 0xFFFF_FFFF_FFFF) | (prev & 0xFFFF_0000_0000_0000);
+        if next != prev {
+            gm.joints_ver.store(next, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.bump_accum(bytes);
     }
 
     /// Replace one mesh's vertices (same count as uploaded), e.g. after
@@ -3352,6 +3401,8 @@ impl Renderer3D {
             return;
         }
         rs.queue.write_buffer(&me.vb, me.vb_range.start, bytes);
+        gm.joints_ver
+            .fetch_add(1u64 << 48, std::sync::atomic::Ordering::Relaxed);
         self.bump_accum(&bytes[..bytes.len().min(4096)]);
     }
 
@@ -4078,6 +4129,25 @@ impl Renderer3D {
             && light.y > 0.02
     }
 
+    fn rt_viewer_active(&self, look: &Look, models: &[&GpuModel]) -> bool {
+        !self.hdr
+            && self.rt_shadows
+            && self.rt.is_some()
+            && look.mode == 0
+            && !models.is_empty()
+    }
+
+    pub fn rt_supported(&self) -> bool {
+        self.rt.is_some()
+    }
+
+    pub fn rt_stats(&self) -> (usize, usize, u64) {
+        self.rt
+            .as_ref()
+            .map(|r| (r.stats_blases, r.stats_instances, r.stats_rebuilds))
+            .unwrap_or((0, 0, 0))
+    }
+
     fn shadow_plan(
         &self,
         cam: &Camera,
@@ -4568,6 +4638,26 @@ impl Renderer3D {
             self.shadow.frame += 1;
             return;
         }
+        if self.rt_viewer_active(look, models) {
+            if let Some(rt) = self.rt.as_mut() {
+                rt.sync(device, enc, models, &[], cam.eye());
+            }
+            let model_r = models
+                .iter()
+                .map(|gm| (gm.bbox[1] - gm.bbox[0]).length() * 0.5)
+                .fold(0.5f32, f32::max);
+            let ao_radius = (model_r * 0.35).clamp(0.45, 2.5);
+            let has_strands = models.iter().any(|gm| {
+                gm.meshes
+                    .iter()
+                    .any(|m| m.visible && (m.strand_lod.is_some() || gm.mat_class[m.material] == 12))
+            });
+            let mut u = ShadowU::default();
+            u.params = [2.0, 1.0, ao_radius, if has_strands { 1.0 } else { 0.0 }];
+            queue.write_buffer(&self.shadow.ub, 0, bytemuck::bytes_of(&u));
+            self.shadow.frame += 1;
+            return;
+        }
         let Some((cs, due)) = self.shadow_plan(cam, look, aspect, shadow_scene) else {
             self.shadow.drawn = [None; CASCADES];
             self.shadow.scene_hash = [0; CASCADES];
@@ -4801,6 +4891,14 @@ impl Renderer3D {
             size.hash(&mut h);
             base_dither.to_bits().hash(&mut h);
             self.decal_bias.hash(&mut h);
+            self.rt_shadows.hash(&mut h);
+            if let Some(s) = &self.sky {
+                bytemuck::bytes_of(&s.u.sun).hash(&mut h);
+                bytemuck::bytes_of(&s.u.moon).hash(&mut h);
+                bytemuck::bytes_of(&s.u.cloud0).hash(&mut h);
+                bytemuck::bytes_of(&s.u.post2).hash(&mut h);
+                s.u.flags[0].hash(&mut h);
+            }
             if let Some(g) = &self.ground {
                 bytemuck::bytes_of(&[g.centre.x, g.centre.y, g.centre.z, g.half[0], g.half[1], g.height]).hash(&mut h);
             }
@@ -4825,12 +4923,43 @@ impl Renderer3D {
         self.light_vp = [[0.0; 4]; 4];
         if self.sun_maps && !models.is_empty() && models.len() < 64 {
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-            for me in models.iter().flat_map(|gm| gm.meshes.iter()).filter(|m| m.visible) {
-                lo = lo.min(me.centre);
-                hi = hi.max(me.centre);
+            for gm in models {
+                if !gm.meshes.iter().any(|m| m.visible) {
+                    continue;
+                }
+                let [b0, b1] = gm.bbox;
+                if b0.x <= b1.x && b0.is_finite() && b1.is_finite() {
+                    let corners = [
+                        Vec3::new(b0.x, b0.y, b0.z), Vec3::new(b1.x, b0.y, b0.z),
+                        Vec3::new(b0.x, b1.y, b0.z), Vec3::new(b1.x, b1.y, b0.z),
+                        Vec3::new(b0.x, b0.y, b1.z), Vec3::new(b1.x, b0.y, b1.z),
+                        Vec3::new(b0.x, b1.y, b1.z), Vec3::new(b1.x, b1.y, b1.z),
+                    ];
+                    if gm.rt_transforms.is_empty() {
+                        lo = lo.min(b0);
+                        hi = hi.max(b1);
+                    } else {
+                        for x in &gm.rt_transforms {
+                            for p in corners {
+                                let wp = Vec3::new(
+                                    x[0] * p.x + x[1] * p.y + x[2] * p.z + x[3],
+                                    x[4] * p.x + x[5] * p.y + x[6] * p.z + x[7],
+                                    x[8] * p.x + x[9] * p.y + x[10] * p.z + x[11],
+                                );
+                                lo = lo.min(wp);
+                                hi = hi.max(wp);
+                            }
+                        }
+                    }
+                } else {
+                    for me in gm.meshes.iter().filter(|m| m.visible) {
+                        lo = lo.min(me.centre);
+                        hi = hi.max(me.centre);
+                    }
+                }
             }
             if lo.x <= hi.x {
-                let (c, r) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5 + 0.7);
+                let (c, r) = ((lo + hi) * 0.5, ((hi - lo).length() * 0.55 + 0.7).max(1.0));
                 let l = look.sun_dir.normalize();
                 let up = if l.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
                 let vp = Mat4::orthographic_rh(-r, r, -r, r, 0.1, 2.0 * r + 2.0) * Mat4::look_at_rh(c + l * (r + 1.0), c, up);
@@ -4940,7 +5069,7 @@ impl Renderer3D {
         let now = std::time::Instant::now();
         let dt = self.last_frame.map(|t| (now - t).as_secs_f32()).unwrap_or(0.016);
         self.last_frame = Some(now);
-        let sky = if self.hdr { self.sky } else { None };
+        let sky = self.sky;
         let gslot = self.gpu_timer.as_mut().and_then(|g| g.begin(device));
         let gmark = |g: &Option<crate::gpu_time::GpuTimer>, enc: &mut wgpu::CommandEncoder, i: u32| {
             if let (Some(g), Some(_)) = (g, gslot) {

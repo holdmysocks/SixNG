@@ -1105,6 +1105,12 @@ pub struct ModelView {
     pub show_picker: bool,
     /// Opt-in pure-WGSL 2× frame generation (`framegen.rs`).
     pub frame_gen: crate::framegen::FrameGenMode,
+    /// Render the game's timecycle sky dome, volumetric clouds, and 6-face IBL
+    /// (`atmo.rs`) inside Model Viewer (auto-enabled when a game weather is chosen).
+    pub game_sky: bool,
+    /// Enable hardware ray-traced shadows, ground shadows, self-reflection
+    /// occlusion, and hemisphere AO in Model Viewer (`gpu_rt.rs`).
+    pub rt_lighting: bool,
     pub hair: Hair,
 }
 
@@ -1461,6 +1467,9 @@ impl ModelView {
             view_texture: None,
             show_picker: true,
             frame_gen: crate::framegen::FrameGenMode::from_env(),
+            game_sky: std::env::var("SIXNG_GAME_SKY")
+                .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"),
+            rt_lighting: crate::gpu_rt::enabled_by_env(),
             hair: Hair::default(),
             open_scenes: None,
         }
@@ -5397,6 +5406,7 @@ impl ModelView {
             self.expr_shown = weights;
         }
         self.update_hair(rs, &ctx);
+        let viewer_sky = self.viewer_sky();
         let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
         // an animal's fur is bound to its skin and takes the same joint
         // matrices; right after a switch from a character, `hair.gpu` still
@@ -5437,6 +5447,8 @@ impl ModelView {
         ren.ground = ground;
         // a still view settles into the mean of many dither patterns (SIXNG_ACCUM=0: each frame on its own)
         ren.accumulate = std::env::var("SIXNG_ACCUM").map_or(true, |v| v != "0");
+        ren.rt_shadows = self.rt_lighting;
+        ren.sky = viewer_sky;
         ren.set_frame_gen_mode(self.frame_gen);
         let tid = ren.render(rs, px, &self.cam, &self.look, &models, &under, &top);
         if ren.accumulating() || ren.frame_gen_needs_present() {
@@ -5692,6 +5704,32 @@ impl ModelView {
         self.look.set_time_of_day(self.tod);
     }
 
+    /// Build the real GTA VI procedural sky & 6-face IBL probe for Model Viewer
+    /// when `game_sky` is active (or a game weather is selected).
+    fn viewer_sky(&self) -> Option<crate::atmo::Sky> {
+        if !self.game_sky && self.weather.is_empty() {
+            return None;
+        }
+        let base = if !self.weather.is_empty() {
+            match daylight_table(&self.game, &self.work, true) {
+                DaylightState::Ready(t) => t
+                    .weather(&self.weather)
+                    .map(|w| crate::atmo::Sky::from_timecycle(&t, w, self.tod))
+                    .unwrap_or_else(|| crate::atmo::Sky::fallback(self.tod)),
+                _ => crate::atmo::Sky::fallback(self.tod),
+            }
+        } else {
+            crate::atmo::Sky::fallback(self.tod)
+        };
+        let turned = base.with_turn(self.look.sun_turn);
+        let target_amb = if turned.key_is_moon {
+            0.14
+        } else {
+            (0.22 + 0.45 * turned.key_dir.y.max(0.0).sqrt()).clamp(0.16, 0.68)
+        };
+        Some(turned.for_viewer(target_amb))
+    }
+
     fn side_ui(&mut self, ui: &mut egui::Ui, rs: &egui_wgpu::RenderState) {
         let caps = self.caps();
         let seen = HEAD_SKIN_SEEN.lock().unwrap().clone();
@@ -5856,10 +5894,27 @@ impl ModelView {
         let mut relight = ui
             .add(egui::Slider::new(&mut self.tod, 0.0..=24.0).text("time of day (h)"))
             .changed();
+        let prev_weather = self.weather.clone();
         relight |= self.weather_ui(ui);
+        if self.weather != prev_weather {
+            self.game_sky = !self.weather.is_empty();
+        }
         if relight {
             self.apply_light();
         }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.game_sky, "in-game sky & IBL")
+                .on_hover_text("Render the game's physical atmosphere sky dome, volumetric clouds, sun/moon discs, and 6-face sky/ground IBL reflections (atmo.rs).");
+            if let Some(ren) = &self.renderer {
+                if ren.rt_supported() {
+                    let (blases, insts, _) = ren.rt_stats();
+                    ui.checkbox(&mut self.rt_lighting, "RT shadows & reflections")
+                        .on_hover_text(format!(
+                            "Hardware ray-traced soft sun shadows, real ground shadows, 3D self-reflection occlusion, and hemisphere AO ({blases} BLAS · {insts} inst)."
+                        ));
+                }
+            }
+        });
         let mut turn = self.look.sun_turn;
         if ui
             .add(egui::Slider::new(&mut turn, -180.0..=180.0).suffix("°").text("sun direction"))
