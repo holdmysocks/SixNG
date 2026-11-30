@@ -468,65 +468,15 @@ fn strand_lod(lp: &serde_json::Value, ramp: &sixng_core::hairtone::ParamRamp, co
     Some(glb::StrandLod { strands: coat.guides.len() as u32, stored: coat.stored as u32, version, t, target: num("TargetThickness")?, dist_scale: num("DistanceScale")?, min_dist: num("MinDistance")?, use_curve: num("UseThicknessCurve")?, cutoff: num("DistanceCutoff").unwrap_or(f32::MAX), radius: 0.0, shadow_scale: num("ShadowLodScale").unwrap_or(1.0), gi_scale: num("GILodScale").unwrap_or(0.0), gi_cutoff: num("GIDistanceCutoff").unwrap_or(f32::MAX) })
 }
 
-/// A painted hair layer of the head skin with its two colours: the hair
-/// colour the game draws on the scalp under the strands, and the brows
-/// under the brow strands.
-#[derive(Clone)]
-pub struct UnderPaint {
-    pub layer: sixng_core::hairtone::UnderLayer,
-    /// The two colours of the layer's preset (linear: the game takes the bytes / 255 as they are).
-    pub a: [f32; 3],
-    pub b: [f32; 3],
-}
+pub use sixng_core::hairtone::UnderPaint;
 
-/// Paints the hair layers into the head's colour texture; returns how many
-/// were painted. The game draws them in the head's own pixel program
-/// (read from its code by the shader archive work); per layer, with M the
-/// mask and the detail texture hex-tiled, each tile turned by the direction
-/// map:
-///
-///   d = detail.r ^ 2.2, k = detail.b ^ 2.2
-///   tri = max(0, M.g / hi if that is <= 1, else (1 - M.g) / (1 - hi))
-///   density = sat((M.g - lo) / (hi - lo) + strength x (2 d - 1) x tri)
-///   w = density x k x opacity, colour = mix(A, B, d)
-///   albedo = skin x (1 - sat(sum w)) + sum(w x colour)
-///
-/// The game picks one of the three hex vertices per pixel by a dither that
-/// changes every frame; here the three are blended by their squared
-/// weights, which is its mean. Left out: the layer's normal map and
-/// material values, mask overrides
-/// and the extra mask, and two skin-side sums whose use is not read. The
-/// fourth coordinate set holds the scalp in its first tile; triangles
-/// outside it are not painted (how the game's sampler treats them is not
-/// read).
+/// Paints the hair layers into the head's colour texture using
+/// [`sixng_core::hairtone::bake_under_rgba`]; returns how many were painted.
 fn bake_under(m: &mut glb::Model, layers: &[UnderPaint], game: &Path) -> usize {
     if layers.is_empty() {
         return 0;
     }
     let Ok(sets) = glb::uv_sets(&m.path) else { return 0 };
-    let lin = |x: f32| if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
-    let enc = |x: f32| if x < 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
-    struct Tex {
-        w: usize,
-        h: usize,
-        px: Vec<u8>,
-    }
-    impl Tex {
-        /// Bilinear; `wrap` repeats, else the edges are held.
-        fn at(&self, u: f32, v: f32, wrap: bool) -> [f32; 3] {
-            let (x, y) = (u * self.w as f32 - 0.5, v * self.h as f32 - 0.5);
-            let (x0, y0) = (x.floor(), y.floor());
-            let (fx, fy) = (x - x0, y - y0);
-            let ix = |i: f32, n: usize| if wrap { (i as i64).rem_euclid(n as i64) as usize } else { (i.max(0.0) as usize).min(n - 1) };
-            let p = |i: f32, j: f32, c: usize| self.px[(ix(j, self.h) * self.w + ix(i, self.w)) * 4 + c] as f32 / 255.0;
-            [0, 1, 2].map(|c| (p(x0, y0, c) * (1.0 - fx) + p(x0 + 1.0, y0, c) * fx) * (1.0 - fy) + (p(x0, y0 + 1.0, c) * (1.0 - fx) + p(x0 + 1.0, y0 + 1.0, c) * fx) * fy)
-        }
-    }
-    let load = |h: u64| -> Option<Tex> {
-        let (store, t) = sixng_core::ttpf::global(game).get(h)?;
-        let (px, w, h) = sixng_core::ttpf::decode_rgba(t, &store.data(t).ok()?, 0).ok()?;
-        (w > 0 && h > 0).then_some(Tex { w: w as usize, h: h as usize, px })
-    };
     let mut done = 0;
     for (k, (uv, idx)) in sets.iter().enumerate() {
         let Some(ii) = m.meshes.get(k).and_then(|me| me.material).and_then(|mi| m.materials.get(mi)).and_then(|mt| mt.base) else { continue };
@@ -536,111 +486,12 @@ fn bake_under(m: &mut glb::Model, layers: &[UnderPaint], game: &Path) -> usize {
         }
         let (w, h, srgb) = (img.mips[0].0 as usize, img.mips[0].1 as usize, img.srgb);
         let mut px = std::mem::take(&mut img.mips[0].2);
-        // per texel: the sum of the layers' weights and of weight x colour
-        let mut acc: HashMap<usize, [f32; 4]> = HashMap::new();
-        for l in layers {
-            let y = &l.layer;
-            let luv = &uv[if y.other_uv { 2 } else { 1 }];
-            if luv.is_empty() || luv.len() != uv[0].len() {
-                continue;
+        let painted = sixng_core::hairtone::bake_under_rgba(&mut px, None, w, h, srgb, &uv[0], &uv[1], &uv[2], idx, layers, game);
+        if painted > 0 {
+            for l in layers {
+                img.key += &format!("#under{:016x}:{:?}:{:?}", l.layer.mask, l.a.map(|c| (c * 255.0) as u8), l.b.map(|c| (c * 255.0) as u8));
             }
-            let (Some(mask), Some(dir), Some(det)) = (load(y.mask), load(y.direction), load(y.detail)) else { continue };
-            let s = 2.0 * 3f32.sqrt() * y.tile;
-            let weight_colour = |u: f32, v: f32| -> (f32, [f32; 3]) {
-                let mg = mask.at(u, v, false)[1];
-                // hex grid: skewed coordinates, the three vertices of the triangle and their weights
-                let (sx, sy) = (u * s - v * s / 3f32.sqrt(), 2.0 * v * s / 3f32.sqrt());
-                let (bx, by) = (sx.floor(), sy.floor());
-                let (fx, fy) = (sx - bx, sy - by);
-                let tz = 1.0 - fx - fy;
-                let st = if tz < 0.0 { 1.0 } else { 0.0 };
-                let s2 = 2.0 * st - 1.0;
-                let ws = [-tz * s2, st - fy * s2, st - fx * s2].map(|x: f32| x * x);
-                let vs = [[bx + st, by + st], [bx + st, by + 1.0 - st], [bx + 1.0 - st, by + st]];
-                let (mut d, mut kk) = (0.0, 0.0);
-                for (wt, vx) in ws.iter().zip(vs) {
-                    // the vertex in texture coordinates, a random shift, and the tile's direction
-                    let cy = vx[1] * 3f32.sqrt() / (2.0 * s);
-                    let cx = vx[0] / s + cy / 3f32.sqrt();
-                    let r = ((12.9898 * vx[0] + 78.233 * vx[1]).sin() * 43758.5).rem_euclid(1.0);
-                    let dv = dir.at(cx, cy, false);
-                    let (mut dx, mut dy) = (dv[0] * 2.0 - 1.0, dv[1] * 2.0 - 1.0);
-                    let dl = (dx * dx + dy * dy).sqrt();
-                    if dl > 1e-6 {
-                        dx /= dl;
-                        dy /= dl;
-                    } else {
-                        (dx, dy) = (1.0, 0.0);
-                    }
-                    let (ox, oy) = (u - cx, v - cy);
-                    // the game's turn: direction (0, 1) is none; where the direction points to +x a flagged coordinate is mirrored
-                    let (mut tu, mut tv) = ((ox * dy + oy * dx) * y.detail_scale + cx + r, (oy * dy - ox * dx) * y.detail_scale + cy + r);
-                    if dx > 0.0 && y.mirror[0] {
-                        tu = 1.0 - tu;
-                    }
-                    if dx > 0.0 && y.mirror[1] {
-                        tv = 1.0 - tv;
-                    }
-                    let t = det.at(tu, tv, true);
-                    d += wt * t[0];
-                    kk += wt * t[2];
-                }
-                let wsum = ws.iter().sum::<f32>().max(1e-6);
-                let (d, kk) = ((d / wsum).powf(2.2), (kk / wsum).powf(2.2));
-                let tri = if y.hi > 0.0 && mg / y.hi <= 1.0 { mg / y.hi } else if y.hi < 1.0 { (1.0 - mg) / (1.0 - y.hi) } else { 0.0 }.max(0.0);
-                let density = ((mg - y.lo) / (y.hi - y.lo).max(1e-6) + y.strength * (2.0 * d - 1.0) * tri).clamp(0.0, 1.0);
-                (density * kk * y.opacity, [0, 1, 2].map(|c| l.a[c] + (l.b[c] - l.a[c]) * d))
-            };
-            for tri in idx.chunks_exact(3) {
-                let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                if v.iter().any(|&i| i >= luv.len()) {
-                    continue;
-                }
-                let b = v.map(|i| luv[i]);
-                if y.other_uv && b.iter().any(|p| p[0] < 0.0 || p[0] > 1.0 || p[1] < 0.0 || p[1] > 1.0) {
-                    continue;
-                }
-                let a = v.map(|i| [uv[0][i][0] * w as f32, uv[0][i][1] * h as f32]);
-                let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
-                if area.abs() < 1e-6 {
-                    continue;
-                }
-                let lo = |c: usize| a.iter().map(|p| p[c]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-                let hi = |c: usize, n: usize| (a.iter().map(|p| p[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n.saturating_sub(1));
-                for py in lo(1)..=hi(1, h) {
-                    for pxx in lo(0)..=hi(0, w) {
-                        let p = [pxx as f32 + 0.5, py as f32 + 0.5];
-                        let e = |i: usize, j: usize| ((a[j][0] - a[i][0]) * (p[1] - a[i][1]) - (a[j][1] - a[i][1]) * (p[0] - a[i][0])) / area;
-                        let bw = [e(1, 2), e(2, 0), e(0, 1)];
-                        // a little over the edge, so the texture filter finds no unpainted texel at a seam
-                        if bw.iter().any(|x| *x < -0.02) {
-                            continue;
-                        }
-                        let (wt, col) = weight_colour(bw[0] * b[0][0] + bw[1] * b[1][0] + bw[2] * b[2][0], bw[0] * b[0][1] + bw[1] * b[1][1] + bw[2] * b[2][1]);
-                        if wt > 0.0 {
-                            // a texel two triangles reach (a shared edge) keeps the larger weight of this layer
-                            let e = acc.entry(py * w + pxx).or_insert([0.0; 4]);
-                            if wt > e[3] {
-                                *e = [col[0] * wt, col[1] * wt, col[2] * wt, wt];
-                            }
-                        }
-                    }
-                }
-            }
-            // fold this layer into the texture: albedo = skin x (1 - w) + w x colour (layers of one head do not
-            // overlap in practice, so one after the other equals the game's sum)
-            for (o, e) in acc.drain() {
-                let wt = e[3].clamp(0.0, 1.0);
-                for c in 0..3 {
-                    let old = px[o * 4 + c] as f32 / 255.0;
-                    let old = if srgb { lin(old) } else { old };
-                    let new = old * (1.0 - wt) + e[c] / e[3] * wt;
-                    px[o * 4 + c] = ((if srgb { enc(new) } else { new }).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                }
-            }
-            // another layer or colour is another texture for the renderer's cache
-            img.key += &format!("#under{:016x}:{:?}:{:?}", y.mask, l.a.map(|c| (c * 255.0) as u8), l.b.map(|c| (c * 255.0) as u8));
-            done += 1;
+            done += painted;
         }
         img.mips = glb::mip_chain(w as u32, h as u32, px);
     }
@@ -9636,7 +9487,7 @@ fn load_query_sel(
                         for l in t.under_layers(key) {
                             // a preset with its flag set draws the skin's own colour: nothing to paint
                             let Some(p) = t.slot_preset(set, l.slot).filter(|p| !p.flag) else { continue };
-                            under.push(UnderPaint { layer: l.clone(), a: p.a.map(|x| x as f32 / 255.0), b: p.b.map(|x| x as f32 / 255.0) });
+                            under.push(UnderPaint { slot_name: slot.clone(), layer: l.clone(), a: p.a.map(|x| x as f32 / 255.0), b: p.b.map(|x| x as f32 / 255.0) });
                         }
                     }
                     if !under.is_empty() {

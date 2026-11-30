@@ -1526,6 +1526,29 @@ pub fn export_outfit_lod_posed(
     pose: Option<&crate::pedpose::PedPose>,
     expr: &[(String, f32)],
 ) -> Result<serde_json::Value> {
+    export_outfit_lod_with_under(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, &[])
+}
+
+/// Like [`export_outfit_lod_posed`], also baking painted hair/brow under-layers
+/// (`under`) onto exported head diffuse textures and writing standalone UV0
+/// scalp/brow overlay PNGs plus raw `mask`/`direction`/`detail` maps into
+/// `<out>/textures/ttpf/`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_outfit_lod_with_under(
+    a: &ArchiveInfo,
+    ix: Option<&ArchiveIndex>,
+    parts: &[&Entry],
+    lod: usize,
+    name: &str,
+    out: &Path,
+    o: &ExportOptions,
+    clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)],
+    anim_only: bool,
+    in_place: bool,
+    pose: Option<&crate::pedpose::PedPose>,
+    expr: &[(String, f32)],
+    under: &[crate::hairtone::UnderPaint],
+) -> Result<serde_json::Value> {
     if parts.is_empty() {
         bail!("no parts selected");
     }
@@ -1544,6 +1567,7 @@ pub fn export_outfit_lod_posed(
     let mut reports = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut max_available_lods = 1usize;
+    let mut under_report: Option<serde_json::Value> = None;
     let main = a;
     for e in parts {
         // a content-pack part (the anatomical inserts, `packparts`) is read from its own archive
@@ -1581,6 +1605,53 @@ pub fn export_outfit_lod_posed(
             }
         }
         let off = materials.len();
+        // Bake painted scalp hair & brow under-layers onto head diffuse PNGs (after
+        // `build_drawable` has already baked facial makeup/tattoos) and export both a
+        // standalone UV0 RGBA overlay PNG and the raw mask/direction/detail PNGs.
+        if !under.is_empty() && o.png && !anim_only && crate::headskin::is_head(&pname) {
+            let game = crate::export::game_root(main);
+            let fp = crate::hairtone::under_paint_fingerprint(under) as u32;
+            let raw_meta = crate::hairtone::export_under_layer_textures(&dir, under, &game);
+            for (mi, m) in b.materials.iter_mut().enumerate() {
+                let Some(uri) = m.base_color_uri.clone() else { continue };
+                let Some(stem) = uri.strip_suffix(".png") else { continue };
+                let matching: Vec<&TriPrim> = prims.iter().filter(|p| p.material == Some(mi) && !p.uvs.is_empty()).collect();
+                if matching.is_empty() {
+                    continue;
+                }
+                let Ok(img) = image::open(dir.join(&uri)) else { continue };
+                let rgba = img.to_rgba8();
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                let mut px = rgba.into_raw();
+                let mut overlay = vec![0u8; w * h * 4];
+                let mut painted = 0usize;
+                for p in matching {
+                    let uv0 = &p.uvs[0];
+                    let uv_face = p.uvs.get(2).map(Vec::as_slice).unwrap_or(&[]);
+                    let uv_scalp = p.uvs.get(3).map(Vec::as_slice).unwrap_or(&[]);
+                    painted += crate::hairtone::bake_under_rgba(&mut px, Some(&mut overlay), w, h, true, uv0, uv_face, uv_scalp, &p.indices, under, &game);
+                }
+                if painted > 0 {
+                    let baked_uri = format!("{stem}_hairunder_{fp:08x}.png");
+                    let overlay_uri = format!("{stem}_scalp_overlay_{fp:08x}.png");
+                    if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
+                        let ov_saved = crate::texture::save_png(&dir.join(&overlay_uri), &overlay, w as u32, h as u32).is_ok();
+                        m.base_color_uri = Some(baked_uri.clone());
+                        let meta = serde_json::json!({
+                            "baked_diffuse": baked_uri,
+                            "original_diffuse": uri,
+                            "overlay_png": ov_saved.then_some(overlay_uri),
+                            "layers_baked": painted,
+                            "layers": raw_meta,
+                        });
+                        m.extras["hair_under_layers"] = meta.clone();
+                        if under_report.is_none() {
+                            under_report = Some(meta);
+                        }
+                    }
+                }
+            }
+        }
         for p in &mut prims {
             p.material = p.material.map(|m| m + off);
             p.name = format!("{pname}/{}", p.name);
@@ -1765,6 +1836,9 @@ pub fn export_outfit_lod_posed(
     }
     if !expr.is_empty() {
         rep["expressions"] = serde_json::json!(expr.iter().map(|(k, v)| serde_json::json!({"name": k, "weight": v})).collect::<Vec<_>>());
+    }
+    if let Some(u) = under_report {
+        rep["hair_under_layers"] = u;
     }
     if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
         rep["obj"] = serde_json::json!(op);

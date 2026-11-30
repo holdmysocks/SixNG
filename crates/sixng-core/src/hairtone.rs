@@ -490,6 +490,316 @@ pub fn scatter(i: usize) -> f32 {
     (x & 0xffff) as f32 / 65535.0
 }
 
+/// A painted hair layer of the head skin with its two linear colours: the hair
+/// colour the game draws on the scalp under the strands, and the brows/beard
+/// under facial strands.
+#[derive(Debug, Clone)]
+pub struct UnderPaint {
+    /// Outfit slot name (`"hair"`, `"brows"`, `"beard"`, …), empty if unknown.
+    pub slot_name: String,
+    pub layer: UnderLayer,
+    /// The two colours of the layer's preset (linear: the game takes the bytes / 255 as they are).
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+}
+
+/// Resolve all active painted hair/brow under-layers for an outfit's parts.
+pub fn under_paints_for_parts(parts: &[crate::pedlook::LookPart], table: &Table) -> Vec<UnderPaint> {
+    let mut out = Vec::new();
+    for p in parts.iter().filter(|p| p.strands) {
+        let Some(set) = p.hair_preset.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok()) else { continue };
+        let key = p
+            .layer_set
+            .as_deref()
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .unwrap_or_else(|| crate::meta7a::joaat(p.drawable.to_ascii_lowercase().trim_end_matches("_full")));
+        for l in table.under_layers(key) {
+            // A preset with its flag set draws the skin's own colour: nothing to paint.
+            let Some(pr) = table.slot_preset(set, l.slot).filter(|pr| !pr.flag) else { continue };
+            out.push(UnderPaint {
+                slot_name: p.slot.clone(),
+                layer: l.clone(),
+                a: pr.a.map(|x| x as f32 / 255.0),
+                b: pr.b.map(|x| x as f32 / 255.0),
+            });
+        }
+    }
+    out
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint of a set of painted hair under-layers,
+/// used to name baked head diffuse and standalone scalp overlay PNGs without colliding
+/// across hair styles or colours.
+pub fn under_paint_fingerprint(layers: &[UnderPaint]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for p in layers {
+        let y = &p.layer;
+        mix(&y.mask.to_le_bytes());
+        mix(&y.direction.to_le_bytes());
+        mix(&y.detail.to_le_bytes());
+        mix(&y.lo.to_bits().to_le_bytes());
+        mix(&y.hi.to_bits().to_le_bytes());
+        mix(&y.strength.to_bits().to_le_bytes());
+        mix(&y.tile.to_bits().to_le_bytes());
+        mix(&y.detail_scale.to_bits().to_le_bytes());
+        mix(&y.opacity.to_bits().to_le_bytes());
+        mix(&[y.other_uv as u8, y.mirror[0] as u8, y.mirror[1] as u8]);
+        for c in p.a.iter().chain(&p.b) {
+            mix(&c.to_bits().to_le_bytes());
+        }
+    }
+    h
+}
+
+/// Decoded RGBA8 texture buffer for [`bake_under_rgba_with`].
+pub struct UnderTex {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+}
+
+impl UnderTex {
+    /// Bilinear sample; `wrap` repeats, else the edges are clamped.
+    fn at(&self, u: f32, v: f32, wrap: bool) -> [f32; 3] {
+        let (x, y) = (u * self.w as f32 - 0.5, v * self.h as f32 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let ix = |i: f32, n: usize| if wrap { (i as i64).rem_euclid(n as i64) as usize } else { (i.max(0.0) as usize).min(n - 1) };
+        let p = |i: f32, j: f32, c: usize| self.px[(ix(j, self.h) * self.w + ix(i, self.w)) * 4 + c] as f32 / 255.0;
+        [0, 1, 2].map(|c| {
+            (p(x0, y0, c) * (1.0 - fx) + p(x0 + 1.0, y0, c) * fx) * (1.0 - fy)
+                + (p(x0, y0 + 1.0, c) * (1.0 - fx) + p(x0 + 1.0, y0 + 1.0, c) * fx) * fy
+        })
+    }
+}
+
+/// Paints hair/brow under-layers into a head diffuse RGBA8 buffer `px` (and
+/// optionally into a standalone UV0 RGBA8 `overlay` buffer of the same size)
+/// using a caller-supplied texture loader. Returns how many layers painted.
+///
+/// Matches the head pixel shader (`ped_standard_head`):
+/// - `d = detail.r ^ 2.2`, `k = detail.b ^ 2.2`
+/// - `tri = max(0, M.g / hi if <= 1, else (1 - M.g) / (1 - hi))`
+/// - `density = sat((M.g - lo) / (hi - lo) + strength * (2 d - 1) * tri)`
+/// - `w = density * k * opacity`, `colour = mix(A, B, d)`
+/// - `albedo = skin * (1 - sat(sum w)) + sum(w * colour)`
+#[allow(clippy::too_many_arguments)]
+pub fn bake_under_rgba_with(
+    px: &mut [u8],
+    mut overlay: Option<&mut [u8]>,
+    w: usize,
+    h: usize,
+    srgb: bool,
+    uv0: &[[f32; 2]],
+    uv_face: &[[f32; 2]],
+    uv_scalp: &[[f32; 2]],
+    indices: &[u32],
+    layers: &[UnderPaint],
+    mut load: impl FnMut(u64) -> Option<UnderTex>,
+) -> usize {
+    if layers.is_empty() || w == 0 || h == 0 || px.len() < w * h * 4 || uv0.is_empty() {
+        return 0;
+    }
+    let lin = |x: f32| if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+    let enc = |x: f32| if x < 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+    let mut acc: std::collections::HashMap<usize, [f32; 4]> = std::collections::HashMap::new();
+    let mut done = 0usize;
+    for l in layers {
+        let y = &l.layer;
+        let luv = if y.other_uv { uv_scalp } else { uv_face };
+        if luv.is_empty() || luv.len() != uv0.len() {
+            continue;
+        }
+        let (Some(mask), Some(dir), Some(det)) = (load(y.mask), load(y.direction), load(y.detail)) else { continue };
+        let s = 2.0 * 3f32.sqrt() * y.tile;
+        let weight_colour = |u: f32, v: f32| -> (f32, [f32; 3]) {
+            let mg = mask.at(u, v, false)[1];
+            let (sx, sy) = (u * s - v * s / 3f32.sqrt(), 2.0 * v * s / 3f32.sqrt());
+            let (bx, by) = (sx.floor(), sy.floor());
+            let (fx, fy) = (sx - bx, sy - by);
+            let tz = 1.0 - fx - fy;
+            let st = if tz < 0.0 { 1.0 } else { 0.0 };
+            let s2 = 2.0 * st - 1.0;
+            let ws = [-tz * s2, st - fy * s2, st - fx * s2].map(|x: f32| x * x);
+            let vs = [[bx + st, by + st], [bx + st, by + 1.0 - st], [bx + 1.0 - st, by + st]];
+            let (mut d, mut kk) = (0.0, 0.0);
+            for (wt, vx) in ws.iter().zip(vs) {
+                let cy = vx[1] * 3f32.sqrt() / (2.0 * s);
+                let cx = vx[0] / s + cy / 3f32.sqrt();
+                let r = ((12.9898 * vx[0] + 78.233 * vx[1]).sin() * 43758.5).rem_euclid(1.0);
+                let dv = dir.at(cx, cy, false);
+                let (mut dx, mut dy) = (dv[0] * 2.0 - 1.0, dv[1] * 2.0 - 1.0);
+                let dl = (dx * dx + dy * dy).sqrt();
+                if dl > 1e-6 {
+                    dx /= dl;
+                    dy /= dl;
+                } else {
+                    (dx, dy) = (1.0, 0.0);
+                }
+                let (ox, oy) = (u - cx, v - cy);
+                let (mut tu, mut tv) = ((ox * dy + oy * dx) * y.detail_scale + cx + r, (oy * dy - ox * dx) * y.detail_scale + cy + r);
+                if dx > 0.0 && y.mirror[0] {
+                    tu = 1.0 - tu;
+                }
+                if dx > 0.0 && y.mirror[1] {
+                    tv = 1.0 - tv;
+                }
+                let t = det.at(tu, tv, true);
+                d += wt * t[0];
+                kk += wt * t[2];
+            }
+            let wsum = ws.iter().sum::<f32>().max(1e-6);
+            let (d, kk) = ((d / wsum).powf(2.2), (kk / wsum).powf(2.2));
+            let tri = if y.hi > 0.0 && mg / y.hi <= 1.0 {
+                mg / y.hi
+            } else if y.hi < 1.0 {
+                (1.0 - mg) / (1.0 - y.hi)
+            } else {
+                0.0
+            }
+            .max(0.0);
+            let density = ((mg - y.lo) / (y.hi - y.lo).max(1e-6) + y.strength * (2.0 * d - 1.0) * tri).clamp(0.0, 1.0);
+            (density * kk * y.opacity, [0, 1, 2].map(|c| l.a[c] + (l.b[c] - l.a[c]) * d))
+        };
+        for tri in indices.chunks_exact(3) {
+            let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            if v.iter().any(|&i| i >= luv.len()) {
+                continue;
+            }
+            let b = v.map(|i| luv[i]);
+            if y.other_uv && b.iter().any(|p| p[0] < 0.0 || p[0] > 1.0 || p[1] < 0.0 || p[1] > 1.0) {
+                continue;
+            }
+            let a = v.map(|i| [uv0[i][0] * w as f32, uv0[i][1] * h as f32]);
+            let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let lo = |c: usize| a.iter().map(|p| p[c]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let hi = |c: usize, n: usize| (a.iter().map(|p| p[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n.saturating_sub(1));
+            for py in lo(1)..=hi(1, h) {
+                for pxx in lo(0)..=hi(0, w) {
+                    let p = [pxx as f32 + 0.5, py as f32 + 0.5];
+                    let e = |i: usize, j: usize| ((a[j][0] - a[i][0]) * (p[1] - a[i][1]) - (a[j][1] - a[i][1]) * (p[0] - a[i][0])) / area;
+                    let bw = [e(1, 2), e(2, 0), e(0, 1)];
+                    if bw.iter().any(|x| *x < -0.02) {
+                        continue;
+                    }
+                    let (wt, col) = weight_colour(bw[0] * b[0][0] + bw[1] * b[1][0] + bw[2] * b[2][0], bw[0] * b[0][1] + bw[1] * b[1][1] + bw[2] * b[2][1]);
+                    if wt > 0.0 {
+                        let e = acc.entry(py * w + pxx).or_insert([0.0; 4]);
+                        if wt > e[3] {
+                            *e = [col[0] * wt, col[1] * wt, col[2] * wt, wt];
+                        }
+                    }
+                }
+            }
+        }
+        let mut painted_any = false;
+        for (o, e) in acc.drain() {
+            painted_any = true;
+            let wt = e[3].clamp(0.0, 1.0);
+            let hair_lin = [e[0] / e[3], e[1] / e[3], e[2] / e[3]];
+            for c in 0..3 {
+                let old = px[o * 4 + c] as f32 / 255.0;
+                let old = if srgb { lin(old) } else { old };
+                let new = old * (1.0 - wt) + hair_lin[c] * wt;
+                px[o * 4 + c] = ((if srgb { enc(new) } else { new }).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+            if let Some(ov) = overlay.as_deref_mut() {
+                let dst_a = ov[o * 4 + 3] as f32 / 255.0;
+                let out_a = (wt + dst_a * (1.0 - wt)).clamp(0.0, 1.0);
+                if out_a > 1e-6 {
+                    for c in 0..3 {
+                        let dst_c = if srgb { lin(ov[o * 4 + c] as f32 / 255.0) } else { ov[o * 4 + c] as f32 / 255.0 };
+                        let out_c = (hair_lin[c] * wt + dst_c * dst_a * (1.0 - wt)) / out_a;
+                        ov[o * 4 + c] = ((if srgb { enc(out_c) } else { out_c }).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                    ov[o * 4 + 3] = (out_a * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+        if painted_any {
+            done += 1;
+        }
+    }
+    done
+}
+
+/// Paints hair/brow under-layers into a head diffuse RGBA8 buffer using the
+/// retail `.ttpf` texture stores under `game`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_under_rgba(
+    px: &mut [u8],
+    overlay: Option<&mut [u8]>,
+    w: usize,
+    h: usize,
+    srgb: bool,
+    uv0: &[[f32; 2]],
+    uv_face: &[[f32; 2]],
+    uv_scalp: &[[f32; 2]],
+    indices: &[u32],
+    layers: &[UnderPaint],
+    game: &Path,
+) -> usize {
+    bake_under_rgba_with(px, overlay, w, h, srgb, uv0, uv_face, uv_scalp, indices, layers, |hash| {
+        let (store, t) = crate::ttpf::global(game).get(hash)?;
+        let (data, tw, th) = crate::ttpf::decode_rgba(t, &store.data(t).ok()?, 0).ok()?;
+        (tw > 0 && th > 0).then_some(UnderTex { w: tw as usize, h: th as usize, px: data })
+    })
+}
+
+/// Decode and write each under-layer's raw `mask`, `direction`, and `detail`
+/// textures to `<out_root>/textures/ttpf/<hash:016x>.png`, returning structured
+/// metadata for GLB/JSON extras.
+pub fn export_under_layer_textures(out_root: &Path, layers: &[UnderPaint], game: &Path) -> Vec<Value> {
+    let dir = out_root.join("textures").join("ttpf");
+    let _ = std::fs::create_dir_all(&dir);
+    let save = |hash: u64| -> Option<String> {
+        let rel = format!("textures/ttpf/{hash:016x}.png");
+        let dst = out_root.join(&rel);
+        if dst.exists() {
+            return Some(rel);
+        }
+        let (store, t) = crate::ttpf::global(game).get(hash)?;
+        let (px, w, h) = crate::ttpf::decode_rgba(t, &store.data(t).ok()?, 0).ok()?;
+        crate::texture::save_png(&dst, &px, w, h).ok()?;
+        Some(rel)
+    };
+    layers
+        .iter()
+        .map(|p| {
+            let y = &p.layer;
+            serde_json::json!({
+                "hair_slot": p.slot_name,
+                "layer_slot": y.slot,
+                "uv_space": if y.other_uv { "scalp (TEXCOORD_3)" } else { "face (TEXCOORD_2)" },
+                "other_uv": y.other_uv,
+                "mask": format!("{:016x}", y.mask),
+                "mask_png": save(y.mask),
+                "direction": format!("{:016x}", y.direction),
+                "direction_png": save(y.direction),
+                "detail": format!("{:016x}", y.detail),
+                "detail_png": save(y.detail),
+                "lo": y.lo,
+                "hi": y.hi,
+                "strength": y.strength,
+                "tile": y.tile,
+                "detail_scale": y.detail_scale,
+                "opacity": y.opacity,
+                "colour_a_linear": p.a,
+                "colour_b_linear": p.b,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,5 +938,49 @@ mod tests {
         assert_eq!((n.at([0.1, 0.5]), n.at([1.6, -3.0])), (0.0, 1.0));
         assert!((0..100).map(scatter).all(|x| (0.0..=1.0).contains(&x)));
         assert!((0..100).map(scatter).fold(0.0, |s, x| s + x) > 30.0);
+    }
+
+    #[test]
+    fn bake_under_rgba_paints_scalp_and_overlay() {
+        let mut px = vec![220u8; 8 * 8 * 4];
+        for p in px.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        let mut ov = vec![0u8; 8 * 8 * 4];
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let uv_face = [[0.0, 0.0]; 4];
+        let uv_scalp = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0u32, 1, 2, 0, 2, 3];
+        let layer = UnderPaint {
+            slot_name: "hair".into(),
+            layer: UnderLayer {
+                slot: 2,
+                mask: 1,
+                direction: 2,
+                detail: 3,
+                lo: 0.0,
+                hi: 0.5,
+                strength: 1.0,
+                tile: 4.0,
+                detail_scale: 4.0,
+                opacity: 0.8,
+                other_uv: true,
+                mirror: [false, false],
+            },
+            a: [0.05, 0.03, 0.02],
+            b: [0.02, 0.01, 0.01],
+        };
+        let fp1 = under_paint_fingerprint(std::slice::from_ref(&layer));
+        assert_ne!(fp1, 0);
+        let painted = bake_under_rgba_with(&mut px, Some(&mut ov), 8, 8, true, &uv0, &uv_face, &uv_scalp, &idx, &[layer], |h| match h {
+            1 => Some(UnderTex { w: 2, h: 2, px: vec![0, 255, 0, 255].repeat(4) }),      // full green mask
+            2 => Some(UnderTex { w: 2, h: 2, px: vec![128, 255, 0, 255].repeat(4) }),    // +Y direction
+            3 => Some(UnderTex { w: 2, h: 2, px: vec![200, 0, 255, 255].repeat(4) }),    // detail r=200, b=255
+            _ => None,
+        });
+        assert_eq!(painted, 1);
+        // Diffuse darkened from 220 toward dark hair colour, and overlay has non-zero alpha!
+        assert!(px[0] < 160, "expected darkened scalp diffuse, got {}", px[0]);
+        assert!(ov[3] > 180, "expected strong scalp overlay alpha, got {}", ov[3]);
     }
 }

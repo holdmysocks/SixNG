@@ -2375,6 +2375,30 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 _ => lod_sel.resolve_levels(1),
             };
+            // Painted scalp hair / brow under-layers for the head diffuse (matching the
+            // Model Viewer's `bake_under`, and also exporting standalone scalp overlay +
+            // raw mask/direction/detail PNGs). Falls back to outfit 0 when `--look` is omitted.
+            let under_paints: Vec<sixng_core::hairtone::UnderPaint> = if !animal && !*anim_only && std::env::var("SIXNG_NO_UNDER").is_err() {
+                let fallback_parts: Vec<sixng_core::pedlook::LookPart> = if look_outfit.is_empty() {
+                    sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix)
+                        .ok()
+                        .and_then(|l| l.outfits.into_iter().next().map(|o| o.parts))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let src_parts = if look_outfit.is_empty() { &fallback_parts } else { &look_outfit };
+                if src_parts.iter().any(|p| p.strands) {
+                    sixng_core::hairtone::Table::load_or_build(&ws)
+                        .ok()
+                        .map(|t| sixng_core::hairtone::under_paints_for_parts(src_parts, &t))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             let multi_lod = target_lods.len() > 1;
             let mut results = Vec::with_capacity(target_lods.len());
             let mut first_glb = glb.clone();
@@ -2391,7 +2415,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 if li == 0 {
                     first_glb = target_path.clone();
                 }
-                let r = sixng_core::outfit::export_outfit_lod_posed(
+                let r = sixng_core::outfit::export_outfit_lod_with_under(
                     &a,
                     Some(&ix),
                     &sel,
@@ -2404,6 +2428,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     *in_place,
                     parsed_pose.as_ref(),
                     &parsed_expr,
+                    &under_paints,
                 )?;
                 results.push(r);
             }
