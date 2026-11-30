@@ -8,6 +8,7 @@ pub mod audio;
 pub mod audiometa;
 pub mod radio;
 pub mod dialogue;
+pub mod dispatch;
 pub mod scriptcode;
 pub mod scriptdoc;
 pub mod wardrobe;

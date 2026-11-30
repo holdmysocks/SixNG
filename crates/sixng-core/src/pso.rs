@@ -18,8 +18,8 @@
 //!   count, u32 0}` followed by all values in header order as 16-byte entries
 //!   `{i64 value, u32 name hash (case-sensitive joaat), u32 0}`.
 //! - `LSNS` (not decoded), `LGID`, `LRSC` (a copy of the meta resource
-//!   header: `0DRPz`, then at +0x38 u16 struct count, u16 root block, u16
-//!   block count), `CHKS`.
+//!   header: `0DRPz`, at +0x10 u32 1-based root block index, at +0x38 u16
+//!   struct count, u16 enum count, u16 block count), `CHKS`.
 
 use crate::meta7a::{Member, Meta, StructDef};
 use crate::resource::Resource;
@@ -50,7 +50,7 @@ pub struct Pso {
     /// Enum definitions from `LENM`, keyed by low 32 bits of the enum hash.
     pub enums: HashMap<u32, EnumDef>,
     pub blocks: Vec<(u32, u32, usize)>,
-    /// 1-based root block, if the header copy is present.
+    /// 1-based root block, if the `LRSC` header copy is present.
     pub root: Option<usize>,
 }
 
@@ -156,8 +156,10 @@ pub fn parse(d: &[u8]) -> Option<Pso> {
         blocks.push((h, len, if o + len as usize <= sys.len() { o } else { usize::MAX }));
         o += len as usize;
     }
-    let root = sec.get(b"LRSC").and_then(|&(ri, _)| {
-        (d.get(ri..ri + 5) == Some(b"0DRPz")).then(|| le16(d, ri + 0x3A) as usize).filter(|&b| b >= 1 && b <= blocks.len())
+    let root = sec.get(b"LRSC").and_then(|&(ri, rl)| {
+        (rl >= 0x14 && d.get(ri..ri + 5) == Some(b"0DRPz"))
+            .then(|| le32(d, ri + 0x10) as usize)
+            .filter(|&b| b >= 1 && b <= blocks.len())
     });
     Some(Pso { res: Resource { sys, gfx: Vec::new(), gfx_base: 0 }, structs, struct64, enums, blocks, root })
 }
@@ -590,5 +592,58 @@ mod tests {
         let m = parse_lenm(&bad);
         assert_eq!(m[&0x1234_5678].values.len(), 1);
         assert_eq!(m[&0x1234_5678].values[0].value, 7);
+    }
+
+    #[test]
+    fn parses_lrsc_root_block_from_offset_0x10() {
+        let mut pso = Vec::new();
+
+        // PSIN: 2 blocks (blk1=child u32=7, blk2=root u32=42)
+        let mut psin = Vec::new();
+        for (h, len) in [(0x1111_1111u32, 4u32), (0x2222_2222u32, 4u32)] {
+            psin.extend_from_slice(&h.to_le_bytes());
+            psin.extend_from_slice(&len.to_le_bytes());
+            psin.extend_from_slice(&[0xaa; 8]);
+        }
+        psin.resize(40, 0);
+        psin.extend_from_slice(&7u32.to_le_bytes());
+        psin.resize(56, 0);
+        psin.extend_from_slice(&42u32.to_le_bytes());
+        push_sec(&mut pso, b"PSIN", &psin);
+
+        // LSCH: 2 structs, 1 member each
+        let mut lsch = Vec::new();
+        for h64 in [0x0001_0000_1111_1111u64, 0x0002_0000_2222_2222u64] {
+            lsch.extend_from_slice(&h64.to_le_bytes());
+            lsch.extend_from_slice(&0u64.to_le_bytes());
+            lsch.extend_from_slice(&[0xaa; 8]);
+            lsch.extend_from_slice(&4u32.to_le_bytes());
+            lsch.extend_from_slice(&0u16.to_le_bytes());
+            lsch.extend_from_slice(&1u16.to_le_bytes());
+        }
+        for mh in [0xaaaa_0001u32, 0xbbbb_0002u32] {
+            lsch.extend_from_slice(&mh.to_le_bytes());
+            lsch.extend_from_slice(&0u32.to_le_bytes());
+            lsch.push(0x15); // u32
+            lsch.push(0);
+            lsch.extend_from_slice(&0u16.to_le_bytes());
+            lsch.extend_from_slice(&0u32.to_le_bytes());
+        }
+        push_sec(&mut pso, b"LSCH", &lsch);
+
+        // LRSC: root block = 2 at +0x10, enum count = 1 at +0x3A (deliberately != root)
+        let mut lrsc = vec![0u8; 80];
+        lrsc[..5].copy_from_slice(b"0DRPz");
+        lrsc[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+        lrsc[0x38..0x3A].copy_from_slice(&2u16.to_le_bytes());
+        lrsc[0x3A..0x3C].copy_from_slice(&1u16.to_le_bytes());
+        lrsc[0x3C..0x3E].copy_from_slice(&2u16.to_le_bytes());
+        push_sec(&mut pso, b"LRSC", &lrsc);
+
+        let parsed = parse(&pso).expect("valid synthetic PSO");
+        assert_eq!(parsed.root, Some(2));
+        let root_val = parsed.root_json(0).expect("root json");
+        assert_eq!(root_val["_struct"], "0002000022222222");
+        assert_eq!(root_val["bbbb0002"], 42);
     }
 }

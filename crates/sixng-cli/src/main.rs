@@ -605,6 +605,15 @@ enum Cmd {
         #[arg(long)]
         srt: bool,
     },
+    /// Procedural dispatch & pursuit commentary speech grammars (`0x32fe61ed` PSOs in `data.rpf`): decodes dynamic variable slots, grammar rules, keyed substitution tables, and compositional sentence templates into <out>/dispatch/dispatch.json.
+    Dispatch {
+        /// Archive (default data).
+        #[arg(default_value = "data")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -3227,6 +3236,34 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 "summary": cat.summary,
                 "rbf_root_counts": cat.rbf_root_counts,
                 "srt_written": srt_written,
+                "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::Dispatch { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let cat = sixng_core::dispatch::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("dispatch");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("dispatch.json");
+            sixng_core::atomic::write(&file, serde_json::to_vec_pretty(&cat)?)?;
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": cat.summary,
+                "grammars": cat.grammars.iter().map(|g| json!({
+                    "entry_id": g.entry_id,
+                    "slots": g.slot_count,
+                    "rules": g.rule_count,
+                    "event_rules": g.event_rule_count,
+                    "lookup_tables": g.lookup_table_count,
+                    "root_events": g.root_event_count,
+                    "templates": g.template_count,
+                    "parts": g.part_count,
+                    "lookup_entries": g.lookup_entry_count,
+                    "lookup_keys_resolved": g.lookup_keys_resolved,
+                })).collect::<Vec<_>>(),
                 "file": file,
                 "seconds": t.elapsed().as_secs_f64(),
             }));
