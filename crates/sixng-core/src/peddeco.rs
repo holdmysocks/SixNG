@@ -1238,17 +1238,40 @@ pub enum LayerUv<'a> {
     /// whether the texel is in the record's square; the UV is the map's (a
     /// layer on another set than its record's). Must be at the skin's size.
     Map(&'a UvMap),
+    /// The texel's UV in the record's own UV set (e.g. a garment's
+    /// `TEXCOORD_1` mapped onto its `TEXCOORD_0` fabric texture), which is
+    /// then transformed by the record matrix (`zone`) and layer matrix. Must
+    /// be at the skin's size.
+    MappedRecord(&'a UvMap),
 }
 
 /// [`bake_capped`] with each layer's UV source (`uvs[i]` for `layers[i]`;
 /// a missing entry is [`LayerUv::Space`]).
 pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: &[Option<&[u8]>], uvs: &[LayerUv], decal: &dyn Fn(u64) -> Option<std::sync::Arc<Image>>, skin_tone: Option<u32>, space: Space) -> Skipped {
+    bake_mapped_with_overlay(skin, None, layers, caps, uvs, decal, skin_tone, space)
+}
+
+/// Like [`bake_mapped`], optionally also compositing all painted decoration
+/// pixels onto a standalone RGBA8 `overlay` buffer (same `w * h * 4` layout,
+/// sRGB straight alpha, transparent where unpainted).
+#[allow(clippy::too_many_arguments)]
+pub fn bake_mapped_with_overlay(
+    skin: &mut Image,
+    mut overlay: Option<&mut [u8]>,
+    layers: &[(&Layer, Option<&Layer>)],
+    caps: &[Option<&[u8]>],
+    uvs: &[LayerUv],
+    decal: &dyn Fn(u64) -> Option<std::sync::Arc<Image>>,
+    skin_tone: Option<u32>,
+    space: Space,
+) -> Skipped {
     let mut skipped = Skipped::default();
     let (w, h) = (skin.w as usize, skin.h as usize);
+    let mut ov = overlay.take().filter(|o| o.len() == w * h * 4);
     for (li, &(l, mask)) in layers.iter().enumerate() {
         let cap = caps.get(li).copied().flatten().filter(|c| c.len() == w * h);
         let luv = uvs.get(li).copied().unwrap_or_default();
-        if let LayerUv::Map(m) = luv {
+        if let LayerUv::Map(m) | LayerUv::MappedRecord(m) = luv {
             if m.w != w || m.h != h {
                 skipped.missing += 1;
                 continue;
@@ -1292,12 +1315,16 @@ pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
         // a whole sheet (no transform) is drawn in the part's own layout:
         // on the upper body that is its second UV set, both sides
         let space = if l.is_sheet() { Space::Part } else { space };
-        skin.rgba.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
+        let paint_row = |y: usize, row: &mut [u8], mut ov_row: Option<&mut [u8]>| {
             let v = (y as f32 + 0.5) / h as f32;
             for x in 0..w {
                 let tu = (x as f32 + 0.5) / w as f32;
                 let (su, sv) = match luv {
                     LayerUv::Space => space.place(tu, v),
+                    LayerUv::MappedRecord(m) => match m.uv[y * w + x] {
+                        Some([mu, mv]) => (mu, mv),
+                        None => continue,
+                    },
                     _ => (tu, v),
                 };
                 let Some((u, v)) = l.zone_uv(su, sv) else { continue };
@@ -1355,8 +1382,30 @@ pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
                     let d = blend.apply(s, c[i].clamp(0.0, 1.0));
                     p[i] = (lin_to_srgb(s + (d - s) * k) * 255.0).round() as u8;
                 }
+                if let Some(or) = ov_row.as_deref_mut() {
+                    let op = &mut or[4 * x..4 * x + 4];
+                    let da = op[3] as f32 / 255.0;
+                    let oa = (k + da * (1.0 - k)).clamp(0.0, 1.0);
+                    if oa > 1e-6 {
+                        for i in 0..3 {
+                            let d_lin = srgb_to_lin(op[i] as f32 / 255.0);
+                            let out_lin = (c[i].clamp(0.0, 1.0) * k + d_lin * da * (1.0 - k)) / oa;
+                            op[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
+                        }
+                        op[3] = (oa * 255.0).round() as u8;
+                    }
+                }
             }
-        });
+        };
+        if let Some(ov_buf) = ov.as_deref_mut() {
+            skin.rgba.par_chunks_mut(4 * w).zip(ov_buf.par_chunks_mut(4 * w)).enumerate().for_each(|(y, (row, or))| {
+                paint_row(y, row, Some(or));
+            });
+        } else {
+            skin.rgba.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
+                paint_row(y, row, None);
+            });
+        }
     }
     skipped
 }
@@ -1995,5 +2044,34 @@ mod tests {
         let rs: Vec<u8> = dskin.rgba.chunks(4).map(|p| p[0]).collect();
         assert!(rs.iter().all(|&r| r == 0 || r == 255), "expected binary dither, got {rs:?}");
         assert!(rs.contains(&0) && rs.contains(&255), "expected both 0 and 255 pixels");
+    }
+
+    #[test]
+    fn bake_mapped_record_paints_garment_uv1_onto_uv0_and_overlay() {
+        // Garment UV0 [0..1]^2 maps linearly onto UV1 [0.4..0.6] x [0.5..0.7].
+        let tris = [
+            [([0.0, 0.0], [0.4, 0.5]), ([1.0, 0.0], [0.6, 0.5]), ([1.0, 1.0], [0.6, 0.7])],
+            [([0.0, 0.0], [0.4, 0.5]), ([1.0, 1.0], [0.6, 0.7]), ([0.0, 1.0], [0.4, 0.7])],
+        ];
+        let uv_map = UvMap::new(8, 8, &tris);
+        let mut l = layer();
+        // Record zone zooms UV1 [0.45..0.55] x [0.55..0.65] into [0..1]^2
+        l.zone = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [-4.5, -5.5, 1.0]];
+        l.record_uv = 1;
+        l.mode = 1;
+        l.opacity = 1.0;
+        // Full-colour red decal
+        let red_decal = std::sync::Arc::new(Image { w: 2, h: 2, rgba: vec![255, 0, 0, 255].repeat(4), srgb: true });
+        let mut fabric = Image { w: 8, h: 8, rgba: vec![20, 20, 20, 255].repeat(64), srgb: true };
+        let mut overlay = vec![0u8; 8 * 8 * 4];
+        let skipped = bake_mapped_with_overlay(&mut fabric, Some(&mut overlay), &[(&l, None)], &[None], &[LayerUv::MappedRecord(&uv_map)], &|_| Some(red_decal.clone()), None, Space::Part);
+        assert_eq!(skipped, Skipped::default());
+        // Corner pixel (0,0) has UV1 ~(0.41, 0.51) -> outside zone -> stays dark fabric & transparent overlay
+        assert_eq!(&fabric.rgba[0..4], &[20, 20, 20, 255]);
+        assert_eq!(overlay[3], 0);
+        // Center pixel (4,4) has UV1 ~(0.51, 0.61) -> inside zone -> painted bright red on both fabric and overlay
+        let mid = (4 * 8 + 4) * 4;
+        assert!(fabric.rgba[mid] > 230 && fabric.rgba[mid + 1] < 30, "expected red print on center, got {:?}", &fabric.rgba[mid..mid + 4]);
+        assert!(overlay[mid] > 230 && overlay[mid + 3] > 230, "expected opaque red overlay on center, got {:?}", &overlay[mid..mid + 4]);
     }
 }

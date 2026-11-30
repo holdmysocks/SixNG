@@ -2271,11 +2271,6 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // Vehicles: shaders whose meshes hang mostly on interior, lamp or
     // mechanical bones are not body paint (see `classify_shader`).
     let mut shader_tex = shader_tex;
-    // decorations, once the meshes are decoded: the upper body bakes into a
-    // texture laid out in its second UV set (`peddeco::Space`)
-    if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
-        bake_decorations(a, &mut shader_tex, names, dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
-    }
     // garment fabric, once the meshes are decoded: the preset's tiles,
     // patterns, tint-mask layers and `speculartex` R/G/B shading over its
     // colours, laid out in UV0
@@ -2293,6 +2288,13 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 mm["tint_applied"] = false.into();
             }
         }
+    }
+    // decorations, once the meshes and garment fabric are decoded: skin
+    // tattoos/makeup bake into the head/body diffuse (upper body in UV1);
+    // garment prints (shirt logos, patches) bake on top of the garment's
+    // fabric/tinted UV0 diffuse via its record UV set (typically TEXCOORD_1).
+    if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
+        bake_decorations(a, &mut shader_tex, names, dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
     }
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let mut bones: Vec<&str> = mesh_meta.iter().filter(|m| m["shader_index"] == si).flat_map(|m| m["bones"].as_array().into_iter().flatten()).filter_map(|b| b.as_str()).collect();
@@ -2371,6 +2373,9 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             }
             if let Some(t) = &st.ped_tint {
                 x["ped_tint"] = t.clone();
+            }
+            if let Some(d) = &st.decorations {
+                x["decorations"] = d.clone();
             }
             if let Some(t) = &st.animal_tint {
                 x["animal_tint"] = t.clone();
@@ -2714,6 +2719,44 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
     let key = [o.skin_tone].iter().chain(names).fold((0xcbf2_9ce4_8422_2325u64 ^ crate::peddeco::BAKE_RULE as u64).wrapping_mul(0x100_0000_01b3), |h, &n| (h ^ n as u64).wrapping_mul(0x100_0000_01b3));
     let body = found.iter().any(|d| crate::peddeco::is_body_upper(d.category));
     let legs = found.iter().any(|d| crate::peddeco::skin_slot(d.category) == Some("body lower") && d.projection != 0);
+    // Per layer: for non-skin (garment) decorations whose record lives in a
+    // secondary UV set (typically TEXCOORD_1), the UV set index to map from
+    // the garment's own UV0 mesh triangles.
+    let garment_uv: Vec<Option<usize>> = found
+        .iter()
+        .flat_map(|d| {
+            let garment = crate::peddeco::skin_slot(d.category).is_none();
+            crate::peddeco::masked(&d.layers).into_iter().map(move |(l, _)| (garment && l.record_uv > 0).then_some(l.record_uv as usize))
+        })
+        .collect();
+    let any_garment = found.iter().any(|d| crate::peddeco::skin_slot(d.category).is_none());
+    // For garment prints, also export the raw source decal PNG(s) into
+    // `<out>/textures/ttpf/<hash>.png` so artists can grab the original logo
+    // directly alongside the baked garment diffuse and UV0 overlay.
+    let mut garment_decals: Vec<serde_json::Value> = Vec::new();
+    if any_garment {
+        let tdir = o.out.join("textures").join("ttpf");
+        let mut seen_h = std::collections::BTreeSet::new();
+        for &(l, mask) in &layers {
+            for h in l.diffuse_texture().into_iter().chain(mask.and_then(|m| m.diffuse_texture())) {
+                if !seen_h.insert(h) {
+                    continue;
+                }
+                let p = tdir.join(format!("{h:016x}.png"));
+                if o.force || !p.exists() {
+                    if let Some(im) = decal(h) {
+                        let _ = texture::save_png(&p, &im.rgba, im.w, im.h);
+                    }
+                }
+                if p.exists() {
+                    garment_decals.push(serde_json::json!({
+                        "hash": format!("{h:016x}"),
+                        "png": rel(&o.out, &p),
+                    }));
+                }
+            }
+        }
+    }
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let Some(base) = st.base.clone() else { continue };
         let src = dir.join(&base);
@@ -2734,6 +2777,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         };
         let second = space != crate::peddeco::Space::Part;
         let out = src.with_file_name(format!("{stem}_deco{key:016x}{}.png", if second { "_uv1" } else { "" }));
+        let ov_out = src.with_file_name(format!("{stem}_deco{key:016x}_overlay.png"));
         let mut rec = serde_json::json!({
             "names": names.iter().map(|n| format!("{n:08x}")).collect::<Vec<_>>(),
             "categories": found.iter().map(|d| format!("{:08x}", d.category)).collect::<Vec<_>>(),
@@ -2745,11 +2789,15 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
             "makeup_rule": "an ink whose p3 row (dL, da, db, w) has w != 0 is first moved w of the way (in sRGB) toward the skin tone shifted by (dL, da, db) in CIELAB (D65), then repacked as HSV",
             "skin_tone": format!("{:08x}", if o.skin_tone == 0 { crate::peddeco::DEFAULT_SKIN_TONE } else { o.skin_tone }),
             "space": match space {
+                crate::peddeco::Space::Part if garment_uv.iter().any(|u| u.is_some()) => "part UV0 (garment print mapped from its record UV set, typically TEXCOORD_1)",
                 crate::peddeco::Space::Part => "part UV0",
                 crate::peddeco::Space::BodyUpper => "upper body space (2 u1, v1): the texture is laid out in TEXCOORD_1 (twice the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
                 crate::peddeco::Space::SecondSet => "part UV1: the texture is laid out in TEXCOORD_1 (the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
             },
         });
+        if !garment_decals.is_empty() {
+            rec["decal_textures"] = serde_json::json!(garment_decals);
+        }
         if capped > 0 {
             rec["region_capped_layers"] = capped.into();
         }
@@ -2799,18 +2847,33 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
                     let Some(Some(m)) = projections.get(&id) else { continue };
                     maps.entry((id, at, carry)).or_insert_with(|| crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &m.pairs(at, carry)));
                 }
+                // Garment prints on secondary UV sets (TEXCOORD_1 / TEXCOORD_2)
+                // mapped onto the garment's UV0 fabric texture via its own mesh.
+                let mut part_maps: HashMap<usize, crate::peddeco::UvMap> = HashMap::new();
+                for &set in garment_uv.iter().flatten() {
+                    part_maps.entry(set).or_insert_with(|| {
+                        let t = triangles(si, set);
+                        crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &t)
+                    });
+                }
                 // a projected layer without its mesh is left out (an empty map)
                 let empty = crate::peddeco::UvMap { w: skin.w as usize, h: skin.h as usize, uv: vec![None; (skin.w * skin.h) as usize] };
                 let per_uv: Vec<crate::peddeco::LayerUv> = projected
                     .iter()
-                    .map(|p| match p {
-                        Some(k) if mine(k) && k.1 == k.2 => crate::peddeco::LayerUv::Own,
-                        Some(k) if mine(k) => crate::peddeco::LayerUv::Map(maps.get(k).unwrap_or(&empty)),
+                    .zip(&garment_uv)
+                    .map(|(p, g)| match (p, g) {
+                        (Some(k), _) if mine(k) && k.1 == k.2 => crate::peddeco::LayerUv::Own,
+                        (Some(k), _) if mine(k) => crate::peddeco::LayerUv::Map(maps.get(k).unwrap_or(&empty)),
+                        (_, Some(set)) => crate::peddeco::LayerUv::MappedRecord(part_maps.get(set).unwrap_or(&empty)),
                         _ => crate::peddeco::LayerUv::Space,
                     })
                     .collect();
-                let skipped = crate::peddeco::bake_mapped(&mut skin, &layers, &per_layer, &per_uv, &decal, tone, space);
+                let mut overlay = any_garment.then(|| vec![0u8; (skin.w as usize) * (skin.h as usize) * 4]);
+                let skipped = crate::peddeco::bake_mapped_with_overlay(&mut skin, overlay.as_deref_mut(), &layers, &per_layer, &per_uv, &decal, tone, space);
                 texture::save_png(&out, &skin.rgba, skin.w, skin.h)?;
+                if let Some(ov) = overlay.filter(|b| b.chunks_exact(4).any(|p| p[3] > 0)) {
+                    let _ = texture::save_png(&ov_out, &ov, skin.w, skin.h);
+                }
                 Ok(skipped)
             })()
         };
@@ -2834,6 +2897,9 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         if done {
             st.base = Some(format!("{}{}", base.strip_suffix(&format!("{stem}.png")).unwrap_or(""), out.file_name().unwrap().to_string_lossy()));
             rec["png"] = rel(&o.out, &out).into();
+            if any_garment && ov_out.exists() {
+                rec["overlay_png"] = rel(&o.out, &ov_out).into();
+            }
             if second {
                 st.base_uv = 1;
             }

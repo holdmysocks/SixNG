@@ -2205,23 +2205,33 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
     let assets = if needs_assets { asset_drawables(a, ix).ok() } else { None };
     let mut outfits = Vec::new();
     let mut other_variations = Vec::new();
-    // Skin decorations (tattoos, makeup, body marks): every item of the
-    // outfit's variations can list some, most of them items with no model of
-    // their own. Each goes on the part with its category's item category,
-    // else on the part in that category's slot (whole-body meshes added below
-    // included). Garment prints are not applied yet.
+    // Skin decorations (tattoos, makeup, body marks) and garment prints (shirt
+    // logos, patches, patterns): every item of the outfit's variations can list
+    // some. Skin decorations go on the part with the matching item category or
+    // skin slot; garment prints go on the item that lists them (when present in
+    // `parts` with a compatible category), else on the part with the matching
+    // item category.
     let game_root = crate::export::game_root(a);
     let decorations = crate::peddeco::get(&game_root);
     let assign_decorations = |parts: &mut Vec<LookPart>, cats: &HashMap<String, u32>, vs: &[&Variation]| {
         let Some(cat) = decorations else { return };
         // a name is a record or a set of records ([`crate::peddeco::SET`])
         let mut seen = HashSet::new();
-        let names = vs.iter().flat_map(|v| &v.parts).flat_map(|p| &p.decorations).filter_map(|n| u32::from_str_radix(n, 16).ok());
-        for d in names.flat_map(|h| cat.records(h)).filter(|d| seen.insert(d.name)) {
-            let Some(slot) = crate::peddeco::skin_slot(d.category) else { continue };
-            let at = parts.iter().position(|p| cats.get(&p.drawable) == Some(&d.category)).or_else(|| parts.iter().position(|p| p.slot == slot));
-            if let Some(i) = at {
-                parts[i].decorations.push(format!("{:08x}", d.name));
+        for vp in vs.iter().flat_map(|v| &v.parts) {
+            for h in vp.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()) {
+                for d in cat.records(h).into_iter().filter(|d| seen.insert(d.name)) {
+                    let at = if let Some(slot) = crate::peddeco::skin_slot(d.category) {
+                        parts.iter().position(|p| cats.get(&p.drawable) == Some(&d.category)).or_else(|| parts.iter().position(|p| p.slot == slot))
+                    } else {
+                        (!vp.item.is_empty())
+                            .then(|| parts.iter().position(|p| p.item == vp.item && (d.category == 0 || cats.get(&p.drawable) == Some(&d.category))))
+                            .flatten()
+                            .or_else(|| (d.category != 0).then(|| parts.iter().position(|p| cats.get(&p.drawable) == Some(&d.category))).flatten())
+                    };
+                    if let Some(i) = at {
+                        parts[i].decorations.push(format!("{:08x}", d.name));
+                    }
+                }
             }
         }
         // the skin tone: the first item (a skin-tone item) or variation (the

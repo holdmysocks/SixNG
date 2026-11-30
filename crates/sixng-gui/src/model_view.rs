@@ -498,6 +498,114 @@ fn bake_under(m: &mut glb::Model, layers: &[UnderPaint], game: &Path) -> usize {
     done
 }
 
+/// Paints garment decoration prints (shirt logos, patches, patterns) onto a
+/// garment model's base colour texture after `colour_part` has baked its
+/// fabric/preset colour.
+fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> usize {
+    use sixng_core::peddeco;
+    if names.is_empty() {
+        return 0;
+    }
+    let Some(cat) = peddeco::get(game) else { return 0 };
+    let found: Vec<&peddeco::Decoration> = names.iter().filter_map(|&n| cat.get(n)).collect();
+    if found.is_empty() {
+        return 0;
+    }
+    let layers: Vec<(&peddeco::Layer, Option<&peddeco::Layer>)> = found.iter().flat_map(|d| peddeco::masked(&d.layers)).collect();
+    if layers.is_empty() {
+        return 0;
+    }
+    let garment_uv: Vec<Option<usize>> = found
+        .iter()
+        .flat_map(|d| peddeco::masked(&d.layers).into_iter().map(|(l, _)| (l.record_uv > 0).then_some(l.record_uv as usize)))
+        .collect();
+    let needs_uv2 = garment_uv.iter().any(|&u| u == Some(2));
+    let uv2_sets = if needs_uv2 { glb::uv_sets(&m.path).ok() } else { None };
+    let set = sixng_core::ttpf::global(game);
+    let cache: Mutex<std::collections::HashMap<u64, Option<Arc<peddeco::Image>>>> = Mutex::new(std::collections::HashMap::new());
+    let decal = |h: u64| -> Option<Arc<peddeco::Image>> {
+        if let Some(x) = cache.lock().unwrap().get(&h) {
+            return x.clone();
+        }
+        let img = set.get(h).and_then(|(store, tx)| {
+            let (data, skipped) = store.data_ex(tx).ok()?;
+            let mip = if skipped == 0 { 0 } else { store.best_mip(tx)? };
+            let (rgba, w, h) = sixng_core::ttpf::decode_rgba(tx, &data, mip).ok()?;
+            Some(Arc::new(peddeco::Image { w, h, rgba, srgb: peddeco::dxgi_is_srgb(tx.dxgi_format) }))
+        });
+        cache.lock().unwrap().insert(h, img.clone());
+        img
+    };
+    let mut done = 0usize;
+    let mut visited = std::collections::HashSet::new();
+    for mi in 0..m.materials.len() {
+        let Some(ii) = m.materials[mi].base else { continue };
+        if !visited.insert(ii) {
+            continue;
+        }
+        if m.images.get(ii).is_none_or(|im| im.bc.is_some() || im.mips.is_empty()) {
+            continue;
+        }
+        let (w, h, srgb) = {
+            let im = &m.images[ii];
+            (im.mips[0].0, im.mips[0].1, im.srgb)
+        };
+        let mats: Vec<usize> = (0..m.materials.len()).filter(|&k| m.materials[k].base == Some(ii)).collect();
+        let mut part_maps: std::collections::HashMap<usize, peddeco::UvMap> = std::collections::HashMap::new();
+        for &uv_set in garment_uv.iter().flatten() {
+            part_maps.entry(uv_set).or_insert_with(|| {
+                let mut tris: Vec<[([f32; 2], [f32; 2]); 3]> = Vec::new();
+                if uv_set == 1 {
+                    for me in m.meshes.iter().filter(|me| me.material.is_some_and(|k| mats.contains(&k))) {
+                        for t in me.indices.chunks_exact(3) {
+                            let i = [t[0] as usize, t[1] as usize, t[2] as usize];
+                            if i.iter().all(|&k| k < me.verts.len()) {
+                                tris.push(std::array::from_fn(|c| (me.verts[i[c]].uv0, me.verts[i[c]].uv1)));
+                            }
+                        }
+                    }
+                } else if uv_set == 2 {
+                    if let Some(sets) = &uv2_sets {
+                        for (k, _me) in m.meshes.iter().enumerate().filter(|(_, me)| me.material.is_some_and(|mk| mats.contains(&mk))) {
+                            let Some((uvs, idx)) = sets.get(k) else { continue };
+                            let (u0, u2) = (&uvs[0], &uvs[1]);
+                            if u0.is_empty() || u2.is_empty() {
+                                continue;
+                            }
+                            for t in idx.chunks_exact(3) {
+                                let i = [t[0] as usize, t[1] as usize, t[2] as usize];
+                                if i.iter().all(|&j| j < u0.len() && j < u2.len()) {
+                                    tris.push(std::array::from_fn(|c| (u0[i[c]], u2[i[c]])));
+                                }
+                            }
+                        }
+                    }
+                }
+                peddeco::UvMap::new(w as usize, h as usize, &tris)
+            });
+        }
+        let empty = peddeco::UvMap { w: w as usize, h: h as usize, uv: vec![None; (w as usize) * (h as usize)] };
+        let per_uv: Vec<peddeco::LayerUv> = garment_uv
+            .iter()
+            .map(|g| match g {
+                Some(s) => peddeco::LayerUv::MappedRecord(part_maps.get(s).unwrap_or(&empty)),
+                None => peddeco::LayerUv::Space,
+            })
+            .collect();
+        let caps: Vec<Option<&[u8]>> = vec![None; layers.len()];
+        let img = &mut m.images[ii];
+        let px = std::mem::take(&mut img.mips[0].2);
+        let mut buf = peddeco::Image { w, h, rgba: px, srgb };
+        let _ = peddeco::bake_mapped(&mut buf, &layers, &caps, &per_uv, &decal, None, peddeco::Space::Part);
+        img.mips = glb::mip_chain(w, h, buf.rgba);
+        for &n in names {
+            img.key += &format!("#gdeco{n:08x}");
+        }
+        done += 1;
+    }
+    done
+}
+
 /// A finished load, tagged with the request it answers.
 type Pending = Arc<Mutex<Option<(u64, Result<Loaded, String>)>>>;
 
@@ -7049,7 +7157,8 @@ fn load_parts(
     if shape != NEUTRAL_BODY {
         for e in parts {
             let Some(f) = fx.get(&e.off) else { continue };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (f.decorations.as_slice(), f.skin_tone), shape);
+            let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape);
             if f.skeletal {
                 if let Ok((m, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
@@ -7077,7 +7186,7 @@ fn load_parts(
         let f = fx.get(&e.off);
         let r = match posed.remove(&e.off) {
             Some(r) => r,
-            None => export_load_skin(a, e, cache, lod, f.map_or(&[], |f| &f.skins), f.map_or((&[][..], 0), |f| (f.decorations.as_slice(), f.skin_tone))),
+            None => export_load_skin(a, e, cache, lod, f.map_or(&[], |f| &f.skins), f.filter(|f| f.head || f.body).map_or((&[][..], 0), |f| (f.decorations.as_slice(), f.skin_tone))),
         };
         match r {
             Ok((mut m, lods, _)) => {
@@ -7118,6 +7227,9 @@ fn load_parts(
                     if f.head {
                         tone = neck_tone(&m);
                         bake_under(&mut m, &f.under, game);
+                    }
+                    if !f.head && !f.body && !f.decorations.is_empty() {
+                        bake_garment_decorations(&mut m, &f.decorations, game);
                     }
                     // The vertices are final (posed here, or following the
                     // skin): the renderer must not skin the part that
