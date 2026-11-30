@@ -1782,6 +1782,21 @@ impl ModelView {
                         };
                         let name = format!("coat_{off:x}");
                         lod = None;
+                        // Resolve the groom's own `HairLODPresetDatabase` entry (`sys+0xCC`),
+                        // falling back to slot/animal defaults when absent.
+                        let exact_lod: Option<(&str, &serde_json::Value)> = if env_lod.is_none() {
+                            game_tables.as_ref().and_then(|gt| sixng_core::hairtables::resolve_lod_preset(gt, g.lod_preset))
+                        } else {
+                            None
+                        };
+                        let thick_from_lod = |lp_val: Option<&serde_json::Value>, fallback: f32| -> f32 {
+                            match lp_val.and_then(|v| v.get("TargetThickness")).and_then(|v| v.as_f64()) {
+                                Some(tt) if tt <= 0.32 => 2.0,
+                                Some(tt) if tt <= 0.85 => 1.0,
+                                Some(_) => 0.0,
+                                None => fallback,
+                            }
+                        };
                         let bytes = match (tones.get(&off), strand_data.as_deref()) {
                             // a character's hair with the game's tables: the colour set its item names
                             // (or the forced one) and the parameter set named for its slot
@@ -1789,13 +1804,14 @@ impl ModelView {
                                 let cs = d.colour_set(force_colour.unwrap_or(t.set)).unwrap();
                                 let pn = param_of(t);
                                 let ps = pn.and_then(|n| d.param_set(n));
-                                // the piece type, by the game's hair LOD presets (TargetThickness 1.5 hair and fur, 0.5 brows,
-                                // lashes, beard, 0.25 body hair): it sets how many strands the game draws at a distance; not used yet
-                                let thick = match t.slot.as_str() { "brows" | "lashes" | "beard" => 1.0, "body hair" => 2.0, _ => 0.0 };
+                                let fallback_lod_name = match t.slot.as_str() { "brows" => "Brows", "lashes" => "Lashes", "beard" => "Beard", "body hair" => "BodyHair", _ => "Default" };
+                                let lod_entry = exact_lod.map(|(_, v)| v).or_else(|| lod_presets.as_ref().map(|lp| &lp[fallback_lod_name]));
+                                let fallback_thick = match t.slot.as_str() { "brows" | "lashes" | "beard" => 1.0, "body hair" => 2.0, _ => 0.0 };
+                                let thick = thick_from_lod(lod_entry, fallback_thick);
                                 let lit = pn.and_then(|n| d.param_flags(n)).map_or(2.0, |(std, fs)| if std && !force_hair_sum { 1000.0 + fs } else { 1.0 + fs });
-                                if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: slot {:?} lighting flag {lit} (sets flags {:?}, forced hair sum {force_hair_sum})", t.slot, pn.map(|n| d.param_flags(n))); }
-                                if let (Some(ps), Some(lp)) = (ps, lod_presets.as_ref()) {
-                                    lod = strand_lod(&lp[match t.slot.as_str() { "brows" => "Brows", "lashes" => "Lashes", "beard" => "Beard", "body hair" => "BodyHair", _ => "Default" }], &ps[0], &coat);
+                                if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: slot {:?} lod={:?} (hash {:08x}) lighting flag {lit} (sets flags {:?}, forced hair sum {force_hair_sum})", t.slot, exact_lod.map_or(fallback_lod_name, |(n, _)| n), g.lod_preset, pn.map(|n| d.param_flags(n))); }
+                                if let (Some(ps), Some(lp_val)) = (ps, lod_entry) {
+                                    lod = strand_lod(lp_val, &ps[0], &coat);
                                 }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
                                 g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), [255; 3]), ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
@@ -1809,13 +1825,13 @@ impl ModelView {
                             (None, Some(d)) if fur_sets_for(off).is_some_and(|f| d.colour_set(f.0).is_some() || d.param_set(f.1).is_some()) => {
                                 let (cn, pn) = fur_sets_for(off).unwrap();
                                 let (cs, ps) = (d.colour_set(cn), d.param_set(pn));
-                                let thick = 0.0;
-                                // an animal's fur: the preset Animal
-                                if let (Some(ps), Some(lp)) = (ps, lod_presets.as_ref()) {
-                                    lod = strand_lod(&lp["Animal"], &ps[0], &coat);
+                                let lod_entry = exact_lod.map(|(_, v)| v).or_else(|| lod_presets.as_ref().map(|lp| &lp["Animal"]));
+                                let thick = thick_from_lod(lod_entry, 0.0);
+                                if let (Some(ps), Some(lp_val)) = (ps, lod_entry) {
+                                    lod = strand_lod(lp_val, &ps[0], &coat);
                                 }
                                 let lit = d.param_flags(pn).map_or(2.0, |(std, fs)| if std && !force_hair_sum { 1000.0 + fs } else { 1.0 + fs });
-                                if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: animal fur sets colour={cn:08x} ({}) param={pn:08x} ({}) lighting flag {lit} skin={}", cs.is_some(), ps.is_some(), !skin.is_empty()); }
+                                if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: animal fur sets colour={cn:08x} ({}) param={pn:08x} ({}) lod={:?} (hash {:08x}) lighting flag {lit} skin={}", cs.is_some(), ps.is_some(), exact_lod.map_or("Animal", |(n, _)| n), g.lod_preset, !skin.is_empty()); }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
                                 let tint_mul = |s: usize| if skin.is_empty() { [255u8; 3] } else { blend(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8) };
                                 g.coat_glb_ramped(&name, &coat, w, &|s, f| match cs { Some(cs) => lin8(cs[var(s)].at(f), tint_mul(s)), None => { let c = blend(s); [c[0], c[1], c[2], 255] } }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
@@ -5765,8 +5781,6 @@ impl ModelView {
                 turbulence: self.hair.turbulence,
                 ..Default::default()
             };
-            let cfg_human = base_cfg.with_tables(self.hair.tables.as_deref(), false);
-            let cfg_animal = base_cfg.with_tables(self.hair.tables.as_deref(), true);
 
             // Deterministic CLI mode (`--hair-sim-steps N`): advance in fixed 1/60s steps
             // up to N total, then hold so screenshot accumulation settles cleanly.
@@ -5789,13 +5803,13 @@ impl ModelView {
             let mut any_awake = false;
             for (g, piece_opt) in self.hair.gpu.iter_mut().zip(self.hair.sims.iter_mut()) {
                 if let Some(p) = piece_opt {
-                    let cfg = if p.sim.is_animal { &cfg_animal } else { &cfg_human };
+                    let cfg = base_cfg.for_groom(self.hair.tables.as_deref(), p.sim.context_preset, p.sim.is_animal);
                     if do_reset {
                         p.sim.reset(&skin_rage);
                     }
                     let mut changed = do_reset || !p.dirty_gpu;
                     for _ in 0..step_count {
-                        changed |= p.sim.step(step_dt, &skin_rage, col_ref, cfg);
+                        changed |= p.sim.step(step_dt, &skin_rage, col_ref, &cfg);
                     }
                     if changed {
                         p.sim.deform_coat_centrelines(&p.deform, &mut p.centrelines);
@@ -12202,6 +12216,9 @@ mod tests {
             twist: vec![],
             style_steps: vec![],
             cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
             curl: Default::default(),
             sim: None,
         };

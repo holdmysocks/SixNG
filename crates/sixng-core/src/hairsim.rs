@@ -63,6 +63,20 @@ impl HairContextKind {
         }
     }
 
+    /// Ordered slot index inside `HairContextSetupPresetDatabase::contexts`
+    /// (`[0] Wet, [1] UnderWater, [2] Messy, [3] UpsideDown, [4] Worn, [5] Wind`),
+    /// or `None` for the neutral `Dry` baseline.
+    pub fn preset_slot(self) -> Option<usize> {
+        match self {
+            Self::Dry => None,
+            Self::Wet => Some(0),
+            Self::UnderWater => Some(1),
+            Self::Messy => Some(2),
+            Self::UpsideDown => Some(3),
+            Self::Windy => Some(5),
+        }
+    }
+
     /// Key name in `rage__crsmHairContextSetupDatabase` for human hair vs animal fur.
     pub fn setup_key(self, animal: bool) -> &'static str {
         match (self, animal) {
@@ -170,6 +184,20 @@ impl HairSimConfig {
             .map(HairContextSetup::from_json)
             .unwrap_or_else(|| self.context.default_setup());
         self
+    }
+
+    /// Resolve `setup` for a specific groom using its `sys+0xC8`
+    /// `HairContextSetupPresetDatabase` hash (`context_preset`) first, falling
+    /// back to [`Self::with_tables`] when the groom stores no preset hash or
+    /// `hair_tables.json` is unavailable.
+    pub fn for_groom(mut self, tables: Option<&serde_json::Value>, context_preset: u32, animal: bool) -> Self {
+        if let (Some(t), Some(slot)) = (tables, self.context.preset_slot()) {
+            if let Some(setup) = crate::hairtables::resolve_context_setup(t, context_preset, slot) {
+                self.setup = setup;
+                return self;
+            }
+        }
+        self.with_tables(tables, animal)
     }
 
     fn wind_vec(&self) -> Vec3 {
@@ -294,6 +322,8 @@ pub struct HairSim {
     pub crown: Option<Crown>,
     /// Whether this groom belongs to an animal (selects `Fur_*` context presets).
     pub is_animal: bool,
+    /// Per-groom `sys+0xC8` `HairContextSetupPresetDatabase` hash (`0` when absent).
+    pub context_preset: u32,
     /// Live simulated guide positions (RAGE Z-up metres).
     pub x: Vec<[f32; 3]>,
     /// Live guide velocities (RAGE Z-up m/s).
@@ -463,6 +493,7 @@ impl HairSim {
             rest_depth,
             crown,
             is_animal,
+            context_preset: groom.context_preset,
             x,
             v: vec![[0.0; 3]; n],
             targets,
@@ -950,6 +981,9 @@ mod tests {
             twist: vec![],
             style_steps: vec![],
             cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
             curl: Default::default(),
             sim: Some(SimData {
                 c: cs,
@@ -1063,5 +1097,27 @@ mod tests {
         assert!((out[0].0[2] + 0.01).abs() < 1e-5);
         // Tangent points along +X
         assert!(out[1].1[0] > 0.99);
+    }
+
+    #[test]
+    fn for_groom_prefers_exact_groom_context_preset_over_generic_default() {
+        let bob_h = crate::meta7a::joaat("bob_straight");
+        let tables = serde_json::json!({
+            "context_setups": {
+                "Default_Wet_Standard": { "LinearDensity": [1.5, 0.0] },
+                "Default_Wet_Short": { "LinearDensity": [1.22, 0.0] }
+            },
+            "context_presets": {
+                "Bob_Straight": {
+                    "hash": format!("{bob_h:08x}"),
+                    "contexts": ["Default_Wet_Short", "Default_NoChange", "Default_NoChange", "Default_NoChange", "Default_NoChange", "Default_NoChange"]
+                }
+            }
+        });
+        let base = HairSimConfig { context: HairContextKind::Wet, ..Default::default() };
+        let exact = base.for_groom(Some(&tables), bob_h, false);
+        assert!((exact.setup.linear_density.mul - 1.22).abs() < 1e-5);
+        let fallback = base.for_groom(Some(&tables), 0, false);
+        assert!((fallback.setup.linear_density.mul - 1.5).abs() < 1e-5);
     }
 }

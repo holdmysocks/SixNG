@@ -244,6 +244,46 @@ impl HairContextSetup {
     }
 }
 
+/// Resolve a groom's per-piece `HairContextSetup` from its `sys+0xC8` preset hash
+/// (`Groom::context_preset`) and a runtime context slot index
+/// (`0 = Wet, 1 = UnderWater, 2 = Messy, 3 = UpsideDown, 4 = Worn, 5 = Wind`).
+///
+/// Matches `tables["context_presets"]` first (following `contexts[context_idx]`
+/// into `tables["context_setups"]`), then falls back to matching
+/// `tables["context_setups"]` directly (e.g. `Default_NoChange`).
+pub fn resolve_context_setup(tables: &Value, context_preset_hash: u32, context_idx: usize) -> Option<HairContextSetup> {
+    if context_preset_hash == 0 {
+        return None;
+    }
+    let hex = format!("{context_preset_hash:08x}");
+    let setups = tables.get("context_setups")?.as_object()?;
+    if let Some(presets) = tables.get("context_presets").and_then(|v| v.as_object()) {
+        if let Some((_, preset)) = presets.iter().find(|(_, p)| p.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str())) {
+            let setup_name = preset.get("contexts")?.as_array()?.get(context_idx)?.as_str()?;
+            return setups.get(setup_name).map(HairContextSetup::from_json);
+        }
+    }
+    setups
+        .values()
+        .find(|s| s.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str()))
+        .map(HairContextSetup::from_json)
+}
+
+/// Resolve a groom's exact `HairLODPresetDatabase` record (`(name, json)`) from
+/// its `sys+0xCC` hash (`Groom::lod_preset`).
+pub fn resolve_lod_preset<'a>(tables: &'a Value, lod_preset_hash: u32) -> Option<(&'a str, &'a Value)> {
+    if lod_preset_hash == 0 {
+        return None;
+    }
+    let hex = format!("{lod_preset_hash:08x}");
+    tables
+        .get("lod_presets")?
+        .as_object()?
+        .iter()
+        .find(|(_, v)| v.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str()))
+        .map(|(k, v)| (k.as_str(), v))
+}
+
 fn items(root: &Elem) -> impl Iterator<Item = &Elem> {
     root.children.first().into_iter().flat_map(|l| l.children.iter())
 }
@@ -508,5 +548,42 @@ mod tests {
         assert!((parsed.half_air_drag.mul - 0.3).abs() < 1e-5);
         assert!((parsed.flyaway_clump_bias - 0.75).abs() < 1e-5);
         assert_eq!(j["bound_modifiers"]["hair_test"]["ScaleModifier"], json!(1.05));
+    }
+
+    #[test]
+    fn resolves_per_groom_context_preset_and_lod_preset_by_hash() {
+        let tables = json!({
+            "context_setups": {
+                "Default_NoChange": { "hash": hash_hex("Default_NoChange"), "LinearDensity": [1.0, 0.0] },
+                "Default_Wet_Short": { "hash": hash_hex("Default_Wet_Short"), "LinearDensity": [1.35, 0.0], "FtlDamping": [1.1, 0.03] },
+                "Default_Wind_Standard": { "hash": hash_hex("Default_Wind_Standard"), "HalfAirDragCoeff": [1.2, 0.05] }
+            },
+            "context_presets": {
+                "Bob_Straight": {
+                    "hash": hash_hex("Bob_Straight"),
+                    "contexts": ["Default_Wet_Short", "Default_NoChange", "Default_NoChange", "Default_NoChange", "Default_NoChange", "Default_Wind_Standard"]
+                }
+            },
+            "lod_presets": {
+                "Fur_Whiskers_Main": { "hash": hash_hex("Fur_Whiskers_Main"), "TargetThickness": 0.5 },
+                "Groom_Long_Main": { "hash": hash_hex("Groom_Long_Main"), "TargetThickness": 1.5 }
+            }
+        });
+        let bob_h = crate::meta7a::joaat("bob_straight");
+        let wet = resolve_context_setup(&tables, bob_h, 0).expect("Bob_Straight Wet");
+        assert!((wet.linear_density.mul - 1.35).abs() < 1e-5);
+        let wind = resolve_context_setup(&tables, bob_h, 5).expect("Bob_Straight Wind");
+        assert!((wind.half_air_drag.mul - 1.2).abs() < 1e-5);
+
+        // Direct HairContextSetupDatabase hash (e.g. Default_NoChange on 17% of retail grooms)
+        let nc_h = crate::meta7a::joaat("default_nochange");
+        let nc = resolve_context_setup(&tables, nc_h, 0).expect("Default_NoChange direct");
+        assert!((nc.linear_density.mul - 1.0).abs() < 1e-5);
+
+        let wh_h = crate::meta7a::joaat("fur_whiskers_main");
+        let (name, lod) = resolve_lod_preset(&tables, wh_h).expect("Fur_Whiskers_Main");
+        assert_eq!(name, "Fur_Whiskers_Main");
+        assert_eq!(lod["TargetThickness"], json!(0.5));
+        assert!(resolve_lod_preset(&tables, 0).is_none());
     }
 }
