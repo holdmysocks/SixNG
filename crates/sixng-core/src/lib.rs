@@ -16,6 +16,7 @@ pub mod bounds;
 pub mod classify;
 pub mod coverpoints;
 pub mod navmesh;
+pub mod occluders;
 pub mod lights;
 pub mod partskin;
 pub mod pedtint;

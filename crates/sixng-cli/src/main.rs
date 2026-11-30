@@ -945,6 +945,31 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World visibility occlusion geometry (`CMapData.boxOccluders` OBBs
+    /// `3a282e1d` and `CMapData.occludeModels` triangle meshes `a36c4ead` in
+    /// levels.rpf). Decodes exact rotated OBBs (`rage__spdOBB`) and world-space
+    /// occluder triangle meshes. With -o writes
+    /// <out>/occluders/{summary.json,boxes.jsonl,models.jsonl,occluders.geojson}
+    /// plus a ready-to-view 3D `occluders.glb` when `--glb` or `--bbox` is set.
+    Occluders {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Include only BoxOccluder OBBs.
+        #[arg(long)]
+        boxes_only: bool,
+        /// Include only OccludeModel triangle meshes.
+        #[arg(long)]
+        models_only: bool,
+        /// Also write 3D occluders.glb (enabled automatically with --bbox).
+        #[arg(long)]
+        glb: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Water system export: the water fog atlas (scattering and extinction,
     /// textures.rpf), the water height map and the shoreline wave grid
     /// (levels.rpf), each placed on its 32 x 66 grid of 512 m cells; the
@@ -3955,6 +3980,36 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let sum = sixng_core::pedschedules::summarize(&a.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::Occluders { archive, bbox, boxes_only, models_only, glb, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::occluders::Filter {
+                bbox: bbox_arr,
+                boxes_only: *boxes_only,
+                models_only: *models_only,
+            };
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::occluders::scan_archive(&a, &entries);
+            if let Some(po) = po {
+                let write_glb = *glb || bbox_arr.is_some();
+                let r = sixng_core::occluders::export_dataset(&a.id, &ds, &filter, write_glb, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::occluders::summarize(&a.id, &ds, &filter);
                 out.print(&json!({"ok": true, "result": sum}));
             }
         }
