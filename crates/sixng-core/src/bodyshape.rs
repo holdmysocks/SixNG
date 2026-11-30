@@ -1359,14 +1359,21 @@ fn asset_rigsets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, St
     })
 }
 
-/// Select the bind-pose shaping rigs (`generated@source`) for a list of
-/// rig-set hashes, sorted by `(priority, rig)` ascending and deduplicated.
+/// Select the bind-pose shaping rigs (`generated@source` and cull-surface
+/// copy rigs from `canonical@source`) for a list of rig-set hashes, sorted by
+/// `(priority, rig)` ascending and deduplicated.
 ///
-/// Uses every `Group == "identity"` entry (excluding `Body_Shapes` rigs, which
-/// already ran on the shared ped skeleton). For rig sets that place an
-/// `Accessory_Shapes` or `MuffinDrape` rig only in `deformation*` (e.g.
-/// bracelets, watches, masks, straps, holsters), includes those too so body
-/// sliders deform them in bind pose.
+/// Uses every `Group == "identity"` entry in `generated@source` (excluding
+/// `Body_Shapes` rigs, which already ran on the shared ped skeleton). Also
+/// includes bind-pose shaping rigs that game rig sets place only in
+/// `deformation*`:
+/// - `GarmentSurface` / `BandanaSurface` surface-transfer rigs (including
+///   `canonical@source` `GarmentSurface*Cull*` / `BandanaSurface*Cull*`, which
+///   copy posed `GM_U01_*` helper bones onto `GM_CULL_*` cull-volume bones);
+/// - cull-volume `Garment_Shapes` rigs (`CullVolumes_Garment_Shapes`,
+///   `CullCollar*`, `Cull*_Dress`, `CullHoodUp`, excluding runtime `SleeveRoll`);
+/// - `Accessory_Shapes` (when a rig set has none in `identity`, e.g. watches,
+///   bracelets, masks, straps, holsters) and `MuffinDrape`.
 pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_hashes: &[u32]) -> Vec<String> {
     let mut picks: Vec<(i32, String)> = Vec::new();
     for &h in rigset_hashes {
@@ -1387,12 +1394,26 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
             }
         }
         for e in entries {
-            if e.dictionary != "generated@source" || !matches!(e.group.as_str(), "deformation" | "deformation[1]" | "deformation[2]") {
+            if !matches!(e.group.as_str(), "deformation" | "deformation[1]" | "deformation[2]") {
                 continue;
             }
-            let acc_only = !has_id_acc && e.rig.contains("Accessory_Shapes") && !e.rig.contains("LOD2_");
+            if e.rig.contains("Bounds") || e.rig.contains("PoseDeformation") || e.rig.contains("BaseDeformation") || e.rig.contains("Body_Shapes") {
+                continue;
+            }
+            if e.dictionary == "canonical@source" {
+                if e.rig.contains("GarmentSurface") || e.rig.contains("BandanaSurface") {
+                    picks.push((e.priority, e.rig.clone()));
+                }
+                continue;
+            }
+            if e.dictionary != "generated@source" {
+                continue;
+            }
+            let acc_only = !has_id_acc && e.rig.contains("Accessory_Shapes") && !e.rig.contains("LOD2_") && !e.rig.contains("Cull");
             let muffin = e.rig.contains("MuffinDrape");
-            if (acc_only || muffin) && !e.rig.contains("Bounds") && !e.rig.contains("Cull") && !e.rig.contains("PoseDeformation") {
+            let surface = e.rig.contains("GarmentSurface");
+            let cull_shapes = e.rig.contains("Garment_Shapes") && e.rig.contains("Cull") && !e.rig.contains("SleeveRoll");
+            if acc_only || muffin || surface || cull_shapes {
                 picks.push((e.priority, e.rig.clone()));
             }
         }
@@ -1402,14 +1423,49 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
     picks.into_iter().map(|(_, r)| r).filter(|r| seen.insert(r.clone())).collect()
 }
 
-/// Load and cache any rig in `anim.rigdict` by its full path.
+/// Collect the rig-set hashes for `drawable_name`. For `_cull_NN` variants,
+/// merges the `_full` twin's rig-set hashes as well: cull variants carry
+/// `GarmentCull*` rig sets whose `GarmentSurface*Cull*` rigs copy `GM_U01_*`
+/// helper bones (populated by the `_full` twin's `*_Upper_GarmentSurface_*`
+/// rigs) onto the drawable's `GM_CULL_*` bones.
+fn garment_rig_hashes(assets: &HashMap<u64, Vec<u32>>, drawable_name: &str) -> Vec<u32> {
+    let mut hashes = assets.get(&asset_id(drawable_name)).cloned().unwrap_or_default();
+    if let Some((prefix, _)) = drawable_name.split_once("_cull_") {
+        let full = format!("{prefix}_full");
+        if let Some(v) = assets.get(&asset_id(&full)) {
+            for &h in v {
+                if !hashes.contains(&h) {
+                    hashes.push(h);
+                }
+            }
+        }
+    }
+    hashes
+}
+
+/// If a rig chain contains a `canonical@source` cull-surface copy rig
+/// (`GarmentSurface*Cull*` or `BandanaSurface*Cull*`, which copies `GM_U01_*`
+/// into `GM_CULL_*`) without any base `GarmentSurface` rig populating
+/// `GM_U01_*` first, prepend the generic `GarmentSurface<Female|Male>` rig.
+fn ensure_cull_surface_source(paths: &mut Vec<String>, female: bool) {
+    let needs_u01 = paths.iter().any(|p| p.contains("SurfaceMaleCull") || p.contains("SurfaceFemaleCull"));
+    let has_u01 = paths
+        .iter()
+        .any(|p| p.contains("_Upper_GarmentSurface_") || p.contains("_Lower_GarmentSurface_") || p.ends_with("/GarmentSurfaceMale") || p.ends_with("/GarmentSurfaceFemale"));
+    if needs_u01 && !has_u01 {
+        paths.insert(0, garment_rig_path(female).to_string());
+    }
+}
+
+/// Load and cache any rig in `anim.rigdict` (`generated@source`) or
+/// `anim.facerigdict` (`canonical@source`) by its full path.
 pub fn get_rig_by_path(game_root: &Path, path: &str) -> Result<&'static Rig, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, &'static Rig>>> = OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(&r) = map.lock().unwrap().get(path) {
         return Ok(r);
     }
-    let rig = load(game_root, path)?;
+    let rig = if path.starts_with("anim/rig/canonical/") { load_face(game_root, path)? } else { load(game_root, path)? };
     let leaked: &'static Rig = Box::leak(Box::new(rig));
     let mut g = map.lock().unwrap();
     Ok(*g.entry(path.to_string()).or_insert(leaked))
@@ -1417,28 +1473,23 @@ pub fn get_rig_by_path(game_root: &Path, path: &str) -> Result<&'static Rig, Str
 
 /// Resolve the garment / accessory shaping rigs for a drawable name from
 /// `packs.rpf`'s `20e0f6ed` asset registries (`PROP_RIGSETS`) and
-/// `anim/rig_sets/rig_sets.zmt`. Falls back to the `_full` twin if a `_cull_NN`
-/// drawable has no registry entry of its own. Returns `(rig_path, rig)` pairs
-/// in execution priority order.
+/// `anim/rig_sets/rig_sets.zmt`. For `_cull_NN` variants, merges the `_full`
+/// twin's rig sets so `GM_U01_*` helper bones are posed before the cull-volume
+/// rigs copy and shape `GM_CULL_*`. Returns `(rig_path, rig)` pairs in
+/// execution priority order.
 pub fn garment_rigs_for(game_root: &Path, drawable_name: &str) -> Result<Vec<(String, &'static Rig)>, String> {
     if drawable_name.is_empty() {
         return Ok(Vec::new());
     }
     let assets = asset_rigsets(game_root)?;
-    let mut hashes = assets.get(&asset_id(drawable_name)).cloned().unwrap_or_default();
-    if hashes.is_empty() {
-        if let Some((prefix, _)) = drawable_name.split_once("_cull_") {
-            let full = format!("{prefix}_full");
-            if let Some(v) = assets.get(&asset_id(&full)) {
-                hashes = v.clone();
-            }
-        }
-    }
+    let hashes = garment_rig_hashes(assets, drawable_name);
     if hashes.is_empty() {
         return Ok(Vec::new());
     }
     let table = rig_sets(game_root)?;
-    let paths = select_garment_rig_paths(table, &hashes);
+    let mut paths = select_garment_rig_paths(table, &hashes);
+    let female = crate::pedskel::is_female_name(drawable_name) || paths.iter().any(|p| p.contains("Female"));
+    ensure_cull_surface_source(&mut paths, female);
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
         if let Ok(r) = get_rig_by_path(game_root, &p) {
@@ -1677,6 +1728,74 @@ mod tests {
         );
         let p2 = select_garment_rig_paths(&table, &[k2]);
         assert_eq!(p2, vec!["anim/rig/generated/source/ped/human/male/accessory/watches/Left_Watches_Accessory_Shapes_Male"]);
+    }
+
+    #[test]
+    fn cull_garment_selects_surface_copy_and_cull_shapes() {
+        let xml = r#"<rage__crRigSetManager>
+  <RigSets>
+    <Item key="anim/rigset/test/full_torso">
+      <Entries>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/surface/ChestFront_Upper_GarmentSurface_Male</Rig><Group>identity</Group><Priority value="2001"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/shirts/TorsoRegular_Shirts_Garment_Shapes_Male</Rig><Group>identity</Group><Priority value="2530"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/shirts/ChestRegular_Shirts_Garment_PoseDeformation_Male</Rig><Group>deformation[2]</Group><Priority value="2540"/></Item>
+      </Entries>
+    </Item>
+    <Item key="anim/rigset/test/cull_chest">
+      <Entries>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/ped/human/male/garment/GarmentSurfaceMaleCullChest</Rig><Group>deformation[2]</Group><Priority value="2100"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/cullVolumes/RegularUpperCullChest_CullVolumes_Garment_Shapes_Male</Rig><Group>deformation[2]</Group><Priority value="2530"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/cullVolumes/RegularUpperCullChest_CullVolumes_Garment_PoseDeformation_Male</Rig><Group>deformation[2]</Group><Priority value="2535"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/features/SleeveRollCull_Features_Garment_Shapes_Male</Rig><Group>deformation[2]</Group><Priority value="3100"/></Item>
+      </Entries>
+    </Item>
+    <Item key="anim/rigset/test/cull_collar">
+      <Entries>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/ped/human/male/garment/GarmentSurfaceMaleCullCollar</Rig><Group>deformation[2]</Group><Priority value="2101"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/shirts/BlockCullCollarRotations_Shirts_Garment_BaseDeformation_Male</Rig><Group>deformation[2]</Group><Priority value="2102"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/shirts/CullCollarClosed_Shirts_Garment_Shapes_Male</Rig><Group>deformation[2]</Group><Priority value="2103"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/male/garment/shirts/CullCollarClosed_Shirts_Garment_Shapes_Male</Rig><Group>identity</Group><Priority value="2532"/></Item>
+      </Entries>
+    </Item>
+  </RigSets>
+</rage__crRigSetManager>"#;
+        let table = parse_rig_sets_xml(xml);
+        let kf = joaat("anim/rigset/test/full_torso");
+        let kc = joaat("anim/rigset/test/cull_chest");
+        let kn = joaat("anim/rigset/test/cull_collar");
+
+        let mut assets = HashMap::new();
+        assets.insert(asset_id("shirt_mr1_000_full"), vec![kf]);
+        assets.insert(asset_id("shirt_mr1_000_cull_00"), vec![kc, kn]);
+        let hashes = garment_rig_hashes(&assets, "shirt_mr1_000_cull_00");
+        assert_eq!(hashes, vec![kc, kn, kf]);
+
+        let mut paths = select_garment_rig_paths(&table, &hashes);
+        ensure_cull_surface_source(&mut paths, false);
+        assert_eq!(
+            paths,
+            vec![
+                "anim/rig/generated/source/ped/human/male/garment/surface/ChestFront_Upper_GarmentSurface_Male",
+                "anim/rig/canonical/source/ped/human/male/garment/GarmentSurfaceMaleCullChest",
+                "anim/rig/canonical/source/ped/human/male/garment/GarmentSurfaceMaleCullCollar",
+                "anim/rig/generated/source/ped/human/male/garment/shirts/CullCollarClosed_Shirts_Garment_Shapes_Male",
+                "anim/rig/generated/source/ped/human/male/garment/cullVolumes/RegularUpperCullChest_CullVolumes_Garment_Shapes_Male",
+                "anim/rig/generated/source/ped/human/male/garment/shirts/TorsoRegular_Shirts_Garment_Shapes_Male",
+            ]
+        );
+
+        // Standalone cull asset without a _full twin backfills GarmentSurfaceMale
+        // so GarmentSurfaceMaleCullChest has posed GM_U01_* inputs to copy.
+        let mut standalone = select_garment_rig_paths(&table, &[kc]);
+        ensure_cull_surface_source(&mut standalone, false);
+        assert_eq!(
+            standalone,
+            vec![
+                garment_rig_path(false),
+                "anim/rig/canonical/source/ped/human/male/garment/GarmentSurfaceMaleCullChest",
+                "anim/rig/generated/source/ped/human/male/garment/cullVolumes/RegularUpperCullChest_CullVolumes_Garment_Shapes_Male",
+            ]
+        );
     }
 
     #[test]
