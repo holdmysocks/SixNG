@@ -180,7 +180,7 @@ pub fn field_name(h: u32) -> String {
 /// case-sensitive joaat of the GTA V type names, with `::` written as `__`.
 const STRUCT_NAMES: &[&str] = &[
     "CMapData", "CMapTypes", "CEntityDef", "CBaseArchetypeDef", "CMloArchetypeDef", "CMloInstanceDef", "CMloRoomDef", "CMloPortalDef",
-    "CMloEntitySet", "CLightAttrDef", "CExtensionDefLightEffect", "rage__fwInstancedMapData", "rage__fwPropInstanceListDef",
+    "CMloEntitySet", "CMloTimeCycleModifier", "CLightAttrDef", "CExtensionDefLightEffect", "rage__fwInstancedMapData", "rage__fwPropInstanceListDef",
     "rage__fwPropInstanceListDef__InstanceData", "rage__fwGrassInstanceListDef", "rage__fwGrassInstanceListDef__InstanceData",
     "CPathRegion", "CPathNode", "CPathNodeLink", "CNodeAddress", "CPathVirtualJunction", "CSpawnLink",
 ];
@@ -790,11 +790,88 @@ pub const MLO_ARCHETYPE: u32 = 0x1050_6455;
 /// Interior instance placed in a map file, GTA V `CMloInstanceDef`
 /// equivalent (entity prefix, 592 bytes).
 pub const MLO_INSTANCE: u32 = 0x09cc_28be;
+/// Interior room (`CMloRoomDef`, 112 bytes).
+pub const MLO_ROOM: u32 = 0x0b18_11f1;
+/// Interior portal (`CMloPortalDef`, 88 bytes).
+pub const MLO_PORTAL: u32 = 0x9950_72ca;
+/// Interior entity set (`CMloEntitySet`, 40 bytes).
+pub const MLO_ENTITY_SET: u32 = 0xd6a7_99f9;
+/// Room reflection probe (`7bef699e`, 96 bytes).
+pub const MLO_REFLECTION_PROBE: u32 = 0x7bef_699e;
+/// Interior timecycle modifier (`CMloTimeCycleModifier`).
+pub const MLO_TIMECYCLE_MOD: u32 = 0x301d_99a8;
+
+/// Room-attached reflection probe box (`7bef699e`, 96 B), in interior-local space.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MloReflectionProbe {
+    pub center_offset: [f32; 3],
+    pub min_extents: [f32; 3],
+    pub max_extents: [f32; 3],
+    /// Local orientation quaternion `(x, y, z, w)`.
+    pub rotation: [f32; 4],
+    /// Per-axis blend/influence extents (`0ed751b9`, `influenceExtents`).
+    pub influence_extents: [f32; 3],
+    pub priority: u8,
+    pub guid: u64,
+}
+
+/// Interior room definition (`CMloRoomDef`, `0b1811f1`, 112 B).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MloRoom {
+    /// joaat hash of room name (`limbo` = room 0 on every interior).
+    pub name: u32,
+    /// Room AABB `[min, max]` in interior-local space.
+    pub bbox: [[f32; 3]; 2],
+    pub blend: f32,
+    /// joaat hash of primary timecycle modifier (`0` = none).
+    pub timecycle: u32,
+    /// joaat hash of secondary timecycle modifier (`0` = none).
+    pub secondary_timecycle: u32,
+    pub flags: u32,
+    pub portal_count: u32,
+    pub floor_id: i32,
+    pub exterior_visibility_depth: i32,
+    /// File entity indices (`objects(ENTITY)` order) of `attachedObjects`.
+    pub entities: Vec<usize>,
+    /// Room reflection probes (`4b496f93`).
+    pub reflection_probes: Vec<MloReflectionProbe>,
+}
+
+/// Interior portal definition (`CMloPortalDef`, `995072ca`, 88 B).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MloPortal {
+    pub id: u64,
+    /// Room index on one side of the portal (`0` = limbo / exterior).
+    pub room_from: u32,
+    /// Room index on the other side (`0` = limbo / exterior).
+    pub room_to: u32,
+    pub flags: u32,
+    pub mirror_priority: u32,
+    pub opacity: u32,
+    /// joaat hash of the portal's audio occlusion preset (`0` = none).
+    pub audio_occlusion: u32,
+    /// Portal polygon vertices (typically 4 quad corners) in interior-local space.
+    pub corners: Vec<[f32; 3]>,
+    /// File entity indices (`objects(ENTITY)` order) of portal-attached doors/glass.
+    pub entities: Vec<usize>,
+}
+
+/// Interior entity set (`CMloEntitySet`, `d6a799f9`, 40 B).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MloEntitySet {
+    pub name: u32,
+    /// File entity indices (`objects(ENTITY)` order).
+    pub entities: Vec<usize>,
+    /// Room index (`locations`, `ddfc2211`) parallel to `entities`.
+    pub locations: Vec<u32>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Mlo {
     /// joaat of the interior archetype name (+0x74).
     pub name: u32,
+    /// `mloFlags` (`d607de68`).
+    pub mlo_flags: u32,
     /// Indices into this file's entity list (`objects(ENTITY)` order) of the
     /// interior's entities (pointer array at +0xC0), in interior space.
     pub entities: Vec<usize>,
@@ -807,55 +884,208 @@ pub struct Mlo {
     /// Rooms (`0b1811f1`): (name hash, file entity indices of the room's
     /// attachedObjects). attachedObjects index the interior's entity list.
     pub rooms: Vec<(u32, Vec<usize>)>,
+    /// Full room definitions (`CMloRoomDef`), in room-index order (0 = limbo).
+    pub room_defs: Vec<MloRoom>,
+    /// Full portal definitions (`CMloPortalDef`), in portal-index order.
+    pub portals: Vec<MloPortal>,
     /// Entity sets: (name hash, file entity indices), in set order.
     pub sets: Vec<(u32, Vec<usize>)>,
+    /// Full entity sets including parallel room-index `locations`.
+    pub entity_sets: Vec<MloEntitySet>,
 }
 
 /// Interior archetypes in one meta resource.
+///
+/// Decodes rooms (`CMloRoomDef`), portals (`CMloPortalDef`), reflection probes
+/// (`7bef699e`), and entity-set room locations (`CMloEntitySet`) directly via
+/// each struct's self-describing member offsets without materialising an
+/// intermediate JSON tree.
 pub fn mlos(m: &Meta) -> Vec<Mlo> {
     let r = m.r;
     let ents: HashMap<usize, usize> = m.objects(ENTITY).into_iter().enumerate().map(|(i, o)| (o, i)).collect();
+    let v3 = |a: usize| [r.f32(a), r.f32(a + 4), r.f32(a + 8)];
+    let v4 = |a: usize| [r.f32(a), r.f32(a + 4), r.f32(a + 8), r.f32(a + 12)];
+    let off = |sh: u32, mh: u32| -> Option<usize> {
+        m.structs.get(&sh)?.members.iter().find(|mb| mb.hash == mh).map(|mb| mb.off as usize)
+    };
+    let arr_span = |at: usize| -> Option<(usize, usize)> {
+        let (_, base) = m.ptr(r.u64(at))?;
+        let n = (r.u16(at + 8) as usize).min(100_000);
+        Some((base, n))
+    };
+    let read_u32_arr = |at: usize| -> Vec<u32> {
+        arr_span(at).map(|(base, n)| (0..n).map(|i| r.u32(base + 4 * i)).collect()).unwrap_or_default()
+    };
+    let read_v3_arr = |at: usize| -> Vec<[f32; 3]> {
+        // `0x33` vec3 elements in RAGE arrays are 16-byte aligned.
+        arr_span(at).map(|(base, n)| (0..n).map(|i| v3(base + 16 * i)).collect()).unwrap_or_default()
+    };
+    let ptrs = |at: usize| -> Vec<usize> {
+        arr_span(at)
+            .map(|(base, n)| (0..n).filter_map(|i| m.ptr(r.u64(base + 8 * i)).and_then(|(_, eo)| ents.get(&eo).copied())).collect())
+            .unwrap_or_default()
+    };
+
+    let probe_sz = m.structs.get(&MLO_REFLECTION_PROBE).map(|s| s.size as usize).unwrap_or(0);
+    let pr_center = off(MLO_REFLECTION_PROBE, 0x672d_4771);
+    let pr_min = off(MLO_REFLECTION_PROBE, 0x9847_4238);
+    let pr_max = off(MLO_REFLECTION_PROBE, 0xea55_969b);
+    let pr_rot = off(MLO_REFLECTION_PROBE, 0x77dd_4010);
+    let pr_infl = off(MLO_REFLECTION_PROBE, 0x0ed7_51b9);
+    let pr_prio = off(MLO_REFLECTION_PROBE, 0xb835_b0fa);
+    let pr_guid = off(MLO_REFLECTION_PROBE, 0x9a7b_6e6d);
+
+    let room_sz = m.structs.get(&MLO_ROOM).map(|s| s.size as usize).unwrap_or(0);
+    let rm_name = off(MLO_ROOM, 0xe6e1_7f14);
+    let rm_min = off(MLO_ROOM, 0xd9ef_8236);
+    let rm_max = off(MLO_ROOM, 0xe78a_a618);
+    let rm_blend = off(MLO_ROOM, 0xea73_a60b);
+    let rm_tc = off(MLO_ROOM, 0xa261_e0a9);
+    let rm_tc2 = off(MLO_ROOM, 0xc208_509c);
+    let rm_flags = off(MLO_ROOM, 0x67d2_6872);
+    let rm_pcnt = off(MLO_ROOM, 0x41e2_25b3);
+    let rm_floor = off(MLO_ROOM, 0x8264_e631);
+    let rm_extvis = off(MLO_ROOM, 0x20f3_d23e);
+    let rm_att = off(MLO_ROOM, 0x8e05_312c);
+    let rm_probes = off(MLO_ROOM, 0x4b49_6f93);
+
+    let portal_sz = m.structs.get(&MLO_PORTAL).map(|s| s.size as usize).unwrap_or(0);
+    let pt_id = off(MLO_PORTAL, 0x1b60_404d);
+    let pt_from = off(MLO_PORTAL, 0xf470_d2fd);
+    let pt_to = off(MLO_PORTAL, 0x9b64_9621);
+    let pt_flags = off(MLO_PORTAL, 0x67d2_6872);
+    let pt_mprio = off(MLO_PORTAL, 0x46a9_2719);
+    let pt_opac = off(MLO_PORTAL, 0xd939_4f28);
+    let pt_audio = off(MLO_PORTAL, 0x4131_e934);
+    let pt_corners = off(MLO_PORTAL, 0x4f42_aeb3);
+    let pt_att = off(MLO_PORTAL, 0x8e05_312c);
+
+    let set_sz = m.structs.get(&MLO_ENTITY_SET).map(|s| s.size as usize).unwrap_or(0);
+    let st_name = off(MLO_ENTITY_SET, 0xe6e1_7f14).unwrap_or(0);
+    let st_locs = off(MLO_ENTITY_SET, 0xddfc_2211);
+    let st_ents = off(MLO_ENTITY_SET, 0xccab_9307).unwrap_or(0x18);
+
+    let arch_name = off(MLO_ARCHETYPE, 0xe6e1_7f14).unwrap_or(0x74);
+    let arch_min = off(MLO_ARCHETYPE, 0xd9ef_8236).unwrap_or(0x40);
+    let arch_max = off(MLO_ARCHETYPE, 0xe78a_a618).unwrap_or(0x4C);
+    let arch_flags = off(MLO_ARCHETYPE, 0xd607_de68);
+    let arch_ents = off(MLO_ARCHETYPE, 0xccab_9307).unwrap_or(0xC0);
+    let arch_rooms = off(MLO_ARCHETYPE, 0xcd20_d7a8);
+    let arch_portals = off(MLO_ARCHETYPE, 0x89f7_e992);
+    let arch_sets = off(MLO_ARCHETYPE, 0x45bc_b930).unwrap_or(0xF0);
+
     m.objects(MLO_ARCHETYPE)
         .into_iter()
         .map(|o| {
-            let ptrs = |at: usize| -> Vec<usize> {
-                let n = r.u16(at + 8) as usize;
-                m.ptr(r.u64(at))
-                    .map(|(_, base)| (0..n.min(100_000)).filter_map(|i| m.ptr(r.u64(base + 8 * i)).and_then(|(_, eo)| ents.get(&eo).copied())).collect())
-                    .unwrap_or_default()
-            };
-            let entities = ptrs(o + 0xC0);
+            let entities = ptrs(o + arch_ents);
+            let mlo_flags = arch_flags.map(|f| r.u32(o + f)).unwrap_or(0);
+
             let mut set_entities = Vec::new();
             let mut sets = Vec::new();
-            let sz = m.structs.get(&0xd6a7_99f9).map(|x| x.size as usize).unwrap_or(0);
-            if let (Some((_, base)), true) = (m.ptr(r.u64(o + 0xF0)), sz > 0) {
-                for k in 0..(r.u16(o + 0xF8) as usize).min(1000) {
-                    let es = ptrs(base + k * sz + 0x18);
+            let mut entity_sets = Vec::new();
+            if let (Some((base, n)), true) = (arr_span(o + arch_sets), set_sz > 0) {
+                for k in 0..n.min(1000) {
+                    let so = base + k * set_sz;
+                    let nm = r.u32(so + st_name);
+                    let es = ptrs(so + st_ents);
+                    let locations = st_locs.map(|lo| read_u32_arr(so + lo)).unwrap_or_default();
                     set_entities.extend(&es);
-                    sets.push((r.u32(base + k * sz), es));
+                    sets.push((nm, es.clone()));
+                    entity_sets.push(MloEntitySet { name: nm, entities: es, locations });
                 }
             }
-            // Rooms via the generic decoder (field order differs per build).
-            let get = |v: &serde_json::Value, h: u32| v.get(field_name(h)).or_else(|| v.get(format!("{h:08x}"))).cloned();
-            let rooms = m
-                .object(MLO_ARCHETYPE, o, 6)
-                .and_then(|v| get(&v, 0xcd20_d7a8))
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default()
-                .iter()
-                .map(|rm| {
-                    let name = get(rm, 0xe6e1_7f14).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                    let att = get(rm, 0x8e05_312c)
-                        .and_then(|x| x.as_array().cloned())
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|i| i.as_u64().and_then(|i| entities.get(i as usize).copied()))
-                        .collect();
-                    (name, att)
-                })
-                .collect();
-            let v3 = |a: usize| [r.f32(a), r.f32(a + 4), r.f32(a + 8)];
-            Mlo { name: r.u32(o + 0x74), entities, set_entities, bbox: [v3(o + 0x40), v3(o + 0x4C)], rooms, sets }
+
+            let mut room_defs = Vec::new();
+            let mut rooms = Vec::new();
+            if let (Some(ro_off), true) = (arch_rooms, room_sz > 0) {
+                if let Some((base, n)) = arr_span(o + ro_off) {
+                    for k in 0..n.min(4096) {
+                        let ro = base + k * room_sz;
+                        let name = rm_name.map(|f| r.u32(ro + f)).unwrap_or(0);
+                        let bbox = [
+                            rm_min.map(|f| v3(ro + f)).unwrap_or_default(),
+                            rm_max.map(|f| v3(ro + f)).unwrap_or_default(),
+                        ];
+                        let blend = rm_blend.map(|f| r.f32(ro + f)).unwrap_or(0.0);
+                        let timecycle = rm_tc.map(|f| r.u32(ro + f)).unwrap_or(0);
+                        let secondary_timecycle = rm_tc2.map(|f| r.u32(ro + f)).unwrap_or(0);
+                        let flags = rm_flags.map(|f| r.u32(ro + f)).unwrap_or(0);
+                        let portal_count = rm_pcnt.map(|f| r.u32(ro + f)).unwrap_or(0);
+                        let floor_id = rm_floor.map(|f| r.u32(ro + f) as i32).unwrap_or(0);
+                        let exterior_visibility_depth = rm_extvis.map(|f| r.u32(ro + f) as i32).unwrap_or(-1);
+                        let attached: Vec<usize> = rm_att
+                            .map(|f| read_u32_arr(ro + f).into_iter().filter_map(|i| entities.get(i as usize).copied()).collect())
+                            .unwrap_or_default();
+                        let mut reflection_probes = Vec::new();
+                        if let (Some(po_off), true) = (rm_probes, probe_sz > 0) {
+                            if let Some((pbase, pn)) = arr_span(ro + po_off) {
+                                for j in 0..pn.min(256) {
+                                    let po = pbase + j * probe_sz;
+                                    reflection_probes.push(MloReflectionProbe {
+                                        center_offset: pr_center.map(|f| v3(po + f)).unwrap_or_default(),
+                                        min_extents: pr_min.map(|f| v3(po + f)).unwrap_or_default(),
+                                        max_extents: pr_max.map(|f| v3(po + f)).unwrap_or_default(),
+                                        rotation: pr_rot.map(|f| v4(po + f)).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                                        influence_extents: pr_infl.map(|f| v3(po + f)).unwrap_or([1.0, 1.0, 1.0]),
+                                        priority: pr_prio.and_then(|f| r.sys.get(po + f).copied()).unwrap_or(0),
+                                        guid: pr_guid.map(|f| r.u64(po + f)).unwrap_or(0),
+                                    });
+                                }
+                            }
+                        }
+                        rooms.push((name, attached.clone()));
+                        room_defs.push(MloRoom {
+                            name,
+                            bbox,
+                            blend,
+                            timecycle,
+                            secondary_timecycle,
+                            flags,
+                            portal_count,
+                            floor_id,
+                            exterior_visibility_depth,
+                            entities: attached,
+                            reflection_probes,
+                        });
+                    }
+                }
+            }
+
+            let mut portals = Vec::new();
+            if let (Some(po_off), true) = (arch_portals, portal_sz > 0) {
+                if let Some((base, n)) = arr_span(o + po_off) {
+                    for k in 0..n.min(8192) {
+                        let po = base + k * portal_sz;
+                        let attached: Vec<usize> = pt_att
+                            .map(|f| read_u32_arr(po + f).into_iter().filter_map(|i| entities.get(i as usize).copied()).collect())
+                            .unwrap_or_default();
+                        portals.push(MloPortal {
+                            id: pt_id.map(|f| r.u64(po + f)).unwrap_or(0),
+                            room_from: pt_from.map(|f| r.u32(po + f)).unwrap_or(0),
+                            room_to: pt_to.map(|f| r.u32(po + f)).unwrap_or(0),
+                            flags: pt_flags.map(|f| r.u32(po + f)).unwrap_or(0),
+                            mirror_priority: pt_mprio.map(|f| r.u32(po + f)).unwrap_or(0),
+                            opacity: pt_opac.map(|f| r.u32(po + f)).unwrap_or(0),
+                            audio_occlusion: pt_audio.map(|f| r.u32(po + f)).unwrap_or(0),
+                            corners: pt_corners.map(|f| read_v3_arr(po + f)).unwrap_or_default(),
+                            entities: attached,
+                        });
+                    }
+                }
+            }
+
+            Mlo {
+                name: r.u32(o + arch_name),
+                mlo_flags,
+                entities,
+                set_entities,
+                bbox: [v3(o + arch_min), v3(o + arch_max)],
+                rooms,
+                room_defs,
+                portals,
+                sets,
+                entity_sets,
+            }
         })
         .collect()
 }
@@ -993,9 +1223,172 @@ mod tests {
         assert_eq!(struct_name(0xed86_f522), Some("rage__fwGrassInstanceListDef__InstanceData"));
         assert_eq!(struct_name(0x0fc3_6cb7), Some("CPathRegion"));
         assert_eq!(struct_name(0x9799_6dff), Some("CPathVirtualJunction"));
-        assert_eq!(STRUCT_NAMES.len(), 22);
+        assert_eq!(struct_name(MLO_TIMECYCLE_MOD), Some("CMloTimeCycleModifier"));
+        assert_eq!(STRUCT_NAMES.len(), 23);
         // the vehicle configuration struct does not resolve
         assert_eq!(struct_name(0x5101_9114), None);
+    }
+
+    #[test]
+    fn mlos_decodes_rooms_portals_probes_and_entity_set_locations() {
+        // Build a synthetic Meta resource with 1 MLO archetype, 2 entities,
+        // 1 room (with timecycle + 1 reflection probe), 1 portal (4 corners + audioOcclusion),
+        // and 1 entity set with parallel room locations.
+        let mut sys = vec![0u8; 0x500];
+        let put32 = |s: &mut [u8], o: usize, v: u32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |s: &mut [u8], o: usize, v: u64| s[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        let put16 = |s: &mut [u8], o: usize, v: u16| s[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let putf = |s: &mut [u8], o: usize, v: f32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let pref = |bi: u64, off: u64| (off << 20) | bi;
+
+        // Block 1 (MLO_ARCHETYPE @ 0x00, 0x120B):
+        //   +0x40 bbMin, +0x4C bbMax, +0x74 name, +0x78 mloFlags
+        //   +0xC0 entities ptr array, +0xD0 rooms array, +0xE0 portals array, +0xF0 sets array
+        putf(&mut sys, 0x40, -10.0); putf(&mut sys, 0x4C, 10.0);
+        put32(&mut sys, 0x74, 0xdead_beef);
+        put32(&mut sys, 0x78, 0x42);
+        put64(&mut sys, 0xC0, pref(3, 0)); put16(&mut sys, 0xC8, 1); // 1 entity ptr -> entity 0
+        put64(&mut sys, 0xD0, pref(4, 0)); put16(&mut sys, 0xD8, 1); // 1 room
+        put64(&mut sys, 0xE0, pref(5, 0)); put16(&mut sys, 0xE8, 1); // 1 portal
+        put64(&mut sys, 0xF0, pref(6, 0)); put16(&mut sys, 0xF8, 1); // 1 entity set
+
+        // Block 2 (ENTITY @ 0x120, 2 x 16B)
+        // Block 3 (ptr arrays @ 0x140): [0]=ent0, [8]=ent1
+        put64(&mut sys, 0x140, pref(2, 0));
+        put64(&mut sys, 0x148, pref(2, 16));
+
+        // Block 4 (MLO_ROOM @ 0x160, 0x70B)
+        let ro = 0x160;
+        put32(&mut sys, ro, 0x1111_2222); // name
+        putf(&mut sys, ro + 0x10, -2.0); putf(&mut sys, ro + 0x14, -3.0); putf(&mut sys, ro + 0x18, 0.0);
+        putf(&mut sys, ro + 0x20, 4.0); putf(&mut sys, ro + 0x24, 5.0); putf(&mut sys, ro + 0x28, 3.5);
+        putf(&mut sys, ro + 0x30, 1.0); // blend
+        put32(&mut sys, ro + 0x34, 0xe001_fc04); // timecycle
+        put32(&mut sys, ro + 0x38, 0x1a13_1ac2); // secondary_timecycle
+        put32(&mut sys, ro + 0x3C, 32); // flags
+        put32(&mut sys, ro + 0x40, 2); // portalCount
+        put32(&mut sys, ro + 0x44, 1); // floorId
+        put32(&mut sys, ro + 0x48, (-1i32) as u32); // exteriorVisDepth
+        put64(&mut sys, ro + 0x50, pref(8, 0)); put16(&mut sys, ro + 0x58, 1); // attachedObjects: [0]
+        put64(&mut sys, ro + 0x60, pref(7, 0)); put16(&mut sys, ro + 0x68, 1); // 1 probe
+
+        // Block 5 (MLO_PORTAL @ 0x1E0, 0x60B)
+        let po = 0x1E0;
+        put64(&mut sys, po, 0x5a0e_3730_def2_4fc9); // id
+        put32(&mut sys, po + 0x08, 1); // roomFrom
+        put32(&mut sys, po + 0x0C, 0); // roomTo
+        put32(&mut sys, po + 0x10, 66); // flags
+        put32(&mut sys, po + 0x14, 1); // mirrorPriority
+        put32(&mut sys, po + 0x18, 0); // opacity
+        put32(&mut sys, po + 0x1C, 0xb409_74eb); // audioOcclusion
+        put64(&mut sys, po + 0x20, pref(9, 0)); put16(&mut sys, po + 0x28, 4); // 4 corners
+        put64(&mut sys, po + 0x30, pref(8, 0)); put16(&mut sys, po + 0x38, 1); // attachedObjects: [0]
+
+        // Block 6 (MLO_ENTITY_SET @ 0x240, 0x30B)
+        let so = 0x240;
+        put32(&mut sys, so, 0xaaaa_bbbb); // name
+        put64(&mut sys, so + 0x08, pref(8, 4)); put16(&mut sys, so + 0x10, 1); // locations: [7]
+        put64(&mut sys, so + 0x18, pref(3, 8)); put16(&mut sys, so + 0x20, 1); // entities: [ent1]
+
+        // Block 7 (MLO_REFLECTION_PROBE @ 0x280, 0x60B)
+        let pr = 0x280;
+        putf(&mut sys, pr, 0.0); putf(&mut sys, pr + 4, 1.5); putf(&mut sys, pr + 8, 0.0);
+        putf(&mut sys, pr + 0x10, -1.0); putf(&mut sys, pr + 0x20, 1.0);
+        putf(&mut sys, pr + 0x30, 0.0); putf(&mut sys, pr + 0x34, 0.0); putf(&mut sys, pr + 0x38, 0.0); putf(&mut sys, pr + 0x3C, 1.0);
+        putf(&mut sys, pr + 0x40, 0.9); putf(&mut sys, pr + 0x44, 0.9); putf(&mut sys, pr + 0x48, 1.0);
+        sys[pr + 0x50] = 255;
+        put64(&mut sys, pr + 0x58, 0x1234_5678_9abc_def0);
+
+        // Block 8 (u32 arrays @ 0x2E0): [0]=0 (attached), [4]=7 (location)
+        put32(&mut sys, 0x2E0, 0);
+        put32(&mut sys, 0x2E4, 7);
+
+        // Block 9 (4 x 16B corners @ 0x300)
+        for (i, c) in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 2.0], [0.0, 0.0, 2.0]].iter().enumerate() {
+            for k in 0..3 {
+                putf(&mut sys, 0x300 + i * 16 + k * 4, c[k]);
+            }
+        }
+
+        let mem = |hash: u32, off: u32| Member { hash, off, ty: 0, sub: 0, reference: 0, extra: 0 };
+        let mut structs = HashMap::new();
+        structs.insert(MLO_ARCHETYPE, StructDef {
+            hash: MLO_ARCHETYPE,
+            size: 0x120,
+            members: vec![
+                mem(0xd9ef_8236, 0x40), mem(0xe78a_a618, 0x4C), mem(0xe6e1_7f14, 0x74), mem(0xd607_de68, 0x78),
+                mem(0xccab_9307, 0xC0), mem(0xcd20_d7a8, 0xD0), mem(0x89f7_e992, 0xE0), mem(0x45bc_b930, 0xF0),
+            ],
+        });
+        structs.insert(ENTITY, StructDef { hash: ENTITY, size: 16, members: vec![] });
+        structs.insert(MLO_ROOM, StructDef {
+            hash: MLO_ROOM,
+            size: 0x70,
+            members: vec![
+                mem(0xe6e1_7f14, 0x00), mem(0xd9ef_8236, 0x10), mem(0xe78a_a618, 0x20), mem(0xea73_a60b, 0x30),
+                mem(0xa261_e0a9, 0x34), mem(0xc208_509c, 0x38), mem(0x67d2_6872, 0x3C), mem(0x41e2_25b3, 0x40),
+                mem(0x8264_e631, 0x44), mem(0x20f3_d23e, 0x48), mem(0x8e05_312c, 0x50), mem(0x4b49_6f93, 0x60),
+            ],
+        });
+        structs.insert(MLO_PORTAL, StructDef {
+            hash: MLO_PORTAL,
+            size: 0x60,
+            members: vec![
+                mem(0x1b60_404d, 0x00), mem(0xf470_d2fd, 0x08), mem(0x9b64_9621, 0x0C), mem(0x67d2_6872, 0x10),
+                mem(0x46a9_2719, 0x14), mem(0xd939_4f28, 0x18), mem(0x4131_e934, 0x1C), mem(0x4f42_aeb3, 0x20),
+                mem(0x8e05_312c, 0x30),
+            ],
+        });
+        structs.insert(MLO_ENTITY_SET, StructDef {
+            hash: MLO_ENTITY_SET,
+            size: 0x30,
+            members: vec![mem(0xe6e1_7f14, 0x00), mem(0xddfc_2211, 0x08), mem(0xccab_9307, 0x18)],
+        });
+        structs.insert(MLO_REFLECTION_PROBE, StructDef {
+            hash: MLO_REFLECTION_PROBE,
+            size: 0x60,
+            members: vec![
+                mem(0x672d_4771, 0x00), mem(0x9847_4238, 0x10), mem(0xea55_969b, 0x20), mem(0x77dd_4010, 0x30),
+                mem(0x0ed7_51b9, 0x40), mem(0xb835_b0fa, 0x50), mem(0x9a7b_6e6d, 0x58),
+            ],
+        });
+
+        let r = Resource { sys, gfx: vec![], gfx_base: 0 };
+        let blocks = vec![
+            (MLO_ARCHETYPE, 0x120, 0x00),
+            (ENTITY, 32, 0x120),
+            (0x07, 16, 0x140),
+            (MLO_ROOM, 0x70, 0x160),
+            (MLO_PORTAL, 0x60, 0x1E0),
+            (MLO_ENTITY_SET, 0x30, 0x240),
+            (MLO_REFLECTION_PROBE, 0x60, 0x280),
+            (0x15, 16, 0x2E0),
+            (0x33, 64, 0x300),
+        ];
+        let meta = Meta { r: &r, structs, blocks, pso: false };
+        let out = mlos(&meta);
+        assert_eq!(out.len(), 1);
+        let mlo = &out[0];
+        assert_eq!(mlo.name, 0xdead_beef);
+        assert_eq!(mlo.mlo_flags, 0x42);
+        assert_eq!(mlo.entities, vec![0]);
+        assert_eq!(mlo.set_entities, vec![1]);
+        assert_eq!(mlo.room_defs.len(), 1);
+        let rm = &mlo.room_defs[0];
+        assert_eq!((rm.name, rm.timecycle, rm.secondary_timecycle, rm.flags, rm.portal_count, rm.floor_id, rm.exterior_visibility_depth), (0x1111_2222, 0xe001_fc04, 0x1a13_1ac2, 32, 2, 1, -1));
+        assert_eq!(rm.entities, vec![0]);
+        assert_eq!(rm.reflection_probes.len(), 1);
+        assert_eq!(rm.reflection_probes[0].priority, 255);
+        assert_eq!(rm.reflection_probes[0].influence_extents, [0.9, 0.9, 1.0]);
+        assert_eq!(mlo.portals.len(), 1);
+        let pt = &mlo.portals[0];
+        assert_eq!((pt.room_from, pt.room_to, pt.flags, pt.mirror_priority, pt.audio_occlusion), (1, 0, 66, 1, 0xb409_74eb));
+        assert_eq!(pt.corners.len(), 4);
+        assert_eq!(pt.corners[2], [1.0, 0.0, 2.0]);
+        assert_eq!(pt.entities, vec![0]);
+        assert_eq!(mlo.entity_sets.len(), 1);
+        assert_eq!(mlo.entity_sets[0].entities, vec![1]);
+        assert_eq!(mlo.entity_sets[0].locations, vec![7]);
     }
 
     #[test]

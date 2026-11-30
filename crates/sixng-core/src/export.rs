@@ -4205,6 +4205,38 @@ pub fn export_interiors(a: &ArchiveInfo, entries: &[&Entry], all: &[Entry], out:
     let second = interior_second_pass(a, all, &by_name, &scan_by_id, &coll, &linked);
     let dir = out.join("placements").join(a.id.trim_end_matches(".rpf"));
     fs::create_dir_all(&dir)?;
+    let tc_names = match (a.path.parent(), crate::names::work_dir()) {
+        (Some(game), Some(work)) => tc_modifier_names(&Workspace { game: game.to_path_buf(), work }),
+        _ => Default::default(),
+    };
+    let xform_pt = |inst: &crate::meta7a::MloInstance, p: [f32; 3]| -> [f32; 3] {
+        let v = crate::lights::rotate(inst.rotation_world, p);
+        [inst.position[0] + v[0], inst.position[1] + v[1], inst.position[2] + v[2]]
+    };
+    let xform_bbox = |inst: &crate::meta7a::MloInstance, bb: [[f32; 3]; 2]| -> [[f32; 3]; 2] {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    let p = xform_pt(inst, [bb[ix][0], bb[iy][1], bb[iz][2]]);
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
+        }
+        [lo, hi]
+    };
+    let mul_q = |b: [f32; 4], a: [f32; 4]| -> [f32; 4] {
+        [
+            b[3] * a[0] + b[0] * a[3] + b[1] * a[2] - b[2] * a[1],
+            b[3] * a[1] - b[0] * a[2] + b[1] * a[3] + b[2] * a[0],
+            b[3] * a[2] + b[0] * a[1] - b[1] * a[0] + b[2] * a[3],
+            b[3] * a[3] - b[0] * a[0] - b[1] * a[1] - b[2] * a[2],
+        ]
+    };
     let mut w = crate::atomic::AtomicFile::create(dir.join("interiors.jsonl"))?;
     let (mut n, mut ok) = (0, 0);
     for s in &scans {
@@ -4217,9 +4249,74 @@ pub fn export_interiors(a: &ArchiveInfo, entries: &[&Entry], all: &[Entry], out:
             if let Some((fid, m)) = by_name.get(&inst.archetype) {
                 ok += 1;
                 v["interior_file"] = serde_json::json!(fid);
+                v["mlo_flags"] = serde_json::json!(m.mlo_flags);
                 v["entities"] = serde_json::json!(m.entities);
                 v["entity_set_entities"] = serde_json::json!(m.set_entities);
                 v["bbox"] = serde_json::json!(m.bbox);
+                v["bbox_world"] = serde_json::json!(xform_bbox(inst, m.bbox));
+                v["rooms"] = serde_json::json!(m.room_defs.iter().enumerate().map(|(ri, rm)| {
+                    let mut rj = serde_json::json!({
+                        "index": ri,
+                        "name_hash": format!("{:08x}", rm.name),
+                        "name": crate::names::lookup(rm.name, crate::names::Ctx::Field),
+                        "bbox": rm.bbox,
+                        "bbox_world": xform_bbox(inst, rm.bbox),
+                        "blend": rm.blend,
+                        "flags": rm.flags,
+                        "portal_count": rm.portal_count,
+                        "floor_id": rm.floor_id,
+                        "exterior_visibility_depth": rm.exterior_visibility_depth,
+                        "entities": rm.entities,
+                        "reflection_probes": rm.reflection_probes.iter().map(|pr| serde_json::json!({
+                            "guid": format!("{:016x}", pr.guid),
+                            "priority": pr.priority,
+                            "center_offset": pr.center_offset,
+                            "min_extents": pr.min_extents,
+                            "max_extents": pr.max_extents,
+                            "bbox_world": xform_bbox(inst, [pr.min_extents, pr.max_extents]),
+                            "rotation": pr.rotation,
+                            "rotation_world": mul_q(inst.rotation_world, pr.rotation),
+                            "influence_extents": pr.influence_extents,
+                        })).collect::<Vec<_>>(),
+                    });
+                    if rm.timecycle != 0 {
+                        rj["timecycle_hash"] = serde_json::json!(format!("{:08x}", rm.timecycle));
+                        if let Some(tn) = tc_names.get(&rm.timecycle) {
+                            rj["timecycle"] = serde_json::json!(tn);
+                        }
+                    }
+                    if rm.secondary_timecycle != 0 {
+                        rj["secondary_timecycle_hash"] = serde_json::json!(format!("{:08x}", rm.secondary_timecycle));
+                        if let Some(tn) = tc_names.get(&rm.secondary_timecycle) {
+                            rj["secondary_timecycle"] = serde_json::json!(tn);
+                        }
+                    }
+                    rj
+                }).collect::<Vec<_>>());
+                v["portals"] = serde_json::json!(m.portals.iter().enumerate().map(|(pi, pt)| {
+                    let mut pj = serde_json::json!({
+                        "index": pi,
+                        "id": format!("{:016x}", pt.id),
+                        "room_from": pt.room_from,
+                        "room_to": pt.room_to,
+                        "flags": pt.flags,
+                        "mirror_priority": pt.mirror_priority,
+                        "opacity": pt.opacity,
+                        "corners": pt.corners,
+                        "corners_world": pt.corners.iter().map(|&c| xform_pt(inst, c)).collect::<Vec<_>>(),
+                        "entities": pt.entities,
+                    });
+                    if pt.audio_occlusion != 0 {
+                        pj["audio_occlusion"] = serde_json::json!(format!("{:08x}", pt.audio_occlusion));
+                    }
+                    pj
+                }).collect::<Vec<_>>());
+                v["entity_sets"] = serde_json::json!(m.entity_sets.iter().map(|es| serde_json::json!({
+                    "name_hash": format!("{:08x}", es.name),
+                    "name": crate::names::lookup(es.name, crate::names::Ctx::Field),
+                    "entities": es.entities,
+                    "locations": es.locations,
+                })).collect::<Vec<_>>());
                 let c: Vec<&str> = coll.iter().filter(|(_, bb)| close(bb, &m.bbox)).map(|(id, _)| id.as_str()).collect();
                 let vol = |b: &[[f32; 3]; 2]| (0..3).map(|k| (b[1][k] - b[0][k]).max(1e-3)).product::<f32>();
                 let loose: Vec<&str> = coll
