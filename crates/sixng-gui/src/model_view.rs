@@ -964,6 +964,12 @@ pub struct ModelView {
     pub indexes: Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
     pub game: String,
     pub work: String,
+    /// Export destination folder (synced from Settings -> Export folder).
+    pub out: String,
+    /// Include Wavefront `.obj` + `.mtl` when clicking Export in Model Viewer.
+    pub export_obj: bool,
+    /// Set when the user clicks Export in the Model Viewer toolbar; drained into `App.jobs`.
+    pub export_request: Option<(String, Vec<String>)>,
     pub size: [u32; 2],
     last_shot: Option<String>,
     /// Frames summed for an averaged screenshot (count, linear sums).
@@ -1453,6 +1459,9 @@ impl ModelView {
             indexes: Arc::new(Mutex::new(HashMap::new())),
             game: game.into(),
             work: work.into(),
+            out: Path::new(work).join("out").display().to_string(),
+            export_obj: false,
+            export_request: None,
             size: [0, 0],
             last_shot: None,
             shot_acc: (0, Vec::new()),
@@ -2024,9 +2033,20 @@ impl ModelView {
         }
     }
 
+    /// Destination folder for Model Viewer hair/groom exports: honors
+    /// Settings -> Export folder (`self.out`), falling back to `<work>/out`.
+    fn hair_export_dir(&self, model: &str) -> PathBuf {
+        let root = if self.out.trim().is_empty() {
+            Path::new(&self.work).join("out")
+        } else {
+            PathBuf::from(self.out.trim())
+        };
+        root.join("hair").join(model)
+    }
+
     /// Hair and fur panel: browse the grooms by region and bone, add them
     /// to the view, set width and colour.
-    /// Write the shown grooms to `<work>/out/hair/<model>/grooms/packs` on a worker
+    /// Write the shown grooms to `<out>/hair/<model>/grooms/packs` on a worker
     /// thread (the "Export shown grooms" button, `--export-hair`).
     fn start_hair_export(&mut self, ctx: &egui::Context) {
         self.hair.exporting = true;
@@ -2037,7 +2057,7 @@ impl ModelView {
         let (shown, cache): (Vec<u64>, PathBuf) = (self.loaded.as_ref().map_or_else(Vec::new, |l| l.selected.clone()), self.cache_dir());
         // a folder per model, so an earlier `sixng grooms` export and its index stay as they are
         let model: String = self.loaded.as_ref().map_or("grooms", |l| l.source.split_whitespace().next().unwrap_or("").rsplit([':', '#', '/']).find(|s| !s.is_empty() && !s.starts_with("look=")).unwrap_or("grooms")).chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-        let out = Path::new(&self.work).join("out").join("hair").join(model);
+        let out = self.hair_export_dir(&model);
         std::thread::spawn(move || {
             let r = (|| -> anyhow::Result<String> {
                 let (a, ix) = index_for(&ws, "packs", &idx)?;
@@ -2748,6 +2768,98 @@ impl ModelView {
         let data = crate::vehicle_db::VehicleDb::path(&self.work);
         let data = data.is_file().then_some(data);
         Some(build_vehicle_export_args(&model, archive, out_root, &choice, data.as_deref(), livery_file.as_deref(), lod, obj))
+    }
+
+    /// Extra `sixng extract` flags preserving active Model Viewer choices
+    /// (animal coat variation `--coat`, standalone ped head skin `--head-skin`)
+    /// when exporting a matching model from Library or Model Viewer.
+    pub(crate) fn extract_extra_args(&self, id: &str, name: &str) -> Vec<String> {
+        let mut extra = Vec::new();
+        let coat = ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed);
+        if coat > 0 {
+            let bound = ANIMAL_COAT_ROOT.lock().unwrap().clone();
+            let target_root = sixng_core::partskin::animal_root(name)
+                .or_else(|| sixng_core::partskin::animal_root(id));
+            if !bound.is_empty()
+                && (target_root.is_some_and(|r| r.eq_ignore_ascii_case(&bound))
+                    || name.eq_ignore_ascii_case(&bound))
+            {
+                extra.extend(["--coat".into(), coat.to_string()]);
+            }
+        }
+        let head = HEAD_SKIN.load(std::sync::atomic::Ordering::Relaxed);
+        if head > 0
+            && (sixng_core::headskin::is_head(name)
+                || self.loaded.as_ref().is_some_and(|l| {
+                    l.source.contains(id) && sixng_core::headskin::is_head(&l.source)
+                }))
+        {
+            extra.extend(["--head-skin".into(), head.to_string()]);
+        }
+        extra
+    }
+
+    /// Build a Jobs export command for the model currently shown in Model Viewer
+    /// at its active LOD level, preserving all active viewer customizations
+    /// (character outfit/pose/expressions/clip/hair, vehicle config/parts/paint/wheels/livery,
+    /// animal coat, head skin, and multi-part/weapon attachment selections).
+    pub(crate) fn current_export(&self, out_root: &str, obj: bool) -> Option<(String, Vec<String>)> {
+        let l = self.loaded.as_ref()?;
+        let active_lod = l
+            .lods
+            .get(l.lod)
+            .and_then(|p| lod_level(p))
+            .unwrap_or_else(|| primary_lod(&l.info));
+        if let Some(look) = &l.look {
+            let id = format!("packs.rpf#outfit:{}", look.model);
+            return self.outfit_export(&id, out_root, Some(active_lod), obj);
+        }
+        let first_tok = l.source.split_whitespace().next().unwrap_or("");
+        let name_tok = l.source.split_whitespace().nth(1).unwrap_or(first_tok);
+        if self.is_vehicle() {
+            if let Some(res) = self.vehicle_export(first_tok, name_tok, out_root, Some(active_lod), obj) {
+                return Some(res);
+            }
+        }
+        // External local .glb files cannot be re-extracted from game archives.
+        if !first_tok.contains('@') {
+            return None;
+        }
+        let archive = first_tok.split('@').next().unwrap_or("");
+        if archive.is_empty() {
+            return None;
+        }
+        let selected_ids: Vec<String> = if !l.parts.is_empty() && !l.selected.is_empty() {
+            l.parts
+                .iter()
+                .filter(|p| l.selected.contains(&p.off))
+                .map(|p| p.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ids = if selected_ids.is_empty() {
+            first_tok.to_string()
+        } else {
+            selected_ids.join(",")
+        };
+        let mut args = vec![
+            "extract".into(),
+            archive.into(),
+            "--id".into(),
+            ids,
+            "-o".into(),
+            out_root.into(),
+            "--tex".into(),
+            "both".into(),
+            "--lod".into(),
+            active_lod.to_string(),
+        ];
+        args.extend(self.extract_extra_args(first_tok, name_tok));
+        if obj {
+            args.push("--obj".into());
+        }
+        Some((name_tok.to_string(), args))
     }
 }
 
@@ -5451,6 +5563,33 @@ impl ModelView {
                     }
                 }
             }
+            ui.separator();
+            let out_root = if self.out.trim().is_empty() {
+                Path::new(&self.work).join("out").display().to_string()
+            } else {
+                self.out.trim().to_string()
+            };
+            let can_export = !self.loading
+                && self.loaded.as_ref().is_some_and(|l| {
+                    l.look.is_some()
+                        || l.source
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|s| s.contains('@'))
+                });
+            if ui
+                .add_enabled(can_export, egui::Button::new("⬇ Export"))
+                .on_hover_text(format!(
+                    "Queue export of the currently viewed model (at its active LOD with all viewer customizations) to {out_root}"
+                ))
+                .clicked()
+            {
+                if let Some((label, args)) = self.current_export(&out_root, self.export_obj) {
+                    self.export_request = Some((format!("export {label}"), args));
+                }
+            }
+            ui.checkbox(&mut self.export_obj, "+OBJ")
+                .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
             ui.separator();
             if ui.button("📷 Screenshot").clicked() {
                 let name = self
@@ -11883,6 +12022,37 @@ mod tests {
         assert!(tu.contains("Textures tab") && tu.contains("Build index") && tu.contains("Run setup again"));
         let other = super::outfit_fallback_hint("not used: no outfits for cs_nobody");
         assert!(other.contains("no outfits for cs_nobody") && !other.contains("not used:"));
+    }
+
+    #[test]
+    fn hair_export_dir_honors_custom_out_folder() {
+        let mut mv = super::ModelView::new("", "/work_dir");
+        assert_eq!(
+            mv.hair_export_dir("cs_hero"),
+            std::path::PathBuf::from("/work_dir").join("out").join("hair").join("cs_hero")
+        );
+        mv.out = "/custom_exports".into();
+        assert_eq!(
+            mv.hair_export_dir("cs_hero"),
+            std::path::PathBuf::from("/custom_exports").join("hair").join("cs_hero")
+        );
+    }
+
+    #[test]
+    fn extract_extra_args_and_current_export_preserve_viewer_choices() {
+        use std::sync::atomic::Ordering;
+        let prev_coat = super::ANIMAL_COAT.swap(2, Ordering::Relaxed);
+        let prev_root = std::mem::replace(
+            &mut *super::ANIMAL_COAT_ROOT.lock().unwrap(),
+            "a_c_cat_01".into(),
+        );
+        let mv = super::ModelView::new("", "/work_dir");
+        let extra = mv.extract_extra_args("packs.rpf@1234", "a_c_cat_01");
+        assert_eq!(extra, vec!["--coat".to_string(), "2".to_string()]);
+        let unrelated = mv.extract_extra_args("levels.rpf@5678", "prop_bench_01");
+        assert!(unrelated.is_empty());
+        super::ANIMAL_COAT.store(prev_coat, Ordering::Relaxed);
+        *super::ANIMAL_COAT_ROOT.lock().unwrap() = prev_root;
     }
 
     #[test]

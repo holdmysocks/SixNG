@@ -122,6 +122,32 @@ pub fn mesh_obj_mtl(name: &str, mtl_filename: &str, groups: &[NodeGroup], materi
         let _ = writeln!(mtl, "Ns {:.2}", ns);
         let _ = writeln!(mtl, "Pr {:.4}", roughness);
         let _ = writeln!(mtl, "Pm {:.4}", metallic);
+        let ext = &m.gltf["extensions"];
+        if let Some(ior) = ext["KHR_materials_ior"]["ior"].as_f64() {
+            let _ = writeln!(mtl, "Ni {:.4}", clean(ior as f32).clamp(1.0, 4.0));
+        }
+        if let Some(cc) = ext["KHR_materials_clearcoat"]["clearcoatFactor"].as_f64() {
+            let cc = clean(cc as f32).clamp(0.0, 1.0);
+            if cc > 0.0 {
+                let _ = writeln!(mtl, "Pc {:.4}", cc);
+                if let Some(ccr) = ext["KHR_materials_clearcoat"]["clearcoatRoughnessFactor"].as_f64() {
+                    let _ = writeln!(mtl, "Pcr {:.4}", clean(ccr as f32).clamp(0.0, 1.0));
+                }
+            }
+        }
+        if let Some(sc) = ext["KHR_materials_sheen"]["sheenColorFactor"]
+            .as_array()
+            .filter(|a| a.len() >= 3)
+        {
+            let ps = sc[0]
+                .as_f64()
+                .unwrap_or(0.0)
+                .max(sc[1].as_f64().unwrap_or(0.0))
+                .max(sc[2].as_f64().unwrap_or(0.0));
+            if ps > 0.0 {
+                let _ = writeln!(mtl, "Ps {:.4}", clean(ps as f32).clamp(0.0, 1.0));
+            }
+        }
         let _ = writeln!(mtl, "d {:.4}", alpha);
         let _ = writeln!(mtl, "illum 2");
 
@@ -134,7 +160,16 @@ pub fn mesh_obj_mtl(name: &str, mtl_filename: &str, groups: &[NodeGroup], materi
             }
         }
         if let Some(uri) = &m.base_color_uri {
-            let _ = writeln!(mtl, "map_Kd {}", normalize_uri(uri));
+            let norm = normalize_uri(uri);
+            let _ = writeln!(mtl, "map_Kd {norm}");
+            if matches!(m.gltf["alphaMode"].as_str(), Some("MASK" | "BLEND")) {
+                let _ = writeln!(mtl, "map_d {norm}");
+            }
+        }
+        if let Some(uri) = pbr["metallicRoughnessTexture"]["uri"].as_str() {
+            let norm = normalize_uri(uri);
+            let _ = writeln!(mtl, "map_Pr {norm}");
+            let _ = writeln!(mtl, "map_Pm {norm}");
         }
         if let Some(uri) = &m.normal_uri {
             let _ = writeln!(mtl, "map_Bump {}", normalize_uri(uri));
@@ -379,5 +414,50 @@ mod tests {
         assert!(out.mtl.contains("map_Kd textures/albedo.png\n"));
         assert!(out.mtl.contains("map_Bump textures/normal.png\n"));
         assert!(out.mtl.contains("map_Ke textures/albedo.png\n"));
+    }
+
+    #[test]
+    fn mtl_emits_pbr_maps_alpha_and_extensions() {
+        let g = NodeGroup {
+            name: "foliage_and_paint".into(),
+            prims: vec![prim(
+                "p0",
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                None,
+                Some(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+                vec![0, 1, 2],
+                Some(0),
+            )],
+        };
+        let mats = vec![Material {
+            name: "car_clearcoat_cutout".into(),
+            base_color_uri: Some("textures\\leaf_d.png".into()),
+            normal_uri: Some("textures\\leaf_n.png".into()),
+            gltf: json!({
+                "alphaMode": "MASK",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                    "roughnessFactor": 0.35,
+                    "metallicFactor": 0.1,
+                    "metallicRoughnessTexture": { "uri": "textures\\leaf_mr.png" }
+                },
+                "extensions": {
+                    "KHR_materials_ior": { "ior": 1.52 },
+                    "KHR_materials_clearcoat": { "clearcoatFactor": 0.9, "clearcoatRoughnessFactor": 0.08 },
+                    "KHR_materials_sheen": { "sheenColorFactor": [0.4, 0.3, 0.2] }
+                }
+            }),
+            extras: json!({}),
+        }];
+        let out = mesh_obj_mtl("ext_test", "ext_test.mtl", &[g], &mats);
+        assert!(out.mtl.contains("Ni 1.5200\n"));
+        assert!(out.mtl.contains("Pc 0.9000\n"));
+        assert!(out.mtl.contains("Pcr 0.0800\n"));
+        assert!(out.mtl.contains("Ps 0.4000\n"));
+        assert!(out.mtl.contains("map_Kd textures/leaf_d.png\n"));
+        assert!(out.mtl.contains("map_d textures/leaf_d.png\n"));
+        assert!(out.mtl.contains("map_Pr textures/leaf_mr.png\n"));
+        assert!(out.mtl.contains("map_Pm textures/leaf_mr.png\n"));
+        assert!(out.mtl.contains("map_Bump textures/leaf_n.png\n"));
     }
 }

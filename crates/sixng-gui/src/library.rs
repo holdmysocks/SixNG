@@ -734,6 +734,7 @@ impl Library {
                         let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| id.to_string());
                         let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), "both".into()];
                         args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
+                        args.extend(mv.extract_extra_args(id, &name));
                         if self.export_obj {
                             args.push("--obj".into());
                         }

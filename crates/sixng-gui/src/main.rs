@@ -1324,6 +1324,7 @@ impl App {
             _ => {}
         }
         if self.tab == Tab::Model {
+            self.model.out = self.out.clone();
             egui::CentralPanel::default().show(ui, |ui| self.model.ui(ui, render_state));
             if let Some(h) = self.model.view_texture.take() {
                 self.textures.show_hash(h);
@@ -1332,6 +1333,10 @@ impl App {
             if let Some(m) = self.model.open_scenes.take() {
                 self.scenes.filter_character(&m);
                 self.tab = Tab::Scenes;
+            }
+            if let Some((label, args)) = self.model.export_request.take() {
+                self.jobs.enqueue(&label, args);
+                self.tab = Tab::Jobs;
             }
             return;
         }
