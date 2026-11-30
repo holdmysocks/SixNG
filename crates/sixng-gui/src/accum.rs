@@ -94,8 +94,9 @@ impl Accum {
         Accum { bgl, blend, copy, out_fmt }
     }
 
-    /// The textures for one view size; `frame` is the finished frame (sRGB).
-    pub fn targets(&self, device: &wgpu::Device, frame: &wgpu::TextureView, size: [u32; 2]) -> Targets {
+    /// The textures for one view size; `frame` is the finished frame (sRGB),
+    /// `views`: see `render3d::shown_view_formats`.
+    pub fn targets(&self, device: &wgpu::Device, frame: &wgpu::TextureView, size: [u32; 2], views: bool) -> Targets {
         let mk = |fmt: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("accumulate"),
@@ -105,7 +106,7 @@ impl Accum {
                 dimension: wgpu::TextureDimension::D2,
                 format: fmt,
                 usage,
-                view_formats: &[],
+                view_formats: crate::render3d::shown_view_formats(fmt, views),
             })
         };
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;

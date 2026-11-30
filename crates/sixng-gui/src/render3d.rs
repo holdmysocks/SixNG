@@ -10,6 +10,14 @@ use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 pub const COLOR_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// Format of the view egui samples: its shader takes gamma-encoded texels, so
+/// an sRGB view (decoded by the sampler) would show the picture too dark.
+pub const EGUI_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Extra view formats of an image that is shown in egui (`views`: the adapter
+/// can reinterpret formats; some GL drivers cannot).
+pub fn shown_view_formats(fmt: wgpu::TextureFormat, views: bool) -> &'static [wgpu::TextureFormat] {
+    if views && fmt == COLOR_FMT { &[EGUI_FMT] } else { &[] }
+}
 pub const DEPTH_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Side of the sun shadow map in texels.
 const SHADOW_SIZE: u32 = 4096;
@@ -3413,6 +3421,7 @@ impl Renderer3D {
         let prev_egui_id = self.target.take().map(|t| t.egui_id);
         self.accum_n = 0;
         let device = &rs.device;
+        let views = rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
         let mk = |samples: u32, fmt: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("viewer target"),
@@ -3426,7 +3435,7 @@ impl Renderer3D {
                 dimension: wgpu::TextureDimension::D2,
                 format: fmt,
                 usage,
-                view_formats: &[],
+                view_formats: if samples == 1 { shown_view_formats(fmt, views) } else { &[] },
             })
         };
         let color_fmt = if self.hdr { crate::atmo::HDR_FMT } else { COLOR_FMT };
@@ -3475,9 +3484,13 @@ impl Renderer3D {
             if self.accum.as_ref().is_some_and(|a| a.out_fmt != out_fmt) {
                 self.accum = None;
             }
-            self.accum.get_or_insert_with(|| crate::accum::Accum::new(device, out_fmt)).targets(device, frame, size)
+            self.accum.get_or_insert_with(|| crate::accum::Accum::new(device, out_fmt)).targets(device, frame, size, views)
         });
-        let shown = accum.as_ref().map(|a| &a.out_view).unwrap_or(frame);
+        let shown = accum.as_ref().map(|a| &a.out).or(display.as_ref().map(|d| &d.0)).unwrap_or(&resolve);
+        let shown = &shown.create_view(&wgpu::TextureViewDescriptor {
+            format: views.then_some(EGUI_FMT),
+            ..Default::default()
+        });
         let mut r = rs.renderer.write();
         let egui_id = match prev_egui_id {
             Some(id) => {
