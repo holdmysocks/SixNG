@@ -1080,6 +1080,17 @@ enum Cmd {
         /// common.rpf's body-type XML; "gcweightback=0" for neutral).
         #[arg(long)]
         body_shape: Option<String>,
+        /// Manual skeleton pose: a preset (`rest`, `arms down`, `walk`, `sit`,
+        /// `wave`) or comma-separated bone angles matching the viewer's Pose
+        /// panel (e.g. `arm_l=-52/-12,elbow_l=8,head=0/15/0`). Composed on top
+        /// of `--clip` when both are given.
+        #[arg(long)]
+        pose: Option<String>,
+        /// Facial expression morph-target weights (`name=val,...`, e.g.
+        /// `face_039=1,face_012=0.5`): written as default glTF `mesh.weights`
+        /// (non-destructive) and baked into `--obj` exports.
+        #[arg(long)]
+        expr: Option<String>,
         /// Face variant for the head, as for extract.
         #[arg(long, default_value_t = 0)]
         head_skin: usize,
@@ -1844,7 +1855,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let prefix = character.to_ascii_lowercase();
@@ -2109,6 +2120,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let (name, pal, rows) = sixng_core::pedtint::parse_spec(t).map_err(|e| anyhow!(e))?;
                 eo.ped_tints.insert(name, (pal, rows));
             }
+            let parsed_pose = match pose.as_deref() {
+                Some(s) => Some(sixng_core::pedpose::PedPose::parse_spec(s).map_err(|e| anyhow!("--pose: {e}"))?),
+                None => None,
+            };
+            let parsed_expr = match expr.as_deref() {
+                Some(s) => sixng_core::pedpose::parse_expr_spec(s).map_err(|e| anyhow!(e))?,
+                None => Vec::new(),
+            };
             let lod_sel = eo.lod.clone();
             let target_lods = match &lod_sel {
                 export::LodSelection::All => {
@@ -2133,7 +2152,20 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 if li == 0 {
                     first_glb = target_path.clone();
                 }
-                let r = sixng_core::outfit::export_outfit_lod(&a, Some(&ix), &sel, lod_level, &prefix, &target_path, &eo, &clip_refs, *anim_only, *in_place)?;
+                let r = sixng_core::outfit::export_outfit_lod_posed(
+                    &a,
+                    Some(&ix),
+                    &sel,
+                    lod_level,
+                    &prefix,
+                    &target_path,
+                    &eo,
+                    &clip_refs,
+                    *anim_only,
+                    *in_place,
+                    parsed_pose.as_ref(),
+                    &parsed_expr,
+                )?;
                 results.push(r);
             }
             let mut hair_report = serde_json::Value::Null;

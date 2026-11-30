@@ -129,82 +129,8 @@ pub struct PedClip {
     travel: Vec3,
 }
 
-/// A character's pose: angles in degrees on the main bones of the shared
-/// skeleton. Zero everywhere is the stored pose (arms out).
-#[derive(Clone, Copy, Default, PartialEq)]
-pub struct PedPose {
-    /// Per arm (left, right): raise (+ up, - down), swing (+ forward).
-    pub arm: [[f32; 2]; 2],
-    pub elbow: [f32; 2],
-    /// Per leg (left, right): lift (+ forward), spread (+ outward).
-    pub leg: [[f32; 2]; 2],
-    pub knee: [f32; 2],
-    /// Bend forward, twist to the left, lean to the left.
-    pub spine: [f32; 3],
-    /// Nod down, turn to the left, tilt to the left.
-    pub head: [f32; 3],
-    /// Per shoulder (left, right), on the collar bone: shrug (+ up),
-    /// forward (+ forward).
-    pub shoulder: [[f32; 2]; 2],
-    /// Per arm: turn of the upper arm and of the forearm about their own
-    /// length (+ rolls the thumb forward and down).
-    pub arm_twist: [f32; 2],
-    pub forearm_twist: [f32; 2],
-    /// Per wrist: bend (+ up, the back of the hand towards the forearm),
-    /// side (+ forward, towards the thumb).
-    pub wrist: [[f32; 2]; 2],
-    /// Per leg: turn of the thigh about its own length (+ toes outward).
-    pub leg_twist: [f32; 2],
-    /// Per ankle: + toes up.
-    pub ankle: [f32; 2],
-    /// Both eyeballs: look to the character's left (+), look up (+).
-    pub eyes: [f32; 2],
-}
-
-impl PedPose {
-    pub const PRESETS: &'static [&'static str] = &["rest", "arms down", "walk", "sit", "wave"];
-
-    pub fn preset(name: &str) -> Option<PedPose> {
-        // the stored pose already holds the arms about 35 degrees down and a little forward
-        let down = [-52.0, -12.0];
-        Some(match name {
-            "rest" => PedPose::default(),
-            "arms down" | "down" => PedPose { arm: [down, down], elbow: [8.0, 8.0], ..Default::default() },
-            "walk" => PedPose { arm: [[-52.0, 16.0], [-52.0, -36.0]], elbow: [22.0, 12.0], leg: [[-18.0, 0.0], [26.0, 0.0]], knee: [28.0, 8.0], spine: [3.0, 0.0, 0.0], ..Default::default() },
-            "sit" => PedPose { arm: [[-48.0, 6.0], [-48.0, 6.0]], elbow: [48.0, 48.0], leg: [[86.0, 6.0], [86.0, 6.0]], knee: [88.0, 88.0], ..Default::default() },
-            "wave" => PedPose { arm: [down, [38.0, 10.0]], elbow: [8.0, 96.0], head: [0.0, -8.0, 0.0], ..Default::default() },
-            _ => return None,
-        })
-    }
-
-    /// Bone name and rotation in model axes (x to the character's left, y up,
-    /// z forward; degrees about x, y, z) for every bone the pose turns.
-    fn bones(&self) -> Vec<(String, [f32; 3])> {
-        let mut v = Vec::new();
-        for (i, s) in ["L", "R"].iter().enumerate() {
-            // the left arm points along +x, the right along -x
-            let sg = if i == 0 { 1.0 } else { -1.0 };
-            // a turn about x is a turn about the arm's own length; it is applied first
-            v.push((format!("SKEL_{s}_Clavicle"), [0.0, -sg * self.shoulder[i][1], sg * self.shoulder[i][0]]));
-            v.push((format!("SKEL_{s}_UpperArm"), [sg * self.arm_twist[i], -sg * self.arm[i][1], sg * self.arm[i][0]]));
-            v.push((format!("SKEL_{s}_Forearm"), [sg * self.forearm_twist[i], -sg * self.elbow[i], 0.0]));
-            v.push((format!("SKEL_{s}_Hand"), [0.0, -sg * self.wrist[i][1], sg * self.wrist[i][0]]));
-            // the leg hangs along -y: a turn about y is a turn about its own length
-            v.push((format!("SKEL_{s}_Thigh"), [-self.leg[i][0], sg * self.leg_twist[i], sg * self.leg[i][1]]));
-            v.push((format!("SKEL_{s}_Calf"), [self.knee[i], 0.0, 0.0]));
-            v.push((format!("SKEL_{s}_Foot"), [-self.ankle[i], 0.0, 0.0]));
-            v.push((format!("FB_{s}_Eyeball"), [-self.eyes[1], self.eyes[0], 0.0]));
-        }
-        for b in ["SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_Spine4"] {
-            v.push((b.to_string(), [self.spine[0] / 4.0, self.spine[1] / 4.0, -self.spine[2] / 4.0]));
-        }
-        for b in ["SKEL_Neck1", "SKEL_Head"] {
-            v.push((b.to_string(), [self.head[0] / 2.0, self.head[1] / 2.0, -self.head[2] / 2.0]));
-        }
-        v.retain(|x| x.1 != [0.0; 3]);
-        v
-    }
-}
+/// A character's pose: shared with `sixng outfit --pose`.
+pub use sixng_core::pedpose::PedPose;
 
 /// The skeleton and skin of an animal as its fur sees them. Fur strands
 /// carry stored root skinning in groom sections A4/A5 (8 bone indices into
@@ -2422,8 +2348,41 @@ impl ModelView {
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
         }
-        if shown.is_some() {
+        if let Some(li) = shown {
             args.extend(["--body-shape".into(), body_shape_spec(&self.body_shape_shown)]);
+            let head_skin = HEAD_SKIN.load(std::sync::atomic::Ordering::Relaxed);
+            if head_skin > 0 {
+                args.extend(["--head-skin".into(), head_skin.to_string()]);
+            }
+            let clip = self.ped_clip.want.trim();
+            if !clip.is_empty() {
+                args.extend(["--clip".into(), clip.to_string()]);
+                if self.ped_clip.in_place {
+                    args.push("--in-place".into());
+                }
+            }
+            if !self.ped_pose.is_zero() {
+                args.extend(["--pose".into(), self.ped_pose.spec()]);
+            }
+            let expr_spec = sixng_core::pedpose::format_expr_spec(&self.expr);
+            if !expr_spec.is_empty() {
+                args.extend(["--expr".into(), expr_spec]);
+            }
+            if self.hair.show && !self.hair.selected.is_empty() {
+                let mut slots: Vec<&str> = Vec::new();
+                for h in &li.hair {
+                    if h.grooms.iter().any(|g| self.hair.selected.contains(g)) && !slots.contains(&h.slot.as_str()) {
+                        slots.push(h.slot.as_str());
+                    }
+                }
+                if !slots.is_empty() {
+                    args.push("--hair".into());
+                    args.extend(["--hair-slots".into(), slots.join(",")]);
+                    if (self.hair.density - 1.0).abs() > 1e-3 {
+                        args.extend(["--hair-density".into(), format!("{:.3}", self.hair.density.clamp(0.05, 1.0))]);
+                    }
+                }
+            }
         }
         Some((file, args))
     }
@@ -11246,6 +11205,93 @@ mod tests {
         assert_eq!(f0, "dinghy.glb");
         assert!(a0.iter().any(|x| x == "--no-wheels"));
         assert_eq!(a0.iter().position(|x| x == "--lod").map(|i| a0[i + 1].as_str()), Some("all"));
+    }
+
+    #[test]
+    fn outfit_export_preserves_viewer_clip_pose_expr_head_skin_and_hair() {
+        let mut mv = super::ModelView::new("", "");
+        let look = super::LookInfo {
+            model: "cs_ali".into(),
+            current: 2,
+            hair: vec![
+                super::HairPick {
+                    slot: "hair".into(),
+                    placeholder: "cs_ali_hair".into(),
+                    confidence: 1.0,
+                    exact: true,
+                    grooms: vec![0x100, 0x200],
+                    off_head: 0,
+                    shown: true,
+                    colour: None,
+                    tone: None,
+                },
+                super::HairPick {
+                    slot: "brows".into(),
+                    placeholder: "cs_ali_brows".into(),
+                    confidence: 1.0,
+                    exact: true,
+                    grooms: vec![0x300],
+                    off_head: 0,
+                    shown: true,
+                    colour: None,
+                    tone: None,
+                },
+            ],
+            ..Default::default()
+        };
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: vec![],
+                materials: vec![],
+                images: vec![],
+                joints: vec![],
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: vec![],
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "cs_ali".into(),
+            info: serde_json::Value::Null,
+            parts: vec![],
+            selected: vec![],
+            base: "packs.rpf#outfit:cs_ali#look=2".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            look: Some(look),
+        });
+        mv.ped_clip.want = "demo_dict/walk_clip".into();
+        mv.ped_clip.in_place = true;
+        mv.ped_pose = super::PedPose::preset("wave").unwrap();
+        mv.expr = vec![("face_039".into(), 0.8), ("face_001".into(), 0.0)];
+        mv.hair.show = true;
+        mv.hair.selected = vec![0x100, 0x300];
+        mv.hair.density = 0.5;
+        let prev_hs = super::HEAD_SKIN.swap(2, std::sync::atomic::Ordering::Relaxed);
+        let (file, args) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        super::HEAD_SKIN.store(prev_hs, std::sync::atomic::Ordering::Relaxed);
+
+        let flag_val = |f: &str| args.iter().position(|x| x == f).map(|i| args[i + 1].as_str());
+        assert_eq!(file, "cs_ali_outfit3.glb");
+        assert_eq!(flag_val("--look"), Some("2"));
+        assert_eq!(flag_val("--head-skin"), Some("2"));
+        assert_eq!(flag_val("--clip"), Some("demo_dict/walk_clip"));
+        assert!(args.iter().any(|x| x == "--in-place"));
+        assert_eq!(flag_val("--pose"), Some("wave"));
+        assert_eq!(flag_val("--expr"), Some("face_039=0.8"));
+        assert!(args.iter().any(|x| x == "--hair"));
+        assert_eq!(flag_val("--hair-slots"), Some("hair,brows"));
+        assert_eq!(flag_val("--hair-density"), Some("0.500"));
+
+        // Turning hair display off omits --hair without dropping other choices.
+        mv.hair.show = false;
+        let (_, args_no_hair) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert!(!args_no_hair.iter().any(|x| x == "--hair"));
+        assert!(args_no_hair.iter().any(|x| x == "--pose"));
+        assert!(args_no_hair.iter().any(|x| x == "--expr"));
     }
 
     #[test]

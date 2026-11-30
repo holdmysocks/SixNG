@@ -779,7 +779,7 @@ pub fn export_vehicle_with<'x>(
     let write_obj = out_is_obj || o.obj;
     let glb_len = if !out_is_obj {
         let extras = json!({"vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"], "colour": cfg["colour"], "paint_coat": paint_coat, "coordinate_system": crate::export::COORDS});
-        let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true });
+        let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true, ..Default::default() });
         crate::atomic::write(out, &glb)?;
         Some(glb.len())
     } else {
