@@ -720,15 +720,30 @@ fn preset_item_table(game_root: &Path) -> Result<&'static HashMap<u32, Vec<(u32,
     })
 }
 
+/// Read a field of a PSO JSON object by its PascalCase name or its case-sensitive
+/// joaat hash (so fresh installs without a field-name dictionary still decode it).
+fn pso_field<'a>(v: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    let h = crate::names::joaat_exact(name);
+    v.get(name)
+        .or_else(|| v.get(crate::meta7a::field_name(h)))
+        .or_else(|| v.get(format!("{h:08x}")))
+}
+
 /// Map entries (struct 00000100) whose item is a preset (struct 890b5009).
 fn preset_items_of(v: &serde_json::Value, out: &mut HashMap<u32, Vec<(u32, f32)>>) {
     match v {
         serde_json::Value::Object(o) => {
-            let it = &v["Item"];
-            if v["_struct"] == "00000100" && it["_struct"] == "890b5009" {
-                if let Some(k) = v["Key"].as_u64() {
-                    let vals = it["Values"].as_array().into_iter().flatten().filter_map(|x| Some((x["Name"].as_u64()? as u32, x["Value"].as_f64()? as f32))).collect();
-                    out.entry(k as u32).or_insert(vals);
+            if let Some(it) = pso_field(v, "Item") {
+                if v["_struct"] == "00000100" && it["_struct"] == "890b5009" {
+                    if let Some(k) = pso_field(v, "Key").and_then(serde_json::Value::as_u64) {
+                        let vals = pso_field(it, "Values")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| Some((pso_field(x, "Name")?.as_u64()? as u32, pso_field(x, "Value")?.as_f64()? as f32)))
+                            .collect();
+                        out.entry(k as u32).or_insert(vals);
+                    }
                 }
             }
             o.values().for_each(|x| preset_items_of(x, out));
@@ -1836,5 +1851,31 @@ mod tests {
             |_| Ok(vec![("gcweightback".into(), 0.0)]),
         );
         assert_eq!(r.unwrap().unwrap(), vec![("gcweightback".to_string(), 0.0)]);
+    }
+
+    #[test]
+    fn preset_items_of_reads_both_named_and_hex_hash_pso_keys() {
+        let kh = |s: &str| format!("{:08x}", crate::names::joaat_exact(s));
+        let named = serde_json::json!([{
+            "_struct": "00000100",
+            "Key": 0x1111_2222u32,
+            "Item": {
+                "_struct": "890b5009",
+                "Values": [{"Name": 0xaaaa_0001u32, "Value": 0.25}]
+            }
+        }]);
+        let hashed = serde_json::json!([{
+            "_struct": "00000100",
+            kh("Key"): 0x3333_4444u32,
+            kh("Item"): {
+                "_struct": "890b5009",
+                kh("Values"): [{kh("Name"): 0xbbbb_0002u32, kh("Value"): -0.5}]
+            }
+        }]);
+        let mut out = HashMap::new();
+        preset_items_of(&named, &mut out);
+        preset_items_of(&hashed, &mut out);
+        assert_eq!(out.get(&0x1111_2222), Some(&vec![(0xaaaa_0001, 0.25)]));
+        assert_eq!(out.get(&0x3333_4444), Some(&vec![(0xbbbb_0002, -0.5)]));
     }
 }

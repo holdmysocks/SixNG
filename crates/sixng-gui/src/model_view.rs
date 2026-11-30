@@ -581,7 +581,10 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                         }
                     }
                 }
-                peddeco::UvMap::new(w as usize, h as usize, &tris)
+                let at_tris: Vec<[[f32; 2]; 3]> = tris.iter().map(|tri| [tri[0].0, tri[1].0, tri[2].0]).collect();
+                let mut map = peddeco::UvMap::new(w as usize, h as usize, &tris);
+                map.dilate_gutters(&at_tris, 8);
+                map
             });
         }
         let empty = peddeco::UvMap { w: w as usize, h: h as usize, uv: vec![None; (w as usize) * (h as usize)] };

@@ -52,7 +52,7 @@ pub const UNDER: u32 = 0x7fc5_6571;
 /// without `_full`, the item's tag `023e5a2f`). Slot i is coloured by
 /// preset i of the item's colour preset set ([`SET`], tag `f7b14eb8`).
 pub const UNDER_SET: u32 = 0x1e87_5c1c;
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// One painted hair layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,10 +116,28 @@ fn rgb(v: &Value) -> [u8; 3] {
     [c as u8, (c >> 8) as u8, (c >> 16) as u8]
 }
 
+/// Read a PSO texture-reference sub-struct (`fd0b85d1`): returns the 64-bit
+/// texture hash when its `enable` flag (`0x91053a31`) is `true`, else `0`.
+/// Resolves `0x91053a31` via `field_name` (with hex and `"enable"` fallbacks)
+/// so fresh installs without a field-name dictionary still read every layer.
+fn tex_ref_hash(m: &Value) -> u64 {
+    const ENABLE: u32 = 0x9105_3a31;
+    let enabled = m
+        .get(field_name(ENABLE))
+        .or_else(|| m.get("91053a31"))
+        .or_else(|| m.get("enable"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !enabled {
+        return 0;
+    }
+    m["name"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0)
+}
+
 /// One preset from its decoded record.
 pub fn preset(v: &Value) -> Preset {
     let tex = &v[field_name(0x0055_7ff5)];
-    let texture = tex["name"].as_str().filter(|_| tex["enable"].as_bool() == Some(true)).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
+    let texture = tex_ref_hash(tex);
     let skip = [field_name(0x143a_8221), field_name(0x8846_6a37)];
     let values = v.as_object().into_iter().flatten().filter(|(k, x)| x.is_f64() && !skip.contains(k)).filter_map(|(k, x)| Some((k.clone(), x.as_f64()? as f32))).collect();
     Preset { a: rgb(&v[field_name(0x143a_8221)]), b: rgb(&v[field_name(0x8846_6a37)]), texture, flag: v[field_name(0xe7df_f641)].as_bool().unwrap_or(false), values }
@@ -139,10 +157,7 @@ impl Table {
             let mut v = Vec::new();
             for (slot, h) in [0x115f_f942u32, 0xb308_b4a8, 0xc13c_74b5, 0xeda9_786c].into_iter().enumerate() {
                 let Some(l) = s[field_name(h)]["name"].as_u64().and_then(|n| layers.get(&(n as u32))) else { continue };
-                let tex = |k: String| {
-                    let m = &l[k];
-                    m["name"].as_str().filter(|_| m["enable"].as_bool() == Some(true)).and_then(|x| u64::from_str_radix(x, 16).ok()).unwrap_or(0)
-                };
+                let tex = |k: String| tex_ref_hash(&l[k]);
                 let num = |h: u32, d: f32| l[field_name(h)].as_f64().map_or(d, |x| x as f32);
                 let (mask, direction, detail) = (tex(field_name(crate::meta7a::joaat("mask"))), tex(field_name(0x3395_c260)), tex(field_name(0x3804_9c16)));
                 // the game skips a layer without one of the three
@@ -608,6 +623,32 @@ pub fn bake_under_rgba_with(
     }
     let lin = |x: f32| if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
     let enc = |x: f32| if x < 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+    // Track which UV0 texels belong to any triangle of the mesh so gutter
+    // dilation fills UV seam margins (e.g. the back-of-head center seam)
+    // without bleeding across into adjacent covered UV islands.
+    let mut uv0_occupied = vec![false; w * h];
+    for tri in indices.chunks_exact(3) {
+        let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        if v.iter().any(|&i| i >= uv0.len()) {
+            continue;
+        }
+        let a = v.map(|i| [uv0[i][0] * w as f32, uv0[i][1] * h as f32]);
+        let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let lo = |c: usize| a.iter().map(|p| p[c]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+        let hi = |c: usize, n: usize| (a.iter().map(|p| p[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n.saturating_sub(1));
+        for py in lo(1)..=hi(1, h) {
+            for pxx in lo(0)..=hi(0, w) {
+                let p = [pxx as f32 + 0.5, py as f32 + 0.5];
+                let e = |i: usize, j: usize| ((a[j][0] - a[i][0]) * (p[1] - a[i][1]) - (a[j][1] - a[i][1]) * (p[0] - a[i][0])) / area;
+                if e(1, 2) >= -1e-4 && e(2, 0) >= -1e-4 && e(0, 1) >= -1e-4 {
+                    uv0_occupied[py * w + pxx] = true;
+                }
+            }
+        }
+    }
     let mut acc: std::collections::HashMap<usize, [f32; 4]> = std::collections::HashMap::new();
     let mut done = 0usize;
     for l in layers {
@@ -699,6 +740,42 @@ pub fn bake_under_rgba_with(
                         }
                     }
                 }
+            }
+        }
+        // Dilate painted texels up to 4 pixels into uncovered UV0 gutters so
+        // bilinear filtering and mipmaps along UV seams (such as the back-of-head
+        // vertical seam) do not bleed unpainted skin into the scalp.
+        if !acc.is_empty() {
+            let mut filled = uv0_occupied.clone();
+            let mut frontier: Vec<usize> = acc.keys().copied().collect();
+            for &o in &frontier {
+                filled[o] = true;
+            }
+            for _ in 0..4 {
+                let mut next = Vec::new();
+                for o in frontier {
+                    let val = acc[&o];
+                    let (x, y) = (o % w, o / w);
+                    for (nx, ny) in [
+                        (x.wrapping_sub(1), y),
+                        (x + 1, y),
+                        (x, y.wrapping_sub(1)),
+                        (x, y + 1),
+                    ] {
+                        if nx < w && ny < h {
+                            let j = ny * w + nx;
+                            if !filled[j] {
+                                filled[j] = true;
+                                acc.insert(j, val);
+                                next.push(j);
+                            }
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                frontier = next;
             }
         }
         let mut painted_any = false;
@@ -982,5 +1059,98 @@ mod tests {
         // Diffuse darkened from 220 toward dark hair colour, and overlay has non-zero alpha!
         assert!(px[0] < 160, "expected darkened scalp diffuse, got {}", px[0]);
         assert!(ov[3] > 180, "expected strong scalp overlay alpha, got {}", ov[3]);
+    }
+
+    #[test]
+    fn hex_hash_enable_field_decodes_presets_and_under_layers_without_names_dict() {
+        let f = field_name;
+        // Fresh installs emit hex "91053a31" instead of "enable" in Pso::to_json().
+        let tex = |n: &str| serde_json::json!({"91053a31": true, "name": n});
+        let mut layer = serde_json::json!({ "name": 0x1000_0001u32 });
+        for (k, v) in [
+            (f(crate::meta7a::joaat("mask")), tex("0000000000000011")),
+            (f(0x3395_c260), tex("0000000000000022")),
+            (f(0x3804_9c16), tex("0000000000000033")),
+            (f(0x0a43_bed0), serde_json::json!(0.5)),
+            (f(0x03a9_e780), serde_json::json!(0.0)),
+            (f(0xdc78_6517), serde_json::json!(0.8)),
+            (f(0xe7b3_7fd7), serde_json::json!(true)),
+        ] {
+            layer[k] = v;
+        }
+        let mut set_obj = serde_json::json!({ "name": 0x2000_0002u32 });
+        set_obj[f(0xc13c_74b5)] = serde_json::json!({"name": 0x1000_0001u32});
+        let mut preset_obj = serde_json::json!({
+            "name": 0x3000_0003u32,
+            "143a8221": 0xff0a_0d13u32,
+            "88466a37": 0xff01_0101u32,
+            "e7dff641": false,
+        });
+        preset_obj[f(0x0055_7ff5)] = tex("0000000000000044");
+        let doc = serde_json::json!({
+            "objects": {
+                "090e63b51e875c1c": [set_obj],
+                "9598b7e97fc56571": [layer],
+                "2c87fd416f03dd54": [preset_obj],
+            }
+        });
+        let mut t = Table::default();
+        t.add(&doc);
+        let layers = t.under_layers(0x2000_0002);
+        assert_eq!(layers.len(), 1);
+        assert_eq!((layers[0].mask, layers[0].direction, layers[0].detail), (0x11, 0x22, 0x33));
+        assert_eq!(t.get(0x3000_0003).unwrap().texture, 0x44);
+    }
+
+    #[test]
+    fn bake_under_rgba_dilates_into_uv0_seam_gutters_without_bleeding_into_other_triangles() {
+        // 12x4 image:
+        // - columns 0..2 are an uncovered UV0 seam gutter (left of UV0=0.25)
+        // - columns 3..6 are a scalp triangle (UV0 x in [0.25, 0.50], scalp UV in [0..1])
+        // - columns 6..12 are a non-scalp triangle (UV0 x in [0.50, 1.0], scalp UV out of 0..1)
+        let mut px = vec![220u8; 12 * 4 * 4];
+        for p in px.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        let uv0 = [
+            [0.25, 0.0], [0.50, 0.0], [0.50, 1.0], [0.25, 1.0],
+            [0.50, 0.0], [1.00, 0.0], [1.00, 1.0], [0.50, 1.0],
+        ];
+        let uv_face = [[0.0, 0.0]; 8];
+        let uv_scalp = [
+            [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0],
+            [-1.0, -1.0], [-1.0, -1.0], [-1.0, -1.0], [-1.0, -1.0],
+        ];
+        let idx = [0u32, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let layer = UnderPaint {
+            slot_name: "hair".into(),
+            layer: UnderLayer {
+                slot: 2,
+                mask: 1,
+                direction: 2,
+                detail: 3,
+                lo: 0.0,
+                hi: 0.5,
+                strength: 1.0,
+                tile: 4.0,
+                detail_scale: 4.0,
+                opacity: 0.8,
+                other_uv: true,
+                mirror: [false, false],
+            },
+            a: [0.05, 0.03, 0.02],
+            b: [0.02, 0.01, 0.01],
+        };
+        let painted = bake_under_rgba_with(&mut px, None, 12, 4, true, &uv0, &uv_face, &uv_scalp, &idx, &[layer], |h| match h {
+            1 => Some(UnderTex { w: 2, h: 2, px: vec![0, 255, 0, 255].repeat(4) }),
+            2 => Some(UnderTex { w: 2, h: 2, px: vec![128, 255, 0, 255].repeat(4) }),
+            3 => Some(UnderTex { w: 2, h: 2, px: vec![200, 0, 255, 255].repeat(4) }),
+            _ => None,
+        });
+        assert_eq!(painted, 1);
+        // Uncovered gutter column x=0 (row 2) was dilated from the scalp edge.
+        assert!(px[(2 * 12 + 0) * 4] < 160, "expected gutter x=0 dilated, got {}", px[(2 * 12 + 0) * 4]);
+        // Covered non-scalp triangle column x=8 (row 2) stayed unpainted skin.
+        assert_eq!(px[(2 * 12 + 8) * 4], 220, "must not bleed into occupied non-scalp triangle");
     }
 }

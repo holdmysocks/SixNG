@@ -69,6 +69,20 @@ impl Projection {
             })
             .collect()
     }
+
+    /// Every triangle with a valid `at` UV set (regardless of whether any
+    /// other set is inside): used to distinguish true UV gutters from
+    /// triangles belonging to other regions when dilating a [`crate::peddeco::UvMap`].
+    pub fn at_tris(&self, at: usize) -> Vec<[[f32; 2]; 3]> {
+        let inside = |p: [f32; 2]| (p[0] > OUTSIDE && p[1] > OUTSIDE).then_some(p);
+        self.tris
+            .iter()
+            .filter_map(|t| {
+                let c: Vec<[f32; 2]> = t.iter().filter_map(|k| inside(k.get(at).copied()??)).collect();
+                (c.len() == 3).then(|| [c[0], c[1], c[2]])
+            })
+            .collect()
+    }
 }
 
 /// The projection mesh with this asset id, from the packs.rpf index (the

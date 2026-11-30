@@ -145,7 +145,7 @@ pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4
 
 const VERSION: u32 = 8;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 16;
+pub const BAKE_RULE: u32 = 17;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -1216,6 +1216,51 @@ impl UvMap {
         }
         UvMap { w, h, uv }
     }
+
+    /// Dilate mapped UVs up to `radius` texels into uncovered UV gutters
+    /// (texels not covered by any triangle of `occupied_tris`), so bilinear
+    /// filtering and mipmaps across UV seams (such as the head/torso neck seam
+    /// and back-of-neck center seam) do not sample unpainted skin. Covered
+    /// texels that belong to triangles outside the carried UV set are never
+    /// overwritten.
+    pub fn dilate_gutters(&mut self, occupied_tris: &[[[f32; 2]; 3]], radius: usize) {
+        if radius == 0 || self.w == 0 || self.h == 0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let mut occupied: Vec<bool> = self.uv.iter().map(Option::is_some).collect();
+        for t in occupied_tris {
+            let corners: [Corner; 3] = std::array::from_fn(|k| Corner { at: t[k], colours: [0; 8] });
+            raster(w, h, &corners, |i, _| occupied[i] = true);
+        }
+        let mut frontier: Vec<usize> = self.uv.iter().enumerate().filter_map(|(i, v)| v.map(|_| i)).collect();
+        for _ in 0..radius {
+            let mut next = Vec::new();
+            for i in frontier {
+                let Some(val) = self.uv[i] else { continue };
+                let (x, y) = (i % w, i / w);
+                for (nx, ny) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let j = ny * w + nx;
+                        if !occupied[j] {
+                            occupied[j] = true;
+                            self.uv[j] = Some(val);
+                            next.push(j);
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+    }
 }
 
 /// [`bake`] with a per-texel coverage cap for each layer (`caps[i]` for
@@ -2073,5 +2118,34 @@ mod tests {
         let mid = (4 * 8 + 4) * 4;
         assert!(fabric.rgba[mid] > 230 && fabric.rgba[mid + 1] < 30, "expected red print on center, got {:?}", &fabric.rgba[mid..mid + 4]);
         assert!(overlay[mid] > 230 && overlay[mid + 3] > 230, "expected opaque red overlay on center, got {:?}", &overlay[mid..mid + 4]);
+    }
+
+    #[test]
+    fn uv_map_dilate_gutters_fills_seam_margins_but_stops_at_occupied_triangles() {
+        // 8x4 texture:
+        // - x in [0..2): uncovered UV gutter
+        // - x in [2..5): mapped triangle carrying [0.5, 0.5]
+        // - x in [5..8): occupied triangle NOT in the carried UV set
+        let mapped_tris = [
+            [([0.25, 0.0], [0.5, 0.5]), ([0.625, 0.0], [0.5, 0.5]), ([0.625, 1.0], [0.5, 0.5])],
+            [([0.25, 0.0], [0.5, 0.5]), ([0.625, 1.0], [0.5, 0.5]), ([0.25, 1.0], [0.5, 0.5])],
+        ];
+        let all_tris = [
+            [[0.25, 0.0], [0.625, 0.0], [0.625, 1.0]],
+            [[0.25, 0.0], [0.625, 1.0], [0.25, 1.0]],
+            [[0.625, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            [[0.625, 0.0], [1.0, 1.0], [0.625, 1.0]],
+        ];
+        let mut m = UvMap::new(8, 4, &mapped_tris);
+        assert!(m.uv[0].is_none());
+        assert!(m.uv[2].is_some());
+        assert!(m.uv[6].is_none());
+        m.dilate_gutters(&all_tris, 4);
+        // Uncovered gutter on the left is filled with the nearest seam UV.
+        assert_eq!(m.uv[0], Some([0.5, 0.5]));
+        assert_eq!(m.uv[1], Some([0.5, 0.5]));
+        // Covered triangle on the right (outside the carried UV set) stays None.
+        assert!(m.uv[6].is_none());
+        assert!(m.uv[7].is_none());
     }
 }

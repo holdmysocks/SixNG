@@ -2845,7 +2845,11 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
                 let mut maps: HashMap<(u64, usize, usize), crate::peddeco::UvMap> = HashMap::new();
                 for &(id, at, carry) in projected.iter().flatten().filter(|p| mine(p) && p.1 != p.2) {
                     let Some(Some(m)) = projections.get(&id) else { continue };
-                    maps.entry((id, at, carry)).or_insert_with(|| crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &m.pairs(at, carry)));
+                    maps.entry((id, at, carry)).or_insert_with(|| {
+                        let mut map = crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &m.pairs(at, carry));
+                        map.dilate_gutters(&m.at_tris(at), 8);
+                        map
+                    });
                 }
                 // Garment prints on secondary UV sets (TEXCOORD_1 / TEXCOORD_2)
                 // mapped onto the garment's UV0 fabric texture via its own mesh.
@@ -2853,7 +2857,10 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
                 for &set in garment_uv.iter().flatten() {
                     part_maps.entry(set).or_insert_with(|| {
                         let t = triangles(si, set);
-                        crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &t)
+                        let at_tris: Vec<[[f32; 2]; 3]> = t.iter().map(|tri| [tri[0].0, tri[1].0, tri[2].0]).collect();
+                        let mut map = crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &t);
+                        map.dilate_gutters(&at_tris, 8);
+                        map
                     });
                 }
                 // a projected layer without its mesh is left out (an empty map)
