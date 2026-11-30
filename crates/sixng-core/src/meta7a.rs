@@ -414,6 +414,54 @@ impl<'a> Meta<'a> {
                 }
                 json!(out)
             }
+            // Map (PSO open-addressed flat table, 16 bytes): u32 capacity,
+            // u32 entry count, u64 pool reference to `capacity` consecutive
+            // entry structs ({`6098a50e` key, `063fa3f2` value}); empty slots
+            // have a zero key.
+            0x73 => {
+                let cap = r.u32(p) as usize;
+                let count = r.u32(p + 4) as usize;
+                if count == 0 {
+                    return Some(json!([]));
+                }
+                let Some((h, base)) = self.ptr(r.u64(p + 8)) else { return Some(json!([])) };
+                let Some(esd) = self.structs.get(&h) else {
+                    return Some(json!({"map": count, "struct": format!("{h:08x}")}));
+                };
+                let esz = esd.size as usize;
+                if esz == 0 || cap > 200_000 {
+                    return Some(json!({"map": count, "struct": format!("{h:08x}")}));
+                }
+                let key_m = esd.members.iter().find(|mm| mm.hash == 0x6098_a50e).or_else(|| esd.members.first());
+                let mut out = Vec::with_capacity(count.min(4096));
+                for i in 0..cap {
+                    let eo = base + i * esz;
+                    if eo + esz > r.sys.len() {
+                        break;
+                    }
+                    let occupied = match key_m {
+                        Some(km) => {
+                            let kp = eo + km.off as usize;
+                            match km.ty {
+                                0x16 | 0x17 | 0x08 | 0x4d | 0x4f => r.u64(kp) != 0,
+                                0x44 => r.sys.get(kp + 15).is_some_and(|&b| b & 0x80 != 0) || r.u64(kp) != 0,
+                                _ => r.u32(kp) != 0,
+                            }
+                        }
+                        None => r.u32(eo) != 0,
+                    };
+                    if !occupied {
+                        continue;
+                    }
+                    if let Some(obj) = self.object(h, eo, depth + 1) {
+                        out.push(json!({
+                            "key": obj.get(field_name(0x6098_a50e)),
+                            "value": obj.get(field_name(0x063f_a3f2)),
+                        }));
+                    }
+                }
+                json!(out)
+            }
             // Map (meta, 24 bytes): u64 1, u64 pool reference, u16 count,
             // u16 capacity. The reference points at `count` consecutive entry
             // structs ({`6098a50e` key, `063fa3f2` value}, struct taken from
@@ -478,19 +526,44 @@ impl<'a> Meta<'a> {
             }
             // Half float (2 bytes).
             0x20 => json!(half(r.u16(p))),
-            // Strings: 0x42 a pointer to NUL-terminated text, 0x44 the same
-            // pointer followed by a u16 length (16 bytes).
-            0x42 | 0x44 => match self.ptr(r.u64(p)) {
+            // Strings: 0x42 a pointer to NUL-terminated text; 0x44 an
+            // `atString` (16 bytes) using small-string optimization when byte
+            // 15 has bit 7 set (inline UTF-8 of length `b15 & 0x7f` in bytes
+            // 0..n), otherwise a pool pointer followed by a u16 length.
+            0x42 => match self.ptr(r.u64(p)) {
                 Some((_, o)) => {
-                    let max = if m.ty == 0x44 { r.u16(p + 8) as usize } else { 4096 };
-                    let b = r.sys.get(o..(o + max.min(4096)).min(r.sys.len())).unwrap_or(&[]);
+                    let b = r.sys.get(o..(o + 4096).min(r.sys.len())).unwrap_or(&[]);
                     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
                     json!(String::from_utf8_lossy(&b[..end]))
                 }
                 None => serde_json::Value::Null,
             },
+            0x44 => match self.read_at_string(p) {
+                Some(s) => json!(s),
+                None => serde_json::Value::Null,
+            },
             _ => json!({"type": m.ty, "sub": m.sub, "hex": r.sys.get(p..p + 16).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())}),
         })
+    }
+
+    /// Read a 16-byte `0x44` (`atString`) value at `p`, supporting both
+    /// small-string optimization (`sys[p + 15] & 0x80 != 0`, up to 15 inline
+    /// bytes) and heap pool pointers (`ptr` at `+0`, `u16` byte length at `+8`).
+    pub fn read_at_string(&self, p: usize) -> Option<String> {
+        let r = self.r;
+        if let Some(&b15) = r.sys.get(p + 15) {
+            if b15 & 0x80 != 0 {
+                let n = ((b15 & 0x7f) as usize).min(15);
+                let b = r.sys.get(p..p + n)?;
+                let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                return Some(String::from_utf8_lossy(&b[..end]).into_owned());
+            }
+        }
+        let (_, o) = self.ptr(r.u64(p))?;
+        let max = (r.u16(p + 8) as usize).min(65_536);
+        let b = r.sys.get(o..(o + max).min(r.sys.len()))?;
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        Some(String::from_utf8_lossy(&b[..end]).into_owned())
     }
 
     /// Every field of one object, recursing into embedded structs, pointers
@@ -1428,5 +1501,71 @@ mod tests {
         assert_eq!(render_hint(Some("dn_05b_am_e_frozen_door_blocker_cln"), true), None);
         assert_eq!(render_hint(Some("gmt_01_proxy_shirt"), true), None);
         assert_eq!(render_hint(Some("dn_01_cable_occl_01"), true), None);
+    }
+
+    #[test]
+    fn decodes_0x44_sso_strings_and_0x73_flat_hash_map() {
+        // Build a synthetic PSO Meta with:
+        // - Block 1 (0x10): heap string pool containing "long_heap_string_value\0"
+        // - Block 2 (0x100): flat hash-map entry array of capacity 4 (32 bytes each: u32 Key, 0x44 Item @ +8)
+        // - Block 3 (0x12345678): root object containing a 0x73 map at +0 and an inline SSO 0x44 at +16
+        let mut sys = vec![0u8; 0x200];
+        let heap_str = b"long_heap_string_value\0";
+        sys[0x00..heap_str.len()].copy_from_slice(heap_str);
+
+        // Block 2 at 0x40: 4 slots of 24 bytes each
+        // Slot 0: empty (key = 0)
+        // Slot 1 (0x58): key = 0x1111_2222, item = SSO "short_sso" (9 bytes, b15 = 0x89)
+        sys[0x58..0x5C].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+        sys[0x60..0x69].copy_from_slice(b"short_sso");
+        sys[0x6F] = 0x80 | 9;
+        // Slot 2: empty (key = 0)
+        // Slot 3 (0x88): key = 0x3333_4444, item = heap ptr to blk 1 off 0, len = 22
+        sys[0x88..0x8C].copy_from_slice(&0x3333_4444u32.to_le_bytes());
+        sys[0x90..0x98].copy_from_slice(&1u64.to_le_bytes()); // blk 1, off 0
+        sys[0x98..0x9A].copy_from_slice(&22u16.to_le_bytes());
+
+        // Block 3 at 0xC0 (size 32):
+        // +0x00: 0x73 map { cap=4, count=2, ptr = blk 2 off 0 }
+        sys[0xC0..0xC4].copy_from_slice(&4u32.to_le_bytes());
+        sys[0xC4..0xC8].copy_from_slice(&2u32.to_le_bytes());
+        sys[0xC8..0xD0].copy_from_slice(&2u64.to_le_bytes());
+        // +0x10: 0x44 empty SSO (len 0, b15 = 0x80)
+        sys[0xDF] = 0x80;
+
+        let mut structs = HashMap::new();
+        structs.insert(
+            0x100,
+            StructDef {
+                hash: 0x100,
+                size: 24,
+                members: vec![
+                    Member { hash: 0x6098_a50e, off: 0, ty: 0x4a, sub: 0, reference: 0, extra: 0 },
+                    Member { hash: 0x063f_a3f2, off: 8, ty: 0x44, sub: 0, reference: 0, extra: 0 },
+                ],
+            },
+        );
+        structs.insert(
+            0x1234_5678,
+            StructDef {
+                hash: 0x1234_5678,
+                size: 32,
+                members: vec![
+                    Member { hash: 0xaaaa_1111, off: 0, ty: 0x73, sub: 0, reference: 0, extra: 0 },
+                    Member { hash: 0xbbbb_2222, off: 16, ty: 0x44, sub: 0, reference: 0, extra: 0 },
+                ],
+            },
+        );
+        let r = Resource { sys, gfx: vec![], gfx_base: 0 };
+        let blocks = vec![(0x10, 0x40, 0x00), (0x100, 96, 0x40), (0x1234_5678, 32, 0xC0)];
+        let meta = Meta { r: &r, structs, blocks, pso: true };
+        let obj = meta.object(0x1234_5678, 0xC0, 0).expect("root object");
+        assert_eq!(obj["bbbb2222"], "");
+        let arr = obj["aaaa1111"].as_array().expect("0x73 map array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["key"], 0x1111_2222u64);
+        assert_eq!(arr[0]["value"], "short_sso");
+        assert_eq!(arr[1]["key"], 0x3333_4444u64);
+        assert_eq!(arr[1]["value"], "long_heap_string_value");
     }
 }
