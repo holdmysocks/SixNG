@@ -47,6 +47,7 @@ pub mod groom;
 pub mod cloth;
 pub mod text;
 pub mod gamenames;
+pub mod gameshapes;
 pub mod texusers;
 pub mod facecontrols;
 pub mod facegraph;

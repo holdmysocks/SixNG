@@ -788,6 +788,32 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// Unified world spatial volumes (`GameShape__*` PSOs in levels.rpf),
+    /// volumetric fog profiles (`FogVolumeProfileList`), timecycle modifier
+    /// volumes (`cfa02b8a`), and map regions/locations (`b9a10baf` +
+    /// `GameShape__Data__LocationNameLoopkup`). Decodes all 8 shape primitives
+    /// (OBB, AABB, Sphere, Ellipsoid, Capsule, Cylinder, Poly, Compound),
+    /// recovers layer filenames from `GameShape__LayerDef`, resolves placed
+    /// volumetric fog volumes (`GameShape__Data__Fog`) and timecycle modifiers.
+    /// With -o writes <out>/gameshapes/{fog_profiles.json,layers.jsonl,
+    /// fog_volumes.jsonl,tc_volumes.jsonl,locations.jsonl} (and nodes.jsonl with --all).
+    #[command(name = "gameshapes")]
+    GameShapes {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long)]
+        bbox: Option<String>,
+        /// Filter nodes written to nodes.jsonl by component name or 8-hex struct hash.
+        #[arg(long)]
+        component: Option<String>,
+        /// Also write every matching GameShape__Node to nodes.jsonl.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Water system export: the water fog atlas (scattering and extinction,
     /// textures.rpf), the water height map and the shoreline wave grid
     /// (levels.rpf), each placed on its 32 x 66 grid of 512 m cells; the
@@ -3494,6 +3520,27 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 out.print(&json!({"ok": true, "result": res}));
             }
+        }
+        Cmd::GameShapes { archive, bbox, component, all, out: po } => {
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let o = sixng_core::gameshapes::Options {
+                archive: archive.clone(),
+                bbox: bbox_arr,
+                component: component.clone(),
+                write_all_nodes: *all,
+            };
+            let r = sixng_core::gameshapes::export(&ws, po.as_deref(), &o)?;
+            out.print(&json!({"ok": true, "result": r}));
         }
         Cmd::Water { fog_px, height_px, shore_px, height_tiles, inland, pools, detail, out: po } => {
             for (n, v, max) in [("--fog-px", *fog_px, 128), ("--height-px", *height_px, 512), ("--shore-px", *shore_px, 256)] {
