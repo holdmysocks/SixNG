@@ -713,12 +713,28 @@ const UNRESOLVED: &str = "not in the install: no store or resource holds this ha
 /// tint), as linear RGBA8 for glTF COLOR_0. Indices past the palette are
 /// white (no tint).
 fn tint_colours(palette: &[[u8; 4]], colours: &[[u8; 4]]) -> Vec<[u8; 4]> {
+    tint_colours_row(palette, colours, 0)
+}
+
+fn tint_colours_row(palette: &[[u8; 4]], colours: &[[u8; 4]], tint_row: u32) -> Vec<[u8; 4]> {
+    let (row_len, rows) = texture::tint_layout(palette.len() as u32);
+    let row = if rows > 0 { tint_row.min(rows - 1) } else { 0 };
+    let base = (row as usize) * (row_len as usize);
     let lin = |v: u8| {
         let c = v as f32 / 255.0;
         let l = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
         (l * 255.0 + 0.5) as u8
     };
-    colours.iter().map(|c| palette.get(c[2] as usize).map_or([255; 4], |p| [lin(p[0]), lin(p[1]), lin(p[2]), 255])).collect()
+    colours
+        .iter()
+        .map(|c| {
+            let idx = base + (c[2] as usize);
+            palette
+                .get(idx)
+                .or_else(|| palette.get(c[2] as usize))
+                .map_or([255; 4], |p| [lin(p[0]), lin(p[1]), lin(p[2]), 255])
+        })
+        .collect()
 }
 
 /// Classification of a shader, corrected by its base-colour texture: an
@@ -2018,6 +2034,42 @@ pub(crate) struct BuiltDrawable {
     head: Option<(Vec<crate::drawable::Shader>, serde_json::Value)>,
     /// Garment/accessory shaping rigs applied to this drawable's helper bones.
     pub garment_rigs: Vec<String>,
+}
+
+impl BuiltDrawable {
+    /// Re-bake vertex tint `COLOR_0` for a placed entity's `tint_row` (> 0).
+    /// Returns `None` if no material on this drawable uses a multi-row tint palette.
+    pub(crate) fn re_tint_groups(&self, groups: &[crate::gltf::NodeGroup], tint_row: u32) -> Option<Vec<crate::gltf::NodeGroup>> {
+        if tint_row == 0 {
+            return None;
+        }
+        let has_palette = groups.iter().flat_map(|g| &g.prims).any(|p| {
+            p.material
+                .and_then(|s| self.shader_tex.get(s))
+                .filter(|st| st.vehicle_palette.is_none() && st.ped_tint.is_none() && st.weapon_preset.is_none())
+                .and_then(|st| st.tint_palette.as_ref())
+                .is_some_and(|pal| texture::tint_layout(pal.len() as u32).1 > 1)
+                && p.colors.is_some()
+        });
+        if !has_palette {
+            return None;
+        }
+        let mut out = groups.to_vec();
+        for g in &mut out {
+            for p in &mut g.prims {
+                if let (Some(pal), Some(c)) = (
+                    p.material
+                        .and_then(|s| self.shader_tex.get(s))
+                        .filter(|st| st.vehicle_palette.is_none() && st.ped_tint.is_none() && st.weapon_preset.is_none())
+                        .and_then(|st| st.tint_palette.as_ref()),
+                    &p.colors,
+                ) {
+                    p.tint = Some(tint_colours_row(pal, c, tint_row));
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Decode a drawable's geometry, skin and materials. Texture URIs are

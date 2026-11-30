@@ -462,6 +462,55 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Assemble and export a complete MLO building interior (shell + all placed
+    /// room props in place) as a single instanced GLB (plus optional OBJ/MTL and
+    /// scene.json): <out>/interiors/<slug>/. Use `--list` (with optional
+    /// `--filter <name>`) to browse all MLO interiors and find a file id or name.
+    InteriorExport {
+        /// Interior query: exact `levels.rpf@<hex>` id, hex offset, archetype
+        /// hash, or unique substring match on interior/room/shell/prop name.
+        /// Omit (or pass `--list`) to list discoverable interiors.
+        query: Option<String>,
+        /// Archive to scan for MLO interiors (default levels).
+        #[arg(long, default_value = "levels")]
+        archive: String,
+        /// List discoverable MLO interiors instead of exporting one.
+        #[arg(long)]
+        list: bool,
+        /// Substring filter for `--list` (matches file id, archetype/shell/room/entity-set/prop names).
+        #[arg(long)]
+        filter: Option<String>,
+        /// Include only matching room(s) (repeatable; substring match on room name, hash, or index).
+        #[arg(long)]
+        room: Vec<String>,
+        /// Include matching optional entity set(s) (repeatable; default excludes optional entity sets).
+        #[arg(long)]
+        entity_set: Vec<String>,
+        /// Include all optional entity sets (placed under separate `EntitySet_*` scene nodes).
+        #[arg(long)]
+        all_entity_sets: bool,
+        /// Also include `render: false` proxy/placeholder shells (filtered out by default).
+        #[arg(long)]
+        include_proxies: bool,
+        /// Place the interior in RAGE world space using its `CMloInstanceDef` transform.
+        #[arg(long)]
+        world: bool,
+        /// World instance index when `--world` is set (default 0).
+        #[arg(long, default_value_t = 0)]
+        instance: usize,
+        /// Also write merged Wavefront `.obj` + `.mtl` alongside the `.glb`.
+        #[arg(long)]
+        obj: bool,
+        /// Skip decoding/writing PNG textures (geometry-only fast export).
+        #[arg(long)]
+        no_textures: bool,
+        /// Drawable LOD level to export (e.g. `0`, `1`; omit for highest-detail LOD).
+        #[arg(long)]
+        lod: Option<String>,
+        /// Output directory (required when exporting; optional with `--list` to also write catalog.json).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Run world-data steps with default selections (same as the GUI buttons): placements, batches, collision, navmesh, paths, lights, interiors, surfaces, or "all" in that order.
     World {
         /// Step id or "all".
@@ -3124,6 +3173,72 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let (n, ok, mlos) = export::export_interiors(&a, &sel, &ix.entries, po, pr)?;
             out.print(&json!({"ok": true, "archive": a.id, "scanned": sel.len(), "instances": n, "resolved": ok, "interior_archetypes": mlos,
                 "seconds": t.elapsed().as_secs_f64(), "index": po.join("placements").join(a.id.trim_end_matches(".rpf")).join("interiors.jsonl")}));
+        }
+        Cmd::InteriorExport {
+            query,
+            archive,
+            list,
+            filter,
+            room,
+            entity_set,
+            all_entity_sets,
+            include_proxies,
+            world,
+            instance,
+            obj,
+            no_textures,
+            lod,
+            out: po,
+        } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let t = Instant::now();
+            if *list || query.is_none() {
+                let names = export::model_names(&ws);
+                let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+                let catalog = sixng_core::interior_export::scan_catalog(&ws, &a, &entries, &names, po.as_deref());
+                let effective_filter = filter.as_deref().or(query.as_deref());
+                let matched = sixng_core::interior_export::filter_catalog(&catalog, effective_filter);
+                if let Some(po) = po {
+                    let dir = po.join("interiors");
+                    std::fs::create_dir_all(&dir)?;
+                    let cpath = dir.join("catalog.json");
+                    sixng_core::atomic::write(&cpath, serde_json::to_vec_pretty(&matched)?)?;
+                }
+                out.print(&json!({
+                    "ok": true,
+                    "archive": a.id,
+                    "total_interiors": catalog.len(),
+                    "matched": matched.len(),
+                    "seconds": t.elapsed().as_secs_f64(),
+                    "interiors": matched,
+                }));
+            } else {
+                let q = query.as_deref().unwrap();
+                let po = po.as_ref().ok_or_else(|| anyhow::anyhow!("--out <DIR> is required when exporting an interior (or pass --list to browse)"))?;
+                let lod_sel = match lod.as_deref() {
+                    Some(s) => export::LodSelection::parse(s).map_err(|e| anyhow::anyhow!(e))?,
+                    None => export::LodSelection::Default,
+                };
+                let opts = sixng_core::interior_export::InteriorExportOptions {
+                    out: po.clone(),
+                    rooms: room.clone(),
+                    entity_sets: entity_set.clone(),
+                    all_entity_sets: *all_entity_sets,
+                    include_proxies: *include_proxies,
+                    world: *world,
+                    instance: *instance,
+                    obj: *obj,
+                    no_textures: *no_textures,
+                    lod: lod_sel,
+                };
+                let res = sixng_core::interior_export::export_interior(&ws, &a, &ix, q, &opts)?;
+                out.print(&json!({
+                    "ok": true,
+                    "seconds": t.elapsed().as_secs_f64(),
+                    "result": res,
+                }));
+            }
         }
         Cmd::World { step, out: po } => {
             let steps: Vec<&str> = if step == "all" { sixng_core::world::STEPS.iter().map(|s| s.0).collect() } else { vec![step.as_str()] };

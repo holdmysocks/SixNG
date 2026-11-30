@@ -78,6 +78,7 @@ pub mod gaps;
 pub mod lodlinks;
 pub mod bink;
 pub mod interiorents;
+pub mod interior_export;
 pub mod pso;
 pub mod rbf;
 pub mod uiflow;

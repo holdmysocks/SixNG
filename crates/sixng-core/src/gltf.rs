@@ -221,6 +221,7 @@ pub struct NodeGroup {
     pub prims: Vec<TriPrim>,
 }
 
+#[derive(Clone)]
 pub struct Material {
     pub name: String,
     /// Relative URI of a base-colour image, if resolved.
@@ -742,6 +743,303 @@ fn extensions_used(materials: &Value) -> Vec<String> {
     used.sort();
     used.dedup();
     used
+}
+
+/// One unique reusable static model inside an assembled multi-instance glTF scene.
+pub struct SceneAsset {
+    pub name: String,
+    pub groups: Vec<NodeGroup>,
+    pub materials: Vec<Material>,
+}
+
+/// One placed instance of a [`SceneAsset`] inside an assembled glTF scene.
+pub struct SceneInstance {
+    pub name: String,
+    /// Index into `assets`.
+    pub asset: usize,
+    /// Parent group node name (e.g. `"Room_main_floor"` or `"EntitySet_bar"`).
+    pub group: String,
+    /// glTF Y-up translation.
+    pub translation: [f32; 3],
+    /// glTF Y-up unit quaternion `(x, y, z, w)`.
+    pub rotation: [f32; 4],
+    /// glTF Y-up scale `(sx, sy, sz)`.
+    pub scale: [f32; 3],
+    pub extras: Value,
+}
+
+/// Optional transform applied to the scene's root node (e.g. MLO world transform).
+#[derive(Debug, Clone, Copy)]
+pub struct SceneRootTransform {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
+    let len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !len2.is_finite() || len2 < 1e-12 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        let inv = 1.0 / len2.sqrt();
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    }
+}
+
+fn clean_vec3(v: [f32; 3], fallback: f32) -> [f32; 3] {
+    [
+        if v[0].is_finite() { v[0] } else { fallback },
+        if v[1].is_finite() { v[1] } else { fallback },
+        if v[2].is_finite() { v[2] } else { fallback },
+    ]
+}
+
+/// Build an assembled multi-instance glTF 2.0 GLB scene.
+///
+/// Each [`SceneAsset`] has its geometry and materials written once into the GLB
+/// (with shared texture/image deduplication by URI), and every [`SceneInstance`]
+/// references that mesh via a lightweight glTF node with its exact transform,
+/// organized under named group nodes (`Room_*`, `EntitySet_*`, etc.).
+pub fn scene_glb(
+    name: &str,
+    assets: &[SceneAsset],
+    instances: &[SceneInstance],
+    root_transform: Option<SceneRootTransform>,
+    extras: Value,
+) -> Vec<u8> {
+    let mut b = Builder::default();
+    let mut images: Vec<Value> = Vec::new();
+    let mut textures: Vec<Value> = Vec::new();
+    let mut img_cache: std::collections::HashMap<String, usize> = Default::default();
+    let mut tex_cache: std::collections::HashMap<(String, bool), usize> = Default::default();
+
+    let mut add_tex = |uri: &str, clamp: bool, images: &mut Vec<Value>, textures: &mut Vec<Value>| -> usize {
+        let key = (uri.to_string(), clamp);
+        if let Some(&idx) = tex_cache.get(&key) {
+            return idx;
+        }
+        let img_idx = *img_cache.entry(uri.to_string()).or_insert_with(|| {
+            images.push(json!({"uri": uri}));
+            images.len() - 1
+        });
+        let mut t = json!({"source": img_idx});
+        if clamp {
+            t["sampler"] = json!(1);
+        }
+        textures.push(t);
+        let idx = textures.len() - 1;
+        tex_cache.insert(key, idx);
+        idx
+    };
+
+    let mut mats: Vec<Value> = Vec::new();
+    let mut meshes: Vec<Value> = Vec::new();
+    // Per asset: Option<gltf mesh index>
+    let mut asset_mesh: Vec<Option<usize>> = Vec::with_capacity(assets.len());
+
+    for asset in assets {
+        let mat_base = mats.len();
+        for m in &asset.materials {
+            let mut pbr = json!({"metallicFactor": 0.0, "roughnessFactor": 0.8});
+            if let Some(uri) = &m.base_color_uri {
+                let clamp = m.extras["clamp"] == true;
+                let ti = add_tex(uri, clamp, &mut images, &mut textures);
+                pbr["baseColorTexture"] = json!({"index": ti});
+                if let Some(n) = m.extras["base_uv"].as_u64().filter(|&n| n != 0) {
+                    pbr["baseColorTexture"]["texCoord"] = json!(n);
+                }
+            }
+            let mut mat = json!({"name": m.name, "doubleSided": true, "pbrMetallicRoughness": pbr, "extras": m.extras});
+            if let Some(uri) = &m.normal_uri {
+                let ti = add_tex(uri, false, &mut images, &mut textures);
+                mat["normalTexture"] = json!({"index": ti});
+            }
+            if let Some(o) = m.gltf.as_object() {
+                for (k, v) in o {
+                    if k == "pbrMetallicRoughness" {
+                        if let Some(po) = v.as_object() {
+                            for (pk, pv) in po {
+                                mat["pbrMetallicRoughness"][pk] = pv.clone();
+                            }
+                        }
+                    } else {
+                        mat[k] = v.clone();
+                    }
+                }
+            }
+            if let Some(uri) = mat["pbrMetallicRoughness"]["metallicRoughnessTexture"]["uri"].as_str().map(|u| u.to_string()) {
+                let ti = add_tex(&uri, false, &mut images, &mut textures);
+                mat["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({"index": ti});
+            }
+            if let Some(uri) = mat["occlusionTexture"]["uri"].as_str().map(|u| u.to_string()) {
+                let ti = add_tex(&uri, false, &mut images, &mut textures);
+                let st = mat["occlusionTexture"]["strength"].clone();
+                mat["occlusionTexture"] = json!({"index": ti, "strength": st});
+            }
+            for (ext, key) in [
+                ("KHR_materials_diffuse_transmission", "diffuseTransmissionTexture"),
+                ("KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture"),
+                ("KHR_materials_clearcoat", "clearcoatTexture"),
+                ("KHR_materials_iridescence", "iridescenceThicknessTexture"),
+            ] {
+                if let Some(uri) = mat["extensions"][ext][key]["uri"].as_str().map(|u| u.to_string()) {
+                    let ti = add_tex(&uri, false, &mut images, &mut textures);
+                    mat["extensions"][ext][key] = json!({"index": ti});
+                }
+            }
+            if let Some(uri) = mat["emissiveTexture"]["uri"].as_str().map(|u| u.to_string()) {
+                let ti = add_tex(&uri, false, &mut images, &mut textures);
+                mat["emissiveTexture"] = json!({"index": ti});
+            } else if mat["emissiveTexture"] == "base" {
+                match mat["pbrMetallicRoughness"]["baseColorTexture"].get("index").cloned() {
+                    Some(i) => mat["emissiveTexture"] = json!({"index": i}),
+                    None => {
+                        let o = mat.as_object_mut().unwrap();
+                        o.remove("emissiveTexture");
+                        o.remove("emissiveFactor");
+                        if let Some(x) = o.get_mut("extensions").and_then(|x| x.as_object_mut()) {
+                            x.remove("KHR_materials_emissive_strength");
+                        }
+                        if o.get("extensions").and_then(|x| x.as_object()).is_some_and(|x| x.is_empty()) {
+                            o.remove("extensions");
+                        }
+                    }
+                }
+            }
+            mats.push(mat);
+        }
+
+        let mut prims_json: Vec<Value> = Vec::new();
+        for g in &asset.groups {
+            for p in &g.prims {
+                if p.positions.is_empty() || p.indices.is_empty() {
+                    continue;
+                }
+                let pos: Vec<[f32; 3]> = p.positions.iter().map(|&v| yup(v)).collect();
+                let mut attrs = json!({"POSITION": b.vec3(&pos, true)});
+                if let Some(n) = &p.normals {
+                    let n: Vec<[f32; 3]> = n.iter().map(|&v| yup(v)).collect();
+                    attrs["NORMAL"] = json!(b.vec3(&n, false));
+                    if let Some(t) = &p.tangents {
+                        let t: Vec<[f32; 4]> = t
+                            .iter()
+                            .map(|v| {
+                                let y = yup([v[0], v[1], v[2]]);
+                                [y[0], y[1], y[2], v[3]]
+                            })
+                            .collect();
+                        attrs["TANGENT"] = json!(b.vec4(&t));
+                    }
+                }
+                for (k, uv) in p.uvs.iter().enumerate() {
+                    attrs[format!("TEXCOORD_{k}")] = json!(b.vec2(uv));
+                }
+                if let Some(c) = &p.colors {
+                    attrs["_COLOR0"] = json!(b.rgba8(c));
+                }
+                if let Some(c) = &p.colors1 {
+                    attrs["_COLOR1"] = json!(b.rgba8(c));
+                }
+                if let Some(c) = &p.regions {
+                    attrs["_REGION"] = json!(b.rgba8(c));
+                }
+                if let Some(t) = &p.tint {
+                    attrs["COLOR_0"] = json!(b.rgba8(t));
+                }
+                let mut prim = json!({"attributes": attrs, "indices": b.indices(&p.indices), "mode": 4});
+                if let Some(m) = p.material.filter(|&m| m < asset.materials.len()) {
+                    prim["material"] = json!(mat_base + m);
+                }
+                prims_json.push(prim);
+            }
+        }
+        if prims_json.is_empty() {
+            asset_mesh.push(None);
+        } else {
+            meshes.push(json!({"name": asset.name, "primitives": prims_json}));
+            asset_mesh.push(Some(meshes.len() - 1));
+        }
+    }
+
+    let mut nodes: Vec<Value> = Vec::new();
+    // Group name -> list of child node indices, preserving first-seen order.
+    let mut group_order: Vec<String> = Vec::new();
+    let mut group_children: std::collections::HashMap<String, Vec<usize>> = Default::default();
+
+    for inst in instances {
+        let Some(Some(mesh_idx)) = asset_mesh.get(inst.asset) else {
+            continue;
+        };
+        let t = clean_vec3(inst.translation, 0.0);
+        let r = normalize_quat(inst.rotation);
+        let s = clean_vec3(inst.scale, 1.0);
+        let mut nd = json!({
+            "name": inst.name,
+            "mesh": mesh_idx,
+            "translation": t,
+            "rotation": r,
+            "scale": s,
+        });
+        if !inst.extras.is_null() {
+            nd["extras"] = inst.extras.clone();
+        }
+        nodes.push(nd);
+        let idx = nodes.len() - 1;
+        if !group_children.contains_key(&inst.group) {
+            group_order.push(inst.group.clone());
+        }
+        group_children.entry(inst.group.clone()).or_default().push(idx);
+    }
+
+    let mut root_children: Vec<usize> = Vec::new();
+    for gname in group_order {
+        if let Some(ch) = group_children.remove(&gname) {
+            if !ch.is_empty() {
+                nodes.push(json!({"name": gname, "children": ch}));
+                root_children.push(nodes.len() - 1);
+            }
+        }
+    }
+
+    let mut root_node = json!({"name": name, "children": root_children});
+    if let Some(rt) = root_transform {
+        root_node["translation"] = json!(clean_vec3(rt.translation, 0.0));
+        root_node["rotation"] = json!(normalize_quat(rt.rotation));
+        root_node["scale"] = json!(clean_vec3(rt.scale, 1.0));
+    }
+    nodes.push(root_node);
+    let root = nodes.len() - 1;
+
+    let mut doc = json!({
+        "asset": {"version": "2.0", "generator": "sixng-extractor"},
+        "scene": 0,
+        "scenes": [{"name": name, "nodes": [root], "extras": extras}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": mats,
+        "accessors": b.accessors,
+        "bufferViews": b.views,
+        "buffers": [{"byteLength": b.bin.len()}],
+    });
+    let used = extensions_used(&doc["materials"]);
+    if !used.is_empty() {
+        doc["extensionsUsed"] = json!(used);
+    }
+    if !images.is_empty() {
+        doc["images"] = json!(images);
+        let clamped = textures.iter().any(|t| t["sampler"] == 1);
+        for t in &mut textures {
+            if t["sampler"].is_null() {
+                t["sampler"] = json!(0);
+            }
+        }
+        doc["textures"] = json!(textures);
+        doc["samplers"] = json!([{"wrapS": 10497, "wrapT": 10497}]);
+        if clamped {
+            doc["samplers"].as_array_mut().unwrap().push(json!({"wrapS": 33071, "wrapT": 33071}));
+        }
+    }
+    pack(&doc, b.bin)
 }
 
 /// Build a line GLB: one node with line segments (mode 1, `segments` =
