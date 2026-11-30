@@ -226,9 +226,373 @@ pub fn write_hillshade(m: &HeightMap, path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Dual-plane world height map (`PAMH` / little-endian `HMAP`, the GTA V
+/// `CWorldHeightMap` / `heightmap.dat` successor).
+///
+/// Present in two forms in the retail archives:
+/// - `common.rpf`: one coarse global overview (`144 × 164` = `128 m/sample`
+///   over `[-13312, -9728, -302] .. [5120, 11264, 404]`, `36 × 41` tiles of
+///   `4 × 4` samples each).
+/// - `levels.rpf`: `1,476` tiled `512 × 512 m` blocks (`36 × 41` grid,
+///   `64 × 64` = `8 m/sample`, `8,748` bytes each), stitching seamlessly into
+///   a `2,304 × 2,624` whole-world dual-plane height map.
+///
+/// Binary layout (little endian, 44-byte header):
+///
+/// | offset | type      | meaning                                              |
+/// |--------|-----------|------------------------------------------------------|
+/// | 0x00   | 4 bytes   | magic `PAMH`                                         |
+/// | 0x04   | u8        | version (`1`)                                        |
+/// | 0x05   | 7 bytes   | tile tag / flags                                     |
+/// | 0x0C   | u16 × 2   | width, height in samples                             |
+/// | 0x10   | 6 × f32   | world box: min x, y, z, max x, y, z (metres)         |
+/// | 0x28   | u32       | payload bytes after header (`height * 8 + 2 * N`)    |
+/// | 0x2C   | rows × 8  | per row: u16 first column, u16 count, i32 offset     |
+/// | …      | u8 × N    | plane 0: **max** height (rooftops, canopy, bridges)  |
+/// | …      | u8 × N    | plane 1: **min** height (terrain, ground, seabed)    |
+///
+/// Row 0 is the south edge (`min_y`), column 0 the west edge (`min_x`); row
+/// offsets are pre-biased by `-first_col` identically to `MHIU`. Any trailing
+/// bytes after `0x2C + data_size` (e.g. a concatenated XML stream in the
+/// carved `common.rpf` entry) are ignored.
+pub const HMAP_MAGIC: &[u8; 4] = b"PAMH";
+
+#[derive(Debug, Clone)]
+pub struct Hmap {
+    pub version: u8,
+    pub tag: [u8; 7],
+    pub width: usize,
+    pub height: usize,
+    /// min x, y, z
+    pub min: [f32; 3],
+    /// max x, y, z
+    pub max: [f32; 3],
+    /// Plane 0: upper envelope (max height: rooftops, bridges, canopy, water).
+    /// Row-major, row 0 = south.
+    pub max_samples: Vec<u8>,
+    /// Plane 1: lower envelope (min height: terrain, ground, seabed).
+    /// Row-major, row 0 = south.
+    pub min_samples: Vec<u8>,
+    /// Number of stored cells per plane.
+    pub stored: usize,
+}
+
+pub fn is_hmap(b: &[u8]) -> bool {
+    b.len() >= HEADER && &b[..4] == HMAP_MAGIC
+}
+
+pub fn decode_hmap(b: &[u8]) -> Result<Hmap> {
+    if !is_hmap(b) {
+        bail!("not a PAMH height map");
+    }
+    let version = b[4];
+    let tag: [u8; 7] = b[5..12].try_into().unwrap();
+    let width = u16_at(b, 0x0C) as usize;
+    let height = u16_at(b, 0x0E) as usize;
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        bail!("PAMH size {width}x{height} out of range");
+    }
+    let min = [f32_at(b, 0x10), f32_at(b, 0x14), f32_at(b, 0x18)];
+    let max = [f32_at(b, 0x1C), f32_at(b, 0x20), f32_at(b, 0x24)];
+    let size = u32_at(b, 0x28) as usize;
+    let row_bytes = height * 8;
+    if size < row_bytes || b.len() < HEADER + size {
+        bail!("PAMH truncated: {} bytes, header says {}", b.len(), HEADER + size);
+    }
+    let sample_bytes = size - row_bytes;
+    if sample_bytes % 2 != 0 {
+        bail!("PAMH dual-plane payload has odd byte count {sample_bytes}");
+    }
+    let plane_len = sample_bytes / 2;
+    let data = &b[HEADER + row_bytes..HEADER + size];
+    let plane0 = &data[..plane_len];
+    let plane1 = &data[plane_len..];
+
+    let mut max_samples = vec![0u8; width * height];
+    let mut min_samples = vec![0u8; width * height];
+    let mut stored = 0usize;
+    for r in 0..height {
+        let o = HEADER + r * 8;
+        let first = u16_at(b, o) as usize;
+        let count = u16_at(b, o + 2) as usize;
+        let off = u32_at(b, o + 4) as i32 as i64;
+        if count == 0 {
+            continue;
+        }
+        let start = off + first as i64;
+        if first + count > width || start < 0 || start as usize + count > plane_len {
+            bail!("PAMH row {r} out of range");
+        }
+        let s = start as usize;
+        let dst = r * width + first..r * width + first + count;
+        max_samples[dst.clone()].copy_from_slice(&plane0[s..s + count]);
+        min_samples[dst].copy_from_slice(&plane1[s..s + count]);
+        stored += count;
+    }
+    Ok(Hmap { version, tag, width, height, min, max, max_samples, min_samples, stored })
+}
+
+impl Hmap {
+    /// Metres per sample along x and y.
+    pub fn cell(&self) -> [f32; 2] {
+        [(self.max[0] - self.min[0]) / self.width as f32, (self.max[1] - self.min[1]) / self.height as f32]
+    }
+    /// Metres per sample step.
+    pub fn step(&self) -> f32 {
+        (self.max[2] - self.min[2]) / 255.0
+    }
+    pub fn z(&self, v: u8) -> f32 {
+        self.min[2] + v as f32 * self.step()
+    }
+    /// Quantized byte closest to sea level (`z = 0 m`).
+    pub fn sea_byte(&self) -> u8 {
+        if self.max[2] <= self.min[2] {
+            return 0;
+        }
+        ((-self.min[2]) / (self.max[2] - self.min[2]) * 255.0).ceil().clamp(0.0, 255.0) as u8
+    }
+    fn at_plane(&self, plane: &[u8], x: f32, y: f32) -> Option<f32> {
+        let [cx, cy] = self.cell();
+        let c = ((x - self.min[0]) / cx).floor();
+        let r = ((y - self.min[1]) / cy).floor();
+        if c < 0.0 || r < 0.0 || c as usize >= self.width || r as usize >= self.height {
+            return None;
+        }
+        Some(self.z(plane[r as usize * self.width + c as usize]))
+    }
+    /// Nearest upper-envelope (max) height at world `(x, y)`.
+    pub fn at_max(&self, x: f32, y: f32) -> Option<f32> {
+        self.at_plane(&self.max_samples, x, y)
+    }
+    /// Nearest lower-envelope (min / ground / seabed) height at world `(x, y)`.
+    pub fn at_min(&self, x: f32, y: f32) -> Option<f32> {
+        self.at_plane(&self.min_samples, x, y)
+    }
+    fn sample_plane(&self, plane: &[u8], x: f32, y: f32) -> Option<f32> {
+        let [cx, cy] = self.cell();
+        let fx = (x - self.min[0]) / cx - 0.5;
+        let fy = (y - self.min[1]) / cy - 0.5;
+        if fx < -0.5 || fy < -0.5 || fx > self.width as f32 - 0.5 || fy > self.height as f32 - 0.5 {
+            return None;
+        }
+        let (c0, r0) = (fx.floor().max(0.0) as usize, fy.floor().max(0.0) as usize);
+        let (c1, r1) = ((c0 + 1).min(self.width - 1), (r0 + 1).min(self.height - 1));
+        let (tx, ty) = ((fx - c0 as f32).clamp(0.0, 1.0), (fy - r0 as f32).clamp(0.0, 1.0));
+        let s = |c: usize, r: usize| self.z(plane[r * self.width + c]);
+        let h = (s(c0, r0) * (1.0 - tx) + s(c1, r0) * tx) * (1.0 - ty) + (s(c0, r1) * (1.0 - tx) + s(c1, r1) * tx) * ty;
+        Some(h)
+    }
+    /// Bilinear upper-envelope (max) height at world `(x, y)`.
+    pub fn sample_max(&self, x: f32, y: f32) -> Option<f32> {
+        self.sample_plane(&self.max_samples, x, y)
+    }
+    /// Bilinear lower-envelope (min / ground / seabed) height at world `(x, y)`.
+    pub fn sample_min(&self, x: f32, y: f32) -> Option<f32> {
+        self.sample_plane(&self.min_samples, x, y)
+    }
+    /// Convert the upper (`max`) and lower (`min`) planes into `HeightMap`
+    /// structs for PNG export, hillshading, and collision checking.
+    pub fn to_height_maps(&self) -> (HeightMap, HeightMap) {
+        let sea = self.sea_byte();
+        let mk = |samples: Vec<u8>| HeightMap {
+            version: self.version as u16,
+            width: self.width,
+            height: self.height,
+            min: self.min,
+            max: self.max,
+            fill: sea,
+            unknown: [0; 3],
+            samples,
+            stored: self.stored,
+        };
+        (mk(self.max_samples.clone()), mk(self.min_samples.clone()))
+    }
+}
+
+/// Every `PAMH` dual-plane height map in an indexed archive (`common` for the
+/// global 128 m overview, `levels` for the 1,476 tiled 8 m blocks), in archive
+/// order, with entry id.
+pub fn load_hmaps(ws: &crate::export::Workspace, archive: &str) -> Result<Vec<(String, Hmap)>> {
+    use rayon::prelude::*;
+    let a = ws.resolve(archive)?;
+    let ix = ws.load_index(&a)?;
+    let cand: Vec<&crate::scan::Entry> = ix
+        .entries
+        .iter()
+        .filter(|e| {
+            e.kind == crate::classify::Kind::Bin
+                && e.usize >= HEADER as u64
+                && (e.sub == "484d4150" || e.sub.is_empty())
+        })
+        .collect();
+    let mut rows: Vec<(u64, String, Hmap)> = cand
+        .par_iter()
+        .filter_map(|e| {
+            let b = crate::scan::read_entry(&a.path, e).ok()?;
+            if !is_hmap(&b) {
+                return None;
+            }
+            decode_hmap(&b).ok().map(|h| (e.off, e.id.clone(), h))
+        })
+        .collect();
+    rows.sort_by_key(|x| x.0);
+    Ok(rows.into_iter().map(|(_, id, h)| (id, h)).collect())
+}
+
+/// Metadata summary of a stitched `PAMH` tile mosaic.
+#[derive(Debug, Clone)]
+pub struct HmapMosaic {
+    pub map: Hmap,
+    pub tiles: usize,
+    pub grid: [usize; 2],
+    pub tile_size: [f32; 2],
+}
+
+/// Stitch a set of uniform-resolution `PAMH` tiles (such as the `36 × 41`
+/// `512 m` tiles of `levels.rpf`) into one contiguous dual-plane `Hmap`.
+pub fn stitch_hmaps(tiles: &[(String, Hmap)]) -> Result<HmapMosaic> {
+    if tiles.is_empty() {
+        bail!("no PAMH tiles to stitch");
+    }
+    let first = &tiles[0].1;
+    let [cx, cy] = first.cell();
+    if cx <= 0.0 || cy <= 0.0 {
+        bail!("invalid PAMH tile cell size {cx}x{cy}");
+    }
+    let tw = first.max[0] - first.min[0];
+    let th = first.max[1] - first.min[1];
+    let (mut min_x, mut min_y, mut min_z) = (f32::INFINITY, f32::INFINITY, first.min[2]);
+    let (mut max_x, mut max_y, mut max_z) = (f32::NEG_INFINITY, f32::NEG_INFINITY, first.max[2]);
+    for (id, t) in tiles {
+        let [tcx, tcy] = t.cell();
+        if (tcx - cx).abs() > 1e-3 || (tcy - cy).abs() > 1e-3 {
+            bail!("PAMH tile {id} cell size {tcx}x{tcy} differs from {cx}x{cy}");
+        }
+        if (t.min[2] - min_z).abs() > 1e-3 || (t.max[2] - max_z).abs() > 1e-3 {
+            bail!("PAMH tile {id} Z range [{}, {}] differs from [{min_z}, {max_z}]", t.min[2], t.max[2]);
+        }
+        min_x = min_x.min(t.min[0]);
+        min_y = min_y.min(t.min[1]);
+        max_x = max_x.max(t.max[0]);
+        max_y = max_y.max(t.max[1]);
+    }
+    let width = ((max_x - min_x) / cx).round() as usize;
+    let height = ((max_y - min_y) / cy).round() as usize;
+    if width == 0 || height == 0 || width > 32768 || height > 32768 {
+        bail!("stitched PAMH dimensions {width}x{height} out of range");
+    }
+    let gx = ((max_x - min_x) / tw).round().max(1.0) as usize;
+    let gy = ((max_y - min_y) / th).round().max(1.0) as usize;
+
+    let mut max_samples = vec![0u8; width * height];
+    let mut min_samples = vec![0u8; width * height];
+    let mut stored = 0usize;
+    for (id, t) in tiles {
+        let ox = ((t.min[0] - min_x) / cx).round() as isize;
+        let oy = ((t.min[1] - min_y) / cy).round() as isize;
+        if ox < 0 || oy < 0 || ox as usize + t.width > width || oy as usize + t.height > height {
+            bail!("PAMH tile {id} offset ({ox}, {oy}) out of stitched bounds {width}x{height}");
+        }
+        let (ox, oy) = (ox as usize, oy as usize);
+        for r in 0..t.height {
+            let src = r * t.width..(r + 1) * t.width;
+            let dst = (oy + r) * width + ox..(oy + r) * width + ox + t.width;
+            max_samples[dst.clone()].copy_from_slice(&t.max_samples[src.clone()]);
+            min_samples[dst].copy_from_slice(&t.min_samples[src]);
+        }
+        stored += t.stored;
+    }
+    min_z = first.min[2];
+    max_z = first.max[2];
+    Ok(HmapMosaic {
+        map: Hmap {
+            version: first.version,
+            tag: [0; 7],
+            width,
+            height,
+            min: [min_x, min_y, min_z],
+            max: [max_x, max_y, max_z],
+            max_samples,
+            min_samples,
+            stored,
+        },
+        tiles: tiles.len(),
+        grid: [gx, gy],
+        tile_size: [tw, th],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_hmap(min: [f32; 3], max: [f32; 3], w: u16, h: u16, pmax: &[u8], pmin: &[u8], trail: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(HMAP_MAGIC);
+        b.push(1);
+        b.extend_from_slice(&[0u8; 7]);
+        b.extend_from_slice(&w.to_le_bytes());
+        b.extend_from_slice(&h.to_le_bytes());
+        for f in [min[0], min[1], min[2], max[0], max[1], max[2]] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        let size = (h as usize * 8 + pmax.len() + pmin.len()) as u32;
+        b.extend_from_slice(&size.to_le_bytes());
+        for r in 0..h as usize {
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&w.to_le_bytes());
+            b.extend_from_slice(&((r * w as usize) as i32).to_le_bytes());
+        }
+        b.extend_from_slice(pmax);
+        b.extend_from_slice(pmin);
+        b.extend_from_slice(trail);
+        b
+    }
+
+    #[test]
+    fn decodes_hmap_dual_planes_and_ignores_trailing_bytes() {
+        let raw = build_hmap(
+            [0.0, 0.0, -302.0],
+            [16.0, 16.0, 404.0],
+            2,
+            2,
+            &[120, 150, 200, 255],
+            &[110, 110, 140, 180],
+            b"<?xml version=\"1.0\"?><TextureGridInfo/>",
+        );
+        assert!(is_hmap(&raw));
+        let h = decode_hmap(&raw).unwrap();
+        assert_eq!((h.width, h.height, h.stored), (2, 2, 4));
+        assert_eq!(h.max_samples, vec![120, 150, 200, 255]);
+        assert_eq!(h.min_samples, vec![110, 110, 140, 180]);
+        assert!((h.at_max(12.0, 12.0).unwrap() - 404.0).abs() < 1e-3);
+        assert!((h.at_min(4.0, 4.0).unwrap() - h.z(110)).abs() < 1e-3);
+        assert_eq!(h.at_max(-1.0, 4.0), None);
+        let (hi, lo) = h.to_height_maps();
+        assert_eq!(hi.samples, h.max_samples);
+        assert_eq!(lo.samples, h.min_samples);
+        assert_eq!(hi.fill, 110);
+    }
+
+    #[test]
+    fn stitches_hmap_tiles_with_exact_world_coords() {
+        let t0 = decode_hmap(&build_hmap([0.0, 0.0, 0.0], [16.0, 16.0, 255.0], 2, 2, &[10, 20, 30, 40], &[5, 10, 15, 20], &[])).unwrap();
+        let t1 = decode_hmap(&build_hmap([16.0, 0.0, 0.0], [32.0, 16.0, 255.0], 2, 2, &[50, 60, 70, 80], &[25, 30, 35, 40], &[])).unwrap();
+        let m = stitch_hmaps(&[("t0".into(), t0), ("t1".into(), t1)]).unwrap();
+        assert_eq!((m.map.width, m.map.height, m.tiles, m.grid), (4, 2, 2, [2, 1]));
+        assert_eq!(m.map.min, [0.0, 0.0, 0.0]);
+        assert_eq!(m.map.max, [32.0, 16.0, 255.0]);
+        assert_eq!(m.map.at_max(4.0, 4.0), Some(10.0));
+        assert_eq!(m.map.at_max(28.0, 12.0), Some(80.0));
+        assert_eq!(m.map.at_min(20.0, 4.0), Some(25.0));
+    }
+
+    #[test]
+    fn rejects_bad_hmap_rows() {
+        let mut raw = build_hmap([0.0, 0.0, 0.0], [16.0, 16.0, 255.0], 2, 2, &[10, 20, 30, 40], &[5, 10, 15, 20], &[]);
+        raw[HEADER + 4..HEADER + 8].copy_from_slice(&99i32.to_le_bytes());
+        assert!(decode_hmap(&raw).is_err());
+    }
 
     fn build() -> Vec<u8> {
         // 4 x 2 map, box 0..40 x 0..20 x 0..255

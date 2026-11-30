@@ -563,6 +563,8 @@ struct Target {
     display: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// The running mean of still frames (when the renderer accumulates).
     accum: Option<crate::accum::Targets>,
+    /// Pure-WGSL 2× frame generation targets (when `frame_gen_mode == On`).
+    frame_gen: Option<crate::framegen::Targets>,
     egui_id: egui::TextureId,
 }
 
@@ -1038,6 +1040,10 @@ pub struct Renderer3D {
     accum: Option<crate::accum::Accum>,
     /// Frames in the running mean, and the key of the view they show.
     accum_n: u32,
+    /// Opt-in pure-WGSL 2× frame generation (`framegen.rs`).
+    frame_gen_mode: crate::framegen::FrameGenMode,
+    frame_gen: Option<crate::framegen::FrameGen>,
+    frame_gen_state: crate::framegen::FrameGenState,
     /// GPU time by part of the frame (automation tick lines)
     gpu_timer: Option<crate::gpu_time::GpuTimer>,
     accum_key: u64,
@@ -2427,6 +2433,9 @@ impl Renderer3D {
             accumulate: false,
             accum: None,
             accum_n: 0,
+            frame_gen_mode: crate::framegen::FrameGenMode::Off,
+            frame_gen: None,
+            frame_gen_state: crate::framegen::FrameGenState::new(),
             gpu_timer: crate::gpu_time::GpuTimer::new(&rs.device, &rs.queue),
             accum_key: 0,
             accum_bump: std::sync::atomic::AtomicU64::new(0),
@@ -3408,10 +3417,15 @@ impl Renderer3D {
     }
 
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2]) {
+        let want_fg = self.frame_gen_mode.enabled();
         if self
             .target
             .as_ref()
-            .map(|t| t.size == size && t.accum.is_some() == self.accumulate)
+            .map(|t| {
+                t.size == size
+                    && t.accum.is_some() == self.accumulate
+                    && t.frame_gen.is_some() == want_fg
+            })
             .unwrap_or(false)
         {
             return;
@@ -3420,6 +3434,7 @@ impl Renderer3D {
         // ones so fullscreen / ultrawide resizes do not momentarily double VRAM.
         let prev_egui_id = self.target.take().map(|t| t.egui_id);
         self.accum_n = 0;
+        self.frame_gen_state.reset();
         let device = &rs.device;
         let views = rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
         let mk = |samples: u32, fmt: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
@@ -3479,14 +3494,27 @@ impl Renderer3D {
             (t, v)
         });
         let frame = display.as_ref().map(|d| &d.1).unwrap_or(&resolve_view);
+        let out_fmt = if self.hdr { crate::atmo::DISPLAY_FMT } else { color_fmt };
         let accum = self.accumulate.then(|| {
-            let out_fmt = if self.hdr { crate::atmo::DISPLAY_FMT } else { color_fmt };
             if self.accum.as_ref().is_some_and(|a| a.out_fmt != out_fmt) {
                 self.accum = None;
             }
             self.accum.get_or_insert_with(|| crate::accum::Accum::new(device, out_fmt)).targets(device, frame, size, views)
         });
-        let shown = accum.as_ref().map(|a| &a.out).or(display.as_ref().map(|d| &d.0)).unwrap_or(&resolve);
+        let frame_gen = want_fg.then(|| {
+            if self.frame_gen.as_ref().is_some_and(|f| f.out_fmt != out_fmt) {
+                self.frame_gen = None;
+            }
+            self.frame_gen
+                .get_or_insert_with(|| crate::framegen::FrameGen::new(device, out_fmt))
+                .targets(device, &depth_read, size, views)
+        });
+        let shown = frame_gen
+            .as_ref()
+            .map(|fg| &fg.out)
+            .or_else(|| accum.as_ref().map(|a| &a.out))
+            .or(display.as_ref().map(|d| &d.0))
+            .unwrap_or(&resolve);
         let shown = &shown.create_view(&wgpu::TextureViewDescriptor {
             format: views.then_some(EGUI_FMT),
             ..Default::default()
@@ -3513,6 +3541,7 @@ impl Renderer3D {
             resolve_view,
             display,
             accum,
+            frame_gen,
             egui_id,
         });
     }
@@ -4720,6 +4749,45 @@ impl Renderer3D {
         let device = &rs.device;
         let queue = &rs.queue;
         let aspect = size[0] as f32 / size[1] as f32;
+        let curr_vp = cam.proj(aspect) * cam.view();
+        let cam_eye = cam.eye();
+        let cam_fwd = cam.forward();
+        // Pure-WGSL 2x frame generation: on `Real` slots right after an
+        // interpolated midpoint frame, skip the entire 3D scene pass and
+        // present the already-rendered real frame directly.
+        let fg_plan = if self.frame_gen_mode.enabled() {
+            use std::hash::{Hash, Hasher};
+            let mut sh = std::collections::hash_map::DefaultHasher::new();
+            look.mode.hash(&mut sh);
+            size.hash(&mut sh);
+            self.ground.is_some().hash(&mut sh);
+            for gm in models {
+                (*gm as *const GpuModel as usize, gm.meshes.len(), gm.n_instances).hash(&mut sh);
+                for me in &gm.meshes {
+                    (me.visible, me.n_idx).hash(&mut sh);
+                }
+            }
+            let scene_sig = sh.finish();
+            let prev_vp = self.frame_gen_state.prev_vp();
+            let action = self
+                .frame_gen_state
+                .begin_frame(curr_vp, cam_eye, cam_fwd, scene_sig, false);
+            if let crate::framegen::FrameGenAction::PresentCachedReal { slot } = action {
+                if let Some(t) = self.target.as_ref() {
+                    if let Some(fg_t) = t.frame_gen.as_ref() {
+                        let mut enc = device.create_command_encoder(&Default::default());
+                        crate::framegen::FrameGen::present_real(&mut enc, fg_t, slot);
+                        queue.submit([enc.finish()]);
+                        self.draws = 0;
+                        self.late_draws = 0;
+                        return t.egui_id;
+                    }
+                }
+            }
+            Some((action, prev_vp, scene_sig))
+        } else {
+            None
+        };
         // still-camera accumulation: the mean starts over when anything in the view changes, and each frame of it
         // takes the next dither pattern
         let base_dither = self.dither_frame;
@@ -5217,6 +5285,44 @@ impl Renderer3D {
         if let (Some(a), Some(at)) = (&self.accum, &t.accum) {
             a.run(&mut enc, at, self.accum_n);
         }
+        let mut fg_commit = None;
+        if let (Some((action, prev_vp, scene_sig)), Some(fg), Some(fg_t)) =
+            (fg_plan, &self.frame_gen, &t.frame_gen)
+        {
+            let src_tex = t
+                .accum
+                .as_ref()
+                .map(|a| &a.out)
+                .or(t.display.as_ref().map(|d| &d.0))
+                .unwrap_or(&t.resolve);
+            match action {
+                crate::framegen::FrameGenAction::RenderAndInterpolate { curr_slot, .. } => {
+                    fg.record_history(
+                        queue, &mut enc, fg_t, src_tex, curr_slot, curr_vp, prev_vp, false,
+                    );
+                    fg.run_interpolate(&mut enc, fg_t, curr_slot);
+                    fg_commit = Some((curr_slot, scene_sig));
+                }
+                crate::framegen::FrameGenAction::RenderDirect {
+                    curr_slot,
+                    count_as_fallback,
+                } => {
+                    fg.record_history(
+                        queue,
+                        &mut enc,
+                        fg_t,
+                        src_tex,
+                        curr_slot,
+                        curr_vp,
+                        prev_vp,
+                        count_as_fallback,
+                    );
+                    crate::framegen::FrameGen::present_real(&mut enc, fg_t, curr_slot);
+                    fg_commit = Some((curr_slot, scene_sig));
+                }
+                crate::framegen::FrameGenAction::PresentCachedReal { .. } => {}
+            }
+        }
         gmark(&self.gpu_timer, &mut enc, 4);
         if let (Some(g), Some(slot)) = (&self.gpu_timer, gslot) {
             g.end(&mut enc, slot);
@@ -5234,6 +5340,10 @@ impl Renderer3D {
         crate::gpu_draw::watch::at(0, 9);
         if let (Some(g), Some(slot)) = (&self.gpu_timer, gslot) {
             g.after_submit(slot);
+        }
+        if let Some((slot, scene_sig)) = fg_commit {
+            self.frame_gen_state
+                .commit_real(slot, curr_vp, cam_eye, cam_fwd, scene_sig);
         }
         RTIME[2].fetch_add(
             t_s.elapsed().as_micros() as u64,
@@ -5261,11 +5371,43 @@ impl Renderer3D {
         self.accumulate && self.accum_n < crate::accum::CAP
     }
 
+    pub fn frame_gen_mode(&self) -> crate::framegen::FrameGenMode {
+        self.frame_gen_mode
+    }
+
+    pub fn set_frame_gen_mode(&mut self, mode: crate::framegen::FrameGenMode) {
+        if self.frame_gen_mode == mode {
+            return;
+        }
+        self.frame_gen_mode = mode;
+        self.frame_gen_state.reset();
+        if !mode.enabled() {
+            // Reclaim pipelines/targets on next ensure_target when disabled.
+            self.frame_gen = None;
+        }
+    }
+
+    pub fn frame_gen_stats(&self) -> crate::framegen::FrameGenStats {
+        self.frame_gen_state.stats
+    }
+
+    /// True right after presenting an interpolated midpoint frame (`N - 0.5`):
+    /// the caller should schedule one follow-up repaint to present real frame `N`.
+    pub fn frame_gen_needs_present(&self) -> bool {
+        self.frame_gen_mode.enabled() && self.frame_gen_state.needs_real_followup()
+    }
+
     /// Read the last rendered frame back as RGBA8 (sRGB-encoded).
     pub fn read_back(&self, rs: &egui_wgpu::RenderState) -> Option<(u32, u32, Vec<u8>)> {
         let t = self.target.as_ref()?;
         let [w, h] = t.size;
-        let src = t.accum.as_ref().map(|a| &a.out).or(t.display.as_ref().map(|d| &d.0)).unwrap_or(&t.resolve);
+        let src = t
+            .frame_gen
+            .as_ref()
+            .map(|fg| &fg.out)
+            .or_else(|| t.accum.as_ref().map(|a| &a.out))
+            .or(t.display.as_ref().map(|d| &d.0))
+            .unwrap_or(&t.resolve);
         let row = (4 * w + 255) / 256 * 256;
         let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),

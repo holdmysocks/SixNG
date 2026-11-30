@@ -752,20 +752,21 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
-    /// Whole-world terrain height map (the MHIU blobs of common.rpf:
-    /// 2048 x 2048 u8 heights over the world box, row-compressed). The
-    /// archive has two copies; `--map` picks one (default: the one with
-    /// the most stored samples). Prints the header of each. With -o writes
-    /// <out>/heightmap/: heightmap.png (16-bit greyscale, north up,
-    /// 0..65535 = min z..max z), heightmap.json (world box, metres per
-    /// pixel, height scale, fill/sea value) and, with --preview,
-    /// hillshade.png. With --check <map dir> compares the heights with the
-    /// collision top-surface grid of the map bake (heights_8m.bin, meta.json).
+    /// Whole-world terrain height map: MHIU blobs of common.rpf (2048 x 2048
+    /// single-surface u8 heights), or with `--hmap` the dual-plane `PAMH`
+    /// (`HMAP`) min/max envelope height maps (`common` = 144 x 164 global
+    /// 128 m overview; `levels` = 1,476 tiled 512 m blocks stitched into a
+    /// 2,304 x 2,624 8 m/cell dual-plane world mosaic with both max rooftops/
+    /// canopy and min ground/seabed down to -302 m). With -o writes 16-bit
+    /// PNGs + JSON metadata and, with --preview, hillshade previews.
     Heightmap {
-        /// Archive (default common).
+        /// Archive (default common; pass `levels --hmap` for the 8 m tiled mosaic).
         #[arg(default_value = "common")]
         archive: String,
-        /// Which copy to write (0 or 1, in archive order).
+        /// Decode PAMH (HMAP) dual-plane min/max height maps instead of MHIU.
+        #[arg(long)]
+        hmap: bool,
+        /// Which MHIU copy to write (0 or 1, in archive order).
         #[arg(long)]
         map: Option<usize>,
         /// Also write a hill-shaded RGB preview.
@@ -878,7 +879,7 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
-    /// Bink videos in movies.rpf (stored uncompressed, so the stream index has none): lists every video with size, resolution, frame rate, duration and audio tracks in <out>/movies/movies.json. With --extract, writes the .bk2 files as they are (playable in any Bink 2 player); all of them take about 8.8 GB, so --only picks some.
+    /// Bink videos in movies.rpf (or story000.rpf): lists every video with size, resolution, frame rate, duration, audio tracks, and recovered path/category (matched from RPF9 TOC file ids and BINK_FILE XMLs) in <out>/movies/movies.json. With --extract, writes the .bk2 files as they are (playable in any Bink 2 player); --only or --name picks a subset.
     Movies {
         /// Archive (default movies).
         #[arg(default_value = "movies")]
@@ -886,12 +887,15 @@ enum Cmd {
         /// Output directory.
         #[arg(long, short)]
         out: PathBuf,
-        /// Write the .bk2 files (all, or those given with --only).
+        /// Write the .bk2 files (all, or those matching --only / --name).
         #[arg(long)]
         extract: bool,
         /// Comma-separated hex offsets (from movies.json) to extract.
         #[arg(long)]
         only: Option<String>,
+        /// Case-insensitive regex on recovered movie path/name (or hex offset) to extract.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Interior membership of every placement: per map file its space (world, interior-local, group-local) and per entity its interior, room and entity set: <work>/index/interior_entities.jsonl. Placements carry the same fields.
     InteriorEntities {
@@ -3327,52 +3331,111 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             out.print(&json!({"ok": true, "summary": summary, "selected": selected}));
         }
-        Cmd::Heightmap { archive, map, preview, check, out: po } => {
+        Cmd::Heightmap { archive, hmap, map, preview, check, out: po } => {
             use sixng_core::heightmap as hm;
             let a = ws.resolve(archive)?;
-            let maps = hm::load_all(&ws, archive)?;
-            if maps.is_empty() {
-                anyhow::bail!("no MHIU height map in {}", a.id);
-            }
-            let pick = match map {
-                Some(i) if *i < maps.len() => *i,
-                Some(i) => anyhow::bail!("--map {i}: only {} height maps", maps.len()),
-                None => hm::best(&maps).unwrap(),
-            };
-            let desc = |id: &str, m: &hm::HeightMap| {
-                json!({
-                    "entry": id, "version": m.version, "width": m.width, "height": m.height,
-                    "min": m.min, "max": m.max, "metres_per_pixel": m.cell(),
-                    "metres_per_step": m.step(), "fill": m.fill, "sea_level_m": m.z(m.fill),
-                    "unknown_header_bytes": format!("{:02x}{:02x}{:02x}", m.unknown[0], m.unknown[1], m.unknown[2]),
+            if *hmap {
+                let tiles = hm::load_hmaps(&ws, archive)?;
+                if tiles.is_empty() {
+                    anyhow::bail!("no PAMH height map in {}", a.id);
+                }
+                let mosaic = if tiles.len() == 1 {
+                    let h = tiles[0].1.clone();
+                    hm::HmapMosaic {
+                        tile_size: [h.max[0] - h.min[0], h.max[1] - h.min[1]],
+                        grid: [1, 1],
+                        tiles: 1,
+                        map: h,
+                    }
+                } else {
+                    hm::stitch_hmaps(&tiles)?
+                };
+                let m = &mosaic.map;
+                let mut res = json!({
+                    "archive": a.id,
+                    "format": "PAMH",
+                    "tiles": mosaic.tiles,
+                    "grid": mosaic.grid,
+                    "tile_size_m": mosaic.tile_size,
+                    "version": m.version,
+                    "width": m.width,
+                    "height": m.height,
+                    "min": m.min,
+                    "max": m.max,
+                    "metres_per_pixel": m.cell(),
+                    "metres_per_step": m.step(),
                     "stored_samples": m.stored,
-                })
-            };
-            let list: Vec<serde_json::Value> = maps.iter().map(|(id, m)| desc(id, m)).collect();
-            let (id, m) = &maps[pick];
-            let mut res = json!({"archive": a.id, "maps": list, "selected": pick});
-            if let Some(dir) = check {
-                res["check"] = heightmap_check(m, dir)?;
-            }
-            if let Some(po) = po {
-                let dir = po.join("heightmap");
-                std::fs::create_dir_all(&dir)?;
-                hm::write_png16(m, &dir.join("heightmap.png"))?;
-                if *preview {
-                    hm::write_hillshade(m, &dir.join("hillshade.png"))?;
+                    "planes": ["max (upper envelope: rooftops/canopy/bridges)", "min (lower envelope: ground/seabed)"],
+                });
+                let (hi, lo) = m.to_height_maps();
+                if let Some(dir) = check {
+                    res["check_max"] = heightmap_check(&hi, dir)?;
+                    res["check_min"] = heightmap_check(&lo, dir)?;
                 }
-                let mut j = desc(id, m);
-                j["image"] = json!("heightmap.png");
-                j["image_rows"] = json!("north to south: pixel (c, r) centre = (min.x + (c + 0.5) * mpp.x, max.y - (r + 0.5) * mpp.y)");
-                j["height_from_png"] = json!(format!("z = {} + png / 65535 * {}", m.min[2], m.max[2] - m.min[2]));
-                j["height_scale_m"] = json!(m.max[2] - m.min[2]);
-                if let Some(c) = res.get("check") {
-                    j["check"] = c.clone();
+                if let Some(po) = po {
+                    let dir = po.join("heightmap");
+                    std::fs::create_dir_all(&dir)?;
+                    hm::write_png16(&hi, &dir.join("hmap_max.png"))?;
+                    hm::write_png16(&lo, &dir.join("hmap_min.png"))?;
+                    if *preview {
+                        hm::write_hillshade(&hi, &dir.join("hmap_hillshade_max.png"))?;
+                        hm::write_hillshade(&lo, &dir.join("hmap_hillshade_min.png"))?;
+                    }
+                    let mut j = res.clone();
+                    j["image_max"] = json!("hmap_max.png");
+                    j["image_min"] = json!("hmap_min.png");
+                    j["image_rows"] = json!("north to south: pixel (c, r) centre = (min.x + (c + 0.5) * mpp.x, max.y - (r + 0.5) * mpp.y)");
+                    j["height_from_png"] = json!(format!("z = {} + png / 65535 * {}", m.min[2], m.max[2] - m.min[2]));
+                    j["height_scale_m"] = json!(m.max[2] - m.min[2]);
+                    sixng_core::atomic::write(dir.join("hmap.json"), serde_json::to_vec_pretty(&j)?)?;
+                    res["out"] = json!(dir);
                 }
-                sixng_core::atomic::write(dir.join("heightmap.json"), serde_json::to_vec_pretty(&j)?)?;
-                res["out"] = json!(dir);
+                out.print(&json!({"ok": true, "result": res}));
+            } else {
+                let maps = hm::load_all(&ws, archive)?;
+                if maps.is_empty() {
+                    anyhow::bail!("no MHIU height map in {}", a.id);
+                }
+                let pick = match map {
+                    Some(i) if *i < maps.len() => *i,
+                    Some(i) => anyhow::bail!("--map {i}: only {} height maps", maps.len()),
+                    None => hm::best(&maps).unwrap(),
+                };
+                let desc = |id: &str, m: &hm::HeightMap| {
+                    json!({
+                        "entry": id, "version": m.version, "width": m.width, "height": m.height,
+                        "min": m.min, "max": m.max, "metres_per_pixel": m.cell(),
+                        "metres_per_step": m.step(), "fill": m.fill, "sea_level_m": m.z(m.fill),
+                        "unknown_header_bytes": format!("{:02x}{:02x}{:02x}", m.unknown[0], m.unknown[1], m.unknown[2]),
+                        "stored_samples": m.stored,
+                    })
+                };
+                let list: Vec<serde_json::Value> = maps.iter().map(|(id, m)| desc(id, m)).collect();
+                let (id, m) = &maps[pick];
+                let mut res = json!({"archive": a.id, "maps": list, "selected": pick});
+                if let Some(dir) = check {
+                    res["check"] = heightmap_check(m, dir)?;
+                }
+                if let Some(po) = po {
+                    let dir = po.join("heightmap");
+                    std::fs::create_dir_all(&dir)?;
+                    hm::write_png16(m, &dir.join("heightmap.png"))?;
+                    if *preview {
+                        hm::write_hillshade(m, &dir.join("hillshade.png"))?;
+                    }
+                    let mut j = desc(id, m);
+                    j["image"] = json!("heightmap.png");
+                    j["image_rows"] = json!("north to south: pixel (c, r) centre = (min.x + (c + 0.5) * mpp.x, max.y - (r + 0.5) * mpp.y)");
+                    j["height_from_png"] = json!(format!("z = {} + png / 65535 * {}", m.min[2], m.max[2] - m.min[2]));
+                    j["height_scale_m"] = json!(m.max[2] - m.min[2]);
+                    if let Some(c) = res.get("check") {
+                        j["check"] = c.clone();
+                    }
+                    sixng_core::atomic::write(dir.join("heightmap.json"), serde_json::to_vec_pretty(&j)?)?;
+                    res["out"] = json!(dir);
+                }
+                out.print(&json!({"ok": true, "result": res}));
             }
-            out.print(&json!({"ok": true, "result": res}));
         }
         Cmd::Water { fog_px, height_px, shore_px, height_tiles, inland, pools, detail, out: po } => {
             for (n, v, max) in [("--fog-px", *fog_px, 128), ("--height-px", *height_px, 512), ("--shore-px", *shore_px, 256)] {
@@ -3577,33 +3640,59 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             out.print(&payload);
         }
-        Cmd::Movies { archive, out: po, extract, only } => {
+        Cmd::Movies { archive, out: po, extract, only, name } => {
             let a = ws.resolve(archive)?;
             let t = Instant::now();
-            let movies = sixng_core::bink::scan(&a.path, &pr)?;
+            let mut movies = sixng_core::bink::scan(&a.path, &pr)?;
+            let (with_id, named) = sixng_core::bink::resolve_names(&ws.game, &ws.work, &a.path, &mut movies);
             let dir = po.join("movies");
             std::fs::create_dir_all(&dir)?;
             let pick: Option<Vec<String>> = only.as_ref().map(|s| s.split(',').map(|x| x.trim().trim_start_matches("0x").to_ascii_lowercase()).filter(|x| !x.is_empty()).collect());
+            let name_re = name.as_deref().map(|pat| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
             let mut written = Vec::new();
             if *extract {
                 for m in &movies {
                     if pick.as_ref().is_some_and(|p| !p.contains(&m.offset_hex)) {
                         continue;
                     }
-                    let dest = dir.join(format!("{}_{}x{}.bk2", m.offset_hex, m.width, m.height));
+                    if let Some(re) = &name_re {
+                        let hay = m.name.as_deref().unwrap_or(&m.offset_hex);
+                        if !re.is_match(hay) && !re.is_match(&m.offset_hex) {
+                            continue;
+                        }
+                    }
+                    let dest = match &m.name {
+                        Some(rel) => {
+                            let mut p = dir.clone();
+                            for seg in rel.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..") {
+                                p.push(seg);
+                            }
+                            if let Some(parent) = p.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            p
+                        }
+                        None => dir.join(format!("{}_{}x{}.bk2", m.offset_hex, m.width, m.height)),
+                    };
                     sixng_core::bink::extract(&a.path, m, &dest)?;
                     written.push(dest);
                 }
             }
             let total: u64 = movies.iter().map(|m| m.size).sum();
             let secs: f64 = movies.iter().map(|m| m.seconds).sum();
+            let mut categories: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for m in &movies {
+                if let Some(c) = &m.category {
+                    *categories.entry(c.clone()).or_insert(0) += 1;
+                }
+            }
             let file = dir.join("movies.json");
             sixng_core::atomic::write(&file, serde_json::to_vec_pretty(&json!({
-                "note": "Bink videos carved from the archive by their headers (4 KiB aligned; names are not recovered, so each is named by its offset). Frames are not decoded; the .bk2 files play in any Bink 2 player.",
-                "archive": a.id, "count": movies.len(), "bytes": total, "seconds": secs, "movies": movies,
+                "note": "Bink videos carved from the archive by their headers (4 KiB aligned). When the RPF9 table of contents and BINK_FILE XMLs are available, each entry's file id, relative path and category are attached. Frames are not decoded; the .bk2 files play in any Bink 2 player.",
+                "archive": a.id, "count": movies.len(), "with_file_id": with_id, "named": named, "categories": categories, "bytes": total, "seconds": secs, "movies": movies,
             }))?)?;
             let bad = movies.iter().filter(|m| !m.frame_table_ok).count();
-            out.print(&json!({"ok": true, "archive": a.id, "movies": movies.len(), "frame_table_not_checked": bad, "bytes": total, "minutes": secs / 60.0, "extracted": written.len(), "file": file, "seconds": t.elapsed().as_secs_f64()}));
+            out.print(&json!({"ok": true, "archive": a.id, "movies": movies.len(), "with_file_id": with_id, "named": named, "categories": categories, "frame_table_not_checked": bad, "bytes": total, "minutes": secs / 60.0, "extracted": written.len(), "file": file, "seconds": t.elapsed().as_secs_f64()}));
         }
         Cmd::InteriorEntities { archive } => {
             let a = ws.resolve(archive)?;
