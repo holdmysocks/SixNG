@@ -16,20 +16,47 @@ use serde_json::{json, Value};
 /// something: an `emissivetex` input, or a colour map that is the light
 /// itself (`signs_emissive`, which has no other input).
 const FAMILIES: &[(&str, &str, &str, &str)] = &[
-    // vehicles
+    // vehicles (all 41 retail standard_vehicle_* / windshield_wipermask / vehicle_water_stencil shaders)
     ("4aa38282", "standard_vehicle_2lyr", "car_paint", "vehicle body (paint is a runtime colour; colour slot = engine-default white)"),
     ("476ac73a", "standard_vehicle_2lyr_lod", "car_paint", "vehicle body, low LOD"),
-    ("03b27476", "standard_vehicle_2lyr_reflector", "opaque", "vehicle lamp reflectors"),
     ("4d2b05e7", "standard_vehicle_2lyr_cutout", "car_paint", "vehicle body, cutout"),
-    ("c5cdbdd2", "standard_vehicle_2lyr_wheel_inst", "car_paint", "wheel rims (the export gives them a rim stand-in)"),
-    ("389206d1", "standard_vehicle_alpha", "glass", "vehicle lamp lenses and clear covers (opacity in the colour alpha)"),
+    ("697bdce1", "standard_vehicle_2lyr_clearcoat", "car_paint", "vehicle body with dedicated clearcoat pass"),
+    ("3f30e16e", "standard_vehicle_2lyr_sheen", "car_paint", "vehicle body / upholstery with velvet/suede sheen"),
+    ("e0166a30", "standard_vehicle_2lyr_secmo", "car_paint", "vehicle body with secondary motion"),
+    ("f25d4644", "standard_vehicle_2lyr_prop", "car_paint", "vehicle prop / detached body component"),
+    ("87493dca", "standard_vehicle_2lyr_prop_secmo", "car_paint", "vehicle prop with secondary motion"),
+    ("c5cdbdd2", "standard_vehicle_2lyr_wheel_inst", "car_paint", "wheel rims, instanced (the export gives them a rim stand-in)"),
+    ("570fcace", "standard_vehicle_wheel_2lyr", "car_paint", "wheel rims, non-instanced"),
+    ("03b27476", "standard_vehicle_2lyr_reflector", "opaque", "vehicle lamp reflectors"),
+    ("4f1964cc", "standard_vehicle_2lyr_reflector_prop", "opaque", "vehicle lamp reflectors, prop"),
+    ("99ad6fc9", "standard_vehicle_2lyr_tyre_inst", "opaque", "vehicle tyre, instanced"),
+    ("b994d670", "standard_vehicle_2lyr_tyre_inst_lod", "opaque", "vehicle tyre, instanced low LOD"),
+    ("42ac0460", "standard_vehicle_tyre_2lyr", "opaque", "vehicle tyre, non-instanced"),
+    ("0b11a70e", "standard_vehicle_2lyr_licenseplate", "opaque", "vehicle license plate (with retroreflectiontex)"),
+    ("f3ad0561", "standard_vehicle_2lyr_emissive_brakedisc_inst", "opaque", "vehicle brake discs (glow driven by brake heat at runtime)"),
+    ("a60379a6", "standard_vehicle_interior_2lyr", "opaque", "vehicle cabin interior (part-coloured surfaces)"),
+    ("412da645", "standard_vehicle", "opaque", "vehicle single-layer standard surface"),
+    ("57be4390", "standard_vehicle_inst", "opaque", "vehicle single-layer standard surface, instanced"),
+    ("61e3642d", "standard_vehicle_deform", "opaque", "vehicle deformable single-layer surface"),
+    ("389206d1", "standard_vehicle_alpha", "glass", "vehicle lamp lenses and clear covers (Beer-Lambert absorption + opacity in colour alpha)"),
+    ("31212453", "standard_vehicle_alpha_secmo", "glass", "vehicle lamp lenses / clear covers with secondary motion"),
+    ("c53bc240", "standard_vehicle_alpha_simple", "glass", "vehicle lamp lenses / clear covers, simple"),
+    ("0e371966", "standard_vehicle_iridescence_alpha", "glass", "vehicle lamp lenses with thin-film iridescence (iridescencetex)"),
     ("29648098", "standard_vehicle_emissive_animated_bones", "emissive", "vehicle lamps"),
     ("5a693bbe", "standard_vehicle_emissive_layer", "emissive", "vehicle lamps and lit panels"),
-    ("99ad6fc9", "standard_vehicle_2lyr_tyre_inst", "opaque", "vehicle tyre"),
+    ("17f62112", "standard_vehicle_adverts", "emissive", "vehicle lit advert panels / taxi toppers"),
     ("fa9cc069", "standard_vehicle_glass", "window", "vehicle windows"),
+    ("4917c9a9", "standard_vehicle_glass_crack", "window", "vehicle cracked / shattered windows"),
+    ("886e660c", "standard_vehicle_glass_windshield", "window", "vehicle windscreen"),
     ("4dc0ac6a", "standard_vehicle_2lyr_alpha", "window", "vehicle windows (helicopters, boats)"),
     ("bd71bdbf", "windshield_wipermask", "window", "windscreen wiper sweep mask: a fan over the glass that marks where the wipers clear rain; not a visible surface"),
     ("921b19e5", "standard_vehicle_2lyr_signs", "decal", "vehicle livery / sign decal"),
+    ("469ebe36", "standard_vehicle_2lyr_decal", "decal", "vehicle body two-layer decal"),
+    ("4ea57893", "standard_vehicle_2lyr_decal_prop", "decal", "vehicle prop two-layer decal"),
+    ("e810a19b", "standard_vehicle_2lyr_decal_secmo", "decal", "vehicle two-layer decal with secondary motion"),
+    ("11c0d256", "standard_vehicle_interior_2lyr_decal", "decal", "vehicle interior two-layer decal"),
+    ("35186d39", "standard_vehicle_decal", "decal", "vehicle single-layer decal"),
+    ("ac0a4bd7", "standard_vehicle_decal_blend", "decal", "vehicle single-layer blended decal"),
     // glass and liquids
     ("298c4c0f", "standard_glass_breakable_dirt", "glass", "exterior window panes"),
     ("653582a4", "standard_glass_breakable_sticker", "glass", "exterior glass"),
@@ -181,9 +208,9 @@ pub fn classify(name_hash: &str, flags: &[u8]) -> Value {
     // Parts whose colour is not in a texture (it comes from the vehicle
     // material palette, not decoded): a stand-in surface for converters.
     let stand_in = match (name_hash, name.as_deref()) {
-        ("99ad6fc9", _) => Some("rubber"),
+        ("99ad6fc9" | "b994d670" | "42ac0460", _) => Some("rubber"),
         (_, Some(n)) if n.starts_with("standard_vehicle") && n.contains("tyre") => Some("rubber"),
-        ("03b27476", _) => Some("chrome"),
+        ("03b27476" | "4f1964cc", _) => Some("chrome"),
         // `weapon`: no colour map (two packed data maps and a normal map);
         // the colour comes from a material palette that is not decoded
         ("e68a4a98", _) => Some("gunmetal"),
@@ -430,10 +457,16 @@ pub fn parse_paint(s: &str) -> Option<[f32; 3]> {
 
 /// A tyre shader of the shared `tyre_*` models:
 /// `standard_vehicle_2lyr_tyre_inst` (99ad6fc9), its `_lod` variant
-/// (b994d670, the only material of `tyre_truck_001`), or any other
-/// `standard_vehicle...tyre...` shader by its recovered name.
+/// (b994d670, the only material of `tyre_truck_001`), `standard_vehicle_tyre_2lyr`
+/// (42ac0460), or any other `standard_vehicle...tyre...` shader by its recovered name.
 pub fn is_tyre_shader(name_hash: &str) -> bool {
-    matches!(name_hash, "99ad6fc9" | "b994d670") || crate::names::shader(name_hash).is_some_and(|n| n.starts_with("standard_vehicle") && n.contains("tyre"))
+    matches!(name_hash, "99ad6fc9" | "b994d670" | "42ac0460") || crate::names::shader(name_hash).is_some_and(|n| n.starts_with("standard_vehicle") && n.contains("tyre"))
+}
+
+/// A wheel rim shader (`standard_vehicle_2lyr_wheel_inst` c5cdbdd2 or
+/// `standard_vehicle_wheel_2lyr` 570fcace).
+pub fn is_wheel_rim_shader(name_hash: &str) -> bool {
+    matches!(name_hash, "c5cdbdd2" | "570fcace") || crate::names::shader(name_hash).is_some_and(|n| n.starts_with("standard_vehicle") && n.contains("wheel"))
 }
 
 pub fn is_paint(name_hash: &str) -> bool {
@@ -1106,8 +1139,10 @@ mod paint_tests {
     fn family_names_match_their_hashes() {
         for (h, name, class, _) in FAMILIES {
             assert_eq!(format!("{:08x}", crate::meta7a::joaat(name)), *h, "{name}");
-            // emissive exactly when the shader is one of the emissive ones
-            assert_eq!(*class == "emissive", name.contains("emissive"), "{name} is labelled {class}");
+            // emissive when the shader carries an emissivetex input (`*emissive*`
+            // and `standard_vehicle_adverts`), excluding runtime-heat-only brake discs
+            let expects_emissive = (name.contains("emissive") && *name != "standard_vehicle_2lyr_emissive_brakedisc_inst") || *name == "standard_vehicle_adverts";
+            assert_eq!(*class == "emissive", expects_emissive, "{name} is labelled {class}");
         }
         let mut hashes: Vec<_> = FAMILIES.iter().map(|f| f.0).collect();
         hashes.sort();
@@ -1452,5 +1487,26 @@ mod paint_tests {
         assert_eq!(l["confidence"]["data_channels"], "high (shader code: standard_2lyr and prop_2lyr_batch pixel programs)");
         assert_eq!(l["prop_2lyr"]["slot_names"]["p11"], "controltexturetex");
         assert!(l["vertex_color1_channels"]["g"].as_str().unwrap().contains("max(0, w - g)"));
+    }
+
+    #[test]
+    fn vehicle_shader_families_hashes_and_classes() {
+        for &(hash, name, _, _) in FAMILIES {
+            if name.starts_with("standard_vehicle") || name == "windshield_wipermask" {
+                assert_eq!(format!("{:08x}", crate::meta7a::joaat(name)), hash, "hash mismatch for {name}");
+            }
+        }
+        assert_eq!(classify("f3ad0561", &[0, 0, 0, 0, 1])["class"], "opaque");
+        assert_eq!(classify("4f1964cc", &[0, 0, 0, 0, 1])["stand_in"], "chrome");
+        assert_eq!(classify("42ac0460", &[0, 0, 0, 0, 1])["stand_in"], "rubber");
+        assert_eq!(classify("b994d670", &[0, 0, 0, 0, 1])["stand_in"], "rubber");
+        assert_eq!(classify("0e371966", &[0, 0, 0, 0, 2])["class"], "glass");
+        assert_eq!(classify("4917c9a9", &[0, 0, 0, 0, 2])["class"], "window");
+        assert_eq!(classify("886e660c", &[0, 0, 0, 0, 2])["class"], "window");
+        assert_eq!(classify("0b11a70e", &[0, 0, 0, 0, 1])["class"], "opaque");
+        assert_eq!(classify("17f62112", &[0, 0, 0, 0, 1])["class"], "emissive");
+        assert!(is_wheel_rim_shader("c5cdbdd2") && is_wheel_rim_shader("570fcace"));
+        assert!(is_tyre_shader("99ad6fc9") && is_tyre_shader("b994d670") && is_tyre_shader("42ac0460"));
+        assert!(is_paint("697bdce1") && is_paint("3f30e16e") && !is_paint("a60379a6"));
     }
 }

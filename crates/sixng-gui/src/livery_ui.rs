@@ -62,6 +62,25 @@ type ThumbDone = (String, Result<(Vec<u8>, [usize; 2], [u32; 2]), String>);
 /// The game's liveries: vehicle name hash (8 hex digits) -> its brands.
 type Brands = std::collections::BTreeMap<String, Vec<serde_json::Value>>;
 
+/// User-selected vehicle state from the 3D viewer, carried into vehicle
+/// exports so configurations, custom parts, paint and wheels are preserved.
+#[derive(Clone, Debug)]
+pub struct VehicleExportChoice {
+    pub config: usize,
+    pub with: Vec<u32>,
+    pub without: Vec<u32>,
+    pub wheels: bool,
+    pub paint: Option<[f32; 3]>,
+    pub rim: Option<String>,
+    pub tyre: Option<String>,
+}
+
+impl Default for VehicleExportChoice {
+    fn default() -> Self {
+        Self { config: 0, with: Vec::new(), without: Vec::new(), wheels: true, paint: None, rim: None, tyre: None }
+    }
+}
+
 /// Where the game, the work folder and the viewer's cache are.
 pub struct Env<'a> {
     pub game: &'a str,
@@ -69,14 +88,16 @@ pub struct Env<'a> {
     pub cache: &'a Path,
     /// The vehicle's configuration shown (None: the user's own choice of parts).
     pub config: Option<usize>,
+    /// Current viewer export choices (config, custom parts, paint, wheels).
+    pub export: VehicleExportChoice,
     /// The joint matrices the vehicle is drawn with (doors open, a roof
     /// down), for clicks on it. Empty: as stored.
     pub skin: &'a [Mat4],
 }
 
 /// Export the vehicle with its livery as one GLB: what `sixng vehicle
-/// --livery` does, for the viewer's configuration.
-fn export_glb(game: &str, work: &str, vehicle: &str, config: usize, livery: &Path, glb: &Path) -> anyhow::Result<String> {
+/// --livery` does, for the viewer's configuration and custom choices.
+fn export_glb(game: &str, work: &str, vehicle: &str, choice: &VehicleExportChoice, livery: &Path, glb: &Path) -> anyhow::Result<String> {
     use anyhow::{anyhow, Context};
     let ws = sixng_core::export::Workspace::new(game, work);
     let file = crate::vehicle_db::VehicleDb::path(work);
@@ -98,7 +119,7 @@ fn export_glb(game: &str, work: &str, vehicle: &str, config: usize, livery: &Pat
         body_shape: Vec::new(),
         head_skin: 0,
         animal_coat: 0,
-        paint: None,
+        paint: choice.paint,
         tex_remap: Default::default(),
         ped_tints: Default::default(),
         part_skins: Default::default(),
@@ -108,9 +129,10 @@ fn export_glb(game: &str, work: &str, vehicle: &str, config: usize, livery: &Pat
         skin_tone: 0,
         part_layers: Default::default(),
     };
-    let r = sixng_core::vehexport::export_vehicle(&a, &ix, v, config, &[], &[], true, &decals, glb, &o)?;
+    let overrides = sixng_core::vehexport::VehicleExportOverrides { rim: choice.rim.as_deref(), tyre: choice.tyre.as_deref() };
+    let r = sixng_core::vehexport::export_vehicle_with(&a, &ix, v, choice.config, &choice.with, &choice.without, choice.wheels, &decals, &overrides, glb, &o)?;
     let on = r["livery"]["stickers"].as_array().map_or(0, |s| s.iter().filter(|s| s["on"].as_array().is_some_and(|o| !o.is_empty())).count());
-    let mut msg = format!("exported {} with {on} of {} sticker(s), configuration {}", glb.display(), decals.len() + left.len(), config + 1);
+    let mut msg = format!("exported {} with {on} of {} sticker(s), configuration {}", glb.display(), decals.len() + left.len(), choice.config + 1);
     for l in left.iter().chain(r["livery"]["stickers"].as_array().into_iter().flatten().filter_map(|s| s["note"].as_str()).map(|n| n.to_string()).collect::<Vec<_>>().iter()) {
         msg.push_str(&format!("\nleft out: {l}"));
     }
@@ -651,10 +673,10 @@ impl State {
         }
         self.ed.exporting = true;
         self.status = format!("exporting {} …", glb.display());
-        let (game, work, vehicle, config) = (env.game.to_string(), env.work.to_string(), self.vehicle.clone(), env.config.unwrap_or(0));
+        let (game, work, vehicle, choice) = (env.game.to_string(), env.work.to_string(), self.vehicle.clone(), env.export.clone());
         let (out, ctx) = (self.ed.exported.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let r = export_glb(&game, &work, &vehicle, config, &copy, &glb).unwrap_or_else(|e| format!("not exported: {e:#}"));
+            let r = export_glb(&game, &work, &vehicle, &choice, &copy, &glb).unwrap_or_else(|e| format!("not exported: {e:#}"));
             *out.lock().unwrap() = Some(r);
             ctx.request_repaint();
         });

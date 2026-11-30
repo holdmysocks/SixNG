@@ -43,7 +43,21 @@ const SLOT_CHASSIS: &str = "d418625e";
 /// Whether a material (named `..._<shader hash>`) is of a shared rim or
 /// tyre model.
 fn wheel_material(name: &str) -> bool {
-    name.len() >= 8 && name.get(name.len() - 8..).is_some_and(|h| h == "c5cdbdd2" || crate::material::is_tyre_shader(h))
+    name.len() >= 8 && name.get(name.len() - 8..).is_some_and(|h| crate::material::is_wheel_rim_shader(h) || crate::material::is_tyre_shader(h))
+}
+
+/// Optional per-export overrides on top of a vehicle configuration (e.g.
+/// viewer-selected wheel rim or tyre model name, with or without `_hi`/`_mid`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VehicleExportOverrides<'a> {
+    pub rim: Option<&'a str>,
+    pub tyre: Option<&'a str>,
+}
+
+/// Normalize a model name to its lowercase stem without `_hi` / `_mid` LOD suffix.
+pub fn strip_lod_stem(s: &str) -> String {
+    let low = s.trim().to_ascii_lowercase();
+    low.strip_suffix("_hi").or_else(|| low.strip_suffix("_mid")).unwrap_or(&low).to_string()
 }
 /// The slot of a body behind the cab.
 const SLOT_BODY: &str = "1c9dd6fe";
@@ -319,6 +333,24 @@ fn propagate_part_bones(
 /// decal meshes (`vehlivery`).
 #[allow(clippy::too_many_arguments)]
 pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value, config: usize, with: &[u32], without: &[u32], wheels: bool, livery: &[crate::vehlivery::Decal], out: &Path, o: &ExportOptions) -> Result<Value> {
+    export_vehicle_with(a, ix, vehicle, config, with, without, wheels, livery, &VehicleExportOverrides::default(), out, o)
+}
+
+/// Like [`export_vehicle`], with optional rim/tyre model overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn export_vehicle_with<'x>(
+    a: &ArchiveInfo,
+    ix: &'x ArchiveIndex,
+    vehicle: &Value,
+    config: usize,
+    with: &[u32],
+    without: &[u32],
+    wheels: bool,
+    livery: &[crate::vehlivery::Decal],
+    overrides: &VehicleExportOverrides<'_>,
+    out: &Path,
+    o: &ExportOptions,
+) -> Result<Value> {
     let model = vehicle["model"].as_str().ok_or_else(|| anyhow!("the vehicle record has no model name"))?.to_ascii_lowercase();
     let configs = vehicle["configurations"].as_array().cloned().unwrap_or_default();
     let cfg = configs.get(config).ok_or_else(|| anyhow!("{model} has {} configurations; --config {config} is out of range", configs.len()))?;
@@ -326,9 +358,10 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
     std::fs::create_dir_all(&dir)?;
     let mut o = o.clone();
     o.out = dir.clone();
-    // the configuration's colour is the primary paint
+    // the configuration's colour is the primary paint unless overridden by `--paint`
     // (the stored colour is linear: its bytes are the paint as it is, and
     // `srgb_if_linear` in vehicles.json is how it looks on screen)
+    let paint_override = o.paint.is_some();
     let paint = cfg["colour"]["argb"].as_str().filter(|c| c.len() == 8).and_then(|c| u32::from_str_radix(c, 16).ok()).map(|v| [(v >> 16) & 255, (v >> 8) & 255, v & 255].map(|c| c as f32 / 255.0));
     if o.paint.is_none() {
         o.paint = paint;
@@ -605,8 +638,16 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
         wheel_report = json!({"wheels": 0, "note": "a boat (vehicle type 9 or 10): no wheels are fitted"});
     }
     if wheels && !boat {
-        let named = |prefix: &str| part_names.iter().find(|p| p.starts_with(prefix)).and_then(|p| stems.get(&p.to_ascii_lowercase())?.pick(requested_lod));
-        let models: Vec<(&Entry, usize)> = [named("rim_"), named("tyre_")].into_iter().flatten().collect();
+        let mut pick_wheel = |override_name: Option<&str>, prefix: &str| -> Option<(&Entry, usize)> {
+            if let Some(ov) = override_name.map(strip_lod_stem).filter(|s| !s.is_empty()) {
+                if let Some(e) = stems.get(&ov).and_then(|s| s.pick(requested_lod)) {
+                    return Some(e);
+                }
+                warnings.push(format!("{ov}: wheel override model not found; using configuration default"));
+            }
+            part_names.iter().find(|p| p.starts_with(prefix)).and_then(|p| stems.get(&p.to_ascii_lowercase())?.pick(requested_lod))
+        };
+        let models: Vec<(&Entry, usize)> = [pick_wheel(overrides.rim, "rim_"), pick_wheel(overrides.tyre, "tyre_")].into_iter().flatten().collect();
         let mut placed = 0;
         let mut built: Vec<(Piece, std::result::Result<Vec<crate::gltf::Material>, usize>, f32)> = Vec::new();
         for &(e, ilod) in &models {
@@ -755,7 +796,7 @@ pub fn export_vehicle<'x>(a: &ArchiveInfo, ix: &'x ArchiveIndex, vehicle: &Value
         "glb": (!out_is_obj).then_some(out), "bytes": glb_len.unwrap_or(0), "vehicle": model, "lod": requested_lod, "available_lods": base_stem.tier_count(), "configuration": config, "configurations": configs.len(),
         "pieces": reports, "joints": joints.len(), "stock_triangles_replaced": dropped,
         "part_colours": if look.is_some() { "the configuration's" } else { "as exported (the vehicle has no part colours per configuration)" },
-        "paint": paint, "paint_coat": paint_coat, "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
+        "paint": paint, "paint_override": paint_override, "paint_coat": paint_coat, "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
         "livery": if livery.is_empty() { Value::Null } else { json!({"stickers": stickers, "note": "each sticker is a mesh of its own, cut out of the faces under it and lifted off them (0.8 mm, 0.2 mm more per sticker), with the picture as a blended material"}) },
     });
     if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
@@ -942,5 +983,18 @@ mod tests {
         // Body part overrides existing `bumper_r` with its own world matrix (x=4 + x=1 = 5).
         propagate_part_bones(&mut bind, &mut joint_of, &trans(4.0), Some(0), true, &[j("bumper_r", 1.0)]);
         assert_eq!(bind[&joaat("bumper_r")][12], 5.0);
+    }
+
+    #[test]
+    fn wheel_material_and_strip_lod_stem() {
+        assert!(wheel_material("mat_0_c5cdbdd2"));
+        assert!(wheel_material("mat_1_570fcace"));
+        assert!(wheel_material("mat_2_99ad6fc9"));
+        assert!(wheel_material("mat_3_b994d670"));
+        assert!(wheel_material("mat_4_42ac0460"));
+        assert!(!wheel_material("mat_5_4aa38282"));
+        assert_eq!(strip_lod_stem("Rim_Sport_001_hi"), "rim_sport_001");
+        assert_eq!(strip_lod_stem("tyre_car_002_mid"), "tyre_car_002");
+        assert_eq!(strip_lod_stem("tyre_car_002"), "tyre_car_002");
     }
 }
