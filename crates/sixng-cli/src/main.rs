@@ -902,6 +902,31 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World NPC daily schedules & living-world routine packs
+    /// (`CPedSchedulePack` PSOs `8cee47f4` and `RBF0` XML files in levels.rpf).
+    /// Decodes schedule definitions (`CPedScheduleInfo`), spatial activity &
+    /// pen volumes (`CVolumeInfo`: Box/Sphere/Cylinder), commute/patrol routes
+    /// (`CRouteInfo`), 24-hour time-of-day blocks (`CTimeOfDayScheduleInfo`),
+    /// and polymorphic task groups (`CTaskScheduleUseScenarioInfo`,
+    /// `CTaskScheduleTravelInfo`: `ScenarioName`, `RouteName`, `PedRole`,
+    /// `Priority`, `SetPedDrunk`, conditions). With -o writes
+    /// <out>/schedules/{summary.json,packs.jsonl,schedules.geojson}.
+    Schedules {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Case-insensitive substring filter on pack, schedule, or scenario name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Case-insensitive substring filter on PedRole (e.g. Guard, GangMember, Staff, Doctor).
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Water system export: the water fog atlas (scattering and extinction,
     /// textures.rpf), the water height map and the shoreline wave grid
     /// (levels.rpf), each placed on its 32 x 66 grid of 512 m cells; the
@@ -3814,6 +3839,36 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let sum = sixng_core::pavement::summarize(&a.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::Schedules { archive, bbox, name, role, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::pedschedules::Filter {
+                bbox: bbox_arr,
+                name: name.clone(),
+                role: role.clone(),
+            };
+            let names = model_names(&ws);
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::pedschedules::scan_archive(&a, &entries, &names);
+            if let Some(po) = po {
+                let r = sixng_core::pedschedules::export_dataset(&a.id, &ds, &filter, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::pedschedules::summarize(&a.id, &ds, &filter);
                 out.print(&json!({"ok": true, "result": sum}));
             }
         }
