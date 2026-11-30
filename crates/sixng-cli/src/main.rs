@@ -319,6 +319,27 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// World AI tactical cover point tiles (`2283b2cb`, 9,602 128 m tiles) and
+    /// `CCoverSwapManifest` (`b6dbe11b`) from navmeshes.rpf. Prints tile/point/
+    /// usage/height/COVFLAG_* census; with -o writes <out>/coverpoints/
+    /// {tiles.jsonl,swaps.json} (and points.jsonl with --points).
+    #[command(name = "coverpoints")]
+    CoverPoints {
+        /// Archive (default navmeshes).
+        #[arg(default_value = "navmeshes")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Filter points written to points.jsonl by COVFLAG_* substring (e.g. ROOF, WINDOW).
+        #[arg(long)]
+        flag: Option<String>,
+        /// Also write every matching cover point to points.jsonl.
+        #[arg(long)]
+        points: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Strand hair grooms (hair, beards, brows, fur: unnamed packs.rpf resources) as GLB line strips or ribbons in model space: <out>/grooms/<archive>/<offset>.glb and index.jsonl (strands, points, bones, region, LOD chain). Pick them by region and bones, or an animal's fur with --animal.
     Grooms {
         /// Archive (default packs).
@@ -2718,6 +2739,27 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let (n, roads) = export::export_navmesh(&a, &sel, po, *roads_only, pr)?;
             out.print(&json!({"ok": true, "archive": a.id, "scanned": sel.len(), "tiles": n, "tiles_with_roads": roads,
                 "seconds": t.elapsed().as_secs_f64(), "index": po.join("navmesh").join(a.id.trim_end_matches(".rpf")).join("index.jsonl")}));
+        }
+        Cmd::CoverPoints { archive, bbox, flag, points, out: po } => {
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let o = sixng_core::coverpoints::Options {
+                archive: archive.clone(),
+                bbox: bbox_arr,
+                flag: flag.clone(),
+                write_points: *points,
+            };
+            let r = sixng_core::coverpoints::export(&ws, po.as_deref(), &o)?;
+            out.print(&json!({"ok": true, "result": r}));
         }
         Cmd::Grooms { archive, roots, ribbons, full, density, animal, only, list, head, out: po } => {
             let a = ws.resolve(archive)?;

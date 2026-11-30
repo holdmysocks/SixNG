@@ -13,6 +13,7 @@ pub mod scriptdoc;
 pub mod wardrobe;
 pub mod bounds;
 pub mod classify;
+pub mod coverpoints;
 pub mod navmesh;
 pub mod lights;
 pub mod partskin;
