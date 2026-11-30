@@ -47,11 +47,41 @@ fn wheel_material(name: &str) -> bool {
 }
 
 /// Optional per-export overrides on top of a vehicle configuration (e.g.
-/// viewer-selected wheel rim or tyre model name, with or without `_hi`/`_mid`).
+/// viewer-selected wheel rim/tyre model names or composited license plate).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VehicleExportOverrides<'a> {
     pub rim: Option<&'a str>,
     pub tyre: Option<&'a str>,
+    pub plate: Option<&'a crate::vehplates::CompositedPlate>,
+    pub plate_label: Option<&'a str>,
+}
+
+fn is_license_plate_material(m: &crate::gltf::Material) -> bool {
+    m.name.len() >= 8 && m.name.get(m.name.len() - 8..) == Some("0b11a70e")
+        || m.extras.get("shader").and_then(|v| v.as_str()) == Some("standard_vehicle_2lyr_licenseplate")
+}
+
+/// Bind a composited retail license plate's albedo & embossed normal PNGs to
+/// every `standard_vehicle_2lyr_licenseplate` material in `materials`.
+fn apply_plate_materials(materials: &mut [crate::gltf::Material], plate: &crate::vehplates::CompositedPlate, dir: &Path) -> Result<usize> {
+    let mut matched = 0usize;
+    let mut written = false;
+    for m in materials.iter_mut() {
+        if !is_license_plate_material(m) {
+            continue;
+        }
+        if !written {
+            crate::vehplates::write_plate_pngs(plate, &dir.join("textures"), "plate")?;
+            written = true;
+        }
+        m.base_color_uri = Some("textures/plate_albedo.png".to_string());
+        m.normal_uri = Some("textures/plate_normal.png".to_string());
+        if let Some(pbr) = m.gltf.get_mut("pbrMetallicRoughness").and_then(|v| v.as_object_mut()) {
+            pbr.insert("baseColorFactor".to_string(), json!([1.0, 1.0, 1.0, 1.0]));
+        }
+        matched += 1;
+    }
+    Ok(matched)
 }
 
 /// Normalize a model name to its lowercase stem without `_hi` / `_mid` LOD suffix.
@@ -775,11 +805,15 @@ pub fn export_vehicle_with<'x>(
         bail!("nothing to export for {model}");
     }
     let stickers = crate::vehlivery::add(&mut groups, &mut materials, livery);
+    let plate_materials = match overrides.plate {
+        Some(plate) => apply_plate_materials(&mut materials, plate, &dir)?,
+        None => 0,
+    };
     let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
     let write_obj = out_is_obj || o.obj;
     let glb_len = if !out_is_obj {
         let extras = json!({"vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"], "colour": cfg["colour"], "paint_coat": paint_coat, "coordinate_system": crate::export::COORDS});
-        let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true });
+        let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true, ..Default::default() });
         crate::atomic::write(out, &glb)?;
         Some(glb.len())
     } else {
@@ -798,6 +832,7 @@ pub fn export_vehicle_with<'x>(
         "part_colours": if look.is_some() { "the configuration's" } else { "as exported (the vehicle has no part colours per configuration)" },
         "paint": paint, "paint_override": paint_override, "paint_coat": paint_coat, "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
         "livery": if livery.is_empty() { Value::Null } else { json!({"stickers": stickers, "note": "each sticker is a mesh of its own, cut out of the faces under it and lifted off them (0.8 mm, 0.2 mm more per sticker), with the picture as a blended material"}) },
+        "plate": overrides.plate.map(|p| json!({"label": overrides.plate_label, "text": p.text, "materials": plate_materials})),
     });
     if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
         rep["obj"] = json!(op);

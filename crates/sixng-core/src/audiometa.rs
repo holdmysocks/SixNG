@@ -174,6 +174,9 @@ pub struct Wave {
     pub bank: Option<String>,
 }
 
+/// Schema id of the music/radio metadata files (`Music`: stations, tracklists,
+/// tracks, song title keys and artist keys).
+pub const SCHEMA_MUSIC: u32 = 86;
 /// Schema id of the sound files.
 pub const SCHEMA_SOUNDS: u32 = 166;
 /// Schema id of the game-object metadata files (`GameObjects`, e.g. vehicle
@@ -294,9 +297,12 @@ pub fn parse_with(b: &[u8], streams: Option<&std::collections::HashSet<u32>>) ->
                     10 | 28 => &[0, 4],
                     19 => &[33],
                     20 | 27 | 29 | 30 | 31 | 36 | 40 | 48 => &[0],
+                    35 => &[0, 4],
+                    38 => &[8],
                     41 => &[0, 6, 12],
                     46 => &[9],
                     // game objects that point at sounds
+                    53 => &[12, 20],
                     56 => &[6, 10],
                     61 | 62 | 64 => &[0],
                     68 => &[14],
@@ -387,6 +393,17 @@ pub fn parse_with(b: &[u8], streams: Option<&std::collections::HashSet<u32>>) ->
                         o.children = vec![name(c)];
                     }
                 }
+                49 if d.len() >= 7 => {
+                    // SoundSet / hash-switch table: u8 49, u32 flags, u16 count,
+                    // count x {u32 key_hash, u32 child_ref, u32 tag}
+                    let n = u16::from_le_bytes([d[5], d[6]]) as usize;
+                    if 7 + 12 * n == d.len() {
+                        let kids: Vec<u32> = (0..n).map(|i| u32at(d, 7 + 12 * i + 4)).collect();
+                        if kids.iter().all(|&x| x < max || x == u32::MAX) {
+                            o.children = kids.into_iter().filter(|&x| x < max).map(name).collect();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -396,6 +413,30 @@ pub fn parse_with(b: &[u8], streams: Option<&std::collections::HashSet<u32>>) ->
         *classes.entry(o.class).or_insert(0) += 1;
     }
     Ok(AudioMeta { schema, data_len, table_counts, objects, classes })
+}
+
+/// Extract `cls=8` (`StreamingSound`) track durations in milliseconds from a
+/// `Sounds` (`schema 166`) blob. For every `cls=8` object whose sound header
+/// decodes and whose body is at least 10 bytes (`u32 duration_ms, u8, u8 n, n x ref`),
+/// maps its name hash to `duration_ms`.
+pub fn streaming_durations_ms(b: &[u8], m: &AudioMeta) -> std::collections::HashMap<u32, u32> {
+    let mut out = std::collections::HashMap::new();
+    if m.schema != SCHEMA_SOUNDS {
+        return out;
+    }
+    for o in m.objects.iter().filter(|o| o.class == 8) {
+        let Ok(h) = u32::from_str_radix(&o.hash, 16) else { continue };
+        let Some(d) = b.get(8 + o.offset as usize..8 + (o.offset + o.size) as usize) else { continue };
+        let Some((_, end)) = sound_header(d) else { continue };
+        let body = &d[end..];
+        if body.len() >= 10 {
+            let ms = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            if ms > 0 {
+                out.insert(h, ms);
+            }
+        }
+    }
+    out
 }
 
 /// Fill in each wave's bank and every sound's reachable streams. `banks` is
@@ -1428,5 +1469,57 @@ mod tests {
                 siren_sounds: vec![siren_snd],
             })
         );
+    }
+
+    #[test]
+    fn class49_and_streaming_duration() {
+        let mut d = super::MAGIC.to_le_bytes().to_vec();
+        let mut idx = vec![(0u32, 0u32)];
+        // obj 1: cls=12 simple sound (header 0, container 0x11223344, wave 0x0000abcd, u8 0, u8 0, n=0)
+        let o1 = d.len() as u32;
+        idx.push((0x0000_0001, o1));
+        d.extend_from_slice(&[12, 0]);
+        d.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        d.extend_from_slice(&0x0000_abcdu32.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 0]);
+        // obj 2: cls=49 sound set with 2 entries: entry 0 -> obj 1, entry 1 -> none
+        let o2 = d.len() as u32;
+        idx.push((0x0000_0002, o2));
+        d.extend_from_slice(&[49, 0xaa, 0xaa, 0xaa, 0xaa]);
+        d.extend_from_slice(&2u16.to_le_bytes());
+        for (k, kid, tag) in [(0xdead_beefu32, 1u32, 0x1c0u32), (0xfeed_face, u32::MAX, 0x1c1)] {
+            d.extend_from_slice(&k.to_le_bytes());
+            d.extend_from_slice(&kid.to_le_bytes());
+            d.extend_from_slice(&tag.to_le_bytes());
+        }
+        // obj 3: cls=8 streaming sound (header 0, duration 185_000 ms, u8 12, count 1, child obj 2)
+        let o3 = d.len() as u32;
+        idx.push((0x0000_0003, o3));
+        d.extend_from_slice(&[8, 0]);
+        d.extend_from_slice(&185_000u32.to_le_bytes());
+        d.extend_from_slice(&[12, 1]);
+        d.extend_from_slice(&2u32.to_le_bytes());
+
+        let mut b = Vec::new();
+        b.extend_from_slice(&super::SCHEMA_SOUNDS.to_le_bytes());
+        b.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        b.extend_from_slice(&d);
+        for v in [4u32, 0, 4, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+        for (h, o) in idx {
+            b.extend_from_slice(&h.to_le_bytes());
+            b.extend_from_slice(&o.to_le_bytes());
+        }
+
+        let mut m = super::parse(&b).unwrap();
+        let banks = vec![(0x4000u64, [0x0000_abcdu32].into_iter().collect())];
+        let (ok, all) = super::link(&mut m, &banks);
+        assert_eq!((ok, all), (1, 1));
+        assert_eq!(m.objects[2].children, vec!["00000001"]);
+        assert_eq!(m.objects[3].streams, vec![("4000".to_string(), "0000abcd".to_string())]);
+        let durs = super::streaming_durations_ms(&b, &m);
+        assert_eq!(durs.get(&3), Some(&185_000));
     }
 }

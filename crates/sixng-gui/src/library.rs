@@ -674,9 +674,9 @@ impl Library {
                 if id.contains("#outfit:") {
                     ui.horizontal(|ui| {
                         let hover = if mv.shows_look_of(id) {
-                            format!("Queues a job: the outfit and body shape shown in the 3D viewer as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level")
+                            format!("Queues a job: the outfit, body shape, face variant, pose, facial expressions, animation clip and active strand hair shown in the 3D viewer as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level")
                         } else {
-                            format!("Queues a job: the character's first outfit in its own body-shape preset as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level. Open it in the 3D viewer to pick another outfit or body shape first.")
+                            format!("Queues a job: the character's first outfit in its own body-shape preset as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level. Open it in the 3D viewer to pick another outfit, body shape, pose, expression, clip or hair first.")
                         };
                         if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
                             if let Some((file, args)) = mv.outfit_export(id, out_root, self.character_export_lod.as_option(), self.export_obj) {
@@ -734,6 +734,7 @@ impl Library {
                         let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| id.to_string());
                         let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), "both".into()];
                         args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
+                        args.extend(mv.extract_extra_args(id, &name));
                         if self.export_obj {
                             args.push("--obj".into());
                         }

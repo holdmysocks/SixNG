@@ -111,7 +111,33 @@ pub const DERIVED_EXACT: &[&str] = &["fMass", "fInitialDragCoeff", "fDriveBiasFr
     // road / path region (CPathRegion 0fc36cb7, CPathNode a2a107f9, CPathNodeLink 7177e247,
     // CPathVirtualJunction 97996dff, CSpawnLink ba3e78e9) fields: case-sensitive joaat matches, 2026-11-29
     "HasTrainTrack", "VirtualJunctions", "CentralReservationWidth", "Tilt", "SourceNode", "OtherNode",
-    "Address", "NumLinks", "SpeedLimit", "RoadClass", "Group", "MinX", "MinY", "MaxZ", "LinkHeading", "NumLanes"];
+    "Address", "NumLinks", "SpeedLimit", "RoadClass", "Group", "MinX", "MinY", "MaxZ", "LinkHeading", "NumLanes",
+    // GTA VI modular vehicle handling fields (data.rpf PSOs, 1,097 handling records):
+    // exact case-sensitive joaat matches, 2026-11-30
+    "Axles", "CamberBone", "CentreOfMassOffset", "ControlType", "DownforceModifier", "DragModifier",
+    "EngineParams", "Flaps", "HandlebarBone", "ImpellerParams", "InertiaMultiplier", "KeelParams",
+    "RollStrengthFactor", "RudderParams", "SteerParams", "SteeringBone", "SuspensionBone",
+    "ThrottleParams", "ThrustParams", "TrimParams", "TyrePressure",
+    "fABSBias", "fAccelMult", "fAccelThreshold", "fBasePitchAngle", "fBaseWheelMass",
+    "fBikeGroundSideFrictionMult", "fBikeOnStandLeanAngle", "fBikeOnStandSteerAngle",
+    "fBrakeBias", "fBrakingStabilityMult", "fBucketFriction", "fClutchDelay",
+    "fDesLeanReturnFrac", "fDoorMass", "fDownShiftDelay", "fDownforceBias", "fDriveBias",
+    "fEngineInertia", "fFlowForce", "fFlowTorque", "fFrontBalanceMult", "fFrontToe", "fFullAnimAngle",
+    "fGearDoorFrontOpen", "fGearDoorRearMOpen", "fGearDoorRearOpen", "fGearDoorRearOpen2",
+    "fHandBrakeGripMult", "fHighSpeedThreshold", "fImpellerOffset", "fInAirDownforceScale",
+    "fInAirSteerMult", "fJumpForce", "fKeelForceMult", "fKeelLength", "fLeanBakForceMult",
+    "fLeanFwdForceMult", "fLowSpeedThreshold", "fMaxAcceleration", "fMaxBalanceLoss",
+    "fMaxBankAngle", "fMaxDownforceScale", "fMaxPitchAngle", "fMaxSteerAngle",
+    "fMinBalanceLoss", "fMinDownforceScale", "fMinPitchAngle", "fOnGroundYawMult",
+    "fOpenLimit", "fPitchStabilise", "fProwRaiseMult", "fRearBalanceMult", "fRearToe",
+    "fRearToeScale", "fRollCentreHeight", "fRollStabilise", "fRollTorqueMax", "fRotorMass",
+    "fRudderForce", "fSeatMass", "fSkidFriction", "fSteerAngleScale", "fSteerSpeed",
+    "fSteerTorque", "fStickLeanMult", "fTorqueCurve", "fTractionBias", "fTractionPeak",
+    "fTurbulenceMult", "fUpShiftDelay", "fVelocityResistance", "fWheelieSteerMult",
+    "fYawStabilise", "vBaseOffset", "vecMoveResistance",
+    // pedestrian pavement / sidewalk network (CPavementRegion 79986c4a, CPavementNode 45210129,
+    // CPavementNodeLink 06191e31, CPavementNodeAddress 04da4a78) fields: exact case-sensitive joaat matches
+    "PavementNodes", "PavementLinks", "Region", "Position", "Heading", "TargetNode", "WidthLeft", "WidthRight", "PedDensity"];
 
 /// Meta field and struct names matched against the executable's parser
 /// table (`names_exe.txt`, case-sensitive joaat; see the file's header).

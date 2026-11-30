@@ -2313,7 +2313,8 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         gltf: if is_hidden(s, st) {
             crate::material::gltf_fields(&classify_shader(s, st), false)
         } else {
-            let mut g = crate::material::gltf_fields(&classify_shader(s, st), st.base.is_some() && !is_paint(s, st));
+            let cls = classify_shader(s, st);
+            let mut g = crate::material::gltf_fields(&cls, st.base.is_some() && !is_paint(s, st));
             // Lamps, neon, screens: the emissive shaders (`standard_emissive`,
             // `standard_emissive_layer` …, by recovered name) sit in any
             // render bucket; their colour map is what lights up.
@@ -2325,7 +2326,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             // shows (lamp bulbs, not the whole lamp unit). One whose
             // `emissivetex` did not decode does not light at all: its colour
             // map is not the light.
-            match lit_source(s, st, &classify_shader(s, st)) {
+            match lit_source(s, st, &cls) {
                 Some(EmissiveSource::Map) => g["emissiveTexture"] = serde_json::json!({"uri": st.emissive.clone()}),
                 Some(EmissiveSource::Missing) => {
                     if let Some(o) = g.as_object_mut() {
@@ -2358,6 +2359,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 g["pbrMetallicRoughness"]["metallicFactor"] = serde_json::json!(1.0);
                 g["pbrMetallicRoughness"]["roughnessFactor"] = serde_json::json!(1.0);
             }
+            crate::material::apply_pbr_extensions(s, &cls, &st.entries, &mut g);
             g
         },
         extras: {
@@ -2386,23 +2388,33 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             x
         },
     }).collect();
-    // Skin: the decoded spec maps as glTF channels (`skinspec::apply_gltf`).
+    // Skin, head, eye, and tear-meniscus: decoded spec maps as glTF PBR channels.
     let mut mats = mats;
     for (m, (s, st)) in mats.iter_mut().zip(info.shaders.iter().zip(shader_tex.iter())) {
         if !is_hidden(s, st) {
-            let k = crate::skinspec::SkinConsts::of(&s.constants);
-            let tdir = o.out.join("textures").join("ttpf");
-            let detail = if o.png { crate::skinspec::detail_json(&s.name_hash, &s.constants, &game_root(a), &tdir, &|p| rel(&o.out, p)) } else { None };
-            let occ = (o.png && k.occlusion.is_some_and(|x| x > 0.0))
-                .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
-                .flatten()
-                .and_then(|p| crate::skinspec::write_occlusion_png(&o.out, p));
-            // translucency through the skin_default profile (absent where no pixel is translucent)
-            let sss = (o.png && crate::skinspec::SKIN_SHADERS.contains(&s.name_hash.as_str()))
-                .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
-                .flatten()
-                .and_then(|p| crate::skinspec::write_translucency_png(&o.out, p, k.translucency_bias.unwrap_or(0.0), &crate::skinspec::SKIN_DEFAULT));
-            crate::skinspec::apply_gltf(&mut m.gltf, &mut m.extras, &s.name_hash, &st.entries, &k, detail, occ.as_deref(), sss.as_deref());
+            if crate::skinspec::is_skin_shader(&s.name_hash) {
+                let k = crate::skinspec::SkinConsts::of(&s.constants);
+                let tdir = o.out.join("textures").join("ttpf");
+                let detail = if o.png { crate::skinspec::detail_json(&s.name_hash, &s.constants, &game_root(a), &tdir, &|p| rel(&o.out, p)) } else { None };
+                let occ = (o.png && k.occlusion.is_some_and(|x| x > 0.0))
+                    .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
+                    .flatten()
+                    .and_then(|p| crate::skinspec::write_occlusion_png(&o.out, p));
+                // translucency through the skin_default profile (absent where no pixel is translucent)
+                let sss = o
+                    .png
+                    .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
+                    .flatten()
+                    .and_then(|p| crate::skinspec::write_translucency_png(&o.out, p, k.translucency_bias.unwrap_or(0.0), &crate::skinspec::SKIN_DEFAULT));
+                crate::skinspec::apply_gltf(&mut m.gltf, &mut m.extras, &s.name_hash, &st.entries, &k, detail, occ.as_deref(), sss.as_deref());
+            } else if crate::skinspec::is_eye_or_cap_shader(&s.name_hash) {
+                let k = crate::skinspec::EyeConsts::of(&s.constants);
+                let cap_mr = (o.png && crate::skinspec::is_eye_cap_shader(&s.name_hash))
+                    .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
+                    .flatten()
+                    .and_then(|p| crate::skinspec::write_eye_cap_mr_png(&o.out, p));
+                crate::skinspec::apply_eye_gltf(&mut m.gltf, &mut m.extras, &s.name_hash, &st.entries, &k, cap_mr.as_deref());
+            }
         }
     }
     if let (Some(o), Some(f)) = (part_looks.as_object_mut(), part_set.as_ref().and_then(|(_, parts)| crate::vehcolour::paint_finish(parts, mat_blend, &part_id_counts.borrow()))) {
@@ -2858,7 +2870,8 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             .map(|&(k, h)| {
                 let mut x = serde_json::json!({"key": format!("{k:08x}"), "texture": format!("{h:016x}"), "in_game_files": set.get(h).is_some(), "what": crate::material::slot_role(&format!("{k:08x}"))});
                 if k == crate::skinspec::KEY_FACE_MAP {
-                    x["decoded"] = false.into();
+                    x["decoded"] = true.into();
+                    x["shader_slot"] = "materialctexture".into();
                     x["paired_with"] = serde_json::json!({"key": format!("{:08x}", crate::skinspec::KEY_FACE_NORMAL), "texture": format!("{normal:016x}"), "is": "this face's normal map"});
                 }
                 x
@@ -2880,8 +2893,14 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
             let put_spec = |s: &mut crate::drawable::Shader| {
                 let Some(sp) = spec else { return };
+                let head_sh = crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str());
                 for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
-                    if h != 0 && set.get(h).is_some() && s.textures.iter().any(|t| t.param_hash == slot && !stored(t)) {
+                    let can_inject = if head_sh {
+                        !s.textures.iter().any(|t| t.param_hash == slot && stored(t))
+                    } else {
+                        s.textures.iter().any(|t| t.param_hash == slot && !stored(t))
+                    };
+                    if h != 0 && set.get(h).is_some() && can_inject {
                         s.textures.retain(|t| t.param_hash != slot);
                         s.textures.push(tex(slot, h));
                     }
@@ -2953,10 +2972,16 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     s.textures.push(tex("1e77bf4c", c.skin.normal));
                 }
                 s.textures.extend(extras(c.skin.albedo, c.skin.normal).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
-                // the face's material asset spec maps, over placeholders only
+                // the face's material asset spec maps (heads bind no textures of their own)
                 if let Some(sp) = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(c.skin.albedo)) {
+                    let head_sh = crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str());
                     for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
-                        if h != 0 && set.get(h).is_some() && s.textures.iter().any(|t| t.param_hash == slot && !stored(t)) {
+                        let can_inject = if head_sh {
+                            !s.textures.iter().any(|t| t.param_hash == slot && stored(t))
+                        } else {
+                            s.textures.iter().any(|t| t.param_hash == slot && !stored(t))
+                        };
+                        if h != 0 && set.get(h).is_some() && can_inject {
                             s.textures.retain(|t| t.param_hash != slot);
                             s.textures.push(tex(slot, h));
                         }
@@ -4205,6 +4230,38 @@ pub fn export_interiors(a: &ArchiveInfo, entries: &[&Entry], all: &[Entry], out:
     let second = interior_second_pass(a, all, &by_name, &scan_by_id, &coll, &linked);
     let dir = out.join("placements").join(a.id.trim_end_matches(".rpf"));
     fs::create_dir_all(&dir)?;
+    let tc_names = match (a.path.parent(), crate::names::work_dir()) {
+        (Some(game), Some(work)) => tc_modifier_names(&Workspace { game: game.to_path_buf(), work }),
+        _ => Default::default(),
+    };
+    let xform_pt = |inst: &crate::meta7a::MloInstance, p: [f32; 3]| -> [f32; 3] {
+        let v = crate::lights::rotate(inst.rotation_world, p);
+        [inst.position[0] + v[0], inst.position[1] + v[1], inst.position[2] + v[2]]
+    };
+    let xform_bbox = |inst: &crate::meta7a::MloInstance, bb: [[f32; 3]; 2]| -> [[f32; 3]; 2] {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    let p = xform_pt(inst, [bb[ix][0], bb[iy][1], bb[iz][2]]);
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
+        }
+        [lo, hi]
+    };
+    let mul_q = |b: [f32; 4], a: [f32; 4]| -> [f32; 4] {
+        [
+            b[3] * a[0] + b[0] * a[3] + b[1] * a[2] - b[2] * a[1],
+            b[3] * a[1] - b[0] * a[2] + b[1] * a[3] + b[2] * a[0],
+            b[3] * a[2] + b[0] * a[1] - b[1] * a[0] + b[2] * a[3],
+            b[3] * a[3] - b[0] * a[0] - b[1] * a[1] - b[2] * a[2],
+        ]
+    };
     let mut w = crate::atomic::AtomicFile::create(dir.join("interiors.jsonl"))?;
     let (mut n, mut ok) = (0, 0);
     for s in &scans {
@@ -4217,9 +4274,74 @@ pub fn export_interiors(a: &ArchiveInfo, entries: &[&Entry], all: &[Entry], out:
             if let Some((fid, m)) = by_name.get(&inst.archetype) {
                 ok += 1;
                 v["interior_file"] = serde_json::json!(fid);
+                v["mlo_flags"] = serde_json::json!(m.mlo_flags);
                 v["entities"] = serde_json::json!(m.entities);
                 v["entity_set_entities"] = serde_json::json!(m.set_entities);
                 v["bbox"] = serde_json::json!(m.bbox);
+                v["bbox_world"] = serde_json::json!(xform_bbox(inst, m.bbox));
+                v["rooms"] = serde_json::json!(m.room_defs.iter().enumerate().map(|(ri, rm)| {
+                    let mut rj = serde_json::json!({
+                        "index": ri,
+                        "name_hash": format!("{:08x}", rm.name),
+                        "name": crate::names::lookup(rm.name, crate::names::Ctx::Field),
+                        "bbox": rm.bbox,
+                        "bbox_world": xform_bbox(inst, rm.bbox),
+                        "blend": rm.blend,
+                        "flags": rm.flags,
+                        "portal_count": rm.portal_count,
+                        "floor_id": rm.floor_id,
+                        "exterior_visibility_depth": rm.exterior_visibility_depth,
+                        "entities": rm.entities,
+                        "reflection_probes": rm.reflection_probes.iter().map(|pr| serde_json::json!({
+                            "guid": format!("{:016x}", pr.guid),
+                            "priority": pr.priority,
+                            "center_offset": pr.center_offset,
+                            "min_extents": pr.min_extents,
+                            "max_extents": pr.max_extents,
+                            "bbox_world": xform_bbox(inst, [pr.min_extents, pr.max_extents]),
+                            "rotation": pr.rotation,
+                            "rotation_world": mul_q(inst.rotation_world, pr.rotation),
+                            "influence_extents": pr.influence_extents,
+                        })).collect::<Vec<_>>(),
+                    });
+                    if rm.timecycle != 0 {
+                        rj["timecycle_hash"] = serde_json::json!(format!("{:08x}", rm.timecycle));
+                        if let Some(tn) = tc_names.get(&rm.timecycle) {
+                            rj["timecycle"] = serde_json::json!(tn);
+                        }
+                    }
+                    if rm.secondary_timecycle != 0 {
+                        rj["secondary_timecycle_hash"] = serde_json::json!(format!("{:08x}", rm.secondary_timecycle));
+                        if let Some(tn) = tc_names.get(&rm.secondary_timecycle) {
+                            rj["secondary_timecycle"] = serde_json::json!(tn);
+                        }
+                    }
+                    rj
+                }).collect::<Vec<_>>());
+                v["portals"] = serde_json::json!(m.portals.iter().enumerate().map(|(pi, pt)| {
+                    let mut pj = serde_json::json!({
+                        "index": pi,
+                        "id": format!("{:016x}", pt.id),
+                        "room_from": pt.room_from,
+                        "room_to": pt.room_to,
+                        "flags": pt.flags,
+                        "mirror_priority": pt.mirror_priority,
+                        "opacity": pt.opacity,
+                        "corners": pt.corners,
+                        "corners_world": pt.corners.iter().map(|&c| xform_pt(inst, c)).collect::<Vec<_>>(),
+                        "entities": pt.entities,
+                    });
+                    if pt.audio_occlusion != 0 {
+                        pj["audio_occlusion"] = serde_json::json!(format!("{:08x}", pt.audio_occlusion));
+                    }
+                    pj
+                }).collect::<Vec<_>>());
+                v["entity_sets"] = serde_json::json!(m.entity_sets.iter().map(|es| serde_json::json!({
+                    "name_hash": format!("{:08x}", es.name),
+                    "name": crate::names::lookup(es.name, crate::names::Ctx::Field),
+                    "entities": es.entities,
+                    "locations": es.locations,
+                })).collect::<Vec<_>>());
                 let c: Vec<&str> = coll.iter().filter(|(_, bb)| close(bb, &m.bbox)).map(|(id, _)| id.as_str()).collect();
                 let vol = |b: &[[f32; 3]; 2]| (0..3).map(|k| (b[1][k] - b[0][k]).max(1e-3)).product::<f32>();
                 let loose: Vec<&str> = coll

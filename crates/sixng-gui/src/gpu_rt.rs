@@ -1,19 +1,22 @@
-//! Hardware ray-traced sun/moon shadows for the 3D map via `wgpu 30` inline
-//! ray queries (`EXPERIMENTAL_RAY_QUERY`).
+//! Hardware ray-traced shadows, reflections, and ambient occlusion via
+//! `wgpu 30` inline ray queries (`EXPERIMENTAL_RAY_QUERY`).
 //!
-//! Zero-copy geometry architecture:
-//! - Pooled `gpu_draw` geometry chunks (`G_CHUNK`) and standalone model /
-//!   `map_cells` vertex & index buffers receive `BufferUsages::BLAS_INPUT` when
-//!   the device supports `EXPERIMENTAL_RAY_QUERY`, allowing BLASes to build
-//!   directly from `Vertex::pos` (`Float32x3` @ offset 0, stride 56 B) and
-//!   `CellV::pos` (`Float32x3` @ offset 0, stride 32 B) with zero vertex copies.
-//! - Each model builds one BLAS once on first frame seen; each mid/far
-//!   `CellGpu` builds one BLAS per active `PASS_OPAQUE` visibility group.
+//! Zero-copy + GPU-skinned geometry architecture:
+//! - Rigid models (`!skinned`), pooled `gpu_draw` geometry chunks (`G_CHUNK`),
+//!   and `map_cells` build BLASes directly from `Vertex::pos` (`Float32x3` @
+//!   offset 0, stride 88 B) and `CellV::pos` (`Float32x3` @ offset 0, stride
+//!   32 B) via `BufferUsages::BLAS_INPUT` with zero vertex copies.
+//! - Skinned Model Viewer models (posed characters, animals, vehicles with
+//!   open doors/hoods/steered wheels) run a lightweight WGSL compute skinning
+//!   pass (`SKIN_WGSL`) into a per-model `STORAGE | BLAS_INPUT` position buffer
+//!   and rebuild their BLAS only when `joints_ver` changes (`0.0 ms` while
+//!   orbiting or stationary).
 //! - A single scene TLAS (`MAX_TLAS_INSTANCES = 16_384`) is rebuilt only when
-//!   the active caster set or instance transforms change (`~0.6 ms` warm on
-//!   RTX 4080; `0.0 ms` when stationary/orbiting).
-//! - Non-RT GPUs (or DX12 without DXC SM 6.5+, or `SIXNG_SHADOWS=csm`) skip
-//!   this path completely and fall back to the 4-cascade CSM pass unchanged.
+//!   the active caster set, visibility mask, joint pose, or instance transforms
+//!   change.
+//! - Non-RT GPUs (or DX12 without DXC SM 6.5+, or `SIXNG_SHADOWS=csm`/`map`)
+//!   skip this path completely and fall back to CSM / `t_sun_map` + screen-space
+//!   occlusion unchanged.
 
 use crate::render3d::{CellGpu, GpuModel};
 use eframe::egui_wgpu::wgpu;
@@ -21,6 +24,9 @@ use glam::Vec3;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use wgpu::util::DeviceExt;
+
+const _: () = assert!(std::mem::size_of::<crate::glb::Vertex>() == 88);
 
 /// Maximum TLAS instances per frame.
 pub const MAX_TLAS_INSTANCES: u32 = 16_384;
@@ -45,10 +51,10 @@ pub fn supported(device: &wgpu::Device) -> bool {
         .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
 }
 
-/// Whether RT sun shadows are enabled by environment defaults.
+/// Whether RT lighting/shadows are enabled by environment defaults.
 ///
 /// Defaults to `true` on RT-capable GPUs. Set `SIXNG_SHADOWS=csm` (or
-/// `SIXNG_SHADOWS=map` or `SIXNG_RT_SHADOWS=0`) to force classic CSM.
+/// `SIXNG_SHADOWS=map` or `SIXNG_RT_SHADOWS=0`) to force classic shadow maps.
 pub fn enabled_by_env() -> bool {
     if let Ok(v) = std::env::var("SIXNG_RT_SHADOWS") {
         let v = v.trim();
@@ -86,23 +92,116 @@ pub fn translation_tlas_3x4(t: [f32; 3]) -> [f32; 12] {
     ]
 }
 
+/// Compute shader that evaluates the exact 4-bone skinning of `glb::Vertex`
+/// (stride 88 B = 22 `u32` words; `pos` at words 0..3, `joints` u16x4 at words
+/// 15..17, `weights` unorm8x4 at word 17) into tightly-packed `[f32; 3]`
+/// positions (`12 B/vert`) for live posed hardware RT BLAS builds.
+pub const SKIN_WGSL: &str = r#"
+struct SkinU {
+    vert_count: u32,
+    first_vert: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> src_vb: array<u32>;
+@group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read_write> out_pos: array<f32>;
+@group(0) @binding(3) var<uniform> u: SkinU;
+
+@compute @workgroup_size(64)
+fn cs_skin(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u.vert_count) {
+        return;
+    }
+    let base = (u.first_vert + i) * 22u;
+    let p = vec3<f32>(
+        bitcast<f32>(src_vb[base]),
+        bitcast<f32>(src_vb[base + 1u]),
+        bitcast<f32>(src_vb[base + 2u]),
+    );
+    let j01 = src_vb[base + 15u];
+    let j23 = src_vb[base + 16u];
+    let j = vec4<u32>(j01 & 0xffffu, j01 >> 16u, j23 & 0xffffu, j23 >> 16u);
+    let w = unpack4x8unorm(src_vb[base + 17u]);
+
+    let n = arrayLength(&joints);
+    var sk = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    var tw = 0.0;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let wk = w[k];
+        let jk = j[k];
+        if (wk > 0.0 && jk < n) {
+            sk = sk + joints[jk] * wk;
+            tw = tw + wk;
+        }
+    }
+    var wp = p;
+    if (tw >= 0.001) {
+        sk = sk * (1.0 / tw);
+        // Zero vehicle lamp glow carried in the bottom row (matching shader.wgsl::mesh_vertex).
+        sk[0].w = 0.0;
+        sk[1].w = 0.0;
+        sk[2].w = 0.0;
+        wp = (sk * vec4<f32>(p, 1.0)).xyz;
+    }
+    let o = i * 3u;
+    out_pos[o] = wp.x;
+    out_pos[o + 1u] = wp.y;
+    out_pos[o + 2u] = wp.z;
+}
+"#;
+
 /// Patch `shader.wgsl` (or `gpu_draw::shader(...)` output) to add inline
-/// hardware RT sun/moon shadows at `@group(3) @binding(0)` when
-/// `SH.params.x > 1.5`, while keeping the CSM path intact at `SH.params.x == 1.0`.
+/// hardware RT queries at `@group(3) @binding(0)` when `SH.params.x > 1.5`:
+/// - Map 3D (`hdr()`): inline hardware RT sun/moon shadows (`sun_shadow_n`).
+/// - Model Viewer (`!hdr()`): physical soft-penumbra sun shadows
+///   (`model_sun_shadow_n`), real cast ground shadows (`model_ground_shadow`),
+///   true 3D self-reflection occlusion (`reflection_blocked`), and 2-ray
+///   cosine-weighted hemisphere RT AO (`screen_occlusion`).
 pub fn patch_shader(src: &str) -> Option<String> {
     let mut s = src.replace("\r\n", "\n");
     let anchor_bind = "@group(0) @binding(14) var samp_shadow: sampler_comparison;";
-    let anchor_fn = "fn sun_shadow_n(p: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>) -> f32 {\n    if (!hdr() || SH.params.x < 0.5) { return 1.0; }";
-    if !s.contains(anchor_bind) || !s.contains(anchor_fn) {
-        eprintln!("[map3d] hardware RT shadows: off (shader hook not found)");
+    let anchor_map_sh = "fn sun_shadow_n(p: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>) -> f32 {\n    if (!hdr() || SH.params.x < 0.5) { return 1.0; }";
+    let anchor_refl = "fn reflection_blocked(clip: vec4<f32>, wp: vec3<f32>, r: vec3<f32>) -> f32 {\n    if (F.light_vp[3][3] == 0.0) { return 0.0; }";
+    let anchor_occ = "fn screen_occlusion(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>) -> f32 {\n    if (F.light_vp[3][3] == 0.0) { return 1.0; }";
+    let anchor_mv_sh = "fn model_sun_shadow_n(wp: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>) -> f32 {\n    return model_sun_shadow(wp, dx, dy);\n}";
+    let anchor_mv_gnd = "fn model_ground_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, px: vec2<f32>) -> f32 {\n    return model_sun_shadow(wp, dx, dy);\n}";
+
+    if !s.contains(anchor_bind)
+        || !s.contains(anchor_map_sh)
+        || !s.contains(anchor_refl)
+        || !s.contains(anchor_occ)
+        || !s.contains(anchor_mv_sh)
+        || !s.contains(anchor_mv_gnd)
+    {
+        eprintln!("[rt] hardware RT: off (shader hook not found)");
         return None;
     }
-    s = s.replacen(
-        anchor_bind,
-        &format!("{anchor_bind}\n@group(3) @binding(0) var RT_TLAS: acceleration_structure;"),
-        1,
+
+    let rt_helpers = format!(
+        "{anchor_bind}\n\
+@group(3) @binding(0) var RT_TLAS: acceleration_structure;\n\
+\n\
+fn rt_onb_t(n: vec3<f32>) -> vec3<f32> {{\n\
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.9);\n\
+    return normalize(cross(up, n));\n\
+}}\n\
+\n\
+fn rt_jitter_sun(sun_dir: vec3<f32>, px: vec2<f32>, tap: f32) -> vec3<f32> {{\n\
+    let j0 = ign(px + vec2<f32>(F.frame.w * 7.13 + tap * 13.7, F.frame.w * 3.71));\n\
+    let j1 = ign(px * 0.83 + vec2<f32>(F.frame.w * 2.41, 19.0 + tap * 23.1));\n\
+    let r = sqrt(j0) * 0.0085;\n\
+    let ang = j1 * 6.2831853;\n\
+    let t = rt_onb_t(sun_dir);\n\
+    let b = cross(sun_dir, t);\n\
+    return normalize(sun_dir + (t * cos(ang) + b * sin(ang)) * r);\n\
+}}"
     );
-    let rt_body = "\
+    s = s.replacen(anchor_bind, &rt_helpers, 1);
+
+    let rt_map_sh = "\
 fn sun_shadow_n(p: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>) -> f32 {
     if (!hdr() || SH.params.x < 0.5) { return 1.0; }
     if (SH.params.x > 1.5) {
@@ -122,22 +221,146 @@ fn sun_shadow_n(p: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>) -> f32 {
         rayQueryProceed(&rq);
         return select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
     }";
-    s = s.replacen(anchor_fn, rt_body, 1);
+    s = s.replacen(anchor_map_sh, rt_map_sh, 1);
+
+    let rt_refl = "\
+fn reflection_blocked(clip: vec4<f32>, wp: vec3<f32>, r: vec3<f32>) -> f32 {
+    if (!hdr() && SH.params.x > 1.5) {
+        let r_ok = all(r == r) && dot(r, r) > 1e-8;
+        if (!r_ok || !all(wp == wp)) { return 0.0; }
+        let rd = normalize(r);
+        let org = wp + rd * 0.004;
+        var rq: ray_query;
+        rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.004, 16.0, org, rd));
+        rayQueryProceed(&rq);
+        return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
+    }
+    if (F.light_vp[3][3] == 0.0) { return 0.0; }";
+    s = s.replacen(anchor_refl, rt_refl, 1);
+
+    let rt_occ = "\
+fn screen_occlusion(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (!hdr() && SH.params.x > 1.5) {
+        let n_ok = all(n == n) && dot(n, n) > 1e-8;
+        if (!n_ok || !all(wp == wp)) { return 1.0; }
+        let ns = normalize(n);
+        let t = rt_onb_t(ns);
+        let b = cross(ns, t);
+        let max_t = clamp(SH.params.z, 0.35, 3.0);
+        let org = wp + ns * 0.004;
+        var open = 0.0;
+        for (var k = 0; k < 2; k = k + 1) {
+            let fk = f32(k) * 17.3;
+            let u0 = ign(clip.xy + vec2<f32>(F.frame.w * 5.71 + fk, F.frame.w * 2.13));
+            let u1 = ign(clip.xy * 1.19 + vec2<f32>(F.frame.w * 3.37, 11.0 + fk));
+            let sin_th = sqrt(clamp(u0, 0.0, 0.99));
+            let cos_th = sqrt(max(1.0 - sin_th * sin_th, 0.0));
+            let phi = u1 * 6.2831853;
+            let rd = normalize(t * (sin_th * cos(phi)) + b * (sin_th * sin(phi)) + ns * cos_th);
+            var rq: ray_query;
+            rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x01u, 0xFFu, 0.003, max_t, org, rd));
+            rayQueryProceed(&rq);
+            let hit = rayQueryGetCommittedIntersection(&rq);
+            if (hit.kind == 0u) {
+                open = open + 1.0;
+            } else {
+                open = open + smoothstep(0.0, max_t, hit.t) * 0.65;
+            }
+        }
+        return clamp(open * 0.5, 0.08, 1.0);
+    }
+    if (F.light_vp[3][3] == 0.0) { return 1.0; }";
+    s = s.replacen(anchor_occ, rt_occ, 1);
+
+    let rt_mv_sh = "\
+fn model_sun_shadow_n(wp: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>) -> f32 {
+    if (hdr() || SH.params.x < 1.5) { return model_sun_shadow(wp, dx, dy); }
+    if (ndl <= 0.0) { return 0.0; }
+    let sun_len = length(F.sun_dir.xyz);
+    if (sun_len < 1e-5) { return 1.0; }
+    let base_dir = F.sun_dir.xyz / sun_len;
+    let n_ok = all(n == n) && dot(n, n) > 1e-8;
+    let ns = select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), n_ok);
+    let dist = length(wp - F.cam_pos.xyz);
+    let bias = max(0.004, dist * 0.0004) + (1.0 - ndl) * 0.012;
+    let org = wp + ns * bias + base_dir * (bias * 0.35);
+    if (!all(org == org) || !all(base_dir == base_dir)) { return 1.0; }
+    var lit = 0.0;
+    for (var k = 0; k < 2; k = k + 1) {
+        let sun_dir = rt_jitter_sun(base_dir, px, f32(k));
+        var rq: ray_query;
+        rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.001, 150.0, org, sun_dir));
+        rayQueryProceed(&rq);
+        lit = lit + select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
+    }
+    let rt_vis = lit * 0.5;
+    if (SH.params.w > 0.5) {
+        return min(rt_vis, model_sun_shadow(wp, dx, dy));
+    }
+    return rt_vis;
+}";
+    s = s.replacen(anchor_mv_sh, rt_mv_sh, 1);
+
+    let rt_mv_gnd = "\
+fn model_ground_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, px: vec2<f32>) -> f32 {
+    if (hdr() || SH.params.x < 1.5) { return model_sun_shadow(wp, dx, dy); }
+    let sun_len = length(F.sun_dir.xyz);
+    if (sun_len < 1e-5 || F.sun_dir.y <= 0.02) { return 1.0; }
+    let base_dir = F.sun_dir.xyz / sun_len;
+    let org = wp + vec3<f32>(0.0, 0.004, 0.0);
+    if (!all(org == org) || !all(base_dir == base_dir)) { return 1.0; }
+    var lit = 0.0;
+    for (var k = 0; k < 2; k = k + 1) {
+        let sun_dir = rt_jitter_sun(base_dir, px, f32(k));
+        var rq: ray_query;
+        rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.001, 150.0, org, sun_dir));
+        rayQueryProceed(&rq);
+        lit = lit + select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
+    }
+    let rt_vis = lit * 0.5;
+    if (SH.params.w > 0.5) {
+        return min(rt_vis, model_sun_shadow(wp, dx, dy));
+    }
+    return rt_vis;
+}";
+    s = s.replacen(anchor_mv_gnd, rt_mv_gnd, 1);
+
     Some(format!("enable wgpu_ray_query;\n{s}"))
+}
+
+#[derive(Clone)]
+struct PendingGeo {
+    size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    vb: wgpu::Buffer,
+    first_vertex: u32,
+    vertex_stride: u64,
+    ib: wgpu::Buffer,
+    first_index: u32,
+}
+
+struct SkinnedState {
+    skin_bg: wgpu::BindGroup,
+    vert_count: u32,
+    geos: Vec<PendingGeo>,
+    last_joints_ver: u64,
 }
 
 struct CachedBlas {
     /// `None` caches that this model/group has zero opaque shadow-caster geometry.
     blas: Option<wgpu::Blas>,
+    vis_hash: u64,
+    skinned: Option<SkinnedState>,
     last_seen: u64,
 }
 
-/// Manages per-model & per-cell BLASes and the scene-wide TLAS for inline RT
-/// sun/moon shadows.
+/// Manages per-model (rigid & GPU-skinned) and per-cell BLASes plus the
+/// scene-wide TLAS for inline hardware RT queries.
 pub struct RtScene {
     pub bgl: wgpu::BindGroupLayout,
     pub bg: wgpu::BindGroup,
     tlas: wgpu::Tlas,
+    skin_bgl: wgpu::BindGroupLayout,
+    skin_pipe: wgpu::ComputePipeline,
     model_blases: HashMap<u64, CachedBlas>,
     cell_blases: HashMap<(u64, u16), CachedBlas>,
     frame: u64,
@@ -146,6 +369,15 @@ pub struct RtScene {
     pub stats_blases: usize,
     pub stats_instances: usize,
     pub stats_rebuilds: u64,
+}
+
+fn model_vis_hash(gm: &GpuModel) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    gm.meshes.len().hash(&mut h);
+    for me in &gm.meshes {
+        (me.visible, me.n_idx).hash(&mut h);
+    }
+    h.finish()
 }
 
 impl RtScene {
@@ -162,14 +394,14 @@ impl RtScene {
             }],
         });
         let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("map3d shadow tlas"),
+            label: Some("rt scene tlas"),
             max_instances: MAX_TLAS_INSTANCES,
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         // Build the initial empty TLAS once so RT_TLAS is always valid from frame 0.
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("rt shadow init tlas"),
+            label: Some("rt init tlas"),
         });
         enc.build_acceleration_structures(std::iter::empty(), std::iter::once(&tlas));
         queue.submit(Some(enc.finish()));
@@ -181,10 +413,76 @@ impl RtScene {
                 resource: tlas.as_binding(),
             }],
         });
+
+        let skin_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rt skinning"),
+            source: wgpu::ShaderSource::Wgsl(SKIN_WGSL.into()),
+        });
+        let skin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rt skinning"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rt skinning"),
+            bind_group_layouts: &[Some(&skin_bgl)],
+            immediate_size: 0,
+        });
+        let skin_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rt skinning"),
+            layout: Some(&skin_layout),
+            module: &skin_mod,
+            entry_point: Some("cs_skin"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Self {
             bgl,
             bg,
             tlas,
+            skin_bgl,
+            skin_pipe,
             model_blases: HashMap::new(),
             cell_blases: HashMap::new(),
             frame: 0,
@@ -196,8 +494,9 @@ impl RtScene {
         }
     }
 
-    /// Synchronize BLASes and the scene TLAS with the current frame's models
-    /// and active mid/far map cells. No-ops when the caster set is unchanged.
+    /// Synchronize BLASes (both zero-copy rigid and live GPU-skinned) and the
+    /// scene TLAS with the current frame's models and active map cells. No-ops
+    /// when the caster set, visibility, and poses are unchanged.
     pub fn sync(
         &mut self,
         device: &wgpu::Device,
@@ -209,7 +508,6 @@ impl RtScene {
         self.frame = self.frame.wrapping_add(1);
         let f = self.frame;
 
-        // Fast scene hash: if no model/instance/active-cell changed, skip TLAS rebuild completely.
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for &gm in models {
             if gm.n_normal() == 0 || gm.rt_transforms.is_empty() {
@@ -218,6 +516,8 @@ impl RtScene {
             gm.rt_id.hash(&mut h);
             gm.inst_ver.hash(&mut h);
             gm.rt_transforms.len().hash(&mut h);
+            gm.joints_ver.load(Ordering::Relaxed).hash(&mut h);
+            model_vis_hash(gm).hash(&mut h);
         }
         for (c, active) in cells {
             c.rt_id.hash(&mut h);
@@ -227,20 +527,12 @@ impl RtScene {
         }
         let scene_hash = h.finish();
 
-        // 1. Collect and build any missing model/cell BLASes.
-        struct PendingGeo {
-            size: wgpu::BlasTriangleGeometrySizeDescriptor,
-            vb: wgpu::Buffer,
-            first_vertex: u32,
-            vertex_stride: u64,
-            ib: wgpu::Buffer,
-            first_index: u32,
-        }
         enum PendingKey {
-            Model(u64),
+            Model(u64, u64),
             Cell(u64, u16),
         }
         let mut candidates: Vec<(f32, PendingKey, Vec<PendingGeo>)> = Vec::new();
+        let mut skin_refits: Vec<u64> = Vec::new();
         let v_stride = std::mem::size_of::<crate::glb::Vertex>() as u64;
         let cv_stride = std::mem::size_of::<crate::cells::CellV>() as u64;
 
@@ -248,30 +540,160 @@ impl RtScene {
             if gm.n_normal() == 0 || gm.rt_transforms.is_empty() || gm.rt_n_verts == 0 {
                 continue;
             }
+            let vh = model_vis_hash(gm);
+            let jv = gm.joints_ver.load(Ordering::Relaxed);
             if let Some(entry) = self.model_blases.get_mut(&gm.rt_id) {
-                entry.last_seen = f;
-                continue;
+                if entry.vis_hash == vh {
+                    entry.last_seen = f;
+                    if let Some(sk) = entry.skinned.as_mut() {
+                        if sk.last_joints_ver != jv {
+                            sk.last_joints_ver = jv;
+                            skin_refits.push(gm.rt_id);
+                        }
+                    }
+                    continue;
+                }
+                // Part visibility toggled: drop stale BLAS and rebuild cleanly.
+                self.model_blases.remove(&gm.rt_id);
             }
-            // Skip skinned models (rest-pose BLAS would mismatch posed geometry).
-            if gm.meshes.iter().any(|m| m.skinned) {
+
+            let is_skinned = gm.meshes.iter().any(|m| m.skinned);
+            let first_v = gm.base_vertex.max(0) as u32;
+
+            // Skinned non-pooled Model Viewer meshes: GPU-skin into a tightly-packed
+            // 12 B/vert position buffer so posed characters & articulated vehicles
+            // cast exact hardware RT shadows and reflections.
+            if is_skinned {
+                let Some(first_vb) = gm.meshes.first().map(|m| m.vb.clone()) else {
+                    continue;
+                };
+                if gm.base_vertex != 0 || !first_vb.usage().contains(wgpu::BufferUsages::STORAGE) {
+                    self.model_blases.insert(
+                        gm.rt_id,
+                        CachedBlas {
+                            blas: None,
+                            vis_hash: vh,
+                            skinned: None,
+                            last_seen: f,
+                        },
+                    );
+                    continue;
+                }
+                let out_pos = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("rt skinned pos"),
+                    size: (gm.rt_n_verts as u64) * 12,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::BLAS_INPUT,
+                    mapped_at_creation: false,
+                });
+                let mut geos = Vec::new();
+                for me in &gm.meshes {
+                    if !me.visible
+                        || me.strand_lod.is_some()
+                        || me.n_idx < 3
+                        || me.n_idx % 3 != 0
+                        || gm.mat_decal[me.material].is_some()
+                        || gm.mat_alpha[me.material] == 2
+                        || matches!(gm.mat_class[me.material], 5 | 6 | 8 | 12)
+                    {
+                        continue;
+                    }
+                    let first_i = (me.ib_range.start / 4) as u32;
+                    let i_end = (first_i as u64 + me.n_idx as u64) * 4;
+                    if i_end > me.ib.size() {
+                        continue;
+                    }
+                    geos.push(PendingGeo {
+                        size: wgpu::BlasTriangleGeometrySizeDescriptor {
+                            vertex_format: wgpu::VertexFormat::Float32x3,
+                            vertex_count: gm.rt_n_verts,
+                            index_format: Some(wgpu::IndexFormat::Uint32),
+                            index_count: Some(me.n_idx),
+                            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+                        },
+                        vb: out_pos.clone(),
+                        first_vertex: 0,
+                        vertex_stride: 12,
+                        ib: me.ib.clone(),
+                        first_index: first_i,
+                    });
+                }
+                if geos.is_empty() {
+                    self.model_blases.insert(
+                        gm.rt_id,
+                        CachedBlas {
+                            blas: None,
+                            vis_hash: vh,
+                            skinned: None,
+                            last_seen: f,
+                        },
+                    );
+                    continue;
+                }
+                let skin_ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("rt skinning uniform"),
+                    contents: bytemuck::cast_slice(&[gm.rt_n_verts, first_v, 0u32, 0u32]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let skin_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rt skinning bg"),
+                    layout: &self.skin_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: first_vb.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: gm.joints_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: out_pos.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: skin_ub.as_entire_binding(),
+                        },
+                    ],
+                });
+                let size_descs: Vec<_> = geos.iter().map(|g| g.size.clone()).collect();
+                let blas = device.create_blas(
+                    &wgpu::CreateBlasDescriptor {
+                        label: Some("skinned model rt blas"),
+                        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+                        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                    },
+                    wgpu::BlasGeometrySizeDescriptors::Triangles {
+                        descriptors: size_descs,
+                    },
+                );
                 self.model_blases.insert(
                     gm.rt_id,
                     CachedBlas {
-                        blas: None,
+                        blas: Some(blas),
+                        vis_hash: vh,
+                        skinned: Some(SkinnedState {
+                            skin_bg,
+                            vert_count: gm.rt_n_verts,
+                            geos,
+                            last_joints_ver: jv,
+                        }),
                         last_seen: f,
                     },
                 );
+                skin_refits.push(gm.rt_id);
                 continue;
             }
-            let first_v = gm.base_vertex.max(0) as u32;
+
             let mut geos = Vec::new();
             for me in &gm.meshes {
                 if !me.visible
+                    || me.strand_lod.is_some()
                     || me.n_idx < 3
                     || me.n_idx % 3 != 0
                     || gm.mat_decal[me.material].is_some()
                     || gm.mat_alpha[me.material] == 2
-                    || matches!(gm.mat_class[me.material], 5 | 6 | 8)
+                    || matches!(gm.mat_class[me.material], 5 | 6 | 8 | 12)
                 {
                     continue;
                 }
@@ -301,6 +723,8 @@ impl RtScene {
                     gm.rt_id,
                     CachedBlas {
                         blas: None,
+                        vis_hash: vh,
+                        skinned: None,
                         last_seen: f,
                     },
                 );
@@ -311,7 +735,7 @@ impl RtScene {
                 .iter()
                 .map(|x| Vec3::new(x[3], x[7], x[11]).distance_squared(eye))
                 .fold(f32::INFINITY, f32::min);
-            candidates.push((d2, PendingKey::Model(gm.rt_id), geos));
+            candidates.push((d2, PendingKey::Model(gm.rt_id, vh), geos));
         }
 
         for (cell, active) in cells {
@@ -331,6 +755,8 @@ impl RtScene {
                         key,
                         CachedBlas {
                             blas: None,
+                            vis_hash: 0,
+                            skinned: None,
                             last_seen: f,
                         },
                     );
@@ -369,6 +795,8 @@ impl RtScene {
                         key,
                         CachedBlas {
                             blas: None,
+                            vis_hash: 0,
+                            skinned: None,
                             last_seen: f,
                         },
                     );
@@ -389,7 +817,7 @@ impl RtScene {
             .into_iter()
             .map(|(_, key, geos)| {
                 let label = match key {
-                    PendingKey::Model(_) => Some("model shadow blas"),
+                    PendingKey::Model(_, _) => Some("model shadow blas"),
                     PendingKey::Cell(_, _) => Some("cell shadow blas"),
                 };
                 let size_descs: Vec<_> = geos.iter().map(|g| g.size.clone()).collect();
@@ -407,25 +835,53 @@ impl RtScene {
             })
             .collect();
 
-        let need_tlas = !pending.is_empty() || scene_hash != self.last_scene_hash;
+        let need_tlas =
+            !pending.is_empty() || !skin_refits.is_empty() || scene_hash != self.last_scene_hash;
         if !need_tlas {
             self.maybe_prune(f);
             return;
         }
 
-        // Insert newly created BLASes into caches before building TLAS so TLAS can reference them
-        // in the same `enc.build_acceleration_structures(blases, tlas)` call.
+        // Dispatch GPU compute skinning for any posed/animated models whose
+        // joints changed since the last frame before building their BLASes.
+        if !skin_refits.is_empty() {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rt skinning"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.skin_pipe);
+            for &id in &skin_refits {
+                if let Some(sk) = self.model_blases.get(&id).and_then(|e| e.skinned.as_ref()) {
+                    cp.set_bind_group(0, &sk.skin_bg, &[]);
+                    cp.dispatch_workgroups(sk.vert_count.div_ceil(64), 1, 1);
+                }
+            }
+        }
+
+        // Insert newly created rigid BLASes into caches before building TLAS.
         for (key, blas, _) in &pending {
-            let cached = CachedBlas {
-                blas: Some(blas.clone()),
-                last_seen: f,
-            };
             match *key {
-                PendingKey::Model(id) => {
-                    self.model_blases.insert(id, cached);
+                PendingKey::Model(id, vh) => {
+                    self.model_blases.insert(
+                        id,
+                        CachedBlas {
+                            blas: Some(blas.clone()),
+                            vis_hash: vh,
+                            skinned: None,
+                            last_seen: f,
+                        },
+                    );
                 }
                 PendingKey::Cell(id, g) => {
-                    self.cell_blases.insert((id, g), cached);
+                    self.cell_blases.insert(
+                        (id, g),
+                        CachedBlas {
+                            blas: Some(blas.clone()),
+                            vis_hash: 0,
+                            skinned: None,
+                            last_seen: f,
+                        },
+                    );
                 }
             }
         }
@@ -471,18 +927,18 @@ impl RtScene {
             self.tlas[i] = None;
         }
         self.prev_instances = n;
-        // If more unseen BLASes remain beyond MAX_BLAS_BUILDS_PER_FRAME, clear
-        // `last_scene_hash` so the next frame smoothly picks up the next batch.
         self.last_scene_hash = if deferred_remaining { 0 } else { scene_hash };
         self.stats_instances = n;
         self.stats_rebuilds += 1;
         self.stats_blases = self.model_blases.values().filter(|e| e.blas.is_some()).count()
             + self.cell_blases.values().filter(|e| e.blas.is_some()).count();
 
-        // 3. Record BLAS + TLAS build on the frame's CommandEncoder.
-        let build_entries: Vec<wgpu::BlasBuildEntry<'_>> = pending
-            .iter()
-            .map(|(_, blas, geos)| wgpu::BlasBuildEntry {
+        // 3. Record BLAS (new rigid + updated skinned) + TLAS build on `enc`.
+        let mut build_entries: Vec<wgpu::BlasBuildEntry<'_>> = Vec::with_capacity(
+            pending.len() + skin_refits.len(),
+        );
+        for (_, blas, geos) in &pending {
+            build_entries.push(wgpu::BlasBuildEntry {
                 blas,
                 geometry: wgpu::BlasGeometries::TriangleGeometries(
                     geos.iter()
@@ -498,8 +954,32 @@ impl RtScene {
                         })
                         .collect(),
                 ),
-            })
-            .collect();
+            });
+        }
+        for &id in &skin_refits {
+            if let Some(entry) = self.model_blases.get(&id) {
+                if let (Some(blas), Some(sk)) = (&entry.blas, &entry.skinned) {
+                    build_entries.push(wgpu::BlasBuildEntry {
+                        blas,
+                        geometry: wgpu::BlasGeometries::TriangleGeometries(
+                            sk.geos
+                                .iter()
+                                .map(|g| wgpu::BlasTriangleGeometry {
+                                    size: &g.size,
+                                    vertex_buffer: &g.vb,
+                                    first_vertex: g.first_vertex,
+                                    vertex_stride: g.vertex_stride,
+                                    index_buffer: Some(&g.ib),
+                                    first_index: Some(g.first_index),
+                                    transform_buffer: None,
+                                    transform_buffer_offset: None,
+                                })
+                                .collect(),
+                        ),
+                    });
+                }
+            }
+        }
         enc.build_acceleration_structures(build_entries.iter(), std::iter::once(&self.tlas));
         self.maybe_prune(f);
     }
@@ -537,6 +1017,21 @@ mod tests {
                 0.0, 0.0, 4.0, 30.0,
             ]
         );
+    }
+
+    #[test]
+    fn vertex_layout_and_skin_wgsl_validate() {
+        assert_eq!(std::mem::size_of::<crate::glb::Vertex>(), 88);
+        assert_eq!(std::mem::offset_of!(crate::glb::Vertex, pos), 0);
+        assert_eq!(std::mem::offset_of!(crate::glb::Vertex, joints), 60);
+        assert_eq!(std::mem::offset_of!(crate::glb::Vertex, weights), 68);
+        let module = naga::front::wgsl::parse_str(SKIN_WGSL).expect("parse SKIN_WGSL");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("validate SKIN_WGSL");
     }
 
     #[test]

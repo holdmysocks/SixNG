@@ -113,6 +113,9 @@ pub struct GlbOptions<'a> {
     /// Put skinned mesh nodes at the scene root (glTF ignores their parent
     /// transforms anyway) instead of under one node per group.
     pub skinned_meshes_at_root: bool,
+    /// Optional default morph-target weights (`(target_name, weight)`) written
+    /// to glTF `mesh.weights` for matching target names (unset targets stay 0).
+    pub morph_weights: &'a [(String, f32)],
 }
 
 /// Split an affine column-major 4x4 into translation, rotation quaternion
@@ -158,7 +161,7 @@ fn yup_value(path: AnimPath, v: [f32; 4]) -> [f32; 4] {
 
 /// RAGE (Z-up) -> glTF (Y-up) for a column-major 4x4: C * M * C^T with
 /// C = (x, y, z) -> (x, z, -y).
-fn yup_mat(m: &[f32; 16]) -> [f32; 16] {
+pub(crate) fn yup_mat(m: &[f32; 16]) -> [f32; 16] {
     let c = [[1.0f32, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
     let a = |r: usize, k: usize| m[k * 4 + r];
     let mut o = [0f32; 16];
@@ -178,6 +181,28 @@ fn yup_mat(m: &[f32; 16]) -> [f32; 16] {
     o
 }
 
+/// glTF (Y-up) -> RAGE (Z-up) for a column-major 4x4: C^T * M * C with
+/// C^T = (x, y, z) -> (x, -z, y). Exact inverse of [`yup_mat`].
+pub(crate) fn rage_mat(m: &[f32; 16]) -> [f32; 16] {
+    let ct = [[1.0f32, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+    let a = |r: usize, k: usize| m[k * 4 + r];
+    let mut o = [0f32; 16];
+    for r in 0..3 {
+        for k in 0..3 {
+            let mut v = 0.0;
+            for i in 0..3 {
+                for j in 0..3 {
+                    v += ct[r][i] * a(i, j) * ct[k][j];
+                }
+            }
+            o[k * 4 + r] = v;
+        }
+        o[12 + r] = (0..3).map(|i| ct[r][i] * a(i, 3)).sum();
+    }
+    o[15] = 1.0;
+    o
+}
+
 /// Product of two column-major 4x4 matrices (a · b).
 pub fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut o = [0f32; 16];
@@ -190,6 +215,7 @@ pub fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 }
 
 /// A group of primitives under one parent node (one RAGE model).
+#[derive(Clone)]
 pub struct NodeGroup {
     pub name: String,
     pub prims: Vec<TriPrim>,
@@ -436,12 +462,17 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
                 let st = mat["occlusionTexture"]["strength"].clone();
                 mat["occlusionTexture"] = json!({"index": textures.len() - 1, "strength": st});
             }
-            // {"uri": …} textures of KHR_materials_diffuse_transmission (skin translucency).
-            for key in ["diffuseTransmissionTexture", "diffuseTransmissionColorTexture"] {
-                if let Some(uri) = mat["extensions"]["KHR_materials_diffuse_transmission"][key]["uri"].as_str().map(|u| u.to_string()) {
+            // {"uri": …} textures inside KHR_materials_* extensions.
+            for (ext, key) in [
+                ("KHR_materials_diffuse_transmission", "diffuseTransmissionTexture"),
+                ("KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture"),
+                ("KHR_materials_clearcoat", "clearcoatTexture"),
+                ("KHR_materials_iridescence", "iridescenceThicknessTexture"),
+            ] {
+                if let Some(uri) = mat["extensions"][ext][key]["uri"].as_str().map(|u| u.to_string()) {
                     images.push(json!({"uri": uri}));
                     textures.push(json!({"source": images.len() - 1}));
-                    mat["extensions"]["KHR_materials_diffuse_transmission"][key] = json!({"index": textures.len() - 1});
+                    mat["extensions"][ext][key] = json!({"index": textures.len() - 1});
                 }
             }
             // "emissiveTexture": "base" = light with the base-colour texture;
@@ -567,8 +598,18 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
             let mut mesh = json!({"name": p.name, "primitives": [prim]});
             if !morphs.is_empty() {
                 let targets: Vec<Value> = morphs.iter().map(|m| { let d: Vec<[f32; 3]> = m.1.iter().map(|&v| yup(v)).collect(); json!({"POSITION": b.vec3_sparse(&d)}) }).collect();
+                let weights: Vec<f32> = morphs
+                    .iter()
+                    .map(|m| {
+                        opt.morph_weights
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&m.0))
+                            .map_or(0.0, |(_, w)| if w.is_finite() { *w } else { 0.0 })
+                    })
+                    .collect();
                 mesh["primitives"][0]["targets"] = json!(targets);
-                mesh["weights"] = json!(vec![0.0; morphs.len()]);
+                mesh["weights"] = json!(weights);
                 mesh["extras"] = json!({"targetNames": morphs.iter().map(|m| m.0.as_str()).collect::<Vec<_>>()});
             }
             meshes.push(mesh);
@@ -845,6 +886,37 @@ mod tests {
     }
 
     #[test]
+    fn pbr_extension_textures_resolve_to_indices() {
+        let prim = TriPrim {
+            name: "p".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None, tangents: None, uvs: vec![], colors: None, colors1: None, regions: None, tint: None,
+            indices: vec![0, 1, 2], material: Some(0), joints: None, weights: None, joints1: None, weights1: None, morphs: vec![],
+        };
+        let mats = vec![Material {
+            name: "irid_cc".into(),
+            base_color_uri: None,
+            normal_uri: None,
+            gltf: json!({
+                "extensions": {
+                    "KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatTexture": {"uri": "textures/cc.png"}},
+                    "KHR_materials_iridescence": {"iridescenceFactor": 1.0, "iridescenceThicknessTexture": {"uri": "textures/ir.png"}},
+                }
+            }),
+            extras: json!({}),
+        }];
+        let glb = mesh_glb("m", &[NodeGroup { name: "g".into(), prims: vec![prim] }], &mats, &[], json!({}));
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let exts = &doc["materials"][0]["extensions"];
+        assert_eq!(exts["KHR_materials_clearcoat"]["clearcoatTexture"]["index"], 0);
+        assert_eq!(exts["KHR_materials_iridescence"]["iridescenceThicknessTexture"]["index"], 1);
+        assert_eq!(doc["images"][0]["uri"], "textures/cc.png");
+        assert_eq!(doc["images"][1]["uri"], "textures/ir.png");
+        assert_eq!(doc["extensionsUsed"], json!(["KHR_materials_clearcoat", "KHR_materials_iridescence"]));
+    }
+
+    #[test]
     fn morph_weight_animation_channel_emits_valid_gltf() {
         let prim = TriPrim {
             name: "head".into(),
@@ -890,5 +962,16 @@ mod tests {
         let out_acc = &doc["accessors"][sampler["output"].as_u64().unwrap() as usize];
         assert_eq!(out_acc["type"], "SCALAR");
         assert_eq!(out_acc["count"], 6);
+
+        // Default morph weights from GlbOptions::morph_weights populate mesh.weights
+        let mw = vec![("face_001".to_string(), 0.65f32)];
+        let opt_w = GlbOptions { morph_weights: &mw, ..Default::default() };
+        let glb_w = mesh_glb_with("m", &groups, &[], &[], json!({}), &opt_w);
+        let jlen_w = u32::from_le_bytes(glb_w[12..16].try_into().unwrap()) as usize;
+        let doc_w: Value = serde_json::from_slice(&glb_w[20..20 + jlen_w]).unwrap();
+        let ws: Vec<f64> = doc_w["meshes"][0]["weights"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(ws.len(), 2);
+        assert!(ws[0].abs() < 1e-6);
+        assert!((ws[1] - 0.65).abs() < 1e-5);
     }
 }

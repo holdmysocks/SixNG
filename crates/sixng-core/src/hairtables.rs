@@ -138,8 +138,151 @@ pub fn parse_rbf(d: &[u8]) -> Result<Elem> {
     bail!("RBF: file ends inside an element")
 }
 
-/// Root elements of the files read here.
-pub const ROOTS: [&str; 5] = ["rage__crsmHairStrandColorDatabase", "rage__crsmHairStrandColorPresetDatabase", "rage__crsmHairStrandMaterialDatabase", "rage__crsmHairStrandMaterialPresetDatabase", "rage__crsmHairLodPresetDatabase"];
+/// Root elements of all 10 `rage__crsmHair*` RBF0 databases in `packs.rpf`.
+pub const ROOTS: [&str; 10] = [
+    "rage__crsmHairStrandColorDatabase",
+    "rage__crsmHairStrandColorPresetDatabase",
+    "rage__crsmHairStrandMaterialDatabase",
+    "rage__crsmHairStrandMaterialPresetDatabase",
+    "rage__crsmHairLodPresetDatabase",
+    "rage__crsmHairContextSetupDatabase",
+    "rage__crsmHairContextSetupPresetDatabase",
+    "rage__crsmHairStrandLengthPresetDatabase",
+    "rage__crsmHairMaterialMapPresetDatabase",
+    "rage__crsmHairBoundModifierDatabase",
+];
+
+/// Affine runtime modifier `(x = multiplier, y = offset)` stored in
+/// `rage__crsmHairContextSetupDatabase`: effective value is `base * x + y`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AffineMod {
+    pub mul: f32,
+    pub add: f32,
+}
+
+impl Default for AffineMod {
+    fn default() -> Self {
+        Self { mul: 1.0, add: 0.0 }
+    }
+}
+
+impl AffineMod {
+    #[inline]
+    pub fn apply(self, base: f32) -> f32 {
+        base * self.mul + self.add
+    }
+}
+
+/// Decoded physics & styling parameters of one entry from
+/// `rage__crsmHairContextSetupDatabase` (Wet / UnderWater / Messy /
+/// UpsideDown / Worn / Wind).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HairContextSetup {
+    pub linear_density: AffineMod,
+    pub collision_friction: AffineMod,
+    pub simulation_thickness: AffineMod,
+    pub ftl_damping: AffineMod,
+    pub velocity_damping: AffineMod,
+    pub velocity_clamping: AffineMod,
+    pub half_air_drag: AffineMod,
+    pub air_occlusion: AffineMod,
+    pub air_turbulence: AffineMod,
+    pub max_softness_compliance: AffineMod,
+    pub max_local_softness_compliance: AffineMod,
+    pub style_scale: f32,
+    pub flyaway_clump_bias: f32,
+}
+
+impl Default for HairContextSetup {
+    fn default() -> Self {
+        Self {
+            linear_density: AffineMod::default(),
+            collision_friction: AffineMod::default(),
+            simulation_thickness: AffineMod::default(),
+            ftl_damping: AffineMod::default(),
+            velocity_damping: AffineMod::default(),
+            velocity_clamping: AffineMod::default(),
+            half_air_drag: AffineMod::default(),
+            air_occlusion: AffineMod::default(),
+            air_turbulence: AffineMod::default(),
+            max_softness_compliance: AffineMod::default(),
+            max_local_softness_compliance: AffineMod::default(),
+            style_scale: 1.0,
+            flyaway_clump_bias: 0.0,
+        }
+    }
+}
+
+impl HairContextSetup {
+    /// Parse one entry from the cached `hair_tables.json` `context_setups` map.
+    pub fn from_json(v: &Value) -> Self {
+        let m = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_array())
+                .filter(|a| a.len() >= 2)
+                .map(|a| AffineMod {
+                    mul: a[0].as_f64().unwrap_or(1.0) as f32,
+                    add: a[1].as_f64().unwrap_or(0.0) as f32,
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            linear_density: m("LinearDensity"),
+            collision_friction: m("CollisionFriction"),
+            simulation_thickness: m("SimulationThickness"),
+            ftl_damping: m("FtlDamping"),
+            velocity_damping: m("VelocityDamping"),
+            velocity_clamping: m("VelocityClamping"),
+            half_air_drag: m("HalfAirDragCoeff"),
+            air_occlusion: m("AirOcclusionStrength"),
+            air_turbulence: m("AirTurbulenceScale"),
+            max_softness_compliance: m("MaxSoftnessCompliance"),
+            max_local_softness_compliance: m("MaxLocalSoftnessCompliance"),
+            style_scale: v.get("StyleScale").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            flyaway_clump_bias: v.get("FlyawayClumpBias").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        }
+    }
+}
+
+/// Resolve a groom's per-piece `HairContextSetup` from its `sys+0xC8` preset hash
+/// (`Groom::context_preset`) and a runtime context slot index
+/// (`0 = Wet, 1 = UnderWater, 2 = Messy, 3 = UpsideDown, 4 = Worn, 5 = Wind`).
+///
+/// Matches `tables["context_presets"]` first (following `contexts[context_idx]`
+/// into `tables["context_setups"]`), then falls back to matching
+/// `tables["context_setups"]` directly (e.g. `Default_NoChange`).
+pub fn resolve_context_setup(tables: &Value, context_preset_hash: u32, context_idx: usize) -> Option<HairContextSetup> {
+    if context_preset_hash == 0 {
+        return None;
+    }
+    let hex = format!("{context_preset_hash:08x}");
+    let setups = tables.get("context_setups")?.as_object()?;
+    if let Some(presets) = tables.get("context_presets").and_then(|v| v.as_object()) {
+        if let Some((_, preset)) = presets.iter().find(|(_, p)| p.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str())) {
+            let setup_name = preset.get("contexts")?.as_array()?.get(context_idx)?.as_str()?;
+            return setups.get(setup_name).map(HairContextSetup::from_json);
+        }
+    }
+    setups
+        .values()
+        .find(|s| s.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str()))
+        .map(HairContextSetup::from_json)
+}
+
+/// Resolve a groom's exact `HairLODPresetDatabase` record (`(name, json)`) from
+/// its `sys+0xCC` hash (`Groom::lod_preset`).
+pub fn resolve_lod_preset<'a>(tables: &'a Value, lod_preset_hash: u32) -> Option<(&'a str, &'a Value)> {
+    if lod_preset_hash == 0 {
+        return None;
+    }
+    let hex = format!("{lod_preset_hash:08x}");
+    tables
+        .get("lod_presets")?
+        .as_object()?
+        .iter()
+        .find(|(_, v)| v.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str()))
+        .map(|(k, v)| (k.as_str(), v))
+}
 
 fn items(root: &Elem) -> impl Iterator<Item = &Elem> {
     root.children.first().into_iter().flat_map(|l| l.children.iter())
@@ -214,10 +357,75 @@ pub fn tables_json(files: &[Elem]) -> Value {
         m.insert("hash".into(), json!(hash_hex(&k)));
         lods.insert(k, Value::Object(m));
     }
-    json!({"colour_ramps": cols, "colour_sets": csets, "parameter_ramps": mats, "parameter_sets": msets, "lod_presets": lods})
+    let mut ctx_setups = Map::new();
+    for it in root(ROOTS[5]).into_iter().flat_map(items) {
+        let Some(k) = key(it) else { continue };
+        let mut m = Map::new();
+        m.insert("hash".into(), json!(hash_hex(&k)));
+        for (n, a) in &it.attrs {
+            if n != "key" {
+                m.insert(n.clone(), a.json());
+            }
+        }
+        for c in &it.children {
+            if let (Some(x), Some(y)) = (c.attr("x"), c.attr("y")) {
+                m.insert(c.name.clone(), json!([x.json(), y.json()]));
+            }
+        }
+        ctx_setups.insert(k, Value::Object(m));
+    }
+    let mut ctx_presets = Map::new();
+    for it in root(ROOTS[6]).into_iter().flat_map(items) {
+        let Some(k) = key(it) else { continue };
+        let mut m = Map::new();
+        m.insert("hash".into(), json!(hash_hex(&k)));
+        for (n, a) in &it.attrs {
+            if n != "key" {
+                m.insert(n.clone(), a.json());
+            }
+        }
+        m.insert("contexts".into(), json!(names(it, "ContextSetups")));
+        ctx_presets.insert(k, Value::Object(m));
+    }
+    let mut len_presets = Map::new();
+    for it in root(ROOTS[7]).into_iter().flat_map(items) {
+        let Some(k) = key(it) else { continue };
+        let map_name = it.kids("LengthMapName").next().and_then(Elem::text_str);
+        len_presets.insert(k.clone(), json!({"hash": hash_hex(&k), "length_map": map_name}));
+    }
+    let mut mat_maps = Map::new();
+    for it in root(ROOTS[8]).into_iter().flat_map(items) {
+        let Some(k) = key(it) else { continue };
+        let tex_name = it.kids("TextureName").next().and_then(Elem::text_str);
+        mat_maps.insert(k.clone(), json!({"hash": hash_hex(&k), "texture": tex_name}));
+    }
+    let mut bound_mods = Map::new();
+    for it in root(ROOTS[9]).into_iter().flat_map(items) {
+        let Some(k) = key(it) else { continue };
+        let mut m = Map::new();
+        m.insert("hash".into(), json!(hash_hex(&k)));
+        for (n, a) in &it.attrs {
+            if n != "key" {
+                m.insert(n.clone(), a.json());
+            }
+        }
+        bound_mods.insert(k, Value::Object(m));
+    }
+    json!({
+        "colour_ramps": cols,
+        "colour_sets": csets,
+        "parameter_ramps": mats,
+        "parameter_sets": msets,
+        "lod_presets": lods,
+        "context_setups": ctx_setups,
+        "context_presets": ctx_presets,
+        "length_presets": len_presets,
+        "material_map_presets": mat_maps,
+        "bound_modifiers": bound_mods,
+    })
 }
 
-const CACHE_VERSION: u64 = 1;
+const CACHE_VERSION: u64 = 2;
 
 /// The tables of the archive `a` (the packs archive), from the cache in the
 /// work folder's index or read now through the archive's table of contents.
@@ -290,5 +498,92 @@ mod tests {
         let v = tables_json(&[root]);
         assert_eq!(v["lod_presets"]["Default"]["DistanceCutoff"], json!(100.0));
         assert_eq!(v["lod_presets"]["Default"]["hash"], json!(hash_hex("Default")));
+    }
+
+    #[test]
+    fn context_setup_and_bound_modifier_parse_cleanly() {
+        let cs = Elem {
+            name: ROOTS[5].into(),
+            children: vec![Elem {
+                name: "ContextSetups".into(),
+                children: vec![Elem {
+                    name: "Item".into(),
+                    attrs: vec![
+                        ("key".into(), Attr::Str("Default_Wet_Standard".into())),
+                        ("StyleScale".into(), Attr::Int(1)),
+                        ("FlyawayClumpBias".into(), Attr::Float(0.75)),
+                    ],
+                    children: vec![
+                        Elem { name: "LinearDensity".into(), attrs: vec![("x".into(), Attr::Float(1.5)), ("y".into(), Attr::Float(0.0))], ..Default::default() },
+                        Elem { name: "FtlDamping".into(), attrs: vec![("x".into(), Attr::Float(1.05)), ("y".into(), Attr::Float(0.02))], ..Default::default() },
+                        Elem { name: "HalfAirDragCoeff".into(), attrs: vec![("x".into(), Attr::Float(0.3)), ("y".into(), Attr::Float(0.0))], ..Default::default() },
+                    ],
+                    text: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bm = Elem {
+            name: ROOTS[9].into(),
+            children: vec![Elem {
+                name: "HairBoundModifiers".into(),
+                children: vec![Elem {
+                    name: "Item".into(),
+                    attrs: vec![
+                        ("key".into(), Attr::Str("hair_test".into())),
+                        ("TranslationOffset".into(), Attr::Vec3([0.03, -0.02, 0.0])),
+                        ("ScaleModifier".into(), Attr::Float(1.05)),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let j = tables_json(&[cs, bm]);
+        let parsed = HairContextSetup::from_json(&j["context_setups"]["Default_Wet_Standard"]);
+        assert!((parsed.linear_density.apply(1.0) - 1.5).abs() < 1e-5);
+        assert!((parsed.ftl_damping.apply(0.5) - 0.545).abs() < 1e-5);
+        assert!((parsed.half_air_drag.mul - 0.3).abs() < 1e-5);
+        assert!((parsed.flyaway_clump_bias - 0.75).abs() < 1e-5);
+        assert_eq!(j["bound_modifiers"]["hair_test"]["ScaleModifier"], json!(1.05));
+    }
+
+    #[test]
+    fn resolves_per_groom_context_preset_and_lod_preset_by_hash() {
+        let tables = json!({
+            "context_setups": {
+                "Default_NoChange": { "hash": hash_hex("Default_NoChange"), "LinearDensity": [1.0, 0.0] },
+                "Default_Wet_Short": { "hash": hash_hex("Default_Wet_Short"), "LinearDensity": [1.35, 0.0], "FtlDamping": [1.1, 0.03] },
+                "Default_Wind_Standard": { "hash": hash_hex("Default_Wind_Standard"), "HalfAirDragCoeff": [1.2, 0.05] }
+            },
+            "context_presets": {
+                "Bob_Straight": {
+                    "hash": hash_hex("Bob_Straight"),
+                    "contexts": ["Default_Wet_Short", "Default_NoChange", "Default_NoChange", "Default_NoChange", "Default_NoChange", "Default_Wind_Standard"]
+                }
+            },
+            "lod_presets": {
+                "Fur_Whiskers_Main": { "hash": hash_hex("Fur_Whiskers_Main"), "TargetThickness": 0.5 },
+                "Groom_Long_Main": { "hash": hash_hex("Groom_Long_Main"), "TargetThickness": 1.5 }
+            }
+        });
+        let bob_h = crate::meta7a::joaat("bob_straight");
+        let wet = resolve_context_setup(&tables, bob_h, 0).expect("Bob_Straight Wet");
+        assert!((wet.linear_density.mul - 1.35).abs() < 1e-5);
+        let wind = resolve_context_setup(&tables, bob_h, 5).expect("Bob_Straight Wind");
+        assert!((wind.half_air_drag.mul - 1.2).abs() < 1e-5);
+
+        // Direct HairContextSetupDatabase hash (e.g. Default_NoChange on 17% of retail grooms)
+        let nc_h = crate::meta7a::joaat("default_nochange");
+        let nc = resolve_context_setup(&tables, nc_h, 0).expect("Default_NoChange direct");
+        assert!((nc.linear_density.mul - 1.0).abs() < 1e-5);
+
+        let wh_h = crate::meta7a::joaat("fur_whiskers_main");
+        let (name, lod) = resolve_lod_preset(&tables, wh_h).expect("Fur_Whiskers_Main");
+        assert_eq!(name, "Fur_Whiskers_Main");
+        assert_eq!(lod["TargetThickness"], json!(0.5));
+        assert!(resolve_lod_preset(&tables, 0).is_none());
     }
 }

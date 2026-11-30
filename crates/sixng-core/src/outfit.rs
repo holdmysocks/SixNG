@@ -1505,6 +1505,27 @@ pub fn export_outfit(a: &ArchiveInfo, parts: &[&Entry], name: &str, out: &Path, 
 /// LOD 3 = low); parts with fewer LODs fall back to their lowest available LOD.
 #[allow(clippy::too_many_arguments)]
 pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&Entry], lod: usize, name: &str, out: &Path, o: &ExportOptions, clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)], anim_only: bool, in_place: bool) -> Result<serde_json::Value> {
+    export_outfit_lod_posed(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, None, &[])
+}
+
+/// Like [`export_outfit_lod`], optionally applying a manual [`crate::pedpose::PedPose`]
+/// to the skeleton (and on top of clip rotation channels) and setting default
+/// glTF morph-target weights (`expr`, also baked into `--obj` exports).
+#[allow(clippy::too_many_arguments)]
+pub fn export_outfit_lod_posed(
+    a: &ArchiveInfo,
+    ix: Option<&ArchiveIndex>,
+    parts: &[&Entry],
+    lod: usize,
+    name: &str,
+    out: &Path,
+    o: &ExportOptions,
+    clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)],
+    anim_only: bool,
+    in_place: bool,
+    pose: Option<&crate::pedpose::PedPose>,
+    expr: &[(String, f32)],
+) -> Result<serde_json::Value> {
     if parts.is_empty() {
         bail!("no parts selected");
     }
@@ -1601,6 +1622,7 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
     let attached = attach_accessories(&mut joints, &groups);
     // the head's jaw shape keys on the teeth, tongue and inner mouth
     let jaw_keys = crate::jawkeys::follow_jaw(&mut groups, &joints);
+    let pose_joints_turned = pose.filter(|p| !p.is_zero()).map_or(0, |p| p.apply_to_joints(&mut joints));
     let mut anims = Vec::new();
     let mut clip_reports = Vec::new();
     let female = parts.iter().filter_map(|e| e.name.as_deref()).any(crate::pedskel::is_female_name);
@@ -1661,6 +1683,9 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
             (_, Some((metres, degrees))) => serde_json::json!({"applied": true, "metres": metres, "turn_degrees": degrees, "note": "the mover's absolute translation and rotation since the clip's start, on the root joint's translation and rotation; --in-place leaves it out"}),
             (_, None) => serde_json::json!({"applied": false, "note": "the clip has no mover tracks"}),
         };
+        if let Some(p) = pose.filter(|p| !p.is_zero()) {
+            p.apply_to_channels(&joints, &mut channels);
+        }
         stats["dictionary"] = d.name.clone().into();
         stats["clip"] = c.short_name().into();
         stats["duration"] = c.duration.into();
@@ -1692,7 +1717,7 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
     let write_obj = out_is_obj || o.obj;
     let glb_len = if !out_is_obj {
         let extras = serde_json::json!({"outfit": name, "lod": lod, "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
-        let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true };
+        let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true, morph_weights: expr };
         let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
         crate::atomic::write(out, &glb)?;
         Some(glb.len())
@@ -1705,7 +1730,13 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
             (None, None)
         } else {
             let obj_path = if out_is_obj { out.to_path_buf() } else { out.with_extension("obj") };
-            let (op, mp) = crate::obj::write_obj_mtl(&obj_path, name, &groups, &materials)?;
+            let (op, mp) = if expr.is_empty() {
+                crate::obj::write_obj_mtl(&obj_path, name, &groups, &materials)?
+            } else {
+                let mut obj_groups = groups.clone();
+                crate::pedpose::bake_expr_into_groups(&mut obj_groups, expr);
+                crate::obj::write_obj_mtl(&obj_path, name, &obj_groups, &materials)?
+            };
             (Some(op), Some(mp))
         }
     } else {
@@ -1729,6 +1760,12 @@ pub fn export_outfit_lod(a: &ArchiveInfo, ix: Option<&ArchiveIndex>, parts: &[&E
         "jaw_keys": jaw_keys,
         "clip": clip_report, "warnings": warnings,
     });
+    if let Some(p) = pose.filter(|p| !p.is_zero()) {
+        rep["pose"] = serde_json::json!({"spec": p.spec(), "joints_turned": pose_joints_turned});
+    }
+    if !expr.is_empty() {
+        rep["expressions"] = serde_json::json!(expr.iter().map(|(k, v)| serde_json::json!({"name": k, "weight": v})).collect::<Vec<_>>());
+    }
     if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
         rep["obj"] = serde_json::json!(op);
         rep["mtl"] = serde_json::json!(mp);

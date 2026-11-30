@@ -114,6 +114,20 @@ pub struct Groom {
     /// strand (graphics header +0x24, a byte offset; 0 = none). Read from
     /// the game's strand generator.
     pub twist: Vec<[u8; 4]>,
+    /// Per guide: four cumulative threshold bytes (graphics header +0x28,
+    /// paired 1:1 with `styles` at +0x20 and `twist` at +0x24) selecting which
+    /// style record a generated strand uses (mirroring `pick_steps` at A3).
+    pub style_steps: Vec<[u8; 4]>,
+    /// B7 (`gfx +0x4C`): 1-byte cull/region group ID per root triangle.
+    pub cull_groups: Vec<u8>,
+    /// System +0xB8..+0xC7: four primary driver/collider skeleton bone hashes.
+    pub driver_bones: [u32; 4],
+    /// System +0xC8: `HairContextSetupPresetDatabase` (or `HairContextSetupDatabase`)
+    /// preset hash (joaat of lowercase preset name; 0 when absent).
+    pub context_preset: u32,
+    /// System +0xCC: `HairLODPresetDatabase` preset hash (joaat of lowercase
+    /// LOD preset name, e.g. `Groom_Long_Main`, `Fur_Whiskers_Main`; 0 when absent).
+    pub lod_preset: u32,
     /// The game's strand simulation inputs (`SimData`), None when the
     /// groom stores none.
     pub sim: Option<SimData>,
@@ -135,6 +149,9 @@ pub struct SimData {
     /// Graphics header +0x38 (B2): the rest length of the segment ending at
     /// each point; at the root the strand's whole length.
     pub rest: Vec<f32>,
+    /// System +0xF4 (half float): maximum point velocity clamp in m/s
+    /// (`0x7bff` / `65504.0` = uncapped on most grooms; `3..10` m/s when set).
+    pub velocity_clamping: f32,
     /// System +0xF6 (half float): the velocity damping rate per second; the
     /// game damps by clamp(1 - dt x rate, 1e-6, 1) per step.
     pub damping: f32,
@@ -457,15 +474,20 @@ impl Colliders {
 
     /// `push_out`, but only until the point is `floor` (<= 0) from the
     /// surface: a point may stay that deep inside.
-    pub fn push_out_to(&self, mut p: [f32; 3], floor: f32) -> [f32; 3] {
+    pub fn push_out_to(&self, p: [f32; 3], floor: f32) -> [f32; 3] {
+        self.push_out_margin(p, floor.min(0.0))
+    }
+
+    /// Push `p` out until its signed distance to every collider shape/box is
+    /// at least `margin` (positive = clearance outside; negative = allowed depth inside).
+    pub fn push_out_margin(&self, mut p: [f32; 3], margin: f32) -> [f32; 3] {
         if self.shapes.is_empty() && self.boxes.is_empty() {
             return p;
         }
-        let floor = floor.min(0.0);
         let dist = |q: [f32; 3]| self.dist(q);
         // a few rounds: a point pushed out of one shape can end in another
         for _ in 0..4 {
-            let d = dist(p) - floor;
+            let d = dist(p) - margin;
             if d >= 0.0 {
                 break;
             }
@@ -1076,9 +1098,13 @@ pub fn parse(r: &Resource) -> Result<Groom> {
         ),
         _ => (Vec::new(), Vec::new()),
     };
-    // style frame angles: 4 bytes per guide
+    // style frame angles (+0x24) and style-pick thresholds (+0x28): 4 bytes per guide
     let tw = gu32(0x24) as usize;
     let twist: Vec<[u8; 4]> = if tw > 0 { g.get(tw..tw + s * 4).map_or(Vec::new(), |b| b.chunks_exact(4).map(|q| [q[0], q[1], q[2], q[3]]).collect()) } else { Vec::new() };
+    let st_pick = gu32(0x28) as usize;
+    let style_steps: Vec<[u8; 4]> = if st_pick > 0 { g.get(st_pick..st_pick + s * 4).map_or(Vec::new(), |b| b.chunks_exact(4).map(|q| [q[0], q[1], q[2], q[3]]).collect()) } else { Vec::new() };
+    let b7 = b(7);
+    let cull_groups: Vec<u8> = if b7 > 0 && t > 0 { g.get(b7..b7 + t).map_or(Vec::new(), |b| b.to_vec()) } else { Vec::new() };
     let style_at = |o: usize| {
         let v = |i: usize| Some(f16(r.u16(o + 2 * i))).filter(|x| x.is_finite() && x.abs() < 1e4).unwrap_or(0.0);
         crate::hairgen::Style { bend: v(0), fade: v(1), noise: v(2), curl: v(3), noise_freq: v(4), curl_freq: v(5) }
@@ -1101,11 +1127,16 @@ pub fn parse(r: &Resource) -> Result<Groom> {
                 _ => Vec::new(),
             };
             let leash_e = (gu32(0x70) >> 16) as u8;
-            ok.then(|| SimData { c, bend, bend_on: gu32(0x50) & 0x80 != 0, rest, damping: Some(f16(r.u16(0xF6))).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0), leash, leash_e })
+            let velocity_clamping = Some(f16(r.u16(0xF4))).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(65504.0);
+            let damping = Some(f16(r.u16(0xF6))).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
+            ok.then(|| SimData { c, bend, bend_on: gu32(0x50) & 0x80 != 0, rest, velocity_clamping, damping, leash, leash_e })
         }
         _ => None,
     };
-    Ok(Groom { tint_weight: r.sys.get(0x12C).map_or(1.0, |b| *b as f32 / 255.0), strands: s, points_per_strand: k, points, w, roots, lengths, root_uv, bones, skin_bones, skin_weights, root_box, group_box, tri_counts, width, taper, pick_steps, seed: gu32(0x7C), length_var: [f16(gu16(0x60)), f16(gu16(0x62))], head: g.get(..0xC0).map_or(Vec::new(), |h| h.to_vec()), corners, clump_scale: [0x12A, 0x12B].map(|o| r.sys.get(o).map_or(1.0, |b| *b as f32 / 255.0)), styles, clump_type: r.sys.get(0x12D).copied().unwrap_or(0), guide_tri, twist, curl: style, sim })
+    let driver_bones = if r.sys.len() >= 0xC8 { [0xB8, 0xBC, 0xC0, 0xC4].map(|o| r.u32(o)) } else { [0; 4] };
+    let context_preset = if r.sys.len() >= 0xCC { r.u32(0xC8) } else { 0 };
+    let lod_preset = if r.sys.len() >= 0xD0 { r.u32(0xCC) } else { 0 };
+    Ok(Groom { tint_weight: r.sys.get(0x12C).map_or(1.0, |b| *b as f32 / 255.0), strands: s, points_per_strand: k, points, w, roots, lengths, root_uv, bones, skin_bones, skin_weights, root_box, group_box, tri_counts, width, taper, pick_steps, seed: gu32(0x7C), length_var: [f16(gu16(0x60)), f16(gu16(0x62))], head: g.get(..0xC0).map_or(Vec::new(), |h| h.to_vec()), corners, clump_scale: [0x12A, 0x12B].map(|o| r.sys.get(o).map_or(1.0, |b| *b as f32 / 255.0)), styles, clump_type: r.sys.get(0x12D).copied().unwrap_or(0), guide_tri, twist, style_steps, cull_groups, driver_bones, context_preset, lod_preset, curl: style, sim })
 }
 
 impl Groom {
@@ -1458,7 +1489,14 @@ impl Groom {
             if off || self.styles.is_empty() {
                 return;
             }
-            let i = ((d * self.styles.len() as f32) as usize).min(self.styles.len() - 1);
+            let i = if self.style_steps.len() == self.strands {
+                let steps = [0usize, 1, 2].map(|q| {
+                    guides.iter().map(|&(g, w)| w * (self.style_steps[g][q] as f32 / 255.0)).sum::<f32>()
+                });
+                (hairgen::variant(d, steps) as usize).min(self.styles.len() - 1)
+            } else {
+                ((d * self.styles.len() as f32) as usize).min(self.styles.len() - 1)
+            };
             if self.twist.len() != self.strands {
                 self.styles[i].apply(pts, &|_| nr, swap, &weight);
                 return;
@@ -1793,6 +1831,8 @@ impl Groom {
         serde_json::json!({
             "guide_strands": self.strands,
             "points_per_strand": self.points_per_strand,
+            "context_preset": (self.context_preset != 0).then(|| format!("{:08x}", self.context_preset)),
+            "lod_preset": (self.lod_preset != 0).then(|| format!("{:08x}", self.lod_preset)),
             "root_triangles": self.roots,
             "triangle_counts": self.tri_counts,
             "triangle_counts_note": "per root triangle [c0, c1, c2, c3]: c0 = strands grown in the triangle, c1 = strands in clumps (inferred), c2 = clumps (inferred), c3 unknown. Lower LODs saturate at 255",
@@ -2295,7 +2335,7 @@ mod tests {
         let rest: Vec<f32> = (0..k).map(|j| if j == 0 { l * (k - 1) as f32 } else { l }).collect();
         let w: Vec<f32> = rest.iter().map(|r| r / 10.0).collect();
         let cs: Vec<f32> = (0..k).map(|j| if j == 0 { 0.0 } else { c }).collect();
-        Groom { tint_weight: 1.0, strands: 1, points_per_strand: k, points, w, roots: vec![], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: Some(SimData { c: cs, bend: vec![bend; k], bend_on, rest, damping: 0.0, leash: vec![], leash_e: 0 }) }
+        Groom { tint_weight: 1.0, strands: 1, points_per_strand: k, points, w, roots: vec![], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: Some(SimData { c: cs, bend: vec![bend; k], bend_on, rest, velocity_clamping: 65504.0, damping: 0.0, leash: vec![], leash_e: 0 }) }
     }
 
     fn seg(g: &Groom, j: usize) -> f32 {
@@ -2471,6 +2511,11 @@ mod tests {
             clump_type: 0,
             guide_tri: vec![],
             twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
             sim: None,
         };
         let c = g.coat(1.0);
@@ -2650,7 +2695,7 @@ mod tests {
     }
     #[test]
     fn segments() {
-        let g = Groom { tint_weight: 1.0, strands: 2, points_per_strand: 3, points: vec![[0.0; 3]; 6], w: vec![0.0; 6], roots: vec![[0, 1, 1]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 2, points_per_strand: 3, points: vec![[0.0; 3]; 6], w: vec![0.0; 6], roots: vec![[0, 1, 1]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
         assert_eq!(g.segments(), vec![0, 1, 1, 2, 3, 4, 4, 5]);
         assert_eq!(g.root_indices(), vec![0, 3, 3]);
     }
@@ -2658,7 +2703,7 @@ mod tests {
     fn coat_from_strand_counts() {
         // one root triangle of three 2-point guides, 40 + 10 stored strands
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 1.0, 0.0], [0.0, 1.0, 0.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 1, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 1, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
         assert_eq!(g.stored_strands(), 50);
         let c = g.coat(1.0);
         assert_eq!((c.guides.len(), c.points.len(), c.stored), (50, 100, 50));
@@ -2691,7 +2736,7 @@ mod tests {
             }
         }
         let roots: Vec<[u32; 3]> = (0..20u32).map(|i| [2 * i, 2 * i + 2, 2 * i + 1]).collect();
-        let g = Groom { tint_weight: 1.0, strands: 42, points_per_strand: 2, points: pts, w: vec![0.0; 84], roots, lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[0, 20, 2, 0]; 20], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 42, points_per_strand: 2, points: pts, w: vec![0.0; 84], roots, lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[0, 20, 2, 0]; 20], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
         let c = g.coat(1.0);
         assert_eq!(c.guides.len(), 400);
         // the first fifth (the share drawn at a distance) is spread over the strip: in the grown order it held
@@ -2786,6 +2831,11 @@ mod tests {
             clump_type: 1,
             guide_tri: vec![0, 0, 0],
             twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -2844,6 +2894,11 @@ mod tests {
             clump_type: 2,
             guide_tri: vec![],
             twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -2853,5 +2908,64 @@ mod tests {
             let r = c.points[2 * s];
             assert!((r[0] - 0.1).abs() < 1e-5 && (r[1] - 0.1).abs() < 1e-5, "not at centroid: {r:?}");
         }
+    }
+
+    #[test]
+    fn style_steps_selects_expected_style_curve() {
+        // Two style records: style 0 shifts along root normal (+Z) by +0.05, style 1 by -0.05.
+        // Strands extend along +X so tangent (+X) is perpendicular to root normal (+Z).
+        let pack = |x: u32, y: u32, z: u32| (x & 1023) | ((y & 1023) << 10) | ((z & 4095) << 20);
+        let st0 = Style { lo: [0.0, 0.0], hi: [0.05, 0.05], samples: vec![pack(0, 0, 0), pack(1023, 1023, 2048), pack(1023, 1023, 4095)] };
+        let st1 = Style { lo: [-0.05, -0.05], hi: [0.0, 0.0], samples: vec![pack(1023, 1023, 0), pack(0, 0, 2048), pack(0, 0, 4095)] };
+        let pts = vec![
+            [0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [0.1, 0.0, 0.0],
+            [0.1, 0.0, 0.0], [0.15, 0.0, 0.0], [0.2, 0.0, 0.0],
+            [0.0, 0.1, 0.0], [0.05, 0.1, 0.0], [0.1, 0.1, 0.0],
+        ];
+        let mut g = Groom {
+            tint_weight: 1.0,
+            strands: 3,
+            points_per_strand: 3,
+            points: pts,
+            w: vec![0.0; 9],
+            roots: vec![[0, 1, 2]],
+            lengths: vec![0.1; 3],
+            root_uv: vec![],
+            bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![[8, 0, 0, 0]],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 1,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![st0, st1],
+            clump_type: 3,
+            guide_tri: vec![],
+            twist: vec![[128, 128, 128, 128]; 3],
+            style_steps: vec![[255, 255, 255, 255]; 3], // always < 1.0 -> style 0
+            cull_groups: vec![0xe4],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        let c0 = g.coat(1.0);
+        g.style_steps = vec![[0, 0, 0, 255]; 3]; // always >= 0.0 -> style 1
+        let c1 = g.coat(1.0);
+        assert_eq!(c0.guides.len(), 8);
+        assert_eq!(c1.guides.len(), 8);
+        let diff: f32 = (0..8).map(|s| {
+            let (p0, p1) = (c0.points[3 * s + 2], c1.points[3 * s + 2]);
+            (p0[0] - p1[0]).abs() + (p0[1] - p1[1]).abs() + (p0[2] - p1[2]).abs()
+        }).sum();
+        assert!(diff > 0.1, "expected style_steps to switch style curves, diff={diff}");
     }
 }

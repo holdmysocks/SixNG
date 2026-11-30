@@ -1324,6 +1324,7 @@ impl App {
             _ => {}
         }
         if self.tab == Tab::Model {
+            self.model.out = self.out.clone();
             egui::CentralPanel::default().show(ui, |ui| self.model.ui(ui, render_state));
             if let Some(h) = self.model.view_texture.take() {
                 self.textures.show_hash(h);
@@ -1332,6 +1333,10 @@ impl App {
             if let Some(m) = self.model.open_scenes.take() {
                 self.scenes.filter_character(&m);
                 self.tab = Tab::Scenes;
+            }
+            if let Some((label, args)) = self.model.export_request.take() {
+                self.jobs.enqueue(&label, args);
+                self.tab = Tab::Jobs;
             }
             return;
         }
@@ -2175,6 +2180,27 @@ impl App {
         m.auto.export_hair = c.has("export-hair");
         m.auto.hair_width = c.f("hair-width");
         m.auto.hair_style = c.get("hair-style").map(str::to_string);
+        if c.has("hair-physics") {
+            m.hair.physics_on = true;
+        }
+        if let Some(ctx_name) = c.get("hair-context").and_then(sixng_core::hairsim::HairContextKind::parse) {
+            m.hair.physics_context = ctx_name;
+            m.hair.physics_on = true;
+        }
+        if let Some(w) = c.get("hair-wind") {
+            let mut it = w.split(',').filter_map(|x| x.trim().parse::<f32>().ok());
+            if let Some(spd) = it.next() {
+                m.hair.wind_speed = spd.clamp(0.0, 25.0);
+                m.hair.physics_on = true;
+            }
+            if let Some(yaw) = it.next() {
+                m.hair.wind_yaw_deg = yaw.rem_euclid(360.0);
+            }
+        }
+        if let Some(steps) = c.get("hair-sim-steps").and_then(|s| s.trim().parse::<u32>().ok()) {
+            m.hair.sim_steps_target = steps;
+            m.hair.physics_on = true;
+        }
         // --hair-colour r,g,b (0..255): a character's hair colour
         if let Some(v) = c.get("hair-colour") {
             let v: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect();

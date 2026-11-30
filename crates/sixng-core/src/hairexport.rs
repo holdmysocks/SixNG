@@ -518,30 +518,84 @@ pub fn glb_joints(b: &[u8]) -> Vec<(String, [f32; 16])> {
         .collect()
 }
 
+/// One bone-attached body/garment/animal collision piece (`fragphys::body_pieces`)
+/// ready to be placed in any animated skeleton pose in RAGE model space (Z-up).
+#[derive(Debug, Clone)]
+pub struct BoneBoundPiece {
+    /// Index into the character/animal skeleton's `joints` array.
+    pub joint: usize,
+    /// Bind-pose transform of this piece in RAGE model space (`bind_bone * local`).
+    /// For any live skinning matrix `skin_rage[joint]` (bind -> posed in RAGE Z-up),
+    /// the live world transform is `skin_rage[joint] * bind_world`.
+    pub bind_world: [f32; 16],
+    /// `3` = cuboid (`bbox`), other = tapered capsule (`length`, `r_pos`, `r_neg`).
+    pub kind: u8,
+    pub length: f32,
+    pub r_pos: f32,
+    pub r_neg: f32,
+    pub bbox: [[f32; 3]; 2],
+}
+
+impl BoneBoundPiece {
+    /// Evaluate this piece under `skin_rage` (bind -> posed in RAGE Z-up).
+    pub fn evaluate(&self, skin_rage: glam::Mat4) -> (Option<Taper>, Option<Cuboid>) {
+        use glam::{Mat4, Vec3};
+        let m = skin_rage * Mat4::from_cols_array(&self.bind_world);
+        if self.kind == 3 {
+            let [lo, hi] = self.bbox.map(Vec3::from);
+            let axes = [m.x_axis, m.y_axis, m.z_axis].map(|v| v.truncate());
+            let half: [f32; 3] = std::array::from_fn(|i| (hi[i] - lo[i]) / 2.0 * axes[i].length());
+            (None, Some(Cuboid { centre: m.transform_point3((lo + hi) / 2.0).into(), axes: axes.map(|v| v.normalize_or_zero().into()), half }))
+        } else {
+            let h = self.length / 2.0;
+            (Some(Taper { a: m.transform_point3(Vec3::new(0.0, h, 0.0)).into(), b: m.transform_point3(Vec3::new(0.0, -h, 0.0)).into(), ra: self.r_pos, rb: self.r_neg }), None)
+        }
+    }
+}
+
+/// Bone-attached round pieces and boxes of the fragment bound `name` (human
+/// `defaultfemale_fr1_000_bounds`, garment `char_bipedbounds_*`, or animal root
+/// fragment `crm_*` / `crb_*` — 262/302 retail animals carry `fragphys` pieces).
+pub fn body_bound_pieces(a: &crate::game::ArchiveInfo, entries: &[crate::scan::Entry], name: &str, joints: &[(String, [f32; 16])]) -> Vec<BoneBoundPiece> {
+    use glam::Mat4;
+    let Some(e) = entries.iter().find(|e| e.rtype.as_deref() == Some("ft") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))) else {
+        return Vec::new();
+    };
+    let Ok(r) = crate::resource::Resource::load(&a.path, e) else { return Vec::new() };
+    let c = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    let bone: std::collections::HashMap<u32, (usize, Mat4)> = joints
+        .iter()
+        .enumerate()
+        .map(|(i, (n, ibm))| (crate::meta7a::joaat(n), (i, c.transpose() * Mat4::from_cols_array(ibm).inverse() * c)))
+        .collect();
+    let mut out = Vec::new();
+    for p in crate::fragphys::body_pieces(&r) {
+        let Some(&(joint, b)) = bone.get(&p.bone_hash) else { continue };
+        let m = b * Mat4::from_cols_array(&p.local);
+        out.push(BoneBoundPiece {
+            joint,
+            bind_world: m.to_cols_array(),
+            kind: p.kind,
+            length: p.length,
+            r_pos: p.r_pos,
+            r_neg: p.r_neg,
+            bbox: p.bbox,
+        });
+    }
+    out
+}
+
 /// The round pieces and boxes of the body bound `name` (`fragphys::body_pieces`)
 /// placed on the bind pose of `joints` (`glb_joints`: names and inverse
 /// bind matrices in glTF space), in RAGE model space (Z-up): the game frame
 /// of a joint is C^T W C, C the turn from Z-up to Y-up. Empty when there is
 /// no such bound.
 pub fn body_bound(a: &crate::game::ArchiveInfo, entries: &[crate::scan::Entry], name: &str, joints: &[(String, [f32; 16])]) -> (Vec<Taper>, Vec<Cuboid>) {
-    use glam::{Mat4, Vec3};
-    let Some(e) = entries.iter().find(|e| e.rtype.as_deref() == Some("ft") && e.name.as_deref() == Some(name)) else { return Default::default() };
-    let Ok(r) = crate::resource::Resource::load(&a.path, e) else { return Default::default() };
-    let c = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-    let bone: std::collections::HashMap<u32, Mat4> = joints.iter().map(|(n, ibm)| (crate::meta7a::joaat(n), c.transpose() * Mat4::from_cols_array(ibm).inverse() * c)).collect();
     let (mut tapers, mut boxes) = (Vec::new(), Vec::new());
-    for p in crate::fragphys::body_pieces(&r) {
-        let Some(b) = bone.get(&p.bone_hash) else { continue };
-        let m = *b * Mat4::from_cols_array(&p.local);
-        if p.kind == 3 {
-            let [lo, hi] = p.bbox.map(Vec3::from);
-            let axes = [m.x_axis, m.y_axis, m.z_axis].map(|v| v.truncate());
-            let half: [f32; 3] = std::array::from_fn(|i| (hi[i] - lo[i]) / 2.0 * axes[i].length());
-            boxes.push(Cuboid { centre: m.transform_point3((lo + hi) / 2.0).into(), axes: axes.map(|v| v.normalize_or_zero().into()), half });
-        } else {
-            let h = p.length / 2.0;
-            tapers.push(Taper { a: m.transform_point3(Vec3::new(0.0, h, 0.0)).into(), b: m.transform_point3(Vec3::new(0.0, -h, 0.0)).into(), ra: p.r_pos, rb: p.r_neg });
-        }
+    for p in body_bound_pieces(a, entries, name, joints) {
+        let (t, b) = p.evaluate(glam::Mat4::IDENTITY);
+        if let Some(t) = t { tapers.push(t); }
+        if let Some(b) = b { boxes.push(b); }
     }
     (tapers, boxes)
 }
@@ -671,7 +725,7 @@ mod tests {
         let head = HeadUvs { name: "h".into(), pos: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], sets: vec![vec![[0.9, 0.9], [0.1, 0.5], [0.5, 0.1]], vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]]] };
         // guide roots in RAGE space: glTF (x, y, z) is RAGE (x, -z, y)
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 0.0, 1.0], [0.0, 0.0, 1.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
         assert_eq!(root_uv_set(&g, &head), Some((1, 0.0)));
         // no set close enough
         let far = Groom { root_uv: vec![[0.7, 0.7]; 3], ..g.clone() };
@@ -690,7 +744,7 @@ mod tests {
     #[test]
     fn piece_writes_grown_strands_with_their_attributes() {
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 1.0, 0.0], [0.0, 1.0, 0.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 2, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 2, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
         let (p, s) = piece(&g, "t", &Options { points: 3, ..Default::default() }, None, None, json!({}));
         assert_eq!(p.len(), 2);
         assert_eq!((s["written"].as_u64(), s["guides"].as_u64()), (Some(50), Some(3)));

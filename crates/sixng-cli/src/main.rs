@@ -319,6 +319,27 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// World AI tactical cover point tiles (`2283b2cb`, 9,602 128 m tiles) and
+    /// `CCoverSwapManifest` (`b6dbe11b`) from navmeshes.rpf. Prints tile/point/
+    /// usage/height/COVFLAG_* census; with -o writes <out>/coverpoints/
+    /// {tiles.jsonl,swaps.json} (and points.jsonl with --points).
+    #[command(name = "coverpoints")]
+    CoverPoints {
+        /// Archive (default navmeshes).
+        #[arg(default_value = "navmeshes")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Filter points written to points.jsonl by COVFLAG_* substring (e.g. ROOF, WINDOW).
+        #[arg(long)]
+        flag: Option<String>,
+        /// Also write every matching cover point to points.jsonl.
+        #[arg(long)]
+        points: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Strand hair grooms (hair, beards, brows, fur: unnamed packs.rpf resources) as GLB line strips or ribbons in model space: <out>/grooms/<archive>/<offset>.glb and index.jsonl (strands, points, bones, region, LOD chain). Pick them by region and bones, or an animal's fur with --animal.
     Grooms {
         /// Archive (default packs).
@@ -572,6 +593,18 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Structured UI flow blocks (`rage__fwuiFlowBlock`), screens (`UIScreen`), Scaleform views (`UIMovieView`), audio feedback contexts (`uiFeedbackContext`), and timed Bink 2 movie subtitle containers (`CMovieSubtitleContainer`) decoded from `data.rpf` RBF0 files into <out>/ui_flow/ui_flow.json (plus optional `.srt` subtitle files with `--srt`).
+    UiFlow {
+        /// Archive (default data).
+        #[arg(default_value = "data")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Write SubRip `.srt` files for decoded `CMovieSubtitleContainer` entries to <out>/ui_flow/subtitles/.
+        #[arg(long)]
+        srt: bool,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -668,6 +701,31 @@ enum Cmd {
         /// Override wheel tyre model name (with or without `_hi` / `_mid`).
         #[arg(long)]
         tyre: Option<String>,
+        /// License plate design (hex id, preset id, label substring, "leonida",
+        /// "default", or "none" to leave placeholder unbound; default: "leonida").
+        #[arg(long)]
+        plate: Option<String>,
+        /// Custom license plate text (up to 8 alphanumeric characters; default:
+        /// deterministic authentic text matching the plate's format mask).
+        #[arg(long)]
+        plate_text: Option<String>,
+    },
+    /// Retail license plate designs (95 plates) and window tints (5 tints):
+    /// writes <out>/vehicles/plates.json, and with --plate or --all composites
+    /// plate albedo & embossed normal PNGs.
+    Plates {
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Composite one plate by hex id, preset id, label substring, "leonida", or "default".
+        #[arg(long)]
+        plate: Option<String>,
+        /// Custom text to stamp onto composited plate(s) (up to 8 chars).
+        #[arg(long)]
+        text: Option<String>,
+        /// Composite every retail plate to <out>/vehicles/plates/.
+        #[arg(long)]
+        all: bool,
     },
     Vehicles {
         /// Archive (default packs).
@@ -785,6 +843,62 @@ enum Cmd {
         /// Map bake folder (<work>/map) to compare against.
         #[arg(long)]
         check: Option<PathBuf>,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// Unified world spatial volumes (`GameShape__*` PSOs in levels.rpf),
+    /// volumetric fog profiles (`FogVolumeProfileList`), timecycle modifier
+    /// volumes (`cfa02b8a`), and map regions/locations (`b9a10baf` +
+    /// `GameShape__Data__LocationNameLoopkup`). Decodes all 8 shape primitives
+    /// (OBB, AABB, Sphere, Ellipsoid, Capsule, Cylinder, Poly, Compound),
+    /// recovers layer filenames from `GameShape__LayerDef`, resolves placed
+    /// volumetric fog volumes (`GameShape__Data__Fog`) and timecycle modifiers.
+    /// With -o writes <out>/gameshapes/{fog_profiles.json,layers.jsonl,
+    /// fog_volumes.jsonl,tc_volumes.jsonl,locations.jsonl} (and nodes.jsonl with --all).
+    #[command(name = "gameshapes")]
+    GameShapes {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Filter nodes written to nodes.jsonl by component name or 8-hex struct hash.
+        #[arg(long)]
+        component: Option<String>,
+        /// Also write every matching GameShape__Node to nodes.jsonl.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// Pedestrian pavement / sidewalk & walkway network (`CPavementRegion`
+    /// PSOs in levels.rpf). Decodes every 512 m x 512 m tile (`CPavementNode`
+    /// positions, CCW headings, flags; `CPavementNodeLink` left/right widths,
+    /// ped density, direction & link flag bitsets with `LENM` hashes) and
+    /// stitches cross-tile boundary links across the whole world. With -o
+    /// writes <out>/pavement/{summary.json,regions.jsonl} (plus nodes.jsonl,
+    /// links.jsonl and 3D LineString pavement.geojson when --graph or --bbox
+    /// is passed).
+    Pavement {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Keep only links with ped_density >= this value.
+        #[arg(long)]
+        min_density: Option<u8>,
+        /// Keep only links with this flag bit (0..31) set.
+        #[arg(long)]
+        flag_bit: Option<u32>,
+        /// Keep only links that cross between two 512 m pavement regions.
+        #[arg(long)]
+        cross_region: bool,
+        /// Also write nodes.jsonl, links.jsonl and pavement.geojson (enabled automatically with --bbox).
+        #[arg(long)]
+        graph: bool,
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
@@ -934,6 +1048,21 @@ enum Cmd {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Radio stations, tracklists, song/artist metadata keys and playable audio stream links from the Music (schema 86) and Sounds (schema 166) metadata in audio.rpf: writes <out>/radio/radio.json.
+    Radio {
+        /// Archive (default audio).
+        #[arg(default_value = "audio")]
+        archive: String,
+        /// Output directory.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Case-insensitive regex on station display name, pack name or hex hash.
+        #[arg(long)]
+        station: Option<String>,
+        /// Keep only music tracks that carry song title/artist metadata (cls=12).
+        #[arg(long)]
+        music_only: bool,
+    },
     /// Audio banks (ADAT) in an archive: scan once (index in <work>/index/audio_<archive>.json), then list banks and streams. Stream ids are hashes. A bank shows its container (the bank name hash, from the sound files or the bank list; run `audio-meta` once to record them) and the container's name where the name dictionary has one (`sixng names`); a stream shows its index in the bank and, where it has a name, the name, where it came from (`stored`: the bank's own name tag; `search`: the name search) and its full joaat (`hash`).
     Audio {
         /// Archive (default audio).
@@ -1080,6 +1209,17 @@ enum Cmd {
         /// common.rpf's body-type XML; "gcweightback=0" for neutral).
         #[arg(long)]
         body_shape: Option<String>,
+        /// Manual skeleton pose: a preset (`rest`, `arms down`, `walk`, `sit`,
+        /// `wave`) or comma-separated bone angles matching the viewer's Pose
+        /// panel (e.g. `arm_l=-52/-12,elbow_l=8,head=0/15/0`). Composed on top
+        /// of `--clip` when both are given.
+        #[arg(long)]
+        pose: Option<String>,
+        /// Facial expression morph-target weights (`name=val,...`, e.g.
+        /// `face_039=1,face_012=0.5`): written as default glTF `mesh.weights`
+        /// (non-destructive) and baked into `--obj` exports.
+        #[arg(long)]
+        expr: Option<String>,
         /// Face variant for the head, as for extract.
         #[arg(long, default_value_t = 0)]
         head_skin: usize,
@@ -1275,6 +1415,18 @@ enum Cmd {
         /// the state it starts in) and its audio bank.
         #[arg(long)]
         masters: bool,
+    },
+    /// Decode cutscene timeline events (camera cuts, audio triggers, music cues, 3-mode screen overrides, animated lights, anim/facial/camera clips, fades, hide-entity, weapon-fire, subtitles) across catalogued scene files in <out>/cutscene_events/events.json.
+    CutsceneEvents {
+        /// Archive with the cutscenes.
+        #[arg(long, default_value = sixng_core::cutscene::STORY_ARCHIVE)]
+        archive: String,
+        /// Output directory.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Case-insensitive regex on scene name or scene file id.
+        #[arg(long)]
+        scene: Option<String>,
     },
     /// Build the Scenes dialogue index from verified local occurrences and GXT tables.
     SceneDialogue {
@@ -1844,7 +1996,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let prefix = character.to_ascii_lowercase();
@@ -2109,6 +2261,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let (name, pal, rows) = sixng_core::pedtint::parse_spec(t).map_err(|e| anyhow!(e))?;
                 eo.ped_tints.insert(name, (pal, rows));
             }
+            let parsed_pose = match pose.as_deref() {
+                Some(s) => Some(sixng_core::pedpose::PedPose::parse_spec(s).map_err(|e| anyhow!("--pose: {e}"))?),
+                None => None,
+            };
+            let parsed_expr = match expr.as_deref() {
+                Some(s) => sixng_core::pedpose::parse_expr_spec(s).map_err(|e| anyhow!(e))?,
+                None => Vec::new(),
+            };
             let lod_sel = eo.lod.clone();
             let target_lods = match &lod_sel {
                 export::LodSelection::All => {
@@ -2133,7 +2293,20 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 if li == 0 {
                     first_glb = target_path.clone();
                 }
-                let r = sixng_core::outfit::export_outfit_lod(&a, Some(&ix), &sel, lod_level, &prefix, &target_path, &eo, &clip_refs, *anim_only, *in_place)?;
+                let r = sixng_core::outfit::export_outfit_lod_posed(
+                    &a,
+                    Some(&ix),
+                    &sel,
+                    lod_level,
+                    &prefix,
+                    &target_path,
+                    &eo,
+                    &clip_refs,
+                    *anim_only,
+                    *in_place,
+                    parsed_pose.as_ref(),
+                    &parsed_expr,
+                )?;
                 results.push(r);
             }
             let mut hair_report = serde_json::Value::Null;
@@ -2479,6 +2652,35 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             out.print(&o);
         }
+        Cmd::CutsceneEvents { archive, out: po, scene } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let re = scene.as_deref().map(|pat| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
+            let (scenes_out, totals, event_types) = sixng_core::cutscene_events::extract_archive_events(&ws.work, &a, re.as_ref())?;
+            let dir = po.join("cutscene_events");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("events.json");
+            sixng_core::atomic::write(
+                &file,
+                serde_json::to_vec_pretty(&json!({
+                    "archive": a.id,
+                    "totals": totals,
+                    "event_types": event_types,
+                    "scenes": scenes_out,
+                }))?,
+            )?;
+            let mut top: Vec<(&String, &usize)> = event_types.iter().collect();
+            top.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            let top_types: Vec<_> = top.into_iter().take(15).map(|(k, &v)| json!({"type": k, "count": v})).collect();
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "totals": totals,
+                "top_event_types": top_types,
+                "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
         Cmd::SceneDialogue { input, text_table, out: path } => {
             let default = ws.work.join("scene_dialogue.json");
             out.print(&scene_dialogue::generate(&ws, input, text_table, path.as_deref().unwrap_or(&default))?);
@@ -2604,6 +2806,27 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let (n, roads) = export::export_navmesh(&a, &sel, po, *roads_only, pr)?;
             out.print(&json!({"ok": true, "archive": a.id, "scanned": sel.len(), "tiles": n, "tiles_with_roads": roads,
                 "seconds": t.elapsed().as_secs_f64(), "index": po.join("navmesh").join(a.id.trim_end_matches(".rpf")).join("index.jsonl")}));
+        }
+        Cmd::CoverPoints { archive, bbox, flag, points, out: po } => {
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let o = sixng_core::coverpoints::Options {
+                archive: archive.clone(),
+                bbox: bbox_arr,
+                flag: flag.clone(),
+                write_points: *points,
+            };
+            let r = sixng_core::coverpoints::export(&ws, po.as_deref(), &o)?;
+            out.print(&json!({"ok": true, "result": r}));
         }
         Cmd::Grooms { archive, roots, ribbons, full, density, animal, only, list, head, out: po } => {
             let a = ws.resolve(archive)?;
@@ -2975,6 +3198,39 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let s = sixng_core::rbf::export(&a, &sel, po, pr)?;
             out.print(&json!({"ok": true, "archive": a.id, "selected": sel.len(), "decoded": s.decoded, "failed": s.failed, "errors": s.errors, "seconds": t.elapsed().as_secs_f64(), "out": po.join("rbf").join(a.id.trim_end_matches(".rpf"))}));
         }
+        Cmd::UiFlow { archive, out: po, srt } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let cat = sixng_core::uiflow::extract_from_archive(&ws.game, &ws.work, &a)?;
+            let dir = po.join("ui_flow");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("ui_flow.json");
+            sixng_core::atomic::write(&file, serde_json::to_vec_pretty(&cat)?)?;
+            let mut srt_written = 0usize;
+            if *srt {
+                let sdir = dir.join("subtitles");
+                std::fs::create_dir_all(&sdir)?;
+                for sub in &cat.movie_subtitles {
+                    let safe: String = sub
+                        .text_block
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .collect();
+                    let name = if safe.is_empty() { sub.entry_id.replace(['/', '@', '.'], "_") } else { safe };
+                    sixng_core::atomic::write(sdir.join(format!("{name}.srt")), sub.format_srt())?;
+                    srt_written += 1;
+                }
+            }
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": cat.summary,
+                "rbf_root_counts": cat.rbf_root_counts,
+                "srt_written": srt_written,
+                "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
         Cmd::Materials { archive, preset, weapon, out: po } => {
             use sixng_core::matlib;
             let a = ws.resolve(archive)?;
@@ -3070,7 +3326,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -3119,9 +3375,37 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 _ => lod_sel.resolve_levels(1),
             };
+            let (comp_plate, plate_label): (Option<sixng_core::vehplates::CompositedPlate>, Option<String>) =
+                if plate.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("none") || p.eq_ignore_ascii_case("off")) {
+                    (None, None)
+                } else {
+                    match sixng_core::vehplates::load_catalog_cached(&ws) {
+                        Ok(cat) => {
+                            let chosen = match plate.as_deref() {
+                                Some(q) => cat.find(q),
+                                None => cat.default_plate(),
+                            };
+                            if let Some(pdef) = chosen {
+                                let seed = sixng_core::meta7a::joaat(&want) ^ (*config as u32).wrapping_mul(0x9e37_79b9);
+                                match sixng_core::vehplates::composite_plate(&ws.game, pdef, plate_text.as_deref(), seed) {
+                                    Ok(cp) => (Some(cp), Some(pdef.label.clone())),
+                                    Err(_) => (None, None),
+                                }
+                            } else {
+                                (None, None)
+                            }
+                        }
+                        Err(_) => (None, None),
+                    }
+                };
             let multi_lod = target_lods.len() > 1;
             let mut results = Vec::with_capacity(target_lods.len());
-            let overrides = sixng_core::vehexport::VehicleExportOverrides { rim: rim.as_deref(), tyre: tyre.as_deref() };
+            let overrides = sixng_core::vehexport::VehicleExportOverrides {
+                rim: rim.as_deref(),
+                tyre: tyre.as_deref(),
+                plate: comp_plate.as_ref(),
+                plate_label: plate_label.as_deref(),
+            };
             for &lod_level in &target_lods {
                 eo.lod = export::LodSelection::Only(vec![lod_level]);
                 let target_path = export::LodSelection::glb_path_for_lod(glb, lod_level, multi_lod);
@@ -3138,6 +3422,39 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             } else {
                 out.print(&json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()}));
             }
+        }
+        Cmd::Plates { out: po, plate, text, all } => {
+            let t = Instant::now();
+            let cat = sixng_core::vehplates::load_catalog_cached(&ws)?;
+            let vdir = po.join("vehicles");
+            std::fs::create_dir_all(&vdir)?;
+            let cat_path = vdir.join("plates.json");
+            sixng_core::atomic::write(&cat_path, &serde_json::to_vec_pretty(&cat)?)?;
+            let mut rendered = Vec::new();
+            if *all {
+                let pdir = vdir.join("plates");
+                for pdef in &cat.plates {
+                    if let Ok(cp) = sixng_core::vehplates::composite_plate(&ws.game, pdef, text.as_deref(), pdef.id) {
+                        if let Ok((alb, nrm)) = sixng_core::vehplates::write_plate_pngs(&cp, &pdir, &pdef.id_hex) {
+                            rendered.push(json!({"id": pdef.id_hex, "label": pdef.label, "text": cp.text, "albedo": alb, "normal": nrm}));
+                        }
+                    }
+                }
+            } else if let Some(q) = plate.as_deref() {
+                let pdef = cat.find(q).ok_or_else(|| anyhow::anyhow!("no license plate matching '{q}'"))?;
+                let cp = sixng_core::vehplates::composite_plate(&ws.game, pdef, text.as_deref(), pdef.id)?;
+                let (alb, nrm) = sixng_core::vehplates::write_plate_pngs(&cp, &vdir.join("plates"), &pdef.id_hex)?;
+                rendered.push(json!({"id": pdef.id_hex, "label": pdef.label, "text": cp.text, "albedo": alb, "normal": nrm}));
+            }
+            out.print(&json!({
+                "ok": true,
+                "catalog": cat_path,
+                "plates": cat.plates.len(),
+                "presets": cat.presets.len(),
+                "window_tints": cat.window_tints.len(),
+                "rendered": rendered,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
         }
         Cmd::Vehicles { archive, out: po } => {
             let a = ws.resolve(archive)?;
@@ -3446,6 +3763,58 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     res["out"] = json!(dir);
                 }
                 out.print(&json!({"ok": true, "result": res}));
+            }
+        }
+        Cmd::GameShapes { archive, bbox, component, all, out: po } => {
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let o = sixng_core::gameshapes::Options {
+                archive: archive.clone(),
+                bbox: bbox_arr,
+                component: component.clone(),
+                write_all_nodes: *all,
+            };
+            let r = sixng_core::gameshapes::export(&ws, po.as_deref(), &o)?;
+            out.print(&json!({"ok": true, "result": r}));
+        }
+        Cmd::Pavement { archive, bbox, min_density, flag_bit, cross_region, graph, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::pavement::Filter {
+                bbox: bbox_arr,
+                min_density: *min_density,
+                flag_bit: *flag_bit,
+                cross_region_only: *cross_region,
+            };
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::pavement::scan_archive(&a, &entries);
+            if let Some(po) = po {
+                let write_graph = *graph || bbox_arr.is_some();
+                let r = sixng_core::pavement::export_dataset(&a.id, &ds, &filter, write_graph, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::pavement::summarize(&a.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
             }
         }
         Cmd::Water { fog_px, height_px, shore_px, height_tiles, inland, pools, detail, out: po } => {
@@ -3830,6 +4199,44 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 Some(json!({"banks": c.len(), "from_sounds": containers.values().filter(|m| m.values().any(|n| *n > 0)).count(), "bank_list_entries": list.len(), "names": names, "file": sixng_core::audiometa::containers_path(&ws.work, &a.id)}))
             };
             out.print(&json!({"ok": true, "archive": a.id, "scanned": sel.len(), "decoded": ok, "failed": bad, "linked_to_banks": !banks.is_empty(), "bank_containers": named, "speech_voices": speech, "seconds": t.elapsed().as_secs_f64(), "out": po.join("audio_meta")}));
+        }
+        Cmd::Radio { archive, out: po, station, music_only } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let mut cat = sixng_core::radio::extract_from_archive(&ws.game, &ws.work, &a)?;
+            if *music_only {
+                for st in &mut cat.stations {
+                    for tl in &mut st.tracklists {
+                        tl.tracks.retain(|tr| tr.title_key.is_some());
+                    }
+                    st.tracklists.retain(|tl| !tl.tracks.is_empty());
+                }
+                for tl in &mut cat.orphan_tracklists {
+                    tl.tracks.retain(|tr| tr.title_key.is_some());
+                }
+                cat.orphan_tracklists.retain(|tl| !tl.tracks.is_empty());
+            }
+            if let Some(pat) = station.as_deref() {
+                let re = regex::RegexBuilder::new(pat).case_insensitive(true).build()?;
+                cat.stations.retain(|st| {
+                    st.display_name.as_deref().is_some_and(|s| re.is_match(s))
+                        || st.name.as_deref().is_some_and(|s| re.is_match(s))
+                        || re.is_match(&st.hash)
+                });
+                cat.orphan_tracklists.clear();
+            }
+            let dir = po.join("radio");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("radio.json");
+            sixng_core::atomic::write(&file, serde_json::to_vec_pretty(&cat)?)?;
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "stations_shown": cat.stations.len(),
+                "summary": cat.summary,
+                "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
         }
         Cmd::Audio { archive, rescan, min_seconds, limit } => {
             use sixng_core::audio;

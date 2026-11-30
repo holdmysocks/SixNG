@@ -90,10 +90,29 @@ pub fn file_info(m: &Meta) -> FileInfo {
         }
         interiors.push(json!({
             "interior": hex(x.name),
+            "mlo_flags": x.mlo_flags,
             "bbox": x.bbox,
             "entities": x.entities.len(),
-            "rooms": x.rooms.iter().map(|(n, es)| json!({"room": hex(*n), "name": name(*n), "entities": es.len()})).collect::<Vec<_>>(),
-            "entity_sets": x.sets.iter().map(|(n, es)| json!({"entity_set": hex(*n), "name": name(*n), "entities": es.len()})).collect::<Vec<_>>(),
+            "portals": x.portals.len(),
+            "reflection_probes": x.room_defs.iter().map(|r| r.reflection_probes.len()).sum::<usize>(),
+            "rooms": x.room_defs.iter().map(|r| json!({
+                "room": hex(r.name),
+                "name": name(r.name),
+                "bbox": r.bbox,
+                "flags": r.flags,
+                "portal_count": r.portal_count,
+                "floor_id": r.floor_id,
+                "timecycle": (r.timecycle != 0).then(|| hex(r.timecycle)),
+                "secondary_timecycle": (r.secondary_timecycle != 0).then(|| hex(r.secondary_timecycle)),
+                "reflection_probes": r.reflection_probes.len(),
+                "entities": r.entities.len(),
+            })).collect::<Vec<_>>(),
+            "entity_sets": x.entity_sets.iter().map(|s| json!({
+                "entity_set": hex(s.name),
+                "name": name(s.name),
+                "entities": s.entities.len(),
+                "locations": s.locations.len(),
+            })).collect::<Vec<_>>(),
         }));
     }
     FileInfo { space, interiors, entities }
