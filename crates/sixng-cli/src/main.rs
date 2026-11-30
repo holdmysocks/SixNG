@@ -593,6 +593,18 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Structured UI flow blocks (`rage__fwuiFlowBlock`), screens (`UIScreen`), Scaleform views (`UIMovieView`), audio feedback contexts (`uiFeedbackContext`), and timed Bink 2 movie subtitle containers (`CMovieSubtitleContainer`) decoded from `data.rpf` RBF0 files into <out>/ui_flow/ui_flow.json (plus optional `.srt` subtitle files with `--srt`).
+    UiFlow {
+        /// Archive (default data).
+        #[arg(default_value = "data")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Write SubRip `.srt` files for decoded `CMovieSubtitleContainer` entries to <out>/ui_flow/subtitles/.
+        #[arg(long)]
+        srt: bool,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -3155,6 +3167,39 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let t = Instant::now();
             let s = sixng_core::rbf::export(&a, &sel, po, pr)?;
             out.print(&json!({"ok": true, "archive": a.id, "selected": sel.len(), "decoded": s.decoded, "failed": s.failed, "errors": s.errors, "seconds": t.elapsed().as_secs_f64(), "out": po.join("rbf").join(a.id.trim_end_matches(".rpf"))}));
+        }
+        Cmd::UiFlow { archive, out: po, srt } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let cat = sixng_core::uiflow::extract_from_archive(&ws.game, &ws.work, &a)?;
+            let dir = po.join("ui_flow");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("ui_flow.json");
+            sixng_core::atomic::write(&file, serde_json::to_vec_pretty(&cat)?)?;
+            let mut srt_written = 0usize;
+            if *srt {
+                let sdir = dir.join("subtitles");
+                std::fs::create_dir_all(&sdir)?;
+                for sub in &cat.movie_subtitles {
+                    let safe: String = sub
+                        .text_block
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .collect();
+                    let name = if safe.is_empty() { sub.entry_id.replace(['/', '@', '.'], "_") } else { safe };
+                    sixng_core::atomic::write(sdir.join(format!("{name}.srt")), sub.format_srt())?;
+                    srt_written += 1;
+                }
+            }
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": cat.summary,
+                "rbf_root_counts": cat.rbf_root_counts,
+                "srt_written": srt_written,
+                "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
         }
         Cmd::Materials { archive, preset, weapon, out: po } => {
             use sixng_core::matlib;

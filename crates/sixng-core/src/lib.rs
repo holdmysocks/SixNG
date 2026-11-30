@@ -76,6 +76,7 @@ pub mod bink;
 pub mod interiorents;
 pub mod pso;
 pub mod rbf;
+pub mod uiflow;
 pub mod gfx;
 pub mod gfxfont;
 pub mod heightmap;
