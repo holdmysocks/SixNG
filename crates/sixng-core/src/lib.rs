@@ -38,6 +38,7 @@ pub mod hairgen;
 pub mod hairlight;
 pub mod hairlink;
 pub mod hairsets;
+pub mod hairsim;
 pub mod hairtables;
 pub mod hairtone;
 pub mod game;

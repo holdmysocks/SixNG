@@ -101,6 +101,9 @@ pub struct Loaded {
     /// Characters: the outfits of the game's outfit list (`pedlook`) and the
     /// one shown.
     pub look: Option<LookInfo>,
+    /// Characters & animals: live bone-attached capsule & box collision rig
+    /// (`fragphys::body_pieces`) for real-time hair/fur physics.
+    pub hair_bounds: Option<Arc<sixng_core::hairsim::LiveBoundRig>>,
 }
 
 /// A game animation clip on the character's skeleton.
@@ -1051,6 +1054,55 @@ use sixng_core::hairexport::DEFAULT_PARAMSETS;
 /// Skin samples: position (RAGE model space) and linear colour.
 pub type SkinColours = Arc<Vec<([f32; 3], [u8; 3])>>;
 
+/// Per-groom live XPBD/Verlet physics state and scratch buffers for real-time
+/// vertex-buffer updates in Model Viewer.
+struct LiveHairPiece {
+    sim: sixng_core::hairsim::HairSim,
+    deform: sixng_core::hairsim::CoatDeformer,
+    base_verts: Vec<glb::Vertex>,
+    centrelines: Vec<([f32; 3], [f32; 3], [f32; 3])>,
+    out_verts: Vec<glb::Vertex>,
+    dirty_gpu: bool,
+}
+
+impl LiveHairPiece {
+    fn apply_centrelines(&mut self) {
+        for (i, &(pos, tan, nrm)) in self.centrelines.iter().enumerate() {
+            let v0 = i * 2;
+            let v1 = v0 + 1;
+            if v1 >= self.out_verts.len() {
+                break;
+            }
+            let w0 = self.base_verts[v0].tan[3];
+            if w0.abs() >= 1.5 {
+                // Shader-expanded closed ribbon: both edges share the centreline
+                // and `tan[3]` carries the signed half-width + target thickness index.
+                self.out_verts[v0].pos = pos;
+                self.out_verts[v0].nrm = nrm;
+                self.out_verts[v0].tan = [tan[0], tan[1], tan[2], w0];
+                self.out_verts[v1].pos = pos;
+                self.out_verts[v1].nrm = nrm;
+                self.out_verts[v1].tan = [tan[0], tan[1], tan[2], self.base_verts[v1].tan[3]];
+            } else {
+                // Pre-expanded fallback ribbon: preserve half-width perpendicular to tangent & root normal.
+                let b0 = Vec3::from(self.base_verts[v0].pos);
+                let b1 = Vec3::from(self.base_verts[v1].pos);
+                let rr = 0.5 * (b1 - b0).length();
+                let side = Vec3::from(tan).cross(Vec3::from(nrm)).normalize_or_zero();
+                let p = Vec3::from(pos);
+                self.out_verts[v0].pos = (p - side * rr).to_array();
+                self.out_verts[v0].nrm = nrm;
+                self.out_verts[v0].tan = [tan[0], tan[1], tan[2], w0];
+                self.out_verts[v1].pos = (p + side * rr).to_array();
+                self.out_verts[v1].nrm = nrm;
+                self.out_verts[v1].tan = [tan[0], tan[1], tan[2], self.base_verts[v1].tan[3]];
+            }
+        }
+    }
+}
+
+type HairBuildResult = Result<(Vec<(glb::Model, Option<LiveHairPiece>)>, Option<Arc<serde_json::Value>>), String>;
+
 /// Strand hair / fur shown with the model: grooms picked from the packs
 /// catalog (no groom-to-ped link is stored), drawn as crossed ribbons.
 pub struct Hair {
@@ -1066,9 +1118,15 @@ pub struct Hair {
     hat: Option<Arc<sixng_core::groom::Shell>>,
     under_hat: Vec<u64>,
     collide: Option<Arc<sixng_core::groom::Colliders>>,
+    /// Live bone-attached capsule & box collision rig (characters & animals).
+    bounds: Option<Arc<sixng_core::hairsim::LiveBoundRig>>,
+    /// Index of `SKEL_Head` on the loaded character skeleton (for single-bone hair sim).
+    head_joint: u16,
     /// Animals: the skinned vertices and joints of the model shown, so the
     /// fur can be bound to the skin under it and move with a clip.
     rig: Option<Arc<FurRig>>,
+    /// Cached `hair_tables.json` (contains retail `context_setups`).
+    tables: Option<Arc<serde_json::Value>>,
     /// Export of the shown grooms: write the full strand set, a run in
     /// progress, its result and where the last one went.
     pub export_full: bool,
@@ -1077,11 +1135,24 @@ pub struct Hair {
     export_status: String,
     pub width_mm: f32,
     pub colour: [f32; 3],
-    pending: Arc<Mutex<Option<Result<Vec<glb::Model>, String>>>>,
+    pending: Arc<Mutex<Option<HairBuildResult>>>,
     key: String,
     loading: bool,
     gpu: Vec<GpuModel>,
+    sims: Vec<Option<LiveHairPiece>>,
     pub status: String,
+    /// Real-time hair & fur physics controls.
+    pub physics_on: bool,
+    pub physics_context: sixng_core::hairsim::HairContextKind,
+    pub wind_speed: f32,
+    pub wind_yaw_deg: f32,
+    pub turbulence: f32,
+    /// Deterministic CLI step count (`--hair-sim-steps N`); 0 = continuous live clock.
+    pub sim_steps_target: u32,
+    pub sim_steps_done: u32,
+    physics_reset: bool,
+    physics_was_on: bool,
+    last_step: Option<std::time::Instant>,
     /// Animals: the fur link of the model shown, and the body / head
     /// variants chosen from it.
     fur: Option<sixng_core::furlink::FurLink>,
@@ -1128,7 +1199,10 @@ impl Default for Hair {
             hat: None,
             under_hat: Vec::new(),
             collide: None,
+            bounds: None,
+            head_joint: 0,
             rig: None,
+            tables: None,
             export_full: true,
             exporting: false,
             export_done: Arc::new(Mutex::new(None)),
@@ -1139,7 +1213,18 @@ impl Default for Hair {
             key: String::new(),
             loading: false,
             gpu: Vec::new(),
+            sims: Vec::new(),
             status: String::new(),
+            physics_on: false,
+            physics_context: sixng_core::hairsim::HairContextKind::Dry,
+            wind_speed: 0.0,
+            wind_yaw_deg: 0.0,
+            turbulence: 1.0,
+            sim_steps_target: 0,
+            sim_steps_done: 0,
+            physics_reset: false,
+            physics_was_on: false,
+            last_step: None,
             fur: None,
             fur_note: String::new(),
             fur_pick: [String::new(), String::new()],
@@ -1454,26 +1539,43 @@ impl ModelView {
         if let Some(r) = self.hair.pending.lock().unwrap().take() {
             self.hair.loading = false;
             match r {
-                Ok(models) => {
+                Ok((built, tables)) => {
                     let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
                     // strands are lit with the game's hair tables
                     if let Some(note) = ren.load_hair_luts(rs, std::path::Path::new(&self.game)) {
                         eprintln!("[hair] {note}");
                     }
-                    self.hair.gpu = models.iter().map(|m| ren.upload(rs, m, &[])).collect();
+                    let total_tris: usize = built.iter().map(|(m, _)| m.triangles).sum();
+                    let mut gpus = Vec::with_capacity(built.len());
+                    let mut sims = Vec::with_capacity(built.len());
+                    for (m, sim) in built {
+                        gpus.push(ren.upload(rs, &m, &[]));
+                        sims.push(sim);
+                    }
+                    self.hair.gpu = gpus;
+                    self.hair.sims = sims;
+                    if tables.is_some() {
+                        self.hair.tables = tables;
+                    }
+                    self.hair.sim_steps_done = 0;
+                    self.hair.last_step = None;
+                    self.hair.physics_was_on = false;
                     // Newly uploaded hair GpuModels start at Mat4::IDENTITY:
                     // invalidate the cached head-bone transform so the current
                     // frame re-applies `SKEL_Head * head_shape` even when the
                     // groom count and head matrix match the previous outfit.
                     self.hair_head.invalidate();
-                    self.hair.status = format!("{} groom(s) shown", models.len());
+                    self.hair.status = format!("{} groom(s) shown", self.hair.gpu.len());
                     if std::env::var_os("SIXNG_DEBUG_FUR").is_some() {
-                        eprintln!("[hair] {} groom(s), {} triangles, selected {:x?}", models.len(), models.iter().map(|m| m.triangles).sum::<usize>(), self.hair.selected);
+                        eprintln!("[hair] {} groom(s), {} triangles, selected {:x?}", self.hair.gpu.len(), total_tris, self.hair.selected);
                     }
                 }
                 Err(e) => {
                     eprintln!("[hair] {e}");
                     self.hair.gpu.clear();
+                    self.hair.sims.clear();
+                    self.hair.sim_steps_done = 0;
+                    self.hair.physics_was_on = false;
                     self.hair_head.invalidate();
                     self.hair.status = e;
                 }
@@ -1486,6 +1588,9 @@ impl ModelView {
         self.hair.key = want;
         if self.hair.selected.is_empty() {
             self.hair.gpu.clear();
+            self.hair.sims.clear();
+            self.hair.sim_steps_done = 0;
+            self.hair.physics_was_on = false;
             self.hair_head.invalidate();
             self.hair.status.clear();
             return;
@@ -1525,6 +1630,7 @@ impl ModelView {
         let (hat, under_hat) = (self.hair.hat.clone(), self.hair.under_hat.clone());
         let collide = self.hair.collide.clone();
         let rig = self.hair.rig.clone();
+        let head_joint = self.hair.head_joint;
         let tones = self.hair.tones_drawn();
         let own: HashMap<u64, [f32; 3]> = self.hair.groom_colours().into_iter().map(|(g, c)| (g, c.0)).collect();
         // The game's strand tables (colour and parameter ramps and sets, hair LOD presets) are read from the
@@ -1554,7 +1660,7 @@ impl ModelView {
         let fur_sets: Option<(u32, u32)> = std::env::var("SIXNG_FUR_SETS").ok().and_then(|s| s.split_once(',').map(|(c, p)| (joaat(&c.to_ascii_lowercase()), joaat(&p.to_ascii_lowercase()))));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<Vec<glb::Model>> {
+            let r = (|| -> anyhow::Result<(Vec<(glb::Model, Option<LiveHairPiece>)>, Option<Arc<serde_json::Value>>)> {
                 let (a, ix) = index_for(&ws, "packs", &idx)?;
                 std::fs::create_dir_all(&dir)?;
                 // the game's tables (unless given by file); without them the hair keeps its stored preset colours
@@ -1593,13 +1699,16 @@ impl ModelView {
                 let mut drawn = 0;
                 let mut out = Vec::new();
                 for (off, mut g) in grooms {
+                    // Capture stored bind-pose guides before static settling so live XPBD
+                    // physics keeps exact rest targets while starting from the settled pose.
+                    let rest_pts = g.points.clone();
+                    let crown_for_sim = hat.as_ref().filter(|_| under_hat.contains(&off)).and_then(|h| h.crown);
                     // the guides as the game's strand simulation settles them on a still character (gravity,
                     // rest lengths, the pull back to the stored shape, the body's colliders); research:
                     // SIXNG_HAIR_NO_SIM=1 keeps the stored guides
                     if coat_on && std::env::var_os("SIXNG_HAIR_NO_SIM").is_none() {
                         // scalp hair under a hat stays inside its crown
-                        let crown = hat.as_ref().filter(|_| under_hat.contains(&off)).and_then(|h| h.crown);
-                        let settled = g.settle_in(collide.as_deref(), crown.as_ref());
+                        let settled = g.settle_in(collide.as_deref(), crown_for_sim.as_ref());
                         if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: settled {settled}"); }
                     }
                     // scalp hair stays under the hat (3 mm inside its lining)
@@ -1662,7 +1771,7 @@ impl ModelView {
                                 let ps = pn.and_then(|n| d.param_set(n));
                                 // the piece type, by the game's hair LOD presets (TargetThickness 1.5 hair and fur, 0.5 brows,
                                 // lashes, beard, 0.25 body hair): it sets how many strands the game draws at a distance; not used yet
-                                let thick = match t.slot.as_str() { "brows" | "lashes" | "beard" => 1.0, "bodyhair" => 2.0, _ => 0.0 };
+                                let thick = match t.slot.as_str() { "brows" | "lashes" | "beard" => 1.0, "body hair" => 2.0, _ => 0.0 };
                                 let lit = pn.and_then(|n| d.param_flags(n)).map_or(2.0, |(std, fs)| if std && !force_hair_sum { 1000.0 + fs } else { 1.0 + fs });
                                 if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: slot {:?} lighting flag {lit} (sets flags {:?}, forced hair sum {force_hair_sum})", t.slot, pn.map(|n| d.param_flags(n))); }
                                 if let (Some(ps), Some(lp)) = (ps, lod_presets.as_ref()) {
@@ -1731,10 +1840,52 @@ impl ModelView {
                     if let Some(r) = &rig {
                         r.bind_groom(&mut gm, &g, built_coat.as_ref());
                     }
-                    out.push(gm);
+                    let live_piece = if let (Some(coat), true) = (built_coat.as_ref(), g.sim.is_some()) {
+                        if gm.meshes.len() == 1 && gm.meshes[0].verts.len() == coat.guides.len() * coat.k * 2 && coat.k > 0 {
+                            let k = g.points_per_strand.max(1);
+                            let guide_skin: Vec<([u16; 4], [f32; 4])> = if let Some(r) = &rig {
+                                (0..g.strands)
+                                    .map(|s| {
+                                        if let Some((j, wb)) = g.guide_skin(s, &r.joint_by_hash) {
+                                            let sum = wb.iter().map(|&x| x as f32).sum::<f32>().max(1.0);
+                                            (j, wb.map(|x| x as f32 / sum))
+                                        } else if let Some((j, wb)) = r.nearest(sixng_core::hairsim::rage_to_yup(rest_pts[s * k])) {
+                                            let sum = wb.iter().map(|&x| x as f32).sum::<f32>().max(1.0);
+                                            (j, wb.map(|x| x as f32 / sum))
+                                        } else {
+                                            ([0; 4], [1.0, 0.0, 0.0, 0.0])
+                                        }
+                                    })
+                                    .collect()
+                            } else {
+                                vec![([head_joint, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]); g.strands]
+                            };
+                            sixng_core::hairsim::HairSim::new(
+                                &g,
+                                rest_pts,
+                                g.points.clone(),
+                                guide_skin,
+                                collide.as_deref(),
+                                crown_for_sim,
+                                rig.is_some(),
+                            )
+                            .map(|sim| {
+                                let deform = sixng_core::hairsim::CoatDeformer::from_coat(coat, &g.points);
+                                let base_verts = gm.meshes[0].verts.clone();
+                                let out_verts = base_verts.clone();
+                                let centrelines = vec![([0.0; 3], [0.0; 3], [0.0; 3]); coat.guides.len() * coat.k];
+                                LiveHairPiece { sim, deform, base_verts, centrelines, out_verts, dirty_gpu: false }
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    out.push((gm, live_piece));
                 }
                 *note.lock().unwrap() = if coat_on && stored > 0 { format!("coat: {drawn} of the {stored} stored strands drawn") } else { String::new() };
-                Ok(out)
+                Ok((out, game_tables.map(Arc::new)))
             })()
             .map_err(|e| format!("hair: {e:#}"));
             *slot.lock().unwrap() = Some(r);
@@ -1889,7 +2040,7 @@ impl ModelView {
     }
 
     fn hair_ui(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Hair and fur (grooms)").default_open(!self.hair.selected.is_empty() || self.auto.find_hair || self.auto.export_hair).show(ui, |ui| {
+        egui::CollapsingHeader::new("Hair and fur (grooms)").default_open(!self.hair.selected.is_empty() || self.hair.physics_on || self.auto.find_hair || self.auto.export_hair).show(ui, |ui| {
             ui.label(egui::RichText::new("Strand grooms from packs.rpf. Characters get their hair and animals their fur automatically, read from the game's own link (where the archive's table of contents cannot be read, worked out from the order of the files and a fit to the skin instead); other grooms can be picked here. Shown as ribbons; width and colour are display choices.").weak());
             self.hair_fit_ui(ui);
             if let Some(l) = self.hair.fur.clone() {
@@ -1942,6 +2093,41 @@ impl ModelView {
                 });
                 if !self.hair.export_status.is_empty() {
                     ui.label(egui::RichText::new(&self.hair.export_status).weak().small());
+                }
+                // Real-time guide-strand hair & fur physics (XPBD/Verlet + retail HairContextSetupDatabase + live bone colliders)
+                let sim_count = self.hair.sims.iter().filter(|s| s.is_some()).count();
+                let total_count = self.hair.gpu.len();
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let lbl = if total_count > 0 {
+                        format!("Live hair / fur physics ({sim_count}/{total_count} sim pieces)")
+                    } else {
+                        "Live hair / fur physics".to_string()
+                    };
+                    if ui.checkbox(&mut self.hair.physics_on, lbl).on_hover_text("Steps guide strands in real time using each groom's SimData (softness, bend, leash, damping, velocity clamping), retail HairContextSetupDatabase presets, live bone-attached capsule/box colliders, and turbulent wind.").changed() {
+                        self.hair.last_step = None;
+                        self.hair.sim_steps_done = 0;
+                    }
+                    if self.hair.physics_on && ui.button("Reset").on_hover_text("Snap simulated strands back to the current posed bind shape.").clicked() {
+                        self.hair.physics_reset = true;
+                    }
+                });
+                if self.hair.physics_on {
+                    ui.horizontal(|ui| {
+                        ui.label("Context");
+                        egui::ComboBox::from_id_salt("hair_phys_ctx")
+                            .selected_text(self.hair.physics_context.label())
+                            .show_ui(ui, |ui| {
+                                for kind in sixng_core::hairsim::HairContextKind::ALL {
+                                    ui.selectable_value(&mut self.hair.physics_context, kind, kind.label());
+                                }
+                            });
+                    });
+                    ui.add(egui::Slider::new(&mut self.hair.wind_speed, 0.0..=25.0).text("wind (m/s)"));
+                    ui.add(egui::Slider::new(&mut self.hair.wind_yaw_deg, 0.0..=360.0).text("wind angle (°)"));
+                    if sim_count == 0 && !self.hair.loading && total_count > 0 {
+                        ui.label(egui::RichText::new("None of the currently shown grooms store simulation data (SimData).").weak().small());
+                    }
                 }
             }
             let Some(list) = &self.hair.list else {
@@ -2039,7 +2225,7 @@ impl ModelView {
 
     /// The loaded model is complete (a vehicle has its data, parts and wheels).
     fn idle_for_model(&self) -> bool {
-        if self.parts_request.is_some() || self.fit_parts_once.is_some() || self.random_parts_once || !self.hair.settled() || self.auto.then.is_some() || self.auto.find_hair || self.auto.export_hair || self.hair.fitting || self.ped_clip.loading || self.clip_picker.busy() || (!self.ped_clip.want.trim().is_empty() && self.ped_clip.anim.is_none() && self.ped_clip.status.starts_with("loading")) || (self.siren > 0 && !self.light_anims_loading.is_empty()) {
+        if self.parts_request.is_some() || self.fit_parts_once.is_some() || self.random_parts_once || !self.hair.settled() || (self.hair.physics_on && self.hair.sim_steps_target > 0 && self.hair.sim_steps_done < self.hair.sim_steps_target && self.hair.sims.iter().any(|s| s.is_some())) || self.auto.then.is_some() || self.auto.find_hair || self.auto.export_hair || self.hair.fitting || self.ped_clip.loading || self.clip_picker.busy() || (!self.ped_clip.want.trim().is_empty() && self.ped_clip.anim.is_none() && self.ped_clip.status.starts_with("loading")) || (self.siren > 0 && !self.light_anims_loading.is_empty()) {
             return false;
         }
         let Some(l) = self
@@ -3246,7 +3432,8 @@ impl ModelView {
                     base,
                     fur: None,
                     fur_skin: Default::default(),
-            look,
+                    look,
+                    hair_bounds: None,
                 })
                 .map_err(|e| format!("{e:#}"));
             finish_load(&slot, &latest, gen, r);
@@ -3323,6 +3510,11 @@ impl ModelView {
                 self.gpu = Some(g);
                 self.hair.on_loaded(&l.fur, &l.fur_skin, &l.source);
                 self.hair.rig = (l.look.is_none() && l.fur.is_some()).then(|| FurRig::of(&l.model)).flatten().map(Arc::new);
+                self.hair.bounds = l.hair_bounds.clone();
+                self.hair.head_joint = l.model.joints.iter().position(|j| j.name == "SKEL_Head").and_then(|i| u16::try_from(i).ok()).unwrap_or(0);
+                if l.look.is_none() && l.fur.is_some() {
+                    self.hair.collide = l.hair_bounds.as_ref().map(|b| Arc::new(b.evaluate(&[])));
+                }
                 if std::env::var_os("SIXNG_DEBUG_RIG").is_some() {
                     eprintln!("[rig] loaded: {} meshes, {} skinned, {} joints, fur rig {}, max joint index {:?}", l.model.meshes.len(), l.model.meshes.iter().filter(|m| m.skinned).count(), l.model.joints.len(), self.hair.rig.is_some(), l.model.meshes.iter().flat_map(|m| m.verts.iter().flat_map(|v| v.joints)).max());
                 }
@@ -5367,31 +5559,137 @@ impl ModelView {
         self.update_hair(rs, &ctx);
         let viewer_sky = self.viewer_sky();
         let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
-        // an animal's fur is bound to its skin and takes the same joint
-        // matrices; right after a switch from a character, `hair.gpu` still
-        // holds the character's hair (one-matrix buffers) until the fur has
-        // loaded, so only models built for this skeleton take them
-        if self.hair.rig.is_some() && !skin.is_empty() {
-            for g in self.hair.gpu.iter().filter(|g| crate::render3d::joints_fit(g.joints_buf.size(), skin.len())) {
-                ren.set_joints(rs, g, &skin);
-            }
-        }
-        // a character's hair, brows and beard ride on the head bone, scaled
-        // as the body shape scales the head (`head_shape`: how it moves
-        // BM_Head, which the scalp and the ponytail root hang from)
-        if let Some(l) = self.loaded.as_ref().filter(|l| l.look.is_some()) {
-            let head = l.model.joints.iter().position(|j| j.name == "SKEL_Head").and_then(|i| skin.get(i)).copied().unwrap_or(Mat4::IDENTITY);
+        let is_char = self.loaded.as_ref().is_some_and(|l| l.look.is_some());
+        let char_head = self.loaded.as_ref().filter(|l| l.look.is_some()).map(|l| {
+            let head_idx = l.model.joints.iter().position(|j| j.name == "SKEL_Head");
+            let head = head_idx.and_then(|i| skin.get(i)).copied().unwrap_or(Mat4::IDENTITY);
             let shaped = l.model.extras["head_shape"].as_array().filter(|a| a.len() == 16).map(|a| {
                 let mut c = [0f32; 16];
                 c.iter_mut().zip(a).for_each(|(c, v)| *c = v.as_f64().unwrap_or(0.0) as f32);
                 Mat4::from_cols_array(&c)
             });
-            let head = shaped.map_or(head, |s| head * s);
-            if self.hair_head.needs_apply(head, self.hair.gpu.len()) {
-                for g in self.hair.gpu.iter_mut() {
-                    ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
+            (head_idx, shaped.map_or(head, |s| head * s))
+        });
+        let has_live_sims = self.hair.physics_on
+            && self.hair.show
+            && !self.hair.gpu.is_empty()
+            && self.hair.sims.iter().any(|s| s.is_some());
+        if has_live_sims {
+            let n_joints = self.loaded.as_ref().map_or(skin.len(), |l| l.model.joints.len()).max(skin.len()).max(1);
+            let mut skin_for_hair: Vec<Mat4> = if skin.is_empty() {
+                vec![Mat4::IDENTITY; n_joints]
+            } else {
+                let mut v = skin.clone();
+                if v.len() < n_joints {
+                    v.resize(n_joints, Mat4::IDENTITY);
                 }
-                self.hair_head.mark_applied(head, self.hair.gpu.len());
+                v
+            };
+            if let Some((Some(hi), head)) = char_head {
+                if hi < skin_for_hair.len() {
+                    skin_for_hair[hi] = head;
+                }
+            }
+            let skin_rage = sixng_core::hairsim::yup_skins_to_rage(&skin_for_hair);
+            let live_col = self.hair.bounds.as_ref().map(|b| b.evaluate(&skin_rage));
+            let col_ref = live_col.as_ref().or(self.hair.collide.as_deref());
+            let base_cfg = sixng_core::hairsim::HairSimConfig {
+                context: self.hair.physics_context,
+                wind_speed: self.hair.wind_speed,
+                wind_yaw_deg: self.hair.wind_yaw_deg,
+                turbulence: self.hair.turbulence,
+                ..Default::default()
+            };
+            let cfg_human = base_cfg.with_tables(self.hair.tables.as_deref(), false);
+            let cfg_animal = base_cfg.with_tables(self.hair.tables.as_deref(), true);
+
+            // Deterministic CLI mode (`--hair-sim-steps N`): advance in fixed 1/60s steps
+            // up to N total, then hold so screenshot accumulation settles cleanly.
+            let (step_count, step_dt) = if self.hair.sim_steps_target > 0 {
+                let rem = self.hair.sim_steps_target.saturating_sub(self.hair.sim_steps_done);
+                let batch = rem.min(10);
+                self.hair.sim_steps_done += batch;
+                (batch, 1.0 / 60.0)
+            } else {
+                let dt = self.hair.last_step.map_or(1.0 / 60.0, |t| t.elapsed().as_secs_f32()).clamp(1.0 / 240.0, 1.0 / 20.0);
+                self.hair.last_step = Some(std::time::Instant::now());
+                (1, dt)
+            };
+            let do_reset = std::mem::take(&mut self.hair.physics_reset);
+            let id_skin: Vec<Mat4> = if self.hair.rig.is_some() && !skin.is_empty() {
+                vec![Mat4::IDENTITY; skin.len()]
+            } else {
+                Vec::new()
+            };
+            let mut any_awake = false;
+            for (g, piece_opt) in self.hair.gpu.iter_mut().zip(self.hair.sims.iter_mut()) {
+                if let Some(p) = piece_opt {
+                    let cfg = if p.sim.is_animal { &cfg_animal } else { &cfg_human };
+                    if do_reset {
+                        p.sim.reset(&skin_rage);
+                    }
+                    let mut changed = do_reset || !p.dirty_gpu;
+                    for _ in 0..step_count {
+                        changed |= p.sim.step(step_dt, &skin_rage, col_ref, cfg);
+                    }
+                    if changed {
+                        p.sim.deform_coat_centrelines(&p.deform, &mut p.centrelines);
+                        p.apply_centrelines();
+                        ren.write_vertices(rs, g, 0, &p.out_verts);
+                        p.dirty_gpu = true;
+                    }
+                    if is_char {
+                        ren.set_instances(rs, g, &[crate::render3d::Instance::new(Mat4::IDENTITY, false)]);
+                    } else if !id_skin.is_empty() && crate::render3d::joints_fit(g.joints_buf.size(), id_skin.len()) {
+                        ren.set_joints(rs, g, &id_skin);
+                    }
+                    if !p.sim.sleeping && (self.hair.sim_steps_target == 0 || self.hair.sim_steps_done < self.hair.sim_steps_target) {
+                        any_awake = true;
+                    }
+                } else if let Some((_, head)) = char_head {
+                    ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
+                } else if self.hair.rig.is_some() && !skin.is_empty() && crate::render3d::joints_fit(g.joints_buf.size(), skin.len()) {
+                    ren.set_joints(rs, g, &skin);
+                }
+            }
+            self.hair.physics_was_on = true;
+            self.hair_head.invalidate();
+            if any_awake {
+                ctx.request_repaint();
+            }
+        } else {
+            if self.hair.physics_was_on {
+                for (g, piece_opt) in self.hair.gpu.iter_mut().zip(self.hair.sims.iter_mut()) {
+                    if let Some(p) = piece_opt {
+                        if p.dirty_gpu {
+                            ren.write_vertices(rs, g, 0, &p.base_verts);
+                            p.dirty_gpu = false;
+                        }
+                    }
+                }
+                self.hair.physics_was_on = false;
+                self.hair.last_step = None;
+                self.hair_head.invalidate();
+            }
+            // an animal's fur is bound to its skin and takes the same joint
+            // matrices; right after a switch from a character, `hair.gpu` still
+            // holds the character's hair (one-matrix buffers) until the fur has
+            // loaded, so only models built for this skeleton take them
+            if self.hair.rig.is_some() && !skin.is_empty() {
+                for g in self.hair.gpu.iter().filter(|g| crate::render3d::joints_fit(g.joints_buf.size(), skin.len())) {
+                    ren.set_joints(rs, g, &skin);
+                }
+            }
+            // a character's hair, brows and beard ride on the head bone, scaled
+            // as the body shape scales the head (`head_shape`: how it moves
+            // BM_Head, which the scalp and the ponytail root hang from)
+            if let Some((_, head)) = char_head {
+                if self.hair_head.needs_apply(head, self.hair.gpu.len()) {
+                    for g in self.hair.gpu.iter_mut() {
+                        ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
+                    }
+                    self.hair_head.mark_applied(head, self.hair.gpu.len());
+                }
             }
         }
         let mut models: Vec<&GpuModel> = self.gpu.iter().collect();
@@ -6472,9 +6770,9 @@ fn split_parts(q: &str) -> (&str, Option<Vec<u64>>) {
 /// placed on the model's bind pose, in RAGE model space (Z-up). The joints
 /// are the game's bone frames turned to Y-up (C M C^T), so the game frame
 /// is C^T W C.
-fn body_tapers(a: &sixng_core::game::ArchiveInfo, entries: &[sixng_core::scan::Entry], name: &str, joints: &[glb::Joint]) -> (Vec<sixng_core::groom::Taper>, Vec<sixng_core::groom::Cuboid>) {
+fn body_bound_pieces(a: &sixng_core::game::ArchiveInfo, entries: &[sixng_core::scan::Entry], name: &str, joints: &[glb::Joint]) -> Vec<sixng_core::hairexport::BoneBoundPiece> {
     let joints: Vec<(String, [f32; 16])> = joints.iter().map(|j| (j.name.clone(), j.ibm)).collect();
-    sixng_core::hairexport::body_bound(a, entries, name, &joints)
+    sixng_core::hairexport::body_bound_pieces(a, entries, name, &joints)
 }
 
 fn load_parts(
@@ -8851,6 +9149,7 @@ fn load_query_sel(
             fur: None,
             fur_skin: Default::default(),
             look: None,
+            hair_bounds: None,
         });
     }
     // character outfit: "<archive>#outfit:<prefix>[#look=<n>]"
@@ -9115,6 +9414,7 @@ fn load_query_sel(
         let (model, first, names, errs, skin, _, _, notes, hat_tris) = load_parts(&a, &parts, cache, lod, None, &fx, &ws.game, &hats);
         let model = model
             .ok_or_else(|| anyhow::anyhow!("no part of {prefix} loaded: {}", errs.join("; ")))?;
+        let mut char_hair_bounds: Option<Arc<sixng_core::hairsim::LiveBoundRig>> = None;
         if let Some(l) = &mut look_info {
             l.notes.extend(notes);
             // The hat as seen from inside the head: its centre is 10 cm
@@ -9151,30 +9451,26 @@ fn load_query_sel(
             if !l.hair.is_empty() {
                 let rig = |k: &str| parts.iter().any(|p| p.name.as_deref().is_some_and(|n| n.contains(k)));
                 let bound = if rig("_fr1_") { Some(("defaultfemale_fr1_000_bounds", "female")) } else if rig("_mr1_") { Some(("defaultmale_mr1_000_bounds", "male")) } else { None };
-                let (mut shapes, mut boxes) = bound.map(|(b, _)| body_tapers(&a, &ix.entries, b, &model.joints)).unwrap_or_default();
+                let mut pieces = bound.map(|(b, _)| body_bound_pieces(&a, &ix.entries, b, &model.joints)).unwrap_or_default();
                 // A garment's own bound is named after its drawable:
                 // `char_bipedbounds_<sex>_<drawable>`. Its pieces are added
                 // to the body's (they enclose it where the garment is).
                 let mut worn = 0;
-                if let (Some((_, sex)), false) = (bound, shapes.is_empty()) {
+                if let (Some((_, sex)), false) = (bound, pieces.is_empty()) {
                     for n in parts.iter().filter_map(|p| p.name.as_deref()) {
-                        let (t, bx) = body_tapers(&a, &ix.entries, &format!("char_bipedbounds_{sex}_{}", n.to_ascii_lowercase()), &model.joints);
-                        worn += usize::from(!t.is_empty() || !bx.is_empty());
-                        shapes.extend(t);
-                        boxes.extend(bx);
+                        let gp = body_bound_pieces(&a, &ix.entries, &format!("char_bipedbounds_{sex}_{}", n.to_ascii_lowercase()), &model.joints);
+                        worn += usize::from(!gp.is_empty());
+                        pieces.extend(gp);
                     }
                 }
-                if std::env::var("SIXNG_DEBUG_HAIR").is_ok() {
-                    for t in &shapes {
-                        eprintln!("body piece {:?} {:?} r {:.3} {:.3}", t.a, t.b, t.ra, t.rb);
-                    }
-                    for b in &boxes {
-                        eprintln!("body box {:?} half {:.3?}", b.centre, b.half);
-                    }
-                }
-                if !shapes.is_empty() {
-                    l.notes.push(format!("Hair styling is damped near the {} round pieces and {} boxes of the body bound ({}) and of {worn} garment bounds, as the game does. A garment's bound is found by its name (`char_bipedbounds_<sex>_<garment>`); that the game damps hair against it is inferred, and the 3 cm falloff is a guess.", shapes.len(), boxes.len(), bound.map(|b| b.0).unwrap_or_default()));
-                    l.collide = Some(Arc::new(sixng_core::groom::Colliders::shapes(shapes).with_boxes(boxes)));
+                let live_rig = sixng_core::hairsim::LiveBoundRig { pieces };
+                let bind_col = live_rig.evaluate(&[]);
+                if !live_rig.is_empty() {
+                    let shapes_n = live_rig.pieces.iter().filter(|p| matches!(p.kind, 1 | 2 | 10)).count();
+                    let boxes_n = live_rig.pieces.iter().filter(|p| p.kind == 3).count();
+                    l.notes.push(format!("Hair styling is damped near the {shapes_n} round pieces and {boxes_n} boxes of the body bound ({}) and of {worn} garment bounds, as the game does. A garment's bound is found by its name (`char_bipedbounds_<sex>_<garment>`); that the game damps hair against it is inferred, and the 3 cm falloff is a guess.", bound.map(|b| b.0).unwrap_or_default()));
+                    l.collide = Some(Arc::new(bind_col));
+                    char_hair_bounds = Some(Arc::new(live_rig));
                 } else {
                     let hairy = ["hair", "brows", "beard", "lashes", "body hair", "eyes", "eyecaps", "teeth", "teeth accessory"];
                     let pts: Vec<[f32; 3]> = skin.iter().filter(|(n, _)| !l.hats.contains(&n.to_ascii_lowercase()) && !hairy.contains(&sixng_core::pedlook::slot_of(&n.to_ascii_lowercase()).as_str())).flat_map(|(_, p)| p.iter().copied()).collect();
@@ -9235,6 +9531,7 @@ fn load_query_sel(
             fur: None,
             fur_skin: Default::default(),
             look: look_info,
+            hair_bounds: char_hair_bounds,
         });
     }
     let (q, member) = q
@@ -9323,6 +9620,10 @@ fn load_query_sel(
             lods.into_iter().skip(lod).take(1).collect()
         };
         let lod = if opts.is_empty() { lod } else { 0 };
+        let hair_bounds = {
+            let pieces = body_bound_pieces(&a, &ix.entries, name, &model.joints);
+            (!pieces.is_empty()).then(|| Arc::new(sixng_core::hairsim::LiveBoundRig { pieces }))
+        };
         return Ok(Loaded {
             model,
             lods,
@@ -9336,6 +9637,7 @@ fn load_query_sel(
             fur,
             fur_skin: Arc::new(colours),
             look: None,
+            hair_bounds,
         });
     }
     // weapons: the model is a skeleton with a placeholder shell; the parts
@@ -9500,8 +9802,9 @@ fn load_query_sel(
                 base: String::new(),
                 fur: None,
                 fur_skin: Arc::new(Vec::new()),
-            look: None,
-        });
+                look: None,
+                hair_bounds: None,
+            });
         }
     }
     // vehicles: mod parts (bonnets, bumpers, spoilers, exhausts, truck beds
@@ -9706,7 +10009,8 @@ fn load_query_sel(
                     base: String::new(),
                     fur: None,
                     fur_skin: Default::default(),
-            look: None,
+                    look: None,
+                    hair_bounds: None,
                 });
             }
             veh_opts = opts;
@@ -9724,7 +10028,8 @@ fn load_query_sel(
         base: String::new(),
         fur: None,
         fur_skin: Default::default(),
-            look: None,
+        look: None,
+        hair_bounds: None,
     })
 }
 
@@ -11317,6 +11622,7 @@ mod tests {
             fur: None,
             fur_skin: Default::default(),
             look: Some(look),
+            hair_bounds: None,
         });
         mv.ped_clip.want = "demo_dict/walk_clip".into();
         mv.ped_clip.in_place = true;
@@ -11672,6 +11978,8 @@ mod tests {
             clump_type: 0,
             guide_tri: vec![],
             twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
             curl: Default::default(),
             sim: None,
         };
