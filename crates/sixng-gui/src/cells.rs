@@ -53,6 +53,11 @@ pub const PASS_DECAL: u8 = 1;
 pub const PASS_DECAL_BLEND: u8 = 2;
 pub const PASS_BLEND: u8 = 3;
 
+/// Floats per placement table entry: centre (cell-local), near; far,
+/// coverage-fallback flag and its near distance, unused; the centre far is
+/// measured to (cell-local), unused.
+pub const ENT_FLOATS: usize = 12;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct CellKey {
     pub level: u8,
@@ -98,9 +103,12 @@ pub fn class_of(v: f32) -> u8 {
 /// normal with the flags in w (alpha mode | class << 2), base-colour
 /// factor, tint, texture layer and placement index. A cell's placement
 /// table holds each placement's centre (cell-local) and [near, far)
-/// distance range (m at the default LOD scale); the vertex shader drops the
-/// triangles of a placement whose centre is outside its range, so each
-/// placement hands over to its LOD parent or children at its own distance.
+/// distance range (m at the default LOD scale). Near is measured to the
+/// placement's centre and far to its LOD parent's (its own without one), so
+/// a parent and all its children switch at the same camera distance: with
+/// far measured to each child, a child away from the parent's centre ended
+/// before the parent began. The vertex shader drops the triangles of a
+/// placement outside its range.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CellV {
@@ -163,8 +171,8 @@ pub struct CellCpu {
     pub chunks: Vec<Chunk>,
     pub verts: Vec<CellV>,
     pub indices: Vec<u32>,
-    /// Placement table: centre (cell-local), near, far, then padding.
-    pub ents: Vec<[f32; 8]>,
+    /// Placement table, see `ENT_FLOATS`.
+    pub ents: Vec<[f32; ENT_FLOATS]>,
 }
 
 impl CellCpu {
@@ -198,7 +206,7 @@ impl CellCpu {
     pub fn bytes(&self) -> usize {
         self.verts.len() * std::mem::size_of::<CellV>()
             + self.indices.len() * 4
-            + self.ents.len() * 32
+            + std::mem::size_of_val(&self.ents[..])
             + self.chunks.iter().map(|c| c.data.len()).sum::<usize>()
     }
 }
@@ -213,6 +221,10 @@ pub struct CellEnt {
     pub ctr: [f32; 3],
     pub lo: f32,
     pub hi: f32,
+    /// Centre `hi` is measured to: the LOD parent's, or its own.
+    pub far_ctr: [f32; 3],
+    /// `hi` as a distance to its own centre (the furthest it can draw).
+    pub reach: f32,
     /// Simplification grid (m): about one pixel at the nearest distance
     /// the cell draws it; 0 keeps every vertex.
     pub grid: f32,
@@ -335,7 +347,7 @@ pub fn build(
     // batch (group, chunk, pass) -> vertices and indices
     let mut parts: HashMap<(u16, u16, u8), (Vec<CellV>, Vec<u32>)> = HashMap::new();
     let mut models: HashMap<&str, Option<Arc<glb::Model>>> = HashMap::new();
-    let mut table: Vec<[f32; 8]> = Vec::new();
+    let mut table: Vec<[f32; ENT_FLOATS]> = Vec::new();
     for e in ents {
         let Some(m) = models
             .entry(e.model.as_str())
@@ -349,6 +361,7 @@ pub fn build(
         }
         let ent = table.len() as u16;
         let c = gl(e.ctr) - origin;
+        let fc = gl(e.far_ctr) - origin;
         table.push([
             c.x,
             c.y,
@@ -358,11 +371,15 @@ pub fn build(
             if e.fb.is_some() { 1.0 } else { 0.0 },
             e.fb.unwrap_or(0.0),
             0.0,
+            fc.x,
+            fc.y,
+            fc.z,
+            0.0,
         ]);
         // group by quantised range (rounded outwards: the shader does the exact test)
         let gk = (
             class_of(e.fb.unwrap_or(e.lo)),
-            (class_of(e.hi) + 1).min(BOUNDS.len() as u8 - 1),
+            (class_of(e.reach) + 1).min(BOUNDS.len() as u8 - 1),
         );
         let gi = *group_of.entry(gk).or_insert_with(|| {
             groups.push(Group {
@@ -375,7 +392,9 @@ pub fn build(
         let rot = Mat4::from_rotation_y(e.yaw);
         let xf = Mat4::from_translation(gl(e.pos) - origin) * rot;
         for me in &m.meshes {
-            if me.skinned || me.indices.is_empty() {
+            // skinned meshes (drawbridge leaves, gates, cranes) stand in
+            // their rest pose, as the per-placement pass draws them
+            if me.indices.is_empty() {
                 continue;
             }
             let mat = me.material.and_then(|k| m.materials.get(k));
@@ -509,7 +528,7 @@ pub fn build(
     }
 }
 
-const MAGIC: &[u8; 4] = b"SXC3";
+const MAGIC: &[u8; 4] = b"SXC4";
 
 pub fn write(path: &Path, c: &CellCpu) -> std::io::Result<u64> {
     let mut b: Vec<u8> = Vec::with_capacity(c.bytes() + 1024);
@@ -619,8 +638,9 @@ pub fn read(path: &Path) -> Option<CellCpu> {
     o += vbytes;
     let indices: Vec<u32> = bytemuck::pod_collect_to_vec(b.get(o..o + ni * 4)?);
     o += ni * 4;
-    let ents: Vec<[f32; 8]> = bytemuck::pod_collect_to_vec(b.get(o..o + ne * 32)?);
-    o += ne * 32;
+    let ebytes = ne * ENT_FLOATS * 4;
+    let ents: Vec<[f32; ENT_FLOATS]> = bytemuck::pod_collect_to_vec(b.get(o..o + ebytes)?);
+    o += ebytes;
     let mut chunks = Vec::with_capacity(nc);
     for (layers, len) in sizes {
         chunks.push(Chunk {
@@ -766,6 +786,8 @@ mod tests {
                 ctr: p,
                 lo: 0.0,
                 hi: 300.0,
+                far_ctr: p,
+                reach: 300.0,
                 grid: 0.0,
                 fb: None
             };
@@ -789,6 +811,11 @@ mod tests {
         assert_eq!(f16(1.0), 0x3c00);
         assert_eq!(f16(-2.5), 0xc100);
         assert_eq!(f16(0.0), 0);
+        // a drawbridge leaf is a skinned mesh: it belongs in the cell too
+        let mut skinned = Arc::try_unwrap(model).ok().unwrap();
+        skinned.meshes[0].skinned = true;
+        let skinned = Arc::new(skinned);
+        assert_eq!(build(key, &ents, 256, &mut |_, _| Some(skinned.clone())).verts.len(), 6);
     }
 
     #[test]

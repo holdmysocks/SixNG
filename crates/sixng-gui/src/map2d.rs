@@ -229,6 +229,26 @@ impl MapData {
                 );
             }
         }
+        let files: Vec<String> = sj["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| s.as_str().unwrap_or("").to_string())
+            .collect();
+        // LOD parents the placements export could not name (`sixng lod-links`)
+        if let Some(work_dir) = dir.parent() {
+            let t = std::time::Instant::now();
+            let path = work_dir.join("index").join("lod_parents.jsonl");
+            let n = backfill_parents(&mut ents, &files, &path);
+            if n > 0 {
+                // the cells hold the hand-off distances
+                let sum = ents.iter().enumerate().filter(|(_, e)| e.parent != u32::MAX).fold(0u32, |h, (i, e)| {
+                    h.rotate_left(5) ^ (i as u32).wrapping_mul(0x9e37_79b9) ^ e.parent
+                });
+                bake_id ^= sum;
+                eprintln!("[map] linked {n} LOD parents in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+            }
+        }
         // Refresh render-hint proxy bits at load time so newly discovered
         // proxy patterns (e.g. RTGI boxes, shell_proxy SLODs, light blockers)
         // take effect on existing baked maps without requiring a rebake.
@@ -241,12 +261,6 @@ impl MapData {
                 e.rflags |= b;
             }
         }
-        let files = sj["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|s| s.as_str().unwrap_or("").to_string())
-            .collect();
         let interiors = std::fs::read(dir.join("interiors.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
@@ -1518,6 +1532,131 @@ pub(crate) fn backfill_entities(
     count
 }
 
+/// Bbox centre (RAGE world coordinates) and radius of a placement.
+pub(crate) fn centre_radius(e: &EntRec) -> ([f32; 3], f32) {
+    let (s, c) = e.yaw.sin_cos();
+    let lc = [0, 1, 2].map(|a| (e.lo[a] + e.hi[a]) * 0.5);
+    let r = 0.5 * (0..3).map(|a| (e.hi[a] - e.lo[a]).powi(2)).sum::<f32>().sqrt();
+    (
+        [
+            e.pos[0] + lc[0] * c - lc[1] * s,
+            e.pos[1] + lc[0] * s + lc[1] * c,
+            e.pos[2] + lc[2],
+        ],
+        r,
+    )
+}
+
+/// Link placements without a LOD parent to the one `sixng lod-links`
+/// resolved (`<work>/index/lod_parents.jsonl`: map file and entity index of
+/// child and parent; entities.bin keeps each file's entities together, in
+/// order). A link holds only when the parent's archetype is the recorded
+/// one, its level is above the child's, it hands over to children at all
+/// and the child lies inside its bounds: a placement with a wrong parent
+/// would vanish near the camera, while one without a parent only falls
+/// back to its own distances. Returns the number of links made.
+pub(crate) fn backfill_parents(ents: &mut [EntRec], files: &[String], path: &Path) -> usize {
+    use rayon::prelude::*;
+    use std::borrow::Cow;
+    use std::io::BufRead;
+    #[derive(serde::Deserialize)]
+    struct Link<'a> {
+        #[serde(borrow)]
+        kind: Cow<'a, str>,
+        #[serde(borrow)]
+        map: Cow<'a, str>,
+        #[serde(borrow)]
+        archetype: Cow<'a, str>,
+        index: u32,
+        parent_index: Option<u32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Row<'a> {
+        #[serde(borrow)]
+        map: Cow<'a, str>,
+        #[serde(borrow)]
+        parents: Vec<Link<'a>>,
+    }
+    let Ok(f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    // file -> its run of entities
+    let mut runs: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut a = 0;
+    while a < ents.len() {
+        let fi = ents[a].file;
+        let n = ents[a..].iter().take_while(|e| e.file == fi).count();
+        if let Some(id) = files.get(fi as usize) {
+            runs.entry(id.as_str()).or_insert((a, n));
+        }
+        a += n;
+    }
+    let parse = |l: &String, ents: &[EntRec]| -> Vec<(u32, u32)> {
+        // most lines hold prop-batch links only
+        if !l.contains("\"parent_index\"") {
+            return Vec::new();
+        }
+        let Ok(row) = serde_json::from_str::<Row>(l) else {
+            return Vec::new();
+        };
+        let Some(&(cs, cn)) = runs.get(&*row.map) else {
+            return Vec::new();
+        };
+        row.parents
+            .iter()
+            .filter(|p| p.kind == "entity")
+            .filter_map(|p| {
+                let pi = p.parent_index? as usize;
+                let &(ps, pn) = runs.get(&*p.map)?;
+                if p.index as usize >= cn || pi >= pn {
+                    return None;
+                }
+                let (c, q) = (cs + p.index as usize, ps + pi);
+                let (ce, pe) = (&ents[c], &ents[q]);
+                if ce.parent != u32::MAX
+                    || pe.lod <= ce.lod
+                    || pe.child_lod_dist <= 0.0
+                    || (ce.rflags | pe.rflags) & mapbake::RF_BBOX_UNKNOWN != 0
+                    || u32::from_str_radix(&p.archetype, 16).ok() != Some(pe.arch)
+                {
+                    return None;
+                }
+                let ((cc, _), (pc, pr)) = (centre_radius(ce), centre_radius(pe));
+                let d = (0..3).map(|a| (cc[a] - pc[a]).powi(2)).sum::<f32>().sqrt();
+                (d <= pr * 1.1 + 5.0).then_some((c as u32, q as u32))
+            })
+            .collect()
+    };
+    // a few hundred MB of lines: parsed a block at a time
+    let mut lines = std::io::BufReader::with_capacity(1 << 20, f).lines().map_while(|l| l.ok());
+    let mut links: Vec<(u32, u32)> = Vec::new();
+    loop {
+        let mut block: Vec<String> = Vec::new();
+        let mut bytes = 0;
+        for l in lines.by_ref() {
+            bytes += l.len();
+            block.push(l);
+            if bytes > 32 << 20 {
+                break;
+            }
+        }
+        if block.is_empty() {
+            break;
+        }
+        let part: Vec<Vec<(u32, u32)>> = block.par_iter().map(|l| parse(l, ents)).collect();
+        links.extend(part.into_iter().flatten());
+    }
+    let mut n = 0;
+    for (c, q) in links {
+        let e = &mut ents[c as usize];
+        if e.parent == u32::MAX {
+            e.parent = q;
+            n += 1;
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1541,6 +1680,51 @@ mod tests {
             lod_dist: -1.0,
             child_lod_dist: 0.0,
         }
+    }
+
+    #[test]
+    fn backfill_parents_links_only_plausible_parents() {
+        let dir = std::env::temp_dir().join(format!("sixng_bp_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("lod_parents.jsonl");
+        // file "a": HD placements 0..=3; file "b": LOD 4 (archetype 0xbb), 5 (hands over to nothing)
+        let row = |i: u32, pi: u32, arch: &str| {
+            format!(r#"{{"kind":"entity","index":{i},"map":"b","parent_index":{pi},"archetype":"{arch}","confidence":"high"}}"#)
+        };
+        let content = format!(
+            "{}
+{}
+",
+            r#"{"map":"a","parents":[{"kind":"batch","index":0,"map":"b","archetype":"000000bb","batch":0,"instance":1}]}"#,
+            format!(
+                r#"{{"map":"a","parents":[{},{},{},{},{}]}}"#,
+                row(0, 0, "000000bb"), // inside its bounds
+                row(1, 0, "000000bb"), // 500 m away
+                row(2, 0, "000000cc"), // another archetype
+                row(3, 1, "000000bb"), // the parent has no child distance
+                row(9, 0, "000000bb"), // no such placement
+            ),
+        );
+        std::fs::write(&path, content).unwrap();
+        let mk = |arch: u32, lod: u8, file: u32, x: f32, cld: f32| {
+            let mut e = dummy_ent(arch, lod, 0, 0, 20.0, 10.0);
+            (e.file, e.pos[0], e.child_lod_dist, e.rflags) = (file, x, cld, 0);
+            e
+        };
+        let mut ents = vec![
+            mk(0xaa, 0, 0, 2.0, 0.0),
+            mk(0xaa, 0, 0, 500.0, 0.0),
+            mk(0xaa, 0, 0, 2.0, 0.0),
+            mk(0xaa, 0, 0, 2.0, 0.0),
+            mk(0xbb, 1, 1, 0.0, 90.0),
+            mk(0xbb, 1, 1, 0.0, 0.0),
+        ];
+        let n = backfill_parents(&mut ents, &["a".to_string(), "b".to_string()], &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(n, 1);
+        assert_eq!(ents[0].parent, 4);
+        assert!(ents[1..].iter().all(|e| e.parent == u32::MAX));
+        assert_eq!(backfill_parents(&mut ents, &[], &dir.join("missing.jsonl")), 0);
     }
 
     #[test]

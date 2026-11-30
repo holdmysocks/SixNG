@@ -3050,7 +3050,8 @@ fn fs_ground(i: GOut) -> @location(0) vec4<f32> {
 // only, from a 64 px texture array; each vertex carries its placement's
 // centre and distance range, outside which the placement is dropped.
 @group(1) @binding(0) var t_cell: texture_2d_array<f32>;
-// per placement: centre (cell-local), near; far, unused
+// per placement: centre (cell-local), near; far, fallback flag, fallback
+// near; the centre far is measured to (the LOD parent's)
 @group(1) @binding(1) var<storage, read> CE: array<vec4<f32>>;
 
 struct CIn {
@@ -3089,13 +3090,15 @@ fn vs_cell_fb(v: CIn) -> COut {
 fn cell_vert(v: CIn, fb: bool) -> COut {
     var o: COut;
     let w = v.pos + v.origin.xyz;
-    let e0 = CE[v.le.y * 2u];
-    let e1 = CE[v.le.y * 2u + 1u];
+    let e0 = CE[v.le.y * 3u];
+    let e1 = CE[v.le.y * 3u + 1u];
+    let e2 = CE[v.le.y * 3u + 2u];
     let d = distance(e0.xyz + v.origin.xyz, F.cam_pos.xyz);
+    let df = distance(e2.xyz + v.origin.xyz, F.cam_pos.xyz);
     let k = F.misc3.y;
-    var cull = d < e0.w * k || d >= e1.x * k;
+    var cull = d < e0.w * k || df >= e1.x * k;
     if (fb) {
-        cull = e1.y < 0.5 || d >= min(e0.w, e1.x) * k || d < e1.z * k;
+        cull = e1.y < 0.5 || d >= e0.w * k || df >= e1.x * k || d < e1.z * k;
     }
     if (cull) {
         // outside the placement's range: every vertex of it lands outside

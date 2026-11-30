@@ -10,7 +10,7 @@
 //! placements have loaded (no hole while they stream in).
 use crate::cells::{self, CellCpu, CellEnt, CellKey};
 use crate::glb;
-use crate::map2d::MapData;
+use crate::map2d::{centre_radius, MapData};
 use crate::map3d::{self, Detail};
 use crate::mapbake::{RF_BBOX_UNKNOWN, RF_HIDE};
 use crate::mem;
@@ -145,17 +145,16 @@ pub struct Cells {
 /// Static [near, far) range of a placement (m, default LOD scale): the
 /// per-placement LOD rules of map3d with every model loaded. None when it
 /// is never drawn with default settings.
-/// Range [lo, hi) of placement `i` at the default LOD scale, and, for a
-/// coverage fallback (unlinked LOD, or LOD whose children all lack a model),
-/// the nearest distance it fills in at (it draws as a fallback from there to
-/// `lo`).
+/// Range [lo, hi) of placement `i` at the default LOD scale; for a LOD, the
+/// nearest distance it fills in at as a coverage fallback (from there to
+/// `lo`); and the LOD parent whose centre `hi` is measured to, if any.
 fn static_range(
     data: &MapData,
     cs: &[u32],
     cl: &[u32],
     d: &Detail,
     i: usize,
-) -> Option<(f32, f32, Option<f32>)> {
+) -> Option<(f32, f32, Option<f32>, Option<u32>)> {
     let n = data.ents.len();
     let k = (d.radii[0] / 330.0).max(1e-3);
     let rmax_unit = d.radii[5].max(map3d::MAX_DRAW_DIST) / k;
@@ -189,6 +188,7 @@ fn static_range(
     let has_parent = (e.parent as usize) < n;
     let has_children = cs[i] < cs[i + 1];
     let mut fb: Option<f32> = None;
+    let mut gov: Option<u32> = None;
     let (mut lo, mut hi) = if has_parent || has_children {
         let mut lim = outer(e, rad);
         if has_parent {
@@ -197,7 +197,8 @@ fn static_range(
                 if p.child_lod_dist <= 0.0 {
                     return None;
                 }
-                lim = lim.min(p.child_lod_dist);
+                lim = p.child_lod_dist;
+                gov = Some(e.parent);
             } else if d.hd_fallback {
                 lim = lim.max(outer(p, rad_of(p)));
             }
@@ -213,6 +214,9 @@ fn static_range(
                 .any(|&c| drawable(&data.ents[c as usize]))
         {
             fb = Some(0.0);
+        } else if lo > 0.0 {
+            // under the children while they stream in
+            fb = fb_level(d, e.lod.min(5) as usize);
         }
         (lo, lim)
     } else {
@@ -221,14 +225,7 @@ fn static_range(
             // the large HD placements stand in for this level
             return None;
         }
-        // In native LOD mode, merged LOD1 cells act as a cheap stencil==0 coverage
-        // fallback down to 40 m (zero extra per-placement loads) so any streaming
-        // HD road or building tile is covered seamlessly without a hole.
-        fb = if !d.hd_fallback && e.lod == 1 {
-            Some(40.0)
-        } else {
-            map3d::fb_floor_unit(d, e.lod.min(5) as usize)
-        };
+        fb = fb_level(d, e.lod.min(5) as usize);
         (lo, hi)
     };
     // screen-size cut (SLOD2..SLOD4 are never screen-size culled)
@@ -246,13 +243,26 @@ fn static_range(
     }
     if let Some(f) = fb {
         lo = lo.max(0.0);
-        return (hi > f).then_some((lo, hi, fb));
+        return (hi > f).then_some((lo, hi, fb, gov));
     }
-    (lo < hi).then_some((lo, hi, None))
+    // a governed placement's `hi` is measured to its parent's centre
+    (lo < hi || gov.is_some()).then_some((lo, hi, None, gov))
+}
+
+/// Nearest distance a merged placement of level `l` fills in at.
+fn fb_level(d: &Detail, l: usize) -> Option<f32> {
+    // In native LOD mode, merged LOD1 cells act as a cheap stencil==0 coverage
+    // fallback down to 40 m (zero extra per-placement loads) so any streaming
+    // HD road or building tile is covered seamlessly without a hole.
+    if !d.hd_fallback && l == 1 {
+        Some(40.0)
+    } else {
+        map3d::fb_floor_unit(d, l)
+    }
 }
 
 /// Cell format prefix of the cache directories (older ones are deleted).
-const TAG_FORMAT: &str = "v11_";
+const TAG_FORMAT: &str = "v12_";
 
 fn bake_prefix(bake: u32) -> String {
     format!("{TAG_FORMAT}{bake:08x}")
@@ -304,6 +314,15 @@ fn tag_of(d: &Detail, bake: u32) -> String {
     )
 }
 
+/// Furthest a placement can draw as a distance to its own centre (m,
+/// default LOD scale; `k`: the current one): `hi`, plus how far its LOD
+/// parent's centre is when `hi` is measured to that.
+fn reach(data: &MapData, e: &crate::mapbake::EntRec, hi: f32, gov: Option<u32>, k: f32) -> f32 {
+    let Some(p) = gov else { return hi };
+    let (a, b) = (centre_radius(e).0, centre_radius(&data.ents[p as usize]).0);
+    hi + Vec3::from(a).distance(Vec3::from(b)) / k.max(1e-3)
+}
+
 fn build_index(data: &MapData, cs: &[u32], cl: &[u32], d: &Detail, tag: String) -> Index {
     let t0 = Instant::now();
     let k = d.radii[0] / 330.0;
@@ -317,14 +336,15 @@ fn build_index(data: &MapData, cs: &[u32], cl: &[u32], d: &Detail, tag: String) 
         .ok()
         .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     for i in 0..data.ents.len() {
-        let Some((lo, hi, fb)) = static_range(data, cs, cl, d, i) else {
+        let Some((lo, hi, fb, gov)) = static_range(data, cs, cl, d, i) else {
             continue;
         };
         let lo = fb.unwrap_or(lo);
+        let e = &data.ents[i];
+        let hi = reach(data, e, hi, gov, k);
         if hi <= near_n {
             continue;
         }
-        let e = &data.ents[i];
         if levels.as_ref().is_some_and(|l| !l.contains(&e.lod.min(5))) {
             continue;
         }
@@ -345,18 +365,9 @@ fn build_index(data: &MapData, cs: &[u32], cl: &[u32], d: &Detail, tag: String) 
             .map(|&i| {
                 ent_cell[i as usize] = cells.len() as u32;
                 let e = &data.ents[i as usize];
-                let (lo, hi, fb) = static_range(data, cs, cl, d, i as usize).unwrap();
-                let (s, c) = e.yaw.sin_cos();
-                let lc = [
-                    (e.lo[0] + e.hi[0]) * 0.5,
-                    (e.lo[1] + e.hi[1]) * 0.5,
-                    (e.lo[2] + e.hi[2]) * 0.5,
-                ];
-                let ctr = [
-                    e.pos[0] + lc[0] * c - lc[1] * s,
-                    e.pos[1] + lc[0] * s + lc[1] * c,
-                    e.pos[2] + lc[2],
-                ];
+                let (lo, hi, fb, gov) = static_range(data, cs, cl, d, i as usize).unwrap();
+                let ctr = centre_radius(e).0;
+                let far_ctr = gov.map_or(ctr, |p| centre_radius(&data.ents[p as usize]).0);
                 // about two pixels (1/500 of the distance) where the cell first draws it
                 let grid = (fb.unwrap_or(lo) * k).max(NEAR * 0.85 * d.radii[0]) * 0.002;
                 CellEnt {
@@ -366,6 +377,8 @@ fn build_index(data: &MapData, cs: &[u32], cl: &[u32], d: &Detail, tag: String) 
                     ctr,
                     lo,
                     hi,
+                    far_ctr,
+                    reach: reach(data, e, hi, gov, k),
                     grid,
                     fb,
                 }

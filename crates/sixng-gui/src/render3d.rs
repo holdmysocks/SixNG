@@ -2569,7 +2569,7 @@ impl Uploader {
         let eb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cell ents"),
             contents: if c.ents.is_empty() {
-                &[0u8; 32]
+                &[0u8; crate::cells::ENT_FLOATS * 4]
             } else {
                 bytemuck::cast_slice(&c.ents)
             },
@@ -2596,7 +2596,7 @@ impl Uploader {
         let mut chunk_bg = Vec::new();
         let mut bytes = (c.verts.len() * std::mem::size_of::<crate::cells::CellV>()
             + c.indices.len() * 4
-            + c.ents.len() * 32) as u64;
+            + std::mem::size_of_val(&c.ents[..])) as u64;
         for ch in &c.chunks {
             let t = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("cell tex"),

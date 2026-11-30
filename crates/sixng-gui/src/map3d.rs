@@ -21,7 +21,7 @@
 //! map tiles as colour. Overlays: roads and lights as lines, and draggable
 //! minimap / stats / inspect windows.
 use crate::glb;
-use crate::map2d::{self, MapData};
+use crate::map2d::{self, centre_radius, MapData};
 use crate::mapbake::{rflag_names, EntRec, KIND_NAMES, RF_BBOX_UNKNOWN, RF_HIDE};
 use crate::mem;
 use crate::model_view;
@@ -1134,7 +1134,19 @@ impl Map3D {
                     .unwrap_or(SIZE_CLASSES.len() - 1)
             };
             let dist = if linked {
-                usize::MAX
+                // furthest it draws: its own distance (kept to 1.5x while
+                // its parent loads) or its parent's hand-off, which is
+                // measured to the parent (0.45: the lowest LOD scale)
+                let by_parent = data.ents.get(e.parent as usize).map_or(0.0, |p| {
+                    let (a, b) = (centre_radius(e).0, centre_radius(p).0);
+                    p.child_lod_dist + Vec3::from(a).distance(Vec3::from(b)) / 0.45
+                });
+                if e.lod_dist > 0.0 && level < 3 {
+                    let far = (e.lod_dist * 1.5).max(by_parent);
+                    DIST_CLASSES.iter().position(|&u| far <= u).unwrap_or(usize::MAX)
+                } else {
+                    usize::MAX
+                }
             } else if level == 0 && e.lod_dist > 0.0 && own_lod_only(data.name(e.name)) {
                 DIST_CLASSES
                     .iter()
@@ -1350,6 +1362,20 @@ impl Map3D {
             );
             bld_ready.get(&c).is_some_and(|&(w, l)| l < w)
         };
+        // a child the size or density cut leaves out is never loaded: its
+        // parent must not wait for it
+        let never_asked = |i: u32, e: &EntRec, o: [f32; 3]| -> bool {
+            let ms = lod_min_size(min_size, e.lod.min(5) as usize);
+            if ms > 0.0 && rad_of(e) < ms * dist_from(e, o).max(1.0) {
+                return true;
+            }
+            let dens = match e.kind {
+                2 => d.prop_density,
+                3 => d.veg_density,
+                _ => 1.0,
+            };
+            dens < 1.0 && (hash32(i) as f32 / u32::MAX as f32) > dens
+        };
         // 0 = in range, 1 = out of range, 2 = replaced (by its loaded parent
         // or children, or a skipped level), 3 = coverage fallback (a LOD
         // nearer than its range with nothing finer to replace it: drawn only
@@ -1366,7 +1392,11 @@ impl Map3D {
                 if has_parent {
                     let p = &data.ents[e.parent as usize];
                     if drawable(p) {
-                        if !(p.child_lod_dist > 0.0 && dist_from(p, o) < p.child_lod_dist * k) {
+                        if p.child_lod_dist > 0.0 && dist_from(p, o) < p.child_lod_dist * k {
+                            // the parent's distance alone decides: a child's
+                            // own can end before the parent takes over
+                            lim = f32::INFINITY;
+                        } else {
                             // the parent is drawn instead; until it has
                             // loaded, a child already on screen stays a
                             // little further out
@@ -1392,9 +1422,22 @@ impl Map3D {
                     if !kids.iter().any(|&c| drawable(&data.ents[c as usize])) {
                         return 3;
                     }
+                    if l >= 2 {
+                        // its children are replaced by their own in turn and
+                        // may never load, and waiting for the last small one
+                        // would keep a whole district over the streets
+                        return match fb_floor_unit(d, l) {
+                            Some(f) if dist >= f * k / hy => 3,
+                            _ => 2,
+                        };
+                    }
                     let all = kids.iter().all(|&c| {
                         let ce = &data.ents[c as usize];
-                        !drawable(ce) || ready(ce.model) || by_cell(c)
+                        !drawable(ce)
+                            || ready(ce.model)
+                            || failed(ce.model)
+                            || by_cell(c)
+                            || never_asked(c, ce, o)
                     });
                     if all {
                         return 2;
