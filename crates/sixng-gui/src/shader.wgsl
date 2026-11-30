@@ -28,6 +28,9 @@ struct Mat {
     emis: vec4<f32>,      // x emissive scale of the material (from the GLB's emissive strength), yzw the light's colour
     strand: vec4<f32>,    // x a strand piece's width factor this frame (stored over drawn strands; 1 otherwise)
     glass: array<vec4<f32>, 4>, // ped glass (glass[3].w = 1); when tile.w = 3 or 4 (glass[3].w = 0): 2-layer/4-layer UV & blend params
+    pbr0: vec4<f32>,      // Charlie sheen: rgb colour, w roughness (> 0 enables retail Charlie sheen BRDF)
+    pbr1: vec4<f32>,      // x clearcoat factor, y clearcoat roughness, z thin-film thickness (um), w thin-film IOR
+    pbr2: vec4<f32>,      // x retroreflection, y diffraction grating, z custom dielectric F0, w eye cornea refraction + tear-film
 };
 
 // rows of the part ramp image: 256 each of the first layer's palette rows,
@@ -1263,9 +1266,116 @@ fn ambient(n: vec3<f32>) -> vec3<f32> {
     return sky + ground * below + e_sun * (GROUND_ALBEDO * F.sun_col.w);
 }
 
+// Retail ACES 1.3 Reference Gamut Compression helper (AP1 channel distance compression,
+// verified in `postfx_aces:CS_BakeACESWithGamutCompress*`).
+fn aces_rgc_ch(d: f32, lim: f32, thr: f32, pwr: f32) -> f32 {
+    if (d <= thr) { return d; }
+    let s = (lim - thr) / pow(max(pow((1.0 - thr) / (lim - thr), -pwr) - 1.0, 1e-4), 1.0 / pwr);
+    let nd = (d - thr) / max(s, 1e-4);
+    return thr + s * nd / pow(1.0 + pow(max(nd, 0.0), pwr), 1.0 / pwr);
+}
+
+// Retail Model Viewer ACES 1.3 tonemapper (`postfx_aces`):
+// Linear Rec.709 (D65) -> ACES AP1 (D60 Bradford) -> ACES 1.3 Reference Gamut Compression
+// -> ACES RRT+ODT filmic curve (1.65x pre-exposure preserves mid-grey parity) -> Linear Rec.709.
 fn aces(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));
+    let c = max(x, vec3(0.0));
+    var ap1 = vec3(
+        0.59719 * c.r + 0.35458 * c.g + 0.04823 * c.b,
+        0.07600 * c.r + 0.90834 * c.g + 0.01566 * c.b,
+        0.02840 * c.r + 0.13383 * c.g + 0.83777 * c.b,
+    );
+    let ach = max(ap1.r, max(ap1.g, ap1.b));
+    if (ach > 1e-5) {
+        let inv_ach = 1.0 / ach;
+        let dr = aces_rgc_ch((ach - ap1.r) * inv_ach, 1.147, 0.815, 1.2);
+        let dg = aces_rgc_ch((ach - ap1.g) * inv_ach, 1.264, 0.803, 1.2);
+        let db = aces_rgc_ch((ach - ap1.b) * inv_ach, 1.312, 0.880, 1.2);
+        ap1 = vec3(ach - dr * ach, ach - dg * ach, ach - db * ach);
+    }
+    let v = ap1 * 1.65;
+    let a = v * (v + 0.0245786) - 0.000090537;
+    let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    let o = a / b;
+    let rgb = vec3(
+        1.60475 * o.r - 0.53108 * o.g - 0.07367 * o.b,
+       -0.10208 * o.r + 1.10813 * o.g - 0.00605 * o.b,
+       -0.00327 * o.r - 0.07276 * o.g + 1.07602 * o.b,
+    );
+    return clamp(rgb, vec3(0.0), vec3(1.0));
+}
+
+// Retail CIE 1931 XYZ -> CIE RGB matrix verified in `TL_PS_PBR_MATERIAL_IRIDESCENCE`,
+// `TL_PS_PBR_MATERIAL_DIFFRACTION`, and `TL_PS_PBR_MATERIAL_EYE`.
+fn cie_xyz_to_rgb(xyz: vec3<f32>) -> vec3<f32> {
+    return max(vec3(
+        2.37067 * xyz.x - 0.900041 * xyz.y - 0.470634 * xyz.z,
+       -0.513885 * xyz.x + 1.4253 * xyz.y + 0.0885814 * xyz.z,
+        0.0052982 * xyz.x - 0.0146949 * xyz.y + 1.0094 * xyz.z,
+    ), vec3(0.0));
+}
+
+// Belcour & Barla (SIGGRAPH 2017) spectral thin-film interference (`TL_PS_PBR_MATERIAL_IRIDESCENCE`
+// and `standard_vehicle_iridescence_alpha`): Snell cos_t with wet external IOR `n_ext`, Airy
+// Fourier sensitivity in CIE XYZ -> retail CIE RGB.
+fn eval_iridescence(cos_theta: f32, d_um: f32, n_film: f32, n_ext: f32, base_f0: vec3<f32>) -> vec3<f32> {
+    let nf = max(n_film, 1.01);
+    let sin2_t = (n_ext / nf) * (n_ext / nf) * max(1.0 - cos_theta * cos_theta, 0.0);
+    let cos_t = sqrt(max(1.0 - sin2_t, 0.001));
+    let opd = 2.0 * nf * d_um * cos_t; // optical path difference in micrometres
+    let r12 = (nf - n_ext) / (nf + n_ext);
+    let f12 = r12 * r12;
+    let phi = 6.2831853 * opd;
+    // CIE XYZ Fourier sensitivity peaks (1/lambda in um^-1: 1.75, 1.92, 2.25) with Gaussian damping
+    let env1 = exp(-0.18 * opd * opd);
+    let env2 = exp(-0.72 * opd * opd);
+    let xyz = vec3(
+        1.0 + env1 * cos(phi * 1.75) + 0.35 * env2 * cos(2.0 * phi * 1.75),
+        1.0 + env1 * cos(phi * 1.92) + 0.35 * env2 * cos(2.0 * phi * 1.92),
+        1.0 + env1 * cos(phi * 2.25) + 0.35 * env2 * cos(2.0 * phi * 2.25),
+    ) * 0.5;
+    let rgb = cie_xyz_to_rgb(xyz);
+    let norm_tint = rgb / max(dot(rgb, vec3(0.333333)), 0.1);
+    return mix(base_f0, base_f0 * norm_tint, clamp(sqrt(f12) * 2.4, 0.0, 1.0));
+}
+
+// Estevez & Kulla (SIGGRAPH 2017) "Charlie" Production Microfiber Sheen BRDF
+// (exact constants verified in `TL_PS_PBR_MATERIAL_SHEEN`).
+fn charlie_l(x: f32, r: f32) -> f32 {
+    let t = (1.0 - r) * (1.0 - r);
+    let a = 25.3245 - 3.7772 * t;
+    let b = 3.32435 + 0.50552 * t;
+    let c = 0.16801 + 0.03022 * t;
+    let d = -1.27393 - 0.70367 * t;
+    let e = -4.85967 + 0.53913 * t;
+    return a / (1.0 + b * pow(max(x, 1e-4), c)) + d * x + e;
+}
+
+fn charlie_lambda(c: f32, r: f32) -> f32 {
+    if (c < 0.5) { return exp(charlie_l(c, r)); }
+    return exp(2.0 * charlie_l(0.5, r) - charlie_l(1.0 - c, r));
+}
+
+fn charlie_d(alpha: f32, ndh: f32) -> f32 {
+    let inv_a = 1.0 / max(alpha, 0.04);
+    let sin2h = max(1.0 - ndh * ndh, 0.0078125);
+    return (2.0 + inv_a) * pow(sin2h, 0.5 * inv_a) / 6.2831853;
+}
+
+// Wyman, Sloan & Shirley (JCGT 2013) Analytical CIE 1931 XYZ Spectral Fit
+// (exact peak wavelengths & widths verified in `TL_PS_PBR_MATERIAL_DIFFRACTION`).
+fn cie_spectral_xyz(wl: f32) -> vec3<f32> {
+    let t1 = (wl - 442.0) * select(0.0374, 0.0624, wl < 442.0);
+    let t2 = (wl - 599.8) * select(0.0323, 0.0264, wl < 599.8);
+    let t3 = (wl - 501.1) * select(0.0382, 0.0490, wl < 501.1);
+    let x = 0.362 * exp(-0.5 * t1 * t1) + 1.056 * exp(-0.5 * t2 * t2) - 0.065 * exp(-0.5 * t3 * t3);
+    let u1 = (wl - 568.8) * select(0.0247, 0.0213, wl < 568.8);
+    let u2 = (wl - 530.9) * select(0.0322, 0.0613, wl < 530.9);
+    let y = 0.821 * exp(-0.5 * u1 * u1) + 0.286 * exp(-0.5 * u2 * u2);
+    let v1 = (wl - 437.0) * select(0.0278, 0.0845, wl < 437.0);
+    let v2 = (wl - 459.0) * select(0.0725, 0.0385, wl < 459.0);
+    let z = 1.217 * exp(-0.5 * v1 * v1) + 0.681 * exp(-0.5 * v2 * v2);
+    return max(vec3(x, y, z), vec3(0.0));
 }
 
 // pull a colour towards its own luminance by k (0 = unchanged, 1 = grey)
@@ -1870,6 +1980,20 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
             tang = normalize(ortho);
             bitang = cross(n, tang) * select(1.0, -1.0, i.tan.w < 0.0);
         }
+    }
+    // Ped eye cornea Snell refraction (`ped_standard_eye`, `eta = 1/1.33`,
+    // iris parallax offset active where cornea dome mask `base.a > 0.05`).
+    if (M.pbr2.w > 0.5 && !is_ml4 && (has & 1u) != 0u && base.a > 0.05) {
+        let eye_v = safe_norm(F.cam_pos.xyz - i.world, vec3(0.0, 0.0, 1.0));
+        let v_ts = vec3(dot(eye_v, tang), dot(eye_v, bitang), max(dot(eye_v, n), 0.05));
+        let eta = 0.7518797;
+        let sin2_t = eta * eta * max(1.0 - v_ts.z * v_ts.z, 0.0);
+        let cos_t = sqrt(max(1.0 - sin2_t, 0.05));
+        let refract_xy = -(eta * v_ts.xy) / cos_t;
+        let iris_h = clamp((base.a - 0.05) * 1.05263, 0.0, 1.0);
+        let iris_uv = i.uv0 + refract_xy * (0.045 * iris_h);
+        let bt_iris = textureSampleGrad(t_base, samp, iris_uv, uv0_dx, uv0_dy);
+        base = vec4(mix(base.rgb, (M.base * bt_iris).rgb, clamp(base.a * 2.0, 0.0, 1.0)), 1.0);
     }
     // ped skin's engine detail (both skin programs; the two per-ped scales
     // on it are 1 up close, which the viewer takes: the strength fades out
@@ -2606,6 +2730,10 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let k = (rough_spec + 1.0) * (rough_spec + 1.0) / 8.0;
     let G = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
     var f0 = mix(vec3(0.04), albedo, metal);
+    // Custom dielectric F0 from retail shader model (`ped_standard_eye` cornea F0 = 0.02504)
+    if (M.pbr2.z > 0.0 && (M.flags.w & 32u) == 0u) {
+        f0 = mix(vec3(M.pbr2.z), albedo, metal);
+    }
     // map architectural glazing: low-E coated skyscraper glass reflects ~10% even head-on
     if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
         f0 = vec3(0.10);
@@ -2619,22 +2747,27 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let amax = max(albedo.r, max(albedo.g, albedo.b));
         f0 = f0 * clamp((amax - 0.0015176) / (0.0069954 - 0.0015176), 0.0, 1.0);
     }
-    // Thin film (pearlescent paint): light mirrored at the top and at the
-    // bottom of a film interferes, so the colour of the mirror image turns
-    // with the viewing angle. The thickness is taken as micrometres. Only
-    // the colour of the reflection changes, not how much is reflected, so
-    // the paint under it keeps its colour.
-    if (fin.z > 0.0) {
-        let ior = max(fin2.z, 1.0);
-        let ct = sqrt(1.0 - (1.0 - ndv * ndv) / (ior * ior));
-        let path = 2.0 * ior * fin.z * 1000.0 * ct;
-        let wave = 0.5 + 0.5 * cos(6.28318 * path / vec3(650.0, 532.0, 450.0));
-        let tint = wave / max(dot(wave, vec3(1.0 / 3.0)), 0.05);
-        let r0 = (ior - 1.0) / (ior + 1.0);
-        f0 = f0 * mix(vec3(1.0), tint, clamp(2.0 * r0, 0.0, 1.0));
+    // Thin-film iridescence (`TL_PS_PBR_MATERIAL_IRIDESCENCE`, vehicle pearlescent coats,
+    // and subtle cornea tear-film interference in `TL_PS_PBR_MATERIAL_EYE`): Belcour-Barla
+    // spectral Airy interference with wet external IOR `n_ext = mix(1.0, 1.33, wetness)`.
+    let irid_d = select(select(0.0, 0.22, M.pbr2.w > 0.5), select(M.pbr1.z, fin.z, fin.z > 0.0), fin.z > 0.0 || M.pbr1.z > 0.0);
+    let irid_ior = select(select(1.33, M.pbr1.w, M.pbr1.z > 0.0), fin2.z, fin.z > 0.0);
+    if (irid_d > 0.0) {
+        let n_ext = mix(1.0, 1.33, clamp(F.misc.x, 0.0, 1.0));
+        let irid_f0 = eval_iridescence(ndv, irid_d, max(irid_ior, 1.05), n_ext, f0);
+        let irid_w = select(1.0, 0.25, fin.z <= 0.0 && M.pbr1.z <= 0.0);
+        f0 = mix(f0, irid_f0, irid_w);
     }
     let Fr = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
     var spec = D * G * Fr / max(4.0 * ndl * ndv, 0.001);
+    // Spectral diffraction grating (`TL_PS_PBR_MATERIAL_DIFFRACTION`, Wyman-Sloan-Shirley CIE 1931)
+    if (M.pbr2.y > 0.0 && tl > 0.1) {
+        let dg = abs(dot(tang, l + v));
+        let wl1 = dg * 1200.0;
+        let wl2 = dg * 600.0;
+        let d_col = cie_xyz_to_rgb(cie_spectral_xyz(wl1) + 0.5 * cie_spectral_xyz(wl2));
+        spec = spec + d_col * (M.pbr2.y * 0.35 * G / max(4.0 * ndl * ndv, 0.05));
+    }
     if (hdr()) { spec = min(spec, vec3(24.0)); }
     let kd = (1.0 - Fr) * (1.0 - metal);
     // Terrain tiles (cls == 11), strands (cls == 12), and HDR water (cls == 8)
@@ -2753,17 +2886,33 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         col = go * diffuse + ga * specular + emissive;
         alpha = clamp(1.0 - (glass_t.r + glass_t.g + glass_t.b) / 3.0, 0.08, 1.0);
     }
-    // Sheen (velvet, suede): fibres standing on the surface catch light
-    // towards the silhouette. The reflectance is the share seen head-on;
-    // the fade sets how fast it grows towards the edge.
-    if (fin.y > 0.0) {
-        let edge = pow(1.0 - ndv, 1.0 + 4.0 * fin2.x);
-        let sheen = fin.y * (fin2.y + (1.0 - fin2.y) * edge);
-        col += sheen * (sun_lit * ndl / 3.14159 * sh * ao_direct + amb_d * ao);
+    // Retro-reflection (`TL_PS_PBR_MATERIAL_RETROREFLECTION` & `EYE_RETROREFLECTION`):
+    // license plates, road signs, reflectors, and animal tapetum lucidum eyeshine return
+    // incident light cleanly back along the view vector (`L ≈ V`, constants 0.96 & -4/9).
+    if (M.pbr2.x > 0.0 && ndl > 0.0) {
+        let vdl = max(dot(v, l), 0.0);
+        let cone = pow(vdl, 12.0) * (1.0 - 0.444444 * (1.0 - ndl)) * 0.96;
+        col += albedo * (M.pbr2.x * cone * ndl) * sun_lit * sh * ao_direct;
+    }
+    // Sheen (`TL_PS_PBR_MATERIAL_SHEEN`, Estevez & Kulla SIGGRAPH 2017 Charlie BRDF):
+    // fires for retail cloth/fabric shaders (`M.pbr0`) and vehicle velvet/suede coats (`fin.y`).
+    if (fin.y > 0.0 || M.pbr0.w > 0.0) {
+        let s_col = select(M.pbr0.rgb, vec3(fin.y), fin.y > 0.0);
+        let s_rough = clamp(select(M.pbr0.w, 1.0 - 0.7 * fin2.x, fin.y > 0.0), 0.08, 1.0);
+        let s_alpha = s_rough * s_rough;
+        let s_d = charlie_d(s_alpha, max(dot(n, h), 0.0));
+        let s_v = 1.0 / (1.0 + charlie_lambda(ndl, s_rough) + charlie_lambda(ndv, s_rough));
+        let s_dir = s_col * (s_d * s_v / max(4.0 * ndl * ndv, 0.02)) * sun_lit * ndl * sh * ao_direct;
+        let s_amb = s_col * (0.2 + 0.8 * pow(1.0 - ndv, 3.0)) * amb_d * ao * 0.5;
+        let s_max = max(s_col.r, max(s_col.g, s_col.b));
+        col = col * (1.0 - 0.25 * clamp(s_max, 0.0, 1.0)) + s_dir + s_amb;
     }
     // Clear coat: a second, glossy layer over the base coat (a dielectric,
-    // 4 % at normal incidence). It mirrors the sun and the surroundings at
-    // its own roughness, and what it reflects does not reach the base coat.
+    // 4 % at normal incidence). Merges vehicle coat rows with retail `standard_clearcoat*` (`M.pbr1.xy`).
+    if (coat.x <= 0.0 && M.pbr1.x > 0.0) {
+        coat.x = M.pbr1.x;
+        coat.y = M.pbr1.y;
+    }
     if (coat.x > 0.0) {
         let cr = clamp(coat.y, 0.03, 1.0);
         let ca2 = cr * cr * cr * cr;

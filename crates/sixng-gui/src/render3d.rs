@@ -74,6 +74,12 @@ struct MatU {
     /// record): [σA rgb, wA], [σB rgb, wB], [d_base, d_max, p, h0],
     /// [k, t, d_mask, 1 = glass]; all zero otherwise.
     glass: [[f32; 4]; 4],
+    /// Retail PBR BRDF extension parameters (`pbr0`: Charlie sheen RGBA/rough,
+    /// `pbr1`: [clearcoat, clearcoat_rough, irid_thickness_um, irid_ior],
+    /// `pbr2`: [retroreflection, diffraction, custom_f0, eye_cornea_flags]).
+    pbr0: [f32; 4],
+    pbr1: [f32; 4],
+    pbr2: [f32; 4],
 }
 
 #[repr(C)]
@@ -3195,6 +3201,52 @@ fn default_material() -> glb::Material {
     }
 }
 
+/// Derive retail deferred PBR BRDF parameters (`pbr0`, `pbr1`, `pbr2`) from the
+/// material's shader hash via `sixng_core::material::classify()` (verified
+/// against `tiled_lighting_standard` `TL_PS_PBR_MATERIAL_*` models `0..29`).
+fn retail_pbr_params(shader_hash: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let mut pbr0 = [0.0f32; 4];
+    let mut pbr1 = [0.0f32; 4];
+    let mut pbr2 = [0.0f32; 4];
+    if shader_hash.is_empty() {
+        return (pbr0, pbr1, pbr2);
+    }
+    let cls = sixng_core::material::classify(shader_hash, &[]);
+    let Some(id) = cls["shading_model"]["id"].as_u64() else {
+        return (pbr0, pbr1, pbr2);
+    };
+    match id {
+        // CLEARCOAT / CLEARCOAT_ANISOTROPY / CLEARCOAT_GLINTS
+        1 | 13 | 17 => pbr1 = [1.0, 0.08, 0.0, 0.0],
+        // IRIDESCENCE (Belcour-Barla thin-film interference)
+        3 => pbr1 = [0.0, 0.0, 0.45, 1.38],
+        // SHEEN / SHEEN_ANISOTROPY (Estevez-Kulla Charlie microfiber sheen)
+        7 | 18 => pbr0 = [0.65, 0.65, 0.65, 0.55],
+        // RETROREFLECTION (license plates, road signs, reflectors)
+        9 => pbr2 = [0.85, 0.0, 0.0, 0.0],
+        // DIFFRACTION (Wyman-Sloan-Shirley CIE 1931 spectral grating)
+        11 => pbr2 = [0.0, 0.75, 0.0, 0.0],
+        // CLEARCOAT_DIFFRACTION
+        14 => {
+            pbr1 = [1.0, 0.08, 0.0, 0.0];
+            pbr2 = [0.0, 0.75, 0.0, 0.0];
+        }
+        // CLEARCOAT_IRIDESCENCE
+        16 => pbr1 = [1.0, 0.08, 0.45, 1.38],
+        // SHEEN_IRIDESCENCE
+        20 => {
+            pbr0 = [0.65, 0.65, 0.65, 0.55];
+            pbr1 = [0.0, 0.0, 0.45, 1.38];
+        }
+        // EYE (`ped_standard_eye`: cornea F0=0.02504 IOR=1.376, Snell eta=1/1.33 + tear-film)
+        21 => pbr2 = [0.0, 0.0, 0.02504, 1.0],
+        // EYE_RETROREFLECTION (animal tapetum lucidum eyeshine + cornea)
+        22 => pbr2 = [0.65, 0.0, 0.02504, 1.0],
+        _ => {}
+    }
+    (pbr0, pbr1, pbr2)
+}
+
 fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
     // bits 6 and 7: the base colour is laid out in the fourth or the
     // second UV set
@@ -3259,6 +3311,7 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         | if mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x8000 } else { 0 }
         // bit 4: the game's dust and scratch mask is bound (binding 8)
         | if mt.dust_mask.is_some() && mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x10 } else { 0 };
+    let (pbr0, pbr1, pbr2) = retail_pbr_params(&mt.shader_hash);
     MatU {
         base,
         flags: [has, class_id(&mt.class), alpha, gap | mr],
@@ -3293,6 +3346,9 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         } else {
             [[0.0; 4]; 4]
         },
+        pbr0,
+        pbr1,
+        pbr2,
     }
 }
 
@@ -5860,5 +5916,41 @@ mod cull_tests {
         assert_eq!(u4.glass, p4);
         assert_eq!(u4.glass[3][3], 0.0);
         assert_eq!(super::mat_sources(&m), [Some(0), Some(1), Some(10), Some(11), Some(12), Some(13), Some(14), Some(15)]);
+    }
+
+    #[test]
+    fn build_mat_uniform_populates_retail_pbr_brdfs() {
+        assert_eq!(std::mem::size_of::<super::MatU>() % 16, 0);
+        assert!(std::mem::size_of::<super::MatU>() as u64 <= super::MAT_STRIDE);
+
+        let check = |hash: &str| {
+            let mut m = super::default_material();
+            m.shader_hash = hash.into();
+            super::build_mat_uniform(&m, [1.0; 4])
+        };
+        // ped_standard_eye (ID 21): cornea F0 = 0.02504 + cornea refraction flag
+        let eye = check("89a1cf72");
+        assert!((eye.pbr2[2] - 0.02504).abs() < 1e-5 && eye.pbr2[3] == 1.0);
+        // standard_vehicle_2lyr_licenseplate (ID 9): retroreflection
+        let plate = check("0b11a70e");
+        assert!(plate.pbr2[0] > 0.5);
+        // standard_fabric (ID 7): Charlie sheen
+        let fab = check("84027b84");
+        assert!(fab.pbr0[0] > 0.5 && fab.pbr0[3] > 0.4);
+        // standard_clearcoat (ID 1): clearcoat
+        let cc = check("a65e1613");
+        assert_eq!(cc.pbr1[0], 1.0);
+        // standard_vehicle_iridescence_alpha (ID 3): Belcour-Barla thin-film iridescence
+        let ir = check("0e371966");
+        assert!(ir.pbr1[2] > 0.3 && ir.pbr1[3] > 1.2);
+        // standard_diffraction (ID 11): Wyman-Sloan-Shirley spectral diffraction
+        let df = check("5f562f3f");
+        assert!(df.pbr2[1] > 0.5);
+        // ped_standard_sheen_iridescence (ID 20): sheen + iridescence
+        let si = check("07a9e517");
+        assert!(si.pbr0[0] > 0.5 && si.pbr1[2] > 0.3);
+        // plain standard: all zero
+        let std_u = check("");
+        assert_eq!((std_u.pbr0, std_u.pbr1, std_u.pbr2), ([0.0; 4], [0.0; 4], [0.0; 4]));
     }
 }
