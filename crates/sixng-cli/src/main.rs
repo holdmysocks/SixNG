@@ -614,6 +614,15 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Story mission layout PSOs (`0xf4fc446b` in `pack/story000/story000_script.rpf`): decodes per-stage ped/outfit, vehicle, object/prop, waypoint, trigger volume, and sphere placements into <out>/story_layouts/summary.json and layouts.jsonl.
+    StoryLayouts {
+        /// Archive (default pack/story000/story000_script.rpf).
+        #[arg(default_value = "pack/story000/story000_script.rpf")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -3265,6 +3274,46 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     "lookup_keys_resolved": g.lookup_keys_resolved,
                 })).collect::<Vec<_>>(),
                 "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::StoryLayouts { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let (summary, layouts) = sixng_core::storylayouts::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("story_layouts");
+            std::fs::create_dir_all(&dir)?;
+            let rows: Vec<sixng_core::storylayouts::StoryLayoutIndexRow> = layouts
+                .iter()
+                .map(|l| sixng_core::storylayouts::StoryLayoutIndexRow {
+                    entry_id: l.entry_id.clone(),
+                    name_hash: l.name_hash.clone(),
+                    stages: l.stage_hashes.len(),
+                    groups: l.group_hashes.len(),
+                    peds: l.peds.len(),
+                    vehicles: l.vehicles.len(),
+                    objects: l.objects.len(),
+                    secondary_entities: l.secondary_entities.len(),
+                    waypoints: l.waypoints.len(),
+                    volumes: l.volumes.len(),
+                    spheres: l.spheres.len(),
+                })
+                .collect();
+            let summary_file = dir.join("summary.json");
+            sixng_core::atomic::write(&summary_file, serde_json::to_vec_pretty(&json!({"summary": summary, "layouts": rows}))?)?;
+            let jsonl_file = dir.join("layouts.jsonl");
+            let mut buf = Vec::with_capacity(layouts.len() * 1024);
+            for l in &layouts {
+                serde_json::to_writer(&mut buf, l)?;
+                buf.push(b'\n');
+            }
+            sixng_core::atomic::write(&jsonl_file, &buf)?;
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": summary,
+                "summary_file": summary_file,
+                "jsonl_file": jsonl_file,
                 "seconds": t.elapsed().as_secs_f64(),
             }));
         }

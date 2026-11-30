@@ -335,12 +335,12 @@ impl<'a> Meta<'a> {
             0x01 | 0x10 | 0x11 | 0x60 => 1,
             0x12 | 0x13 => 2,
             0x20 | 0x61 => 2,
-            0x14 | 0x15 | 0x4a | 0x21 | 0x62 => 4,
+            0x14 | 0x15 | 0x4a | 0x4d | 0x21 | 0x62 => 4,
             0x32 => 12,
             0x31 | 0x33 | 0x34 => 16,
             0x35 => 48,
             0x36 => 64,
-            0x08 | 0x4f | 0x07 | 0x4d | 0x16 | 0x17 | 0x30 | 0x42 => 8,
+            0x08 | 0x4f | 0x07 | 0x16 | 0x17 | 0x30 | 0x42 => 8,
             0x44 => 16,
             // An array of arrays: each element is a 16-byte array header.
             0x52 => 16,
@@ -443,7 +443,7 @@ impl<'a> Meta<'a> {
                         Some(km) => {
                             let kp = eo + km.off as usize;
                             match km.ty {
-                                0x16 | 0x17 | 0x08 | 0x4d | 0x4f => r.u64(kp) != 0,
+                                0x16 | 0x17 | 0x08 | 0x4f => r.u64(kp) != 0,
                                 0x44 => r.sys.get(kp + 15).is_some_and(|&b| b & 0x80 != 0) || r.u64(kp) != 0,
                                 _ => r.u32(kp) != 0,
                             }
@@ -488,8 +488,8 @@ impl<'a> Meta<'a> {
                 let bytes = r.sys.get(p..p + words * wb).unwrap_or(&[]);
                 json!(bytes.iter().rev().map(|b| format!("{b:02x}")).collect::<String>())
             }
-            // 64-bit hash (PSO).
-            0x4d => json!(format!("{:016x}", r.u64(p))),
+            // 32-bit namespaced hash (`atFinalHashString`, `sub` = namespace id).
+            0x4d => json!(r.u32(p)),
             // Array, count first (PSO): u32 count, u32 capacity, u64 pointer.
             0x5c => {
                 let n = r.u32(p) as usize;
@@ -1567,5 +1567,42 @@ mod tests {
         assert_eq!(arr[0]["value"], "short_sso");
         assert_eq!(arr[1]["key"], 0x3333_4444u64);
         assert_eq!(arr[1]["value"], "long_heap_string_value");
+    }
+
+    #[test]
+    fn decodes_0x4d_as_four_byte_hash_scalar_and_array() {
+        let mut sys = vec![0u8; 0x80];
+        // Block 1 (0x4d array of 3 u32 hashes at 0x00)
+        sys[0..4].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+        sys[4..8].copy_from_slice(&0x3333_4444u32.to_le_bytes());
+        sys[8..12].copy_from_slice(&0x5555_6666u32.to_le_bytes());
+        // Block 2 (root struct at 0x20): +0x00 0x4d u32, +0x04 i32, +0x08 0x5c array(3, ptr=blk1)
+        sys[0x20..0x24].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        sys[0x24..0x28].copy_from_slice(&7i32.to_le_bytes());
+        sys[0x28..0x2C].copy_from_slice(&3u32.to_le_bytes());
+        sys[0x2C..0x30].copy_from_slice(&3u32.to_le_bytes());
+        sys[0x30..0x38].copy_from_slice(&1u64.to_le_bytes());
+
+        let mut structs = HashMap::new();
+        structs.insert(
+            0x9999_0001,
+            StructDef {
+                hash: 0x9999_0001,
+                size: 24,
+                members: vec![
+                    Member { hash: 0xacec_22be, off: 0, ty: 0x4d, sub: 27, reference: 0, extra: 0 },
+                    Member { hash: 0x5314_9a19, off: 4, ty: 0x14, sub: 0, reference: 0, extra: 0 },
+                    Member { hash: 0x100, off: 0, ty: 0x4d, sub: 27, reference: 0, extra: 0 },
+                    Member { hash: 0xaf1d_1ee7, off: 8, ty: 0x5c, sub: 0, reference: 2, extra: 0 },
+                ],
+            },
+        );
+        let r = Resource { sys, gfx: vec![], gfx_base: 0 };
+        let blocks = vec![(0x4d, 12, 0x00), (0x9999_0001, 24, 0x20)];
+        let meta = Meta { r: &r, structs, blocks, pso: true };
+        let obj = meta.object(0x9999_0001, 0x20, 0).expect("root");
+        assert_eq!(obj[&field_name(0xacec_22be)], 0xdead_beefu64);
+        assert_eq!(obj[&field_name(0x5314_9a19)], 7);
+        assert_eq!(obj[&field_name(0xaf1d_1ee7)], serde_json::json!([0x1111_2222u64, 0x3333_4444u64, 0x5555_6666u64]));
     }
 }
