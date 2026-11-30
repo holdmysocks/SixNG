@@ -112,7 +112,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 /// Wardrobe item (meta resources).
 const ITEM: u32 = 0xf795_e8ba;
 /// Material record (PSO asset sets).
@@ -206,6 +206,71 @@ pub fn walk_assets(v: &Value, out: &mut Vec<(u64, u64)>) {
     }
 }
 
+/// Template definition and inherited-material references collected from one
+/// wardrobe item (`f795e8ba`). Most character head presets set `Albedo` and
+/// `TemplateName` (e.g. female/male base head) while leaving `Material = 0`
+/// to inherit the template's facial `speculartex`/`speculartex2` material.
+#[derive(Default)]
+struct TemplateData {
+    /// `(kit_name, parent_template)`
+    parents: Vec<(u32, u32)>,
+    /// `(kit_name, param_hash, material_guid)` where `material_guid != 0`
+    kit_mats: Vec<(u32, u32, u64)>,
+    /// `(albedo, template_name, param_hash)` where `albedo != 0 && material == 0`
+    pending: Vec<(u64, u32, u32)>,
+}
+
+fn walk_item_templates(it: &Value, out: &mut TemplateData) {
+    let kit = it["KitName"].as_u64().unwrap_or(0) as u32;
+    let template = it["TemplateName"].as_u64().unwrap_or(0) as u32;
+    if kit != 0 && template != 0 && kit != template {
+        out.parents.push((kit, template));
+    }
+    let k_params = field_name(0xebac_f18c);
+    let k_param = field_name(0x3ead_dcd7);
+    let k_asset = field_name(0xe7cb_9e1b);
+    let k_albedo = field_name(0xead7_33fc);
+    let k_mat = field_name(crate::names::joaat_exact("Material"));
+    for prm in it[k_params.as_str()].as_array().into_iter().flatten() {
+        let param = prm[k_param.as_str()].as_u64().unwrap_or(0) as u32;
+        let asset = &prm[k_asset.as_str()];
+        let albedo = hex(&asset[k_albedo.as_str()]);
+        let material = hex(&asset[k_mat.as_str()]);
+        if kit != 0 && material != 0 {
+            out.kit_mats.push((kit, param, material));
+        }
+        if albedo != 0 && material == 0 && template != 0 {
+            out.pending.push((albedo, template, param));
+        }
+    }
+}
+
+/// Walk up to 4 `TemplateName` hops to find an unambiguous material asset id
+/// (with spec maps) inherited for `param`.
+fn resolve_template_material(
+    template: u32,
+    param: u32,
+    parents: &std::collections::HashMap<u32, u32>,
+    kit_mats: &std::collections::HashMap<(u32, u32), std::collections::BTreeSet<u64>>,
+) -> Option<u64> {
+    let mut cur = template;
+    for _ in 0..4 {
+        if cur == 0 {
+            break;
+        }
+        if let Some(ms) = kit_mats.get(&(cur, param)) {
+            if ms.len() == 1 {
+                return ms.first().copied();
+            }
+            if ms.len() > 1 {
+                return None;
+            }
+        }
+        cur = *parents.get(&cur)?;
+    }
+    None
+}
+
 /// Link each colour texture to the one material (with spec maps) its states
 /// name. Colour textures named with more than one such material are left
 /// out; their count is returned too.
@@ -220,37 +285,73 @@ fn link(assets: impl Iterator<Item = (u64, u64)>, materials: &BTreeMap<u64, [u64
 }
 
 fn build(packs: &Path, ix: &crate::scan::ArchiveIndex) -> SkinSpec {
-    let found: Vec<(Vec<(u64, [u64; 2])>, Vec<(u64, u64)>)> = ix
+    let found: Vec<(Vec<(u64, [u64; 2])>, Vec<(u64, u64)>, TemplateData)> = ix
         .entries
         .par_iter()
         .filter(|e| e.sub == "7a" || e.kind == crate::classify::Kind::Pso)
         .map(|e| {
-            let (mut mats, mut assets) = (Vec::new(), Vec::new());
+            let (mut mats, mut assets, mut tmpl) = (Vec::new(), Vec::new(), TemplateData::default());
             if e.kind == crate::classify::Kind::Pso {
-                let Some(p) = crate::scan::read_entry(packs, e).ok().and_then(|d| crate::pso::parse(&d)) else { return (mats, assets) };
+                let Some(p) = crate::scan::read_entry(packs, e).ok().and_then(|d| crate::pso::parse(&d)) else {
+                    return (mats, assets, tmpl);
+                };
                 // only the asset sets: the others are large and hold none
                 if p.structs.contains_key(&MATERIAL) {
                     walk_materials(&p.to_json(), &mut mats);
                 }
             } else {
-                let Ok(r) = Resource::load_meta(packs, e) else { return (mats, assets) };
-                let Some(m) = Meta::parse(&r) else { return (mats, assets) };
+                let Ok(r) = Resource::load_meta(packs, e) else { return (mats, assets, tmpl) };
+                let Some(m) = Meta::parse(&r) else { return (mats, assets, tmpl) };
                 for o in m.objects(ITEM) {
                     if let Some(it) = m.object(ITEM, o, 4) {
                         walk_assets(&it, &mut assets);
+                        walk_item_templates(&it, &mut tmpl);
                     }
                 }
             }
-            (mats, assets)
+            (mats, assets, tmpl)
         })
         .collect();
     let mut t = SkinSpec { version: CACHE_VERSION, ..Default::default() };
-    for (mats, _) in &found {
+    for (mats, _, _) in &found {
         for &(g, s) in mats {
             t.materials.entry(g).or_insert(s);
         }
     }
-    let (by_albedo, conflicts) = link(found.iter().flat_map(|(_, a)| a.iter().copied()), &t.materials);
+    let mut parents: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut kit_mats: std::collections::HashMap<(u32, u32), std::collections::BTreeSet<u64>> = std::collections::HashMap::new();
+    for (_, _, tmpl) in &found {
+        for &(k, p) in &tmpl.parents {
+            parents.entry(k).or_insert(p);
+        }
+        for &(k, param, m) in &tmpl.kit_mats {
+            if t.materials.contains_key(&m) {
+                kit_mats.entry((k, param)).or_default().insert(m);
+            }
+        }
+    }
+    let mut direct_albedos: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut all_assets: Vec<(u64, u64)> = Vec::new();
+    for (_, assets, _) in &found {
+        for &(a, m) in assets {
+            if t.materials.contains_key(&m) {
+                direct_albedos.insert(a);
+                all_assets.push((a, m));
+            }
+        }
+    }
+    // Only fill albedos that had no direct material override on their own preset,
+    // so an item's explicit Material always wins over its TemplateName chain.
+    for (_, _, tmpl) in &found {
+        for &(a, template, param) in &tmpl.pending {
+            if !direct_albedos.contains(&a) {
+                if let Some(m) = resolve_template_material(template, param, &parents, &kit_mats) {
+                    all_assets.push((a, m));
+                }
+            }
+        }
+    }
+    let (by_albedo, conflicts) = link(all_assets.into_iter(), &t.materials);
     t.by_albedo = by_albedo;
     t.conflicts = conflicts;
     t
@@ -983,6 +1084,56 @@ mod tests {
         let (by, n) = link([(1, 10), (1, 10), (2, 11), (2, 12), (3, 99)].into_iter(), &mats);
         assert_eq!(by, BTreeMap::from([(1, 10)]));
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn template_inheritance_resolves_missing_head_materials() {
+        let k_params = field_name(0xebac_f18c);
+        let k_param = field_name(0x3ead_dcd7);
+        let k_asset = field_name(0xe7cb_9e1b);
+        let k_albedo = field_name(0xead7_33fc);
+        let k_mat = field_name(crate::names::joaat_exact("Material"));
+        let param_base = 0x44e2_1c90u64;
+
+        // Base template (kit 0x100) defines Material without an Albedo
+        let base_item = json!({
+            "KitName": 0x100u64,
+            "TemplateName": 0u64,
+            k_params.as_str(): [{
+                k_param.as_str(): param_base,
+                k_asset.as_str(): { k_albedo.as_str(): "0", k_mat.as_str(): "1111" }
+            }]
+        });
+        // Intermediate template (kit 0x200 -> TemplateName 0x100)
+        let mid_item = json!({
+            "KitName": 0x200u64,
+            "TemplateName": 0x100u64,
+            k_params.as_str(): []
+        });
+        // Child face preset (TemplateName 0x200, Albedo set, Material = 0 -> inherits 0x1111)
+        let child_item = json!({
+            "KitName": 0x300u64,
+            "TemplateName": 0x200u64,
+            k_params.as_str(): [{
+                k_param.as_str(): param_base,
+                k_asset.as_str(): { k_albedo.as_str(): "aaaa", k_mat.as_str(): "0" }
+            }]
+        });
+        let mut td = TemplateData::default();
+        walk_item_templates(&base_item, &mut td);
+        walk_item_templates(&mid_item, &mut td);
+        walk_item_templates(&child_item, &mut td);
+
+        let parents: std::collections::HashMap<u32, u32> = td.parents.into_iter().collect();
+        let mut kit_mats: std::collections::HashMap<(u32, u32), std::collections::BTreeSet<u64>> = std::collections::HashMap::new();
+        for (k, p, m) in td.kit_mats {
+            kit_mats.entry((k, p)).or_default().insert(m);
+        }
+        assert_eq!(td.pending, vec![(0xaaaa, 0x200, param_base as u32)]);
+        assert_eq!(resolve_template_material(0x200, param_base as u32, &parents, &kit_mats), Some(0x1111));
+        // Conflicting template materials safely return None
+        kit_mats.entry((0x100, param_base as u32)).or_default().insert(0x2222);
+        assert_eq!(resolve_template_material(0x200, param_base as u32, &parents, &kit_mats), None);
     }
 
     #[test]
