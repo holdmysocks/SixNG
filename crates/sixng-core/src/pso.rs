@@ -175,27 +175,82 @@ pub const HANDLING_NAME: u32 = 0x93db_5464;
 pub const HANDLING_BASE: u32 = 0x49a0_1a86;
 pub const HANDLING_COMPONENTS: u32 = 0x41c8_dec7;
 
-/// A label for a handling component from the known fields it has.
+/// A label for a handling component from its resolved struct hash (`meta7a::struct_name`)
+/// or fallback known fields.
 fn component_label(c: &serde_json::Value) -> Option<&'static str> {
+    if let Some(sh) = c.get("_struct").and_then(|v| v.as_str()).and_then(|s| u32::from_str_radix(s, 16).ok()) {
+        if let Some(name) = crate::meta7a::struct_name(sh) {
+            return Some(name);
+        }
+    }
     let has = |k: &str| c.get(k).is_some();
     Some(if has("fMass") {
-        "body (mass, drag)"
+        "ChassisHandlingData"
     } else if has("fGearRatios") {
-        "transmission"
+        "DrivetrainHandlingData"
     } else if has("fOilVolume") {
-        "engine"
+        "EngineHandlingData"
     } else if has("fPetrolTankVolume") {
-        "fuel"
+        "FuelHandlingData"
     } else if has("fSteeringLock") {
-        "wheels, steering, brakes"
+        "WheelsHandlingData"
     } else if has("fSuspensionCompDamp") {
-        "suspension"
+        "SuspensionHandlingData"
     } else if has("fThrust") || has("fLiftMult") {
-        "flight / water"
+        "FlyingHandlingData"
     } else if has("fCollisionDamageMult") {
-        "damage"
+        "VehicleDamageHandlingData"
     } else {
         return None;
+    })
+}
+
+/// Recursively attach `_struct_name` to every PSO object whose `_struct` hash
+/// resolves in `meta7a::struct_name`.
+fn annotate_struct_names(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(name) = map
+                .get("_struct")
+                .and_then(|x| x.as_str())
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .and_then(crate::meta7a::struct_name)
+            {
+                map.insert("_struct_name".to_string(), serde_json::json!(name));
+            }
+            for child in map.values_mut() {
+                annotate_struct_names(child);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                annotate_struct_names(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Retail aircraft landing-gear door open angles (radians) from
+/// `LandingGearHandlingData` (`5ed163ea`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LandingGearDoorAngles {
+    pub front: f32,
+    pub rear: f32,
+    pub rear2: f32,
+    pub rear_mid: f32,
+}
+
+/// Extract `LandingGearHandlingData` (`5ed163ea`) door open angles from a
+/// handling record's components array.
+pub fn landing_gear_door_angles(components: &[serde_json::Value]) -> Option<LandingGearDoorAngles> {
+    let lg = components.iter().find(|c| c.get("_struct").and_then(|v| v.as_str()) == Some("5ed163ea"))?;
+    let f = |k: &str| lg.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    Some(LandingGearDoorAngles {
+        front: f("fGearDoorFrontOpen"),
+        rear: f("fGearDoorRearOpen"),
+        rear2: f("fGearDoorRearOpen2"),
+        rear_mid: f("fGearDoorRearMOpen"),
     })
 }
 
@@ -279,6 +334,7 @@ pub fn export_handling(a: &crate::game::ArchiveInfo, entries: &[&crate::scan::En
                     let b = ob.get(&hb).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                     let mut comps = ob.get_mut(&hc).map(|x| x.take()).unwrap_or(json!([]));
                     for c in comps.as_array_mut().into_iter().flatten() {
+                        annotate_struct_names(c);
                         if let Some(l) = component_label(c) {
                             c["_component"] = json!(l);
                         }
@@ -304,4 +360,82 @@ pub fn export_handling(a: &crate::game::ArchiveInfo, entries: &[&crate::scan::En
         "records": recs.iter().map(|r| &r.1).collect::<Vec<_>>(),
     }))?)?;
     Ok(json!({"records": recs.len(), "named": named, "file": path}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn handling_component_structs_and_fields_resolve_by_exact_joaat() {
+        let structs = [
+            (0xb4e0_f8b0, "ChassisHandlingData"),
+            (0xedf4_8412, "WheelsHandlingData"),
+            (0x88d3_a1a3, "EngineHandlingData"),
+            (0xc746_f5ed, "SuspensionHandlingData"),
+            (0x6fdd_2f18, "DrivetrainHandlingData"),
+            (0x7031_7f27, "FuelHandlingData"),
+            (0x8e17_9807, "WatercraftHandlingData"),
+            (0x76c0_1d33, "AeroHandlingData"),
+            (0x4267_3d59, "ActiveAeroHandlingData"),
+            (0x0da1_1ed9, "WheelsDownforceHandlingData"),
+            (0x53c1_e998, "BikeHandlingData"),
+            (0xac3e_2823, "PedalBikeHandlingData"),
+            (0x5ed1_63ea, "LandingGearHandlingData"),
+            (0x3859_8d33, "PropellerHandlingData"),
+            (0xf162_038f, "FlyingHandlingData"),
+            (0x1de2_9048, "HeliSkidHandlingData"),
+            (0x2e6cb6a6, "DoorsHandlingData"),
+            (0x20fccd1c, "VehicleCargoData"),
+            (0xaba6_ff99, "ArticulatedArmHandlingData"),
+            (0x34a5_584c, "TracksHandlingData"),
+            (0xdd59_a158, "TrainHandlingData"),
+            (0x7475_b8ea, "VehicleDamageHandlingData"),
+            (0xe6e4_f038, "WatercraftEngineParams"),
+            (0xbdaf_2dc0, "SuspensionInfo"),
+            (0x041d_94b8, "VehicleDifferentialInfo"),
+            (0x8704_72c1, "RotorDefinition"),
+        ];
+        for (h, name) in structs {
+            assert_eq!(crate::meta7a::struct_name(h), Some(name), "struct {name}");
+            let v = json!({"_struct": format!("{h:08x}")});
+            assert_eq!(component_label(&v), Some(name));
+        }
+        let fields = [
+            (0x9044_a6a6, "CentreOfMassOffset"),
+            (0x95d1_533a, "InertiaMultiplier"),
+            (0x858e_9437, "fTorqueCurve"),
+            (0x4eff_c576, "fEngineInertia"),
+            (0x1ae8_0313, "fFrontToe"),
+            (0xe542_508b, "fRearToe"),
+            (0x8baede6c, "fDownforceBias"),
+            (0x7e7e_0b25, "fGearDoorFrontOpen"),
+            (0x4a3a_57fa, "fGearDoorRearOpen"),
+            (0xdbcd_0480, "fGearDoorRearOpen2"),
+            (0x46ab_3abd, "fGearDoorRearMOpen"),
+            (0xa183_f24f, "TyrePressure"),
+        ];
+        for (h, name) in fields {
+            assert_eq!(crate::names::joaat_exact(name), h, "field {name}");
+            assert_eq!(crate::meta7a::field_name(h), name);
+        }
+    }
+
+    #[test]
+    fn landing_gear_door_angles_reads_5ed163ea() {
+        let mut comp = json!({
+            "_struct": "5ed163ea",
+            "fGearDoorFrontOpen": 1.570796,
+            "fGearDoorRearOpen": 2.0,
+            "fGearDoorRearOpen2": 2.0,
+            "fGearDoorRearMOpen": 1.9,
+        });
+        annotate_struct_names(&mut comp);
+        assert_eq!(comp["_struct_name"], "LandingGearHandlingData");
+        let a = landing_gear_door_angles(&[comp]).unwrap();
+        assert!((a.front - 1.570796).abs() < 1e-5);
+        assert!((a.rear - 2.0).abs() < 1e-5);
+        assert!((a.rear_mid - 1.9).abs() < 1e-5);
+    }
 }

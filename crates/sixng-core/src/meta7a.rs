@@ -183,6 +183,21 @@ const STRUCT_NAMES: &[&str] = &[
     "CMloEntitySet", "CMloTimeCycleModifier", "CLightAttrDef", "CExtensionDefLightEffect", "rage__fwInstancedMapData", "rage__fwPropInstanceListDef",
     "rage__fwPropInstanceListDef__InstanceData", "rage__fwGrassInstanceListDef", "rage__fwGrassInstanceListDef__InstanceData",
     "CPathRegion", "CPathNode", "CPathNodeLink", "CNodeAddress", "CPathVirtualJunction", "CSpawnLink",
+    // GTA VI modular vehicle handling component & sub-structs (data.rpf PSOs, 1,097 handling records)
+    "ActiveAeroHandlingData", "AeroHandlingData", "ArticulatedArmHandlingData", "BikeHandlingData",
+    "BoatHandlingData", "CarHandlingData", "ChassisHandlingData", "CraneHandlingData",
+    "DoorsHandlingData", "DrivetrainHandlingData", "EngineHandlingData", "FlyingHandlingData",
+    "FuelHandlingData", "HeliSkidHandlingData", "InAirHandlingData", "LandingGearHandlingData",
+    "PedalBikeHandlingData", "PropellerHandlingData", "SeaPlaneHandlingData", "SuspensionHandlingData",
+    "TowTruckHandlingData", "TracksHandlingData", "TrainHandlingData", "VehicleCargoData",
+    "VehicleDamageHandlingData", "VehicleWinchHandlingData", "WatercraftHandlingData",
+    "WheelsDownforceHandlingData", "WheelsHandlingData",
+    // Nested handling sub-structs
+    "AeroWakeDefinition", "ForkliftParams", "JetEngineDefinition", "PropellerDamageDefinition",
+    "PropellerDefinition", "RotorDefinition", "Rotors", "SuspensionInfo",
+    "VehicleDifferentialInfo", "VehicleDoorDefinition",
+    "WatercraftEngineParams", "WatercraftImpellerParams", "WatercraftKeelParams", "WatercraftRudderParams",
+    "WatercraftSteerParams", "WatercraftThrottleParams", "WatercraftThrustParams", "WatercraftTrimParams",
 ];
 
 /// The type name of a struct hash, when it is one of the resolved ones.
@@ -1224,7 +1239,13 @@ mod tests {
         assert_eq!(struct_name(0x0fc3_6cb7), Some("CPathRegion"));
         assert_eq!(struct_name(0x9799_6dff), Some("CPathVirtualJunction"));
         assert_eq!(struct_name(MLO_TIMECYCLE_MOD), Some("CMloTimeCycleModifier"));
-        assert_eq!(STRUCT_NAMES.len(), 23);
+        assert_eq!(struct_name(0xb4e0_f8b0), Some("ChassisHandlingData"));
+        assert_eq!(struct_name(0x8e17_9807), Some("WatercraftHandlingData"));
+        assert_eq!(struct_name(0x5ed1_63ea), Some("LandingGearHandlingData"));
+        assert_eq!(STRUCT_NAMES.len(), 70);
+        // every struct name must map to a unique hash
+        let uniq: std::collections::HashSet<u32> = STRUCT_NAMES.iter().map(|n| crate::names::joaat_exact(n)).collect();
+        assert_eq!(uniq.len(), STRUCT_NAMES.len());
         // the vehicle configuration struct does not resolve
         assert_eq!(struct_name(0x5101_9114), None);
     }
