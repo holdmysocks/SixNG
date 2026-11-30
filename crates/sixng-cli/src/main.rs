@@ -970,6 +970,36 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World ambient scenario points (`12b53255`), scenario chaining graphs
+    /// (`1fced0e2` / `9a19b3ae`), and scenario clusters (`cddaba88`) across
+    /// `levels.rpf` `CMapData` resources. Decodes world XYZ + heading (rad),
+    /// 256-bit `CScenarioPoint` flags (`29be262a`, 41 named GTA VI flags),
+    /// `PedRole` & time-of-day override extensions (`5aebfd29`), cluster links
+    /// (`a01d410f`), and GUID-stitched chain edges. With -o writes
+    /// <out>/scenarios/{summary.json,chains.jsonl,clusters.jsonl} plus
+    /// points.jsonl and scenarios.geojson when `--points` or a filter is set.
+    Scenarios {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Case-insensitive substring filter on named CScenarioPoint flag (e.g. SeatedChair, InWater, AllowDrunk).
+        #[arg(long)]
+        flag: Option<String>,
+        /// Case-insensitive substring filter on PedRole (e.g. Guard, GangMember, Staff).
+        #[arg(long)]
+        role: Option<String>,
+        /// Case-insensitive substring filter on scenario_type name or 8-hex hash.
+        #[arg(long)]
+        scenario: Option<String>,
+        /// Also write points.jsonl and scenarios.geojson (enabled automatically with any filter).
+        #[arg(long)]
+        points: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Water system export: the water fog atlas (scattering and extinction,
     /// textures.rpf), the water height map and the shoreline wave grid
     /// (levels.rpf), each placed on its 32 x 66 grid of 512 m cells; the
@@ -4010,6 +4040,38 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let sum = sixng_core::occluders::summarize(&a.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::Scenarios { archive, bbox, flag, role, scenario, points, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::scenarios::Filter {
+                bbox: bbox_arr,
+                flag: flag.clone(),
+                role: role.clone(),
+                scenario: scenario.clone(),
+            };
+            let names = model_names(&ws);
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::scenarios::scan_archive(&a, &entries, &names);
+            if let Some(po) = po {
+                let write_pts = *points || bbox_arr.is_some() || flag.is_some() || role.is_some() || scenario.is_some();
+                let r = sixng_core::scenarios::export_dataset(&a.id, &ds, &filter, write_pts, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::scenarios::summarize(&a.id, &ds, &filter);
                 out.print(&json!({"ok": true, "result": sum}));
             }
         }

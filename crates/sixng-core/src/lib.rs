@@ -98,6 +98,7 @@ pub mod rpf9toc;
 pub mod gamecipher;
 pub mod gameexe;
 pub mod scan;
+pub mod scenarios;
 pub mod sectorgrid;
 pub mod storyflow;
 pub mod storylayouts;
