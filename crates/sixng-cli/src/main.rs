@@ -934,6 +934,21 @@ enum Cmd {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Radio stations, tracklists, song/artist metadata keys and playable audio stream links from the Music (schema 86) and Sounds (schema 166) metadata in audio.rpf: writes <out>/radio/radio.json.
+    Radio {
+        /// Archive (default audio).
+        #[arg(default_value = "audio")]
+        archive: String,
+        /// Output directory.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Case-insensitive regex on station display name, pack name or hex hash.
+        #[arg(long)]
+        station: Option<String>,
+        /// Keep only music tracks that carry song title/artist metadata (cls=12).
+        #[arg(long)]
+        music_only: bool,
+    },
     /// Audio banks (ADAT) in an archive: scan once (index in <work>/index/audio_<archive>.json), then list banks and streams. Stream ids are hashes. A bank shows its container (the bank name hash, from the sound files or the bank list; run `audio-meta` once to record them) and the container's name where the name dictionary has one (`sixng names`); a stream shows its index in the bank and, where it has a name, the name, where it came from (`stored`: the bank's own name tag; `search`: the name search) and its full joaat (`hash`).
     Audio {
         /// Archive (default audio).
@@ -3830,6 +3845,44 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 Some(json!({"banks": c.len(), "from_sounds": containers.values().filter(|m| m.values().any(|n| *n > 0)).count(), "bank_list_entries": list.len(), "names": names, "file": sixng_core::audiometa::containers_path(&ws.work, &a.id)}))
             };
             out.print(&json!({"ok": true, "archive": a.id, "scanned": sel.len(), "decoded": ok, "failed": bad, "linked_to_banks": !banks.is_empty(), "bank_containers": named, "speech_voices": speech, "seconds": t.elapsed().as_secs_f64(), "out": po.join("audio_meta")}));
+        }
+        Cmd::Radio { archive, out: po, station, music_only } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let mut cat = sixng_core::radio::extract_from_archive(&ws.game, &ws.work, &a)?;
+            if *music_only {
+                for st in &mut cat.stations {
+                    for tl in &mut st.tracklists {
+                        tl.tracks.retain(|tr| tr.title_key.is_some());
+                    }
+                    st.tracklists.retain(|tl| !tl.tracks.is_empty());
+                }
+                for tl in &mut cat.orphan_tracklists {
+                    tl.tracks.retain(|tr| tr.title_key.is_some());
+                }
+                cat.orphan_tracklists.retain(|tl| !tl.tracks.is_empty());
+            }
+            if let Some(pat) = station.as_deref() {
+                let re = regex::RegexBuilder::new(pat).case_insensitive(true).build()?;
+                cat.stations.retain(|st| {
+                    st.display_name.as_deref().is_some_and(|s| re.is_match(s))
+                        || st.name.as_deref().is_some_and(|s| re.is_match(s))
+                        || re.is_match(&st.hash)
+                });
+                cat.orphan_tracklists.clear();
+            }
+            let dir = po.join("radio");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("radio.json");
+            sixng_core::atomic::write(&file, serde_json::to_vec_pretty(&cat)?)?;
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "stations_shown": cat.stations.len(),
+                "summary": cat.summary,
+                "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
         }
         Cmd::Audio { archive, rescan, min_seconds, limit } => {
             use sixng_core::audio;
