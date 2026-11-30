@@ -394,6 +394,14 @@ impl VehicleDb {
         None
     }
 
+    /// Non-blocking snapshot of the loaded vehicle table, if ready.
+    pub fn loaded(&self) -> Option<Arc<HashMap<String, Vehicle>>> {
+        match &*self.state.lock().unwrap() {
+            State::Ready(d) => Some(d.clone()),
+            _ => None,
+        }
+    }
+
     pub fn status(&self) -> Option<String> {
         match &*self.state.lock().unwrap() {
             State::Loading(s) => Some(s.clone()),

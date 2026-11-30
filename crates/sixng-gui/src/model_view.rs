@@ -1086,6 +1086,10 @@ pub struct ModelView {
     /// and the arch-fit factor on the whole wheel: [width, fit].
     wheel_xs: (String, Vec<[f32; 2]>),
     pub veh_cfg: Option<usize>,
+    /// Last applied configuration index for the current vehicle, retained when
+    /// the user customizes paint or parts (`veh_cfg = None`) so exports still
+    /// build on top of that base configuration.
+    veh_last_cfg: usize,
     /// Finished wheel loads, each with the rim|tyre key it was asked for:
     /// only the one for the current key is used (an older request can
     /// finish after a newer one was made).
@@ -1446,6 +1450,7 @@ impl ModelView {
             wheel_floor: None,
             wheel_xs: (String::new(), Vec::new()),
             veh_cfg: None,
+            veh_last_cfg: 0,
             wheel_pending: Arc::new(Mutex::new(Vec::new())),
             wheel_key: String::new(),
             wheels: Vec::new(),
@@ -2420,6 +2425,223 @@ impl ModelView {
         Some((file, args))
     }
 
+    /// True when the 3D viewer currently shows the vehicle model `name` (with
+    /// or without `_hi` / `_mid`).
+    pub(crate) fn shows_vehicle(&self, name: &str) -> bool {
+        let want = crate::vehicle_db::model_key(name);
+        !want.is_empty() && self.loaded.as_ref().is_some_and(|l| crate::vehicle_db::model_key(&l.source).eq_ignore_ascii_case(&want))
+    }
+
+    /// Current viewer vehicle customizations (config, custom mod parts,
+    /// primary paint override, wheels toggle, rim & tyre overrides) for both
+    /// Library export (`sixng vehicle`) and Liveries panel export.
+    fn vehicle_export_choice(&self) -> crate::livery_ui::VehicleExportChoice {
+        let db = self.vehicles.loaded();
+        let key = self.loaded.as_ref().map(|l| crate::vehicle_db::model_key(&l.source)).unwrap_or_default();
+        let v = db.as_deref().and_then(|d| crate::vehicle_db::find(d, &key));
+        self.vehicle_export_choice_for(v)
+    }
+
+    fn vehicle_export_choice_for(&self, v: Option<&crate::vehicle_db::Vehicle>) -> crate::livery_ui::VehicleExportChoice {
+        let cfg_idx = self.veh_cfg.unwrap_or(self.veh_last_cfg);
+        let config = v.map_or(cfg_idx, |v| if v.configs.is_empty() { 0 } else { cfg_idx.min(v.configs.len() - 1) });
+        let wheels = self.wheels_on && !self.veh_no_wheels;
+        let mut with = Vec::new();
+        let mut without = Vec::new();
+        let mut paint = None;
+        let mut rim = None;
+        let mut tyre = None;
+        if let Some(v) = v {
+            let c = v.configs.get(config);
+            // Primary paint override when the user picked a colour that differs
+            // from the base configuration's default colour.
+            let default_paint = c
+                .and_then(|c| c.colour)
+                .or_else(|| v.palettes.iter().flatten().map(|p| p.0).find(|col| !crate::vehicle_db::is_placeholder(*col)))
+                .map(srgb_to_linear);
+            let paint_changed = match default_paint {
+                Some(def) => (0..3).any(|k| (self.look.paint[k] - def[k]).abs() > 1e-3),
+                None => self.veh_cfg.is_none(),
+            };
+            if paint_changed {
+                paint = Some(self.look.paint);
+            }
+            // Rim / tyre overrides when the viewer's wheel models differ from
+            // the base configuration's rim/tyre stems.
+            let rim_stem = sixng_core::vehexport::strip_lod_stem(&self.wheel_rim);
+            let cfg_rim = c.and_then(|c| c.rim.as_deref()).map(sixng_core::vehexport::strip_lod_stem);
+            if !rim_stem.is_empty() && cfg_rim.as_deref() != Some(rim_stem.as_str()) {
+                rim = Some(rim_stem);
+            }
+            let tyre_stem = sixng_core::vehexport::strip_lod_stem(&self.wheel_tyre);
+            let cfg_tyre = c.and_then(|c| c.tyre.as_deref()).map(sixng_core::vehexport::strip_lod_stem);
+            if !tyre_stem.is_empty() && cfg_tyre.as_deref() != Some(tyre_stem.as_str()) {
+                tyre = Some(tyre_stem);
+            }
+            // Custom mod parts diff against the base configuration's parts.
+            if let (Some(c), Some(l)) = (c, self.loaded.as_ref().filter(|l| !l.parts.is_empty())) {
+                let archive = l.parts[0].id.split('@').next().unwrap_or("");
+                let ix = self.indexes.lock().unwrap().values().find(|x| x.entries.first().is_some_and(|e| e.id.split('@').next() == Some(archive))).cloned();
+                if let Some(ix) = ix {
+                    let model = l.source.split_whitespace().nth(1).unwrap_or("");
+                    let (_, _, part_names, _, _) = vehicle_part_options(&ix, model, v);
+                    let sel: std::collections::HashSet<u64> = l.selected.iter().copied().collect();
+                    for o in &l.parts {
+                        let Some(names) = part_names.get(&o.off) else { continue };
+                        let in_cfg = names.iter().any(|n| c.parts.contains(n));
+                        if sel.contains(&o.off) {
+                            if !in_cfg {
+                                if let Some(&first) = names.first() {
+                                    with.push(first);
+                                }
+                            }
+                        } else if in_cfg {
+                            for &n in names {
+                                if c.parts.contains(&n) {
+                                    without.push(n);
+                                }
+                            }
+                        }
+                    }
+                    with.sort_unstable();
+                    with.dedup();
+                    without.sort_unstable();
+                    without.dedup();
+                    without.retain(|p| !with.contains(p));
+                }
+            }
+        }
+        crate::livery_ui::VehicleExportChoice { config, with, without, wheels, paint, rim, tyre }
+    }
+
+    /// True when `name` is a known assembled vehicle in the loaded `vehicles.json`
+    /// table (read-only check, no disk writes).
+    pub(crate) fn can_vehicle_export(&self, name: &str) -> bool {
+        let model = crate::vehicle_db::model_key(name);
+        !model.is_empty()
+            && self
+                .vehicles
+                .loaded()
+                .and_then(|db| crate::vehicle_db::find(&db, &model).map(|v| !v.configs.is_empty()))
+                .unwrap_or(false)
+    }
+
+    /// The export of an assembled vehicle (`sixng vehicle <model>`) as the
+    /// viewer shows it (configuration, custom parts, paint, wheels, livery,
+    /// LOD and optional OBJ), or config 0 when not currently open in the 3D
+    /// viewer. Returns `None` for loose vehicle parts or when `vehicles.json`
+    /// has not loaded yet.
+    pub(crate) fn vehicle_export(&self, id: &str, name: &str, out_root: &str, lod: Option<usize>, obj: bool) -> Option<(String, Vec<String>)> {
+        let model = crate::vehicle_db::model_key(name);
+        if model.is_empty() {
+            return None;
+        }
+        let db = self.vehicles.loaded()?;
+        let v = crate::vehicle_db::find(&db, &model)?;
+        if v.configs.is_empty() {
+            return None;
+        }
+        let archive = id.split('@').next().unwrap_or("levels").strip_suffix(".rpf").unwrap_or("levels");
+        let shown = self.shows_vehicle(&model);
+        let choice = if shown {
+            self.vehicle_export_choice_for(Some(v))
+        } else {
+            crate::livery_ui::VehicleExportChoice {
+                wheels: !crate::vehicle_db::is_boat(v.vtype),
+                ..Default::default()
+            }
+        };
+        let livery_file = if shown && !self.livery.livery.stickers.is_empty() {
+            let tmp = Path::new(out_root).join("vehicles").join(format!("{model}.livery.json"));
+            let _ = tmp.parent().map(std::fs::create_dir_all);
+            crate::livery::save(&tmp, &self.livery.livery).ok().map(|()| tmp)
+        } else {
+            let saved = sixng_core::vehlivery::saved_file(Path::new(&self.work), &model);
+            saved.is_file().then_some(saved)
+        };
+        let data = crate::vehicle_db::VehicleDb::path(&self.work);
+        let data = data.is_file().then_some(data);
+        Some(build_vehicle_export_args(&model, archive, out_root, &choice, data.as_deref(), livery_file.as_deref(), lod, obj))
+    }
+}
+
+/// Convert linear RGB `[0..1]` to 6-digit sRGB hex `RRGGBB` (matching
+/// `sixng_core::material::parse_paint`).
+fn linear_to_srgb_hex(c: [f32; 3]) -> String {
+    let ch = |x: f32| -> u8 {
+        let x = x.clamp(0.0, 1.0);
+        let s = if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+        (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    };
+    format!("{:02x}{:02x}{:02x}", ch(c[0]), ch(c[1]), ch(c[2]))
+}
+
+fn build_vehicle_export_args(
+    model: &str,
+    archive: &str,
+    out_root: &str,
+    choice: &crate::livery_ui::VehicleExportChoice,
+    data: Option<&Path>,
+    livery: Option<&Path>,
+    lod: Option<usize>,
+    obj: bool,
+) -> (String, Vec<String>) {
+    let stem = if choice.config > 0 { format!("{model}_cfg{}", choice.config + 1) } else { model.to_string() };
+    let file = match lod {
+        Some(n) if n > 0 => format!("{stem}_lod{n}.glb"),
+        _ => format!("{stem}.glb"),
+    };
+    let out = Path::new(out_root).join("vehicles").join(&file);
+    let mut args: Vec<String> = vec![
+        "vehicle".into(),
+        model.into(),
+        "--archive".into(),
+        archive.into(),
+        "-o".into(),
+        out.display().to_string(),
+        "--tex".into(),
+        "both".into(),
+    ];
+    if choice.config > 0 {
+        args.extend(["--config".into(), choice.config.to_string()]);
+    }
+    if !choice.wheels {
+        args.push("--no-wheels".into());
+    }
+    if !choice.with.is_empty() {
+        args.extend(["--with".into(), choice.with.iter().map(|p| format!("{p:08x}")).collect::<Vec<_>>().join(",")]);
+    }
+    if !choice.without.is_empty() {
+        args.extend(["--without".into(), choice.without.iter().map(|p| format!("{p:08x}")).collect::<Vec<_>>().join(",")]);
+    }
+    if let Some(c) = choice.paint {
+        args.extend(["--paint".into(), linear_to_srgb_hex(c)]);
+    }
+    if let Some(r) = choice.rim.as_deref().filter(|s| !s.is_empty()) {
+        args.extend(["--rim".into(), r.into()]);
+    }
+    if let Some(t) = choice.tyre.as_deref().filter(|s| !s.is_empty()) {
+        args.extend(["--tyre".into(), t.into()]);
+    }
+    if let Some(d) = data {
+        args.extend(["--data".into(), d.display().to_string()]);
+    }
+    if let Some(l) = livery {
+        args.extend(["--livery".into(), l.display().to_string()]);
+    }
+    match lod {
+        None => args.extend(["--lod".into(), "all".into()]),
+        Some(n) if n > 0 => args.extend(["--lod".into(), n.to_string()]),
+        Some(_) => {}
+    }
+    if obj {
+        args.push("--obj".into());
+    }
+    (file, args)
+}
+
+impl ModelView {
+
     /// Character panel: the outfit of the game's outfit list, the body shape
     /// and what the viewer filled in. Returns the query to reload with.
     /// "Animation" for an animal: the clip dictionaries of its species to
@@ -3278,6 +3500,7 @@ impl ModelView {
                 let axle = self.mounts().iter().map(|m| m.1.y).fold(f32::MAX, f32::min);
                 self.veh_applied = key.clone();
                 self.veh_cfg = None;
+            self.veh_last_cfg = 0;
                 self.veh_no_wheels = false;
                 if self.wheel_auto && axle < f32::MAX {
                     // tyre_car_001 has radius 0.79 at unit scale
@@ -3306,6 +3529,7 @@ impl ModelView {
             self.veh_no_wheels = crate::vehicle_db::is_boat(v.vtype)
                 || (!v.configs.is_empty() && v.configs.iter().all(|c| c.rim.is_none()) && v.wheel_scale.is_some_and(|w| w < 0.1) && self.discs().iter().all(|d| d.is_none()));
             self.veh_cfg = None;
+            self.veh_last_cfg = 0;
             if !v.configs.is_empty() {
                 self.apply_config(v, self.cfg_request.filter(|i| *i < v.configs.len()).unwrap_or(0));
             } else {
@@ -3614,6 +3838,7 @@ impl ModelView {
             .collect();
         self.veh_rim_light = sixng_core::vehexport::rim_light_axles(&ring_models);
         self.veh_cfg = Some(i);
+        self.veh_last_cfg = i;
         self.apply_scale(v);
     }
 
@@ -4052,8 +4277,9 @@ impl ModelView {
         self.livery.ed.ready = !self.loading && wheels_in && self.idle_for_model() && self.frames_since_load >= 3;
         // clicks land on the vehicle as it is drawn: doors open, a roof down
         let skin = if self.livery.ed.open { self.joint_mats().1 } else { Vec::new() };
+        let export = self.vehicle_export_choice();
         let Some(l) = &self.loaded else { return false };
-        let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, skin: &skin };
+        let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, export, skin: &skin };
         self.livery.pointer(ui, resp, rect, &self.cam, &l.model, &env)
     }
 
@@ -4974,7 +5200,8 @@ impl ModelView {
         // the Liveries panel floats over the view
         if self.is_vehicle() {
             let cache = self.cache_dir();
-            let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, skin: &[] };
+            let export = self.vehicle_export_choice();
+            let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, export, skin: &[] };
             self.livery.panel(&ctx, rect, &env);
         }
         self.sync_livery(rs);
@@ -10936,6 +11163,58 @@ mod tests {
         let idx = aall.iter().position(|x| x == "--lod").unwrap();
         assert_eq!(aall[idx + 1], "all");
         assert!(!aall.iter().any(|x| x == "--obj"));
+    }
+
+    #[test]
+    fn linear_to_srgb_hex_roundtrips_parse_paint() {
+        let orig = sixng_core::material::parse_paint("c82040").unwrap();
+        let hex = super::linear_to_srgb_hex(orig);
+        assert_eq!(hex, "c82040");
+        assert_eq!(super::linear_to_srgb_hex([0.0, 0.0, 0.0]), "000000");
+        assert_eq!(super::linear_to_srgb_hex([1.0, 1.0, 1.0]), "ffffff");
+    }
+
+    #[test]
+    fn vehicle_export_args_preserve_all_user_choices() {
+        let choice = crate::livery_ui::VehicleExportChoice {
+            config: 2,
+            with: vec![0xdead_beef, 0x0123_4567],
+            without: vec![0x89ab_cdef],
+            wheels: true,
+            paint: Some(sixng_core::material::parse_paint("1040c0").unwrap()),
+            rim: Some("rim_sport_001".into()),
+            tyre: Some("tyre_car_002".into()),
+        };
+        let (file, args) = super::build_vehicle_export_args(
+            "buffalo",
+            "levels",
+            "/tmp/out",
+            &choice,
+            Some(std::path::Path::new("/tmp/work/out/vehicles/vehicles.json")),
+            Some(std::path::Path::new("/tmp/out/vehicles/buffalo.livery.json")),
+            Some(1),
+            true,
+        );
+        assert_eq!(file, "buffalo_cfg3_lod1.glb");
+        let val = |flag: &str| args.iter().position(|x| x == flag).map(|i| args[i + 1].as_str());
+        assert_eq!(args[0], "vehicle");
+        assert_eq!(args[1], "buffalo");
+        assert_eq!(val("--config"), Some("2"));
+        assert_eq!(val("--with"), Some("deadbeef,01234567"));
+        assert_eq!(val("--without"), Some("89abcdef"));
+        assert_eq!(val("--paint"), Some("1040c0"));
+        assert_eq!(val("--rim"), Some("rim_sport_001"));
+        assert_eq!(val("--tyre"), Some("tyre_car_002"));
+        assert_eq!(val("--lod"), Some("1"));
+        assert!(args.iter().any(|x| x == "--obj"));
+        assert!(!args.iter().any(|x| x == "--no-wheels"));
+        assert!(val("--livery").unwrap().ends_with("buffalo.livery.json"));
+
+        let no_w = crate::livery_ui::VehicleExportChoice { wheels: false, ..Default::default() };
+        let (f0, a0) = super::build_vehicle_export_args("dinghy", "levels", "/tmp/out", &no_w, None, None, None, false);
+        assert_eq!(f0, "dinghy.glb");
+        assert!(a0.iter().any(|x| x == "--no-wheels"));
+        assert_eq!(a0.iter().position(|x| x == "--lod").map(|i| a0[i + 1].as_str()), Some("all"));
     }
 
     #[test]

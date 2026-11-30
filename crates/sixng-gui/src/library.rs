@@ -696,6 +696,34 @@ impl Library {
                         ui.checkbox(&mut self.export_obj, "+ OBJ")
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                     });
+                } else if it.is_some_and(|i| i.cat == Cat::Vehicles) && {
+                    let _ = mv.vehicles.get(&mv.game, &mv.work, ui.ctx());
+                    mv.can_vehicle_export(&name)
+                } {
+                    ui.horizontal(|ui| {
+                        let hover = if mv.shows_vehicle(&name) {
+                            format!("Queues a job: the assembled vehicle as shown in the 3D viewer (configuration, parts, paint, wheels, brakes and livery) as a rigged GLB (glTF + textures) in {out_root}/vehicles at the selected LOD level")
+                        } else {
+                            format!("Queues a job: the assembled vehicle (configuration 1 with its parts, wheels, brakes and paint) as a rigged GLB (glTF + textures) in {out_root}/vehicles at the selected LOD level. Open it in the 3D viewer to pick another configuration, parts, paint, wheels or livery first.")
+                        };
+                        if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
+                            if let Some((file, args)) = mv.vehicle_export(id, &name, out_root, self.model_export_lod.as_option(), self.export_obj) {
+                                *act = Some(Action::Job(format!("export {file}"), args));
+                            }
+                        }
+                        egui::ComboBox::from_id_salt("veh_export_lod")
+                            .selected_text(self.model_export_lod.label())
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for choice in ExportLod::CHOICES {
+                                    ui.selectable_value(&mut self.model_export_lod, choice, choice.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("LOD level to export (0 = highest detail / _hi, 3 = lowest poly; All LODs writes one GLB per available level).");
+                        ui.checkbox(&mut self.export_obj, "+ OBJ")
+                            .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
+                    });
                 } else {
                 ui.horizontal(|ui| {
                     let (ids, hover) = match &parts {

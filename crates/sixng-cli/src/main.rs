@@ -658,6 +658,16 @@ enum Cmd {
         /// `-o <file.obj>` to write OBJ + MTL only).
         #[arg(long)]
         obj: bool,
+        /// Override primary body paint colour (sRGB hex RRGGBB or AARRGGBB;
+        /// default: the configuration's colour).
+        #[arg(long)]
+        paint: Option<String>,
+        /// Override wheel rim model name (with or without `_hi` / `_mid`).
+        #[arg(long)]
+        rim: Option<String>,
+        /// Override wheel tyre model name (with or without `_hi` / `_mid`).
+        #[arg(long)]
+        tyre: Option<String>,
     },
     Vehicles {
         /// Archive (default packs).
@@ -3056,7 +3066,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -3085,7 +3095,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: None, lod: lod.clone(), obj: *obj };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj };
             let (decals, left) = match livery {
                 Some(f) => {
                     let f = if f.as_os_str().is_empty() { sixng_core::vehlivery::saved_file(&ws.work, &want) } else { f.clone() };
@@ -3107,10 +3117,11 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             };
             let multi_lod = target_lods.len() > 1;
             let mut results = Vec::with_capacity(target_lods.len());
+            let overrides = sixng_core::vehexport::VehicleExportOverrides { rim: rim.as_deref(), tyre: tyre.as_deref() };
             for &lod_level in &target_lods {
                 eo.lod = export::LodSelection::Only(vec![lod_level]);
                 let target_path = export::LodSelection::glb_path_for_lod(glb, lod_level, multi_lod);
-                let mut r = sixng_core::vehexport::export_vehicle(&a, &ix, v, *config, &with, &without, !*no_wheels, &decals, &target_path, &eo)?;
+                let mut r = sixng_core::vehexport::export_vehicle_with(&a, &ix, v, *config, &with, &without, !*no_wheels, &decals, &overrides, &target_path, &eo)?;
                 if livery.is_some() {
                     r["livery"]["left_out"] = json!(left);
                 }
