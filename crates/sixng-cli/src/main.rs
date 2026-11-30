@@ -1302,6 +1302,18 @@ enum Cmd {
         #[arg(long)]
         masters: bool,
     },
+    /// Decode cutscene timeline events (camera cuts, audio triggers, music cues, 3-mode screen overrides, animated lights, anim/facial/camera clips, fades, hide-entity, weapon-fire, subtitles) across catalogued scene files in <out>/cutscene_events/events.json.
+    CutsceneEvents {
+        /// Archive with the cutscenes.
+        #[arg(long, default_value = sixng_core::cutscene::STORY_ARCHIVE)]
+        archive: String,
+        /// Output directory.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Case-insensitive regex on scene name or scene file id.
+        #[arg(long)]
+        scene: Option<String>,
+    },
     /// Build the Scenes dialogue index from verified local occurrences and GXT tables.
     SceneDialogue {
         /// Local JSON with verified occurrence records.
@@ -2525,6 +2537,35 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 o["scenes"] = json!(sel.iter().take(take).collect::<Vec<_>>());
             }
             out.print(&o);
+        }
+        Cmd::CutsceneEvents { archive, out: po, scene } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let re = scene.as_deref().map(|pat| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
+            let (scenes_out, totals, event_types) = sixng_core::cutscene_events::extract_archive_events(&ws.work, &a, re.as_ref())?;
+            let dir = po.join("cutscene_events");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join("events.json");
+            sixng_core::atomic::write(
+                &file,
+                serde_json::to_vec_pretty(&json!({
+                    "archive": a.id,
+                    "totals": totals,
+                    "event_types": event_types,
+                    "scenes": scenes_out,
+                }))?,
+            )?;
+            let mut top: Vec<(&String, &usize)> = event_types.iter().collect();
+            top.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            let top_types: Vec<_> = top.into_iter().take(15).map(|(k, &v)| json!({"type": k, "count": v})).collect();
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "totals": totals,
+                "top_event_types": top_types,
+                "file": file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
         }
         Cmd::SceneDialogue { input, text_table, out: path } => {
             let default = ws.work.join("scene_dialogue.json");

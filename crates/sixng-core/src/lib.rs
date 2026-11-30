@@ -3,6 +3,7 @@ pub mod anim;
 pub mod atomic;
 pub mod fragphys;
 pub mod cutscene;
+pub mod cutscene_events;
 pub mod audio;
 pub mod audiometa;
 pub mod radio;
