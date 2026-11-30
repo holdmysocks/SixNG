@@ -2048,7 +2048,7 @@ mod tests {
         let bone = crate::meta7a::joaat("FB_Tongue00");
         // Build a minimal RIG0 program: ch4 shifts X by +0.1, ch5 shifts Z by +0.2.
         let mut prog = Vec::new();
-        for x in [2u16, 0, 0, 0, 2, 0, 0, 2, 1, 0] {
+        for x in [2u16, 0, 0, 0, 2, 0, 2, 2, 1, 2] {
             prog.extend(x.to_le_bytes());
         }
         for x in [0.1f32, 0.0, 0.0, 0.0, 0.0, 0.2] {

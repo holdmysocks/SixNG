@@ -400,24 +400,35 @@ impl Rig {
                     }
                 }
                 0x86 => {
-                    // additive pass: (track register, weight register) entries,
-                    // translations, then scales (track += weight * delta), then
-                    // rotations (q = q * delta^weight)
+                    // additive pass: (src, weight, dst) entries (6 bytes each),
+                    // translations, then scales (dst = src + weight * delta),
+                    // then rotations (dst = src * delta^weight). Even when
+                    // weight == 0, dst still receives src (e.g. initializing
+                    // garment accumulator registers from constant zero/identity
+                    // registers without clobbering src).
                     let (nt, ns, nq) = (h(o) as usize, h(o + 2) as usize, h(o + 4) as usize);
                     let n = nt + ns + nq;
                     let mut d = o + 8 + 6 * n;
                     for i in 0..n {
-                        let (tr, wr) = (h(o + 8 + 6 * i), h(o + 8 + 6 * i + 2));
+                        let (src, wr, dst) = (h(o + 8 + 6 * i), h(o + 8 + 6 * i + 2), h(o + 8 + 6 * i + 4));
                         let rot = i >= nt + ns;
                         let wv = r.s(wr);
-                        if wv != 0.0 {
-                            if rot {
-                                let q: Quat = r.g(tr);
-                                r.p(tr, &qmul(q, qpow([f(d), f(d + 4), f(d + 8), f(d + 12)], wv)));
+                        if rot {
+                            let q: Quat = r.g(src);
+                            let out = if wv != 0.0 {
+                                qmul(q, qpow([f(d), f(d + 4), f(d + 8), f(d + 12)], wv))
                             } else {
-                                let v: [f32; 3] = r.g(tr);
-                                r.p(tr, &std::array::from_fn::<f32, 3, _>(|j| v[j] + wv * f(d + 4 * j)));
-                            }
+                                q
+                            };
+                            r.p(dst, &out);
+                        } else {
+                            let v: [f32; 3] = r.g(src);
+                            let out = if wv != 0.0 {
+                                std::array::from_fn::<f32, 3, _>(|j| v[j] + wv * f(d + 4 * j))
+                            } else {
+                                v
+                            };
+                            r.p(dst, &out);
                         }
                         d += if rot { 16 } else { 12 };
                     }
@@ -1522,7 +1533,7 @@ mod tests {
         let bones = vec![bone(0, "root", None, 0.0, id), bone(1, "parent", Some(0), 1.0, id), bone(2, "child", Some(1), 1.1, [h, 0.0, 0.0, h])];
         // one additive pass: scale of "parent" (registers 1..3) += weight (register 0) * (0, 0, 2)
         let mut prog = Vec::new();
-        for x in [0u16, 1, 0, 0, 1, 0, 0] {
+        for x in [0u16, 1, 0, 0, 1, 0, 1] {
             prog.extend(x.to_le_bytes());
         }
         for x in [0f32, 0.0, 2.0] {
@@ -1556,7 +1567,7 @@ mod tests {
         let bones = vec![bone(0, "root", None, 0.0), bone(1, "SKEL_Head", Some(0), 1.0), bone(2, "BM_Head", Some(1), 1.0), bone(3, "FB_Earring_R_Root", Some(1), 1.1), bone(4, "TGT_R_Earring", Some(3), 1.2)];
         // scale of BM_Head += weight * (0, 0, 2)
         let mut prog = Vec::new();
-        for x in [0u16, 1, 0, 0, 1, 0, 0] {
+        for x in [0u16, 1, 0, 0, 1, 0, 1] {
             prog.extend(x.to_le_bytes());
         }
         for x in [0f32, 0.0, 2.0] {
@@ -1580,7 +1591,7 @@ mod tests {
         // (reg 2..5): axis 0 (ch 4, reg 0) shifts X by +0.1, axis 1 (ch 5, reg 1)
         // shifts Z by +0.2.
         let mut prog = Vec::new();
-        for x in [2u16, 0, 0, 0, 2, 0, 0, 2, 1, 0] {
+        for x in [2u16, 0, 0, 0, 2, 0, 2, 2, 1, 2] {
             prog.extend(x.to_le_bytes());
         }
         for x in [0.1f32, 0.0, 0.0, 0.0, 0.0, 0.2] {
@@ -1698,7 +1709,7 @@ mod tests {
         // Rig 1 (GarmentSurface): writes GM_Chest.translation += input(7) * (0, 0.05, 0)
         let make_add = |in_hash: u32, bone_name: &str, dv: [f32; 3]| {
             let mut prog = Vec::new();
-            for x in [0u16, 1, 0, 0, 1, 0, 0] {
+            for x in [1u16, 0, 0, 0, 1, 0, 1] {
                 prog.extend(x.to_le_bytes());
             }
             for x in dv {
@@ -1717,6 +1728,50 @@ mod tests {
         // GM_Chest_Child inherited Y = 0.15 and sits at Z = 1.1 + 0.2 = 1.3
         let m1 = mats[1].expect("GM_Chest_Child inherited movement");
         assert!((m1[13] - 0.15).abs() < 1e-5 && (m1[14] - 1.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn additive_0x86_writes_to_dst_without_clobbering_src() {
+        // Mirrors garment shape rigs (e.g. TorsoRegularOpen_Jackets_Garment_Shapes_Male):
+        // reg 0..4 = constant identity quat [0, 0, 0, 1] loaded by 0x85;
+        // reg 4 = weight 0.0, reg 5 = weight 1.0;
+        // 0x86 copies/accumulates from src=0 into two separate destinations dst=6 and dst=10
+        // without mutating constant src=0.
+        let mut prog = Vec::new();
+        // block 0: 0x85 loads [0, 0, 0, 1] into regs 0..4
+        let b0 = prog.len();
+        for x in [0u16, 4] {
+            prog.extend(x.to_le_bytes());
+        }
+        for x in [0.0f32, 0.0, 0.0, 1.0] {
+            prog.extend(x.to_le_bytes());
+        }
+        // block 1: 0x86 with 0 t, 0 s, 2 q:
+        //   entry 0: src=0, wr=5 (weight 1.0), dst=6, delta = 90 deg around Z
+        //   entry 1: src=0, wr=4 (weight 0.0), dst=10, delta = 90 deg around X
+        let b1 = prog.len();
+        for x in [0u16, 0, 2, 0, 0, 5, 6, 0, 4, 10] {
+            prog.extend(x.to_le_bytes());
+        }
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        for x in [0.0f32, 0.0, s, s, s, 0.0, 0.0, s] {
+            prog.extend(x.to_le_bytes());
+        }
+        let h_a = joaat("GM_A");
+        let h_b = joaat("GM_B");
+        let rig = Rig {
+            registers: 14,
+            inputs: HashMap::from([(1, 4), (2, 5)]),
+            bone_in: vec![],
+            bone_out: vec![Channel { t: 1, reg: 6, hash: h_a }, Channel { t: 1, reg: 10, hash: h_b }],
+            blocks: vec![(0x85, b0, b1), (0x86, b1, prog.len())],
+            prog,
+        };
+        let out = rig.run(&HashMap::new(), &HashMap::from([(1, 0.0), (2, 1.0)]));
+        // dst=6 received 90 deg around Z
+        assert!((out[0].1[2] - s).abs() < 1e-5 && (out[0].1[3] - s).abs() < 1e-5, "{:?}", out[0].1);
+        // dst=10 received clean identity [0, 0, 0, 1] (src=0 was NOT clobbered by entry 0 and weight 0 still copied src -> dst!)
+        assert!((out[1].1[0]).abs() < 1e-5 && (out[1].1[1]).abs() < 1e-5 && (out[1].1[2]).abs() < 1e-5 && (out[1].1[3] - 1.0).abs() < 1e-5, "{:?}", out[1].1);
     }
 
     #[test]
