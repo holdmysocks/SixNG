@@ -436,12 +436,17 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
                 let st = mat["occlusionTexture"]["strength"].clone();
                 mat["occlusionTexture"] = json!({"index": textures.len() - 1, "strength": st});
             }
-            // {"uri": …} textures of KHR_materials_diffuse_transmission (skin translucency).
-            for key in ["diffuseTransmissionTexture", "diffuseTransmissionColorTexture"] {
-                if let Some(uri) = mat["extensions"]["KHR_materials_diffuse_transmission"][key]["uri"].as_str().map(|u| u.to_string()) {
+            // {"uri": …} textures inside KHR_materials_* extensions.
+            for (ext, key) in [
+                ("KHR_materials_diffuse_transmission", "diffuseTransmissionTexture"),
+                ("KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture"),
+                ("KHR_materials_clearcoat", "clearcoatTexture"),
+                ("KHR_materials_iridescence", "iridescenceThicknessTexture"),
+            ] {
+                if let Some(uri) = mat["extensions"][ext][key]["uri"].as_str().map(|u| u.to_string()) {
                     images.push(json!({"uri": uri}));
                     textures.push(json!({"source": images.len() - 1}));
-                    mat["extensions"]["KHR_materials_diffuse_transmission"][key] = json!({"index": textures.len() - 1});
+                    mat["extensions"][ext][key] = json!({"index": textures.len() - 1});
                 }
             }
             // "emissiveTexture": "base" = light with the base-colour texture;
@@ -842,6 +847,37 @@ mod tests {
         ]);
         assert_eq!(extensions_used(&mats), vec!["KHR_materials_emissive_strength".to_string()]);
         assert!(extensions_used(&json!([{"name": "a"}])).is_empty());
+    }
+
+    #[test]
+    fn pbr_extension_textures_resolve_to_indices() {
+        let prim = TriPrim {
+            name: "p".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None, tangents: None, uvs: vec![], colors: None, colors1: None, regions: None, tint: None,
+            indices: vec![0, 1, 2], material: Some(0), joints: None, weights: None, joints1: None, weights1: None, morphs: vec![],
+        };
+        let mats = vec![Material {
+            name: "irid_cc".into(),
+            base_color_uri: None,
+            normal_uri: None,
+            gltf: json!({
+                "extensions": {
+                    "KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatTexture": {"uri": "textures/cc.png"}},
+                    "KHR_materials_iridescence": {"iridescenceFactor": 1.0, "iridescenceThicknessTexture": {"uri": "textures/ir.png"}},
+                }
+            }),
+            extras: json!({}),
+        }];
+        let glb = mesh_glb("m", &[NodeGroup { name: "g".into(), prims: vec![prim] }], &mats, &[], json!({}));
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let exts = &doc["materials"][0]["extensions"];
+        assert_eq!(exts["KHR_materials_clearcoat"]["clearcoatTexture"]["index"], 0);
+        assert_eq!(exts["KHR_materials_iridescence"]["iridescenceThicknessTexture"]["index"], 1);
+        assert_eq!(doc["images"][0]["uri"], "textures/cc.png");
+        assert_eq!(doc["images"][1]["uri"], "textures/ir.png");
+        assert_eq!(doc["extensionsUsed"], json!(["KHR_materials_clearcoat", "KHR_materials_iridescence"]));
     }
 
     #[test]

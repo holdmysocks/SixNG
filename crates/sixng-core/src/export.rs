@@ -2313,7 +2313,8 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         gltf: if is_hidden(s, st) {
             crate::material::gltf_fields(&classify_shader(s, st), false)
         } else {
-            let mut g = crate::material::gltf_fields(&classify_shader(s, st), st.base.is_some() && !is_paint(s, st));
+            let cls = classify_shader(s, st);
+            let mut g = crate::material::gltf_fields(&cls, st.base.is_some() && !is_paint(s, st));
             // Lamps, neon, screens: the emissive shaders (`standard_emissive`,
             // `standard_emissive_layer` …, by recovered name) sit in any
             // render bucket; their colour map is what lights up.
@@ -2325,7 +2326,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             // shows (lamp bulbs, not the whole lamp unit). One whose
             // `emissivetex` did not decode does not light at all: its colour
             // map is not the light.
-            match lit_source(s, st, &classify_shader(s, st)) {
+            match lit_source(s, st, &cls) {
                 Some(EmissiveSource::Map) => g["emissiveTexture"] = serde_json::json!({"uri": st.emissive.clone()}),
                 Some(EmissiveSource::Missing) => {
                     if let Some(o) = g.as_object_mut() {
@@ -2358,6 +2359,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 g["pbrMetallicRoughness"]["metallicFactor"] = serde_json::json!(1.0);
                 g["pbrMetallicRoughness"]["roughnessFactor"] = serde_json::json!(1.0);
             }
+            crate::material::apply_pbr_extensions(s, &cls, &st.entries, &mut g);
             g
         },
         extras: {

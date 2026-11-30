@@ -61,6 +61,11 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
     ("298c4c0f", "standard_glass_breakable_dirt", "glass", "exterior window panes"),
     ("653582a4", "standard_glass_breakable_sticker", "glass", "exterior glass"),
     ("6a817597", "standard_glass_breakable", "glass", "interior glass, curtains, doors"),
+    ("8f4813d5", "standard_blur_transmission", "glass", "frosted / blurred transmissive glass (Beer-Lambert absorption, PBR model 28)"),
+    ("5c884b59", "standard_glass", "glass", "architectural / prop glass"),
+    ("2fe574a4", "standard_glass_fp", "glass", "first-person glass"),
+    ("706a491e", "standard_alpha_looking_glass", "glass", "looking-glass / lens alpha surface"),
+    ("9a1c2a40", "standard_looking_glass_tube", "glass", "glass tube / optic"),
     ("656a1cdb", "standard_alpha_liquid_open_vessel", "glass", "bottles and drinking glasses"),
     ("12839ca7", "standard_alpha_liquid_open_vessel_opaque_liquid", "glass", "drinking glasses with liquid"),
     ("9ceb543e", "standard_alpha_liquid_opaque_liquid", "glass", "cups with liquid"),
@@ -71,13 +76,70 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
     ("d9ec330c", "standard_alpha_inst", "alpha", "forward alpha, instanced (light-bulb glass among others)"),
     ("d5a93b6f", "standard_alpha_secmo", "alpha", "forward alpha: glass, sheer cloth"),
     ("5b775918", "standard_anisotropy_dirt_alpha", "alpha", "forward alpha with anisotropic highlights and a dirt layer (phone screens among others)"),
-    // emissive
+    ("fd9f54f8", "standard_iridescence_alpha", "alpha", "forward alpha with thin-film iridescence (iridescencetex)"),
+    ("f5c9d271", "standard_diffraction_alpha", "alpha", "forward alpha with diffraction grating highlights (diffractiontex)"),
+    // emissive (all 25 retail non-vehicle emissive shaders)
+    ("f119f925", "standard_emissive_layer", "emissive", "emissive layer: lamps, neon, lit panels (emissivetex)"),
+    ("4035d47e", "standard_emissive_layer_dirt", "emissive", "emissive layer with dirt overlay (emissivetex)"),
+    ("b755d549", "standard_emissive_layer_inst", "emissive", "emissive layer, instanced (emissivetex)"),
+    ("00b1ecac", "standard_emissive", "emissive", "self-lit surface (colour map is the light)"),
+    ("416806db", "standard_emissive_animated", "emissive", "animated emissive display / screen (emissiveanimatedtexture)"),
+    ("0caa248e", "standard_emissive_animated_inst", "emissive", "animated emissive display, instanced"),
+    ("6dbece2e", "standard_emissive_layer_wind_batch", "emissive", "emissive layer with wind sway, batched"),
+    ("933eb8b3", "standard_emissive_layer_batch", "emissive", "emissive layer, batched"),
+    ("9a410d39", "standard_emissive_animated_3lyr", "emissive", "three-layer animated emissive display"),
+    ("b8916043", "ped_standard_emissive_layer_alpha", "emissive", "ped forward-alpha emissive layer"),
+    ("59c1d684", "standard_emissive_animated_bones", "emissive", "bone-driven animated emissive surface"),
+    ("2e920e9f", "ped_standard_emissive_layer", "emissive", "ped emissive accessory / lit trim"),
+    ("3f3cfce0", "standard_emissive_layer_wind_inst", "emissive", "emissive layer with wind sway, instanced"),
+    ("87939bcc", "standard_emissive_animated_distortion", "emissive", "animated emissive surface with distortion"),
+    ("6cc7e09f", "ped_standard_emissive_layer_alpha_secmo", "emissive", "ped forward-alpha emissive layer with secondary motion"),
+    ("c6524e8b", "standard_emissive_layer_pxm", "emissive", "emissive layer with parallax mapping"),
+    ("dfb25ab6", "standard_emissive_layer_secmo", "emissive", "emissive layer with secondary motion"),
+    ("a6d10e69", "standard_emissive_layer_batch_underwater", "emissive", "underwater batched emissive layer"),
+    ("3e29e9ac", "ped_standard_emissive_layer_secmo", "emissive", "ped emissive layer with secondary motion"),
     ("faec4fc8", "signs_emissive", "emissive", "digital signs / screens (one colour map, which is the light)"),
     ("60643f2e", "signs_emissive_inst", "emissive", "digital signs, instanced (traffic-light counters among others)"),
     ("f5ba53da", "standard_emissive_lightmap_v2", "emissive", "baked lightmap overlay (emissivetex)"),
     ("3bc8ac60", "standard_emissive_lightmap", "emissive", "baked lightmap overlay (emissivetex)"),
     ("3a09c775", "standard_emissive_layer_pxm_inst", "emissive", "emissive layer, parallax, instanced: LED lights and panels (emissivetex)"),
     ("db8b21bd", "standard_emissive_layer_alpha", "emissive", "forward alpha with an emissive layer: glass railings, door glass (emissivetex)"),
+    // building parallax interior-mapping cubemap windows
+    ("281e9287", "standard_2lyr_interior", "opaque", "building two-layer parallax interior-mapping cubemap window (interiordiffusemap + interiorlayerdiffusemap)"),
+    ("4dbcaecb", "standard_2lyr_pxm_interior", "opaque", "building two-layer parallax interior-mapping cubemap window with PXM facade"),
+    ("b77d4c90", "standard_interior", "opaque", "building single-layer parallax interior-mapping cubemap window"),
+    // clearcoat, flakes, glints, sheen, anisotropy, iridescence, diffraction, retroreflection
+    ("a65e1613", "standard_clearcoat", "opaque", "deferred clearcoat surface (clearcoattex, PBR model 1)"),
+    ("e13719b7", "standard_clearcoat_dirt", "opaque", "deferred clearcoat surface with dirt overlay"),
+    ("67a3558f", "standard_clearcoat_flakes", "opaque", "clearcoat with procedural metallic flakes (flakecoverage/flakesize/flakeorientation)"),
+    ("0ba8f32e", "standard_clearcoat_glints", "opaque", "clearcoat with micro-glints (PBR model 17)"),
+    ("b94578b1", "standard_clearcoat_glints_dirt", "opaque", "clearcoat with micro-glints and dirt overlay"),
+    ("3f458371", "standard_clearcoat_diffraction", "opaque", "clearcoat with diffraction grating (PBR model 14)"),
+    ("84027b84", "standard_fabric", "opaque", "cloth / fabric sheen surface (clothsheenblend/clothsheencolor, PBR model 7)"),
+    ("08cda4e3", "standard_fabric_secmo", "opaque", "cloth / fabric sheen surface with secondary motion"),
+    ("7764fd1c", "standard_fabric_dirt_secmo", "opaque", "cloth / fabric sheen with dirt and secondary motion"),
+    ("882980f7", "standard_2lyr_fabric", "opaque", "two-layer cloth / fabric sheen surface"),
+    ("d90edbb5", "standard_cloth", "opaque", "cloth surface with sheen"),
+    ("55f95227", "standard_cloth_secmo", "opaque", "cloth surface with secondary motion"),
+    ("7dd2a845", "ped_standard_cloth", "opaque", "ped cloth surface with sheen"),
+    ("07a9e517", "ped_standard_sheen_iridescence", "opaque", "ped fabric with sheen and thin-film iridescence (PBR model 20)"),
+    ("7d49797c", "standard_anisotropy", "opaque", "anisotropic metal / brushed surface (anisotex, PBR model 2)"),
+    ("d97ffa77", "standard_anisotropy_dirt", "opaque", "anisotropic surface with dirt overlay"),
+    ("34daf7cd", "standard_fabric_anisotropy", "opaque", "anisotropic silk / satin fabric (PBR model 18)"),
+    ("d8d814c7", "standard_fabric_anisotropy_dirt", "opaque", "anisotropic fabric with dirt overlay"),
+    ("19dedd19", "standard_fabric_anisotropy_secmo", "opaque", "anisotropic fabric with secondary motion"),
+    ("91fa3873", "standard_2lyr_fabric_anisotropy_secmo", "opaque", "two-layer anisotropic fabric with secondary motion"),
+    ("75d099a3", "standard_iridescence", "opaque", "thin-film iridescent surface (iridescencetex, PBR model 3)"),
+    ("077f46c1", "standard_iridescence_dirt", "opaque", "thin-film iridescent surface with dirt overlay"),
+    ("7d57dc17", "standard_iridescence_decal_hbb_ground", "decal", "ground oil-slick / iridescent height-blended decal"),
+    ("d00219c7", "ped_standard_iridescence", "opaque", "ped iridescent material (iridescencetex, PBR model 3)"),
+    ("5f562f3f", "standard_diffraction", "opaque", "diffraction grating surface (diffractiontex, PBR model 11)"),
+    ("0b3ca885", "standard_2lyr_retroreflection_decal_blend", "decal", "retro-reflective two-layer road/sign decal (PBR model 9)"),
+    ("06455782", "standard_retroreflection", "opaque", "retro-reflective signage / markings (retroreflectiontexture, PBR model 9)"),
+    ("4f180c2f", "standard_retroreflection_decal_blend", "decal", "retro-reflective blended decal (PBR model 9)"),
+    ("d79c18cc", "standard_retroreflection_decal_hbb", "decal", "retro-reflective height-blended decal (PBR model 9)"),
+    ("648698bb", "standard_retroreflection_batch", "opaque", "retro-reflective surface, batched (PBR model 9)"),
+    ("67aa0bdf", "prop_batch_retroreflection", "opaque", "retro-reflective prop, batched (PBR model 9)"),
     // water
     ("7f3a6aa9", "water_micro_geom", "water", "water surface"),
     ("97596162", "standard_alpha_water", "water", "fountain / VFX water"),
@@ -106,11 +168,29 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
     ("cd8ceb5e", "standard_2lyr_ground", "terrain_multilayer", "vertex-blended multilayer: ground, walls, interiors (12 params)"),
     ("4f0b809b", "standard_2lyr_pxm_decal_ground", "terrain_multilayer", "vertex-blended multilayer: ground, walls, interiors (12 params)"),
     ("b217b263", "standard_2lyr_pxm", "terrain_multilayer", "vertex-blended multilayer: ground, walls, interiors (12 params)"),
-    // other
-    ("255417c3", "trees_standard_wind", "cutout", "vegetation"),
+    // vegetation and foliage
+    ("255417c3", "trees_standard_wind", "cutout", "vegetation foliage with wind sway (compact 3-target G-buffer)"),
+    ("3b403319", "trees_standard", "cutout", "vegetation foliage"),
+    ("f027c753", "trees_standard_vehicle_clip_wind", "cutout", "vegetation foliage with vehicle clipping and wind"),
+    ("99578c79", "trees_standard_underwater", "cutout", "underwater aquatic foliage"),
+    ("7776f39c", "trees_camera_facing_wind", "cutout", "camera-facing foliage cards with wind"),
+    ("eaa102e6", "trees_standard_frag", "cutout", "breakable / fragment foliage"),
+    ("40be6a4d", "trunk_wind", "opaque", "tree trunk / bark with wind sway"),
+    ("ffd43c48", "grass_batch_underwater", "cutout", "underwater batched grass / kelp"),
+    // peds, eyes, skin, clothing and animals
     ("e05f1a42", "distance_map", "decal", "road signs"),
-    ("89a1cf72", "ped_standard_eye", "opaque", "ped eyes"),
-    ("379efcef", "ped_standard_head", "opaque", "ped head / skin"),
+    ("89a1cf72", "ped_standard_eye", "opaque", "ped eyes (cornea Snell refraction 1/1.33, iris parallax, sclera bloodshot, PBR model 21)"),
+    ("0b220a0d", "ped_standard_eye_cap_decal", "decal", "ped eye tear-meniscus straight-alpha wet overlay"),
+    ("379efcef", "ped_standard_head", "opaque", "ped head / skin (materialctexture Overlay contrast, 3-channel dynamic wrinkle arrays, 0814a7fc bloodflow, PBR model 29)"),
+    ("210fbc6a", "ped_standard_skin", "opaque", "ped body skin (PBR model 29)"),
+    ("8d69edab", "ped_standard_lod_skin", "opaque", "ped body skin, low LOD (PBR model 29)"),
+    ("295b85a9", "ped_standard_animal", "opaque", "animal body / coat surface"),
+    ("d5ed50f4", "ped_standard_muv", "opaque", "ped clothing multi-UV layered fabric"),
+    ("ea8d09d0", "ped_standard_lod_muv", "opaque", "ped clothing multi-UV layered fabric, low LOD"),
+    ("39ddb9ca", "ped_standard_muv_secmo", "opaque", "ped clothing multi-UV layered fabric with secondary motion"),
+    ("c78a3e26", "ped_standard_muv_cutout", "cutout", "ped clothing multi-UV layered fabric with alpha cutout"),
+    ("7574b09b", "ped_standard", "opaque", "ped single-layer surface"),
+    ("76c45dd8", "ped_standard_lod", "opaque", "ped single-layer surface, low LOD"),
 ];
 
 /// What each known texture parameter slot holds. Roles marked "likely" come
@@ -136,7 +216,29 @@ pub const SLOTS: &[(&str, &str)] = &[
     ("fb03ae36", "vehicle mask pack (green-dominant)"),
     ("19df25d7", "vehicle material palette (128x256 RGBA8 colour bands, one texture shared by the two-layer vehicle shaders; how it is indexed is not decoded, so it is never a base colour)"),
     ("8e0d63ee", "emissive map (emissivetex: the lit parts of a lamp or panel)"),
+    ("e5b043d3", "animated emissive map (emissiveanimatedtexture)"),
     ("2c8d7182", "tint palette (embedded in the model: rows of RGBA8 colours, picked per instance by the placement tint row)"),
+    ("dc7cd7b2", "clearcoat map (clearcoattex, RGBA: clearcoat normal / roughness / mask)"),
+    ("4a9601ba", "thin-film iridescence thickness map (iridescencetex, linear R channel: thickness = thinfilmmaxthickness * R^thinfilmthicknessexponent)"),
+    ("7e180823", "diffraction grating direction map (diffractiontex, linear RG tangent direction)"),
+    ("25598509", "anisotropy direction / strength map (anisotex)"),
+    ("d9511328", "retro-reflection intensity mask (retroreflectiontex, linear R: non-zero switches GBuffer0.A to PBR model 9)"),
+    ("decba2cd", "retro-reflection intensity mask (retroreflectiontexture, linear R)"),
+    ("17d3b5c2", "building parallax interior room cubemap (interiordiffusemap, TextureCube with calibrated corner mip-bias sentinel)"),
+    ("6994ef3f", "building parallax interior mid-plane cubemap (interiorlayerdiffusemap, curtains / blinds / furniture layer)"),
+    ("633aef4d", "building parallax interior mask atlas (interiordiffusemaskmap, 2x2 room quadrant RGBA)"),
+    ("12f4ebeb", "ped head material-C map (materialctexture, RGB: R/G SSS-cavity weight, B Photoshop Overlay micro-cavity contrast)"),
+    ("0814a7fc", "ped head 3-channel wrinkle stretch/compression bloodflow mask (RGB paired with the 3 active facial wrinkle channels)"),
+    ("150ee289", "glass refraction normal map (refractionbumptexture, linear RG)"),
+    ("2f4646cf", "legacy extinction LUT slot (extinctionlut; unused in retail vehicle/blur glass PS, superseded by analytical Beer-Lambert constants)"),
+    ("1ab4ab97", "cracked vehicle glass diffuse/opacity swap map (replaces diffusetex when window damage bit is set)"),
+    ("49b14848", "cracked vehicle glass normal swap map (replaces bumptex RG when window damage bit is set)"),
+    ("1ec9b02b", "cracked vehicle glass specular/roughness swap map (replaces speculartex RGA when window damage bit is set)"),
+    ("eb05325e", "cracked vehicle glass refraction normal swap map (replaces refractionbumptexture RG when window damage bit is set)"),
+    ("d9005af0", "water surface oil-slick thin-film iridescence map (surfacedetailiridescence)"),
+    ("8fc59620", "water surface flow map (flowtexture)"),
+    ("eea16b15", "water height map (waterheighttexture)"),
+    ("e0548ad3", "water surface map (watersurfacemaptexture)"),
 ];
 
 /// Slots whose meaning depends on the shader: (shader hash, param hash, role).
@@ -149,6 +251,16 @@ pub const SHADER_SLOTS: &[(&str, &str, &str)] = &[
     // weapon pixel program (0xFD0 abrasion tail): speculartex.B compared against
     // abrasionthreshold +/- abrasionthresholdrange drives metallic/roughness/albedo/height abrasion wear.
     ("e68a4a98", "c6f46e79", "weapon spec map (speculartex), linear: B is the abrasion wear mask (smoothstepped against abrasionthreshold +/- abrasionthresholdrange)"),
+    // ped eye (`ped_standard_eye`, `PS_DeferredPedTexturedNC`):
+    ("89a1cf72", "c8e8c282", "eye base colour (diffusetex, sRGB RGB) and cornea dome height / iris mask (A: iris blend = saturate(2*A), Snell refraction activates at A > 0.05)"),
+    ("89a1cf72", "c6f46e79", "eye spec map (speculartex, linear): only G (roughness) is sampled; R/B/A are unread"),
+    ("89a1cf72", "739e3d0d", "eye detail/sclera map (speculartex2, linear): R * eyewetness micro-detail mask, G * 16 detail region index, B sclera bloodshot/vein mask (lerps scleracolorvalue -> 0701602c)"),
+    // ped eye tear-meniscus decal (`ped_standard_eye_cap_decal`, `PS_DeferredPedDecalTextured`):
+    ("0b220a0d", "c8e8c282", "tear-meniscus overlay colour (sRGB RGB) and straight-alpha blend opacity (A)"),
+    ("0b220a0d", "c6f46e79", "tear-meniscus spec map (speculartex, linear): R metalness, G wetness roughness, B porosity/cavity"),
+    // ped head (`ped_standard_head`, `PS_DeferredPedTexturedNC`):
+    ("379efcef", "12f4ebeb", "head material-C map (materialctexture): B is Photoshop Overlay micro-cavity contrast on diffusetex (0.5 = identity), R * lerp(1, G, s) modulates SSS/cavity"),
+    ("379efcef", "0814a7fc", "head 3-channel dynamic wrinkle stretch/compression bloodflow mask (RGB paired with the 3 active wrinkle normal slices)"),
     // ped skin (`ped_standard_skin`, `ped_standard_lod_skin`): the two spec
     // maps of the wardrobe material asset (see `skinspec`), channels as the
     // skin pixel program (`PS_DeferredPedTexturedNC`) reads them.
@@ -156,6 +268,8 @@ pub const SHADER_SLOTS: &[(&str, &str, &str)] = &[
     ("210fbc6a", "739e3d0d", "skin detail map (speculartex2) from the wardrobe material asset, linear: R detail strength mask, G skin region (high nibble, 0-15) that picks the detail-normal / detail-control atlas layer through a per-draw table"),
     ("8d69edab", "c6f46e79", "skin spec map (speculartex) from the wardrobe material asset, linear, read from the skin pixel program: R translucency mask (sat(R - constant) goes to a G-buffer target of its own; non-zero only on thin parts such as fingers), G roughness (stored as 1 - roughness after overlays, detail and specular anti-aliasing), B occlusion (lerp(1, B, strength), 6 bits in the G-buffer)"),
     ("8d69edab", "739e3d0d", "skin detail map (speculartex2) from the wardrobe material asset, linear: R detail strength mask, G skin region (high nibble, 0-15) that picks the detail-normal / detail-control atlas layer through a per-draw table"),
+    // vehicle license plate (`standard_vehicle_2lyr_licenseplate`, `PS_TexturedDeferred`):
+    ("0b11a70e", "d9511328", "license plate retro-reflection mask (retroreflectiontex, linear R): non-zero overrides GBuffer0.A shading model to 9 (RETROREFLECTION) and writes R to GBuffer2.A"),
 ];
 
 /// Slot role for a slot as one shader uses it, else the generic role.
@@ -243,6 +357,8 @@ pub fn classify(name_hash: &str, flags: &[u8]) -> Value {
     } else {
         Value::Null
     };
+    let shader_name = fam.map(|f| f.1).or(name.as_deref());
+    let shading_model = shader_name.and_then(pbr_shading_model).map(|(id, label)| json!({"id": id, "name": label}));
     json!({
         "class": class,
         "render_bucket": bucket,
@@ -250,11 +366,137 @@ pub fn classify(name_hash: &str, flags: &[u8]) -> Value {
         "alpha_mode": alpha_mode,
         "instanced_or_batch_lod": b1 & 0x80 != 0,
         "family": fam.map(|f| f.3),
-        "shader": fam.map(|f| f.1.to_string()).or(name.clone()),
+        "shader": shader_name.map(str::to_string),
+        "shading_model": shading_model,
         "stand_in": stand_in,
         "source": if fam.is_some() { "known shader family + record flags" } else if named_emissive { "shader name (emissive) + record flags" } else { "record flags (+0x38 byte 4)" },
         "record_flags": flags.iter().map(|x| format!("{x:02x}")).collect::<String>(),
     })
+}
+
+/// Deferred PBR shading-model ID (`GBuffer0.A * 255 = 0..29`, extracted in
+/// numerical order from `PS_MIRROR_PBR_MATERIAL_*` / `TL_PS_PBR_MATERIAL_*`)
+/// for shaders that select a non-standard deferred BRDF.
+pub fn pbr_shading_model(shader_name: &str) -> Option<(u8, &'static str)> {
+    match shader_name {
+        "ped_standard_eye" => Some((21, "EYE")),
+        "ped_standard_head" | "ped_standard_skin" | "ped_standard_lod_skin" => Some((29, "SKIN")),
+        "standard_blur_transmission" => Some((28, "BLURTRANSMISSION")),
+        "standard_clearcoat_glints" | "standard_clearcoat_glints_dirt" => Some((17, "CLEARCOAT_GLINTS")),
+        "standard_clearcoat_diffraction" => Some((14, "CLEARCOAT_DIFFRACTION")),
+        "ped_standard_sheen_iridescence" => Some((20, "SHEEN_IRIDESCENCE")),
+        "standard_vehicle_2lyr_licenseplate" => Some((9, "RETROREFLECTION")),
+        "standard_vehicle_2lyr_emissive_brakedisc_inst" => None,
+        n if n.contains("clearcoat") && n.contains("anisotropy") => Some((13, "CLEARCOAT_ANISOTROPY")),
+        n if n.contains("clearcoat") && n.contains("iridescence") => Some((16, "CLEARCOAT_IRIDESCENCE")),
+        n if n.contains("clearcoat") => Some((1, "CLEARCOAT")),
+        n if (n.contains("fabric") || n.contains("cloth") || n.contains("sheen")) && n.contains("anisotropy") => Some((18, "SHEEN_ANISOTROPY")),
+        n if n.contains("fabric") || n.contains("cloth") || n.contains("sheen") => Some((7, "SHEEN")),
+        n if n.contains("retroreflection") => Some((9, "RETROREFLECTION")),
+        n if n.contains("diffraction") => Some((11, "DIFFRACTION")),
+        n if n.contains("iridescence") => Some((3, "IRIDESCENCE")),
+        n if n.contains("anisotropy") => Some((2, "ANISOTROPY")),
+        n if n.starts_with("trees_") => Some((5, "TRANSLUCENCY")),
+        n if n.contains("emissive") || n == "standard_vehicle_adverts" => Some((4, "EMISSIVE")),
+        _ => None,
+    }
+}
+
+/// Convert a retail `specularfresnel` / `lyr0fresnel` scalar (`F0 = saturate(0.04 + 0.04 * f)`)
+/// to a physical dielectric index of refraction `ior = (1 + sqrt(F0)) / (1 - sqrt(F0))`.
+/// Returns `None` when the resulting IOR is indistinguishable from glTF's default 1.5
+/// (`|ior - 1.5| <= 0.02`) or the input is non-finite.
+pub fn fresnel_to_ior(specular_fresnel: f32) -> Option<f32> {
+    if !specular_fresnel.is_finite() {
+        return None;
+    }
+    let f0 = (0.04 + 0.04 * specular_fresnel).clamp(0.0, 0.98);
+    let s = f0.sqrt();
+    let ior = (1.0 + s) / (1.0 - s);
+    (ior.is_finite() && (ior - 1.5).abs() > 0.02).then_some(ior)
+}
+
+/// Apply physically accurate glTF 2.0 PBR extensions (`KHR_materials_ior`,
+/// `KHR_materials_clearcoat`, `KHR_materials_sheen`, `KHR_materials_iridescence`,
+/// `KHR_materials_transmission`) derived from verified retail shader constants
+/// and decoded texture slots.
+pub fn apply_pbr_extensions(shader: &crate::drawable::Shader, class: &Value, entries: &[Value], g: &mut Value) {
+    let const_f = |hash: &str| -> Option<f32> {
+        shader.constants.iter().find(|c| c.hash == hash).and_then(|c| c.values).map(|v| v[0]).filter(|v| v.is_finite())
+    };
+    let const_rgb = |hash: &str| -> Option<[f32; 3]> {
+        shader
+            .constants
+            .iter()
+            .find(|c| c.hash == hash)
+            .and_then(|c| c.values)
+            .map(|v| [v[0], v[1], v[2]])
+            .filter(|v| v.iter().all(|x| x.is_finite() && *x >= 0.0))
+    };
+    let slot_png = |param_hash: &str| -> Option<String> {
+        entries
+            .iter()
+            .find(|e| e["param_hash"] == param_hash && e["status"] == "ok")
+            .and_then(|e| e["png"].as_str())
+            .map(str::to_string)
+    };
+    let sname = class["shader"].as_str().unwrap_or("");
+    let sclass = class["class"].as_str().unwrap_or("");
+    let is_hidden = class["stand_in"] == "hidden";
+    if is_hidden {
+        return;
+    }
+
+    // 1. KHR_materials_ior from `specularfresnel` (27b9b2fa) or `lyr0fresnel` (0f0ea676).
+    if let Some(f) = const_f("27b9b2fa").or_else(|| const_f("0f0ea676")) {
+        if let Some(ior) = fresnel_to_ior(f) {
+            g["extensions"]["KHR_materials_ior"] = json!({"ior": (ior * 1000.0).round() / 1000.0});
+        }
+    }
+
+    // 2. KHR_materials_clearcoat for car paint and `clearcoat` shaders.
+    if sclass == "car_paint" || sname.contains("clearcoat") {
+        let rough = if sclass == "car_paint" { 0.08 } else { 0.1 };
+        let mut cc = json!({"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": rough});
+        if let Some(uri) = slot_png("dc7cd7b2") {
+            cc["clearcoatTexture"] = json!({"uri": uri});
+        }
+        g["extensions"]["KHR_materials_clearcoat"] = cc;
+    }
+
+    // 3. KHR_materials_sheen for cloth / fabric / sheen shaders (`clothsheenblend`, `clothsheencolor`, `sheenfallbackroughness`).
+    if sname.contains("fabric") || sname.contains("cloth") || sname.contains("sheen") {
+        let blend = const_f("803a49c2").unwrap_or(0.5).clamp(0.0, 1.0);
+        if blend > 0.01 {
+            let col = const_rgb("574b9ecb").unwrap_or([1.0, 1.0, 1.0]);
+            let rough = const_f("a1997d41").unwrap_or(0.5).clamp(0.0, 1.0);
+            g["extensions"]["KHR_materials_sheen"] = json!({
+                "sheenColorFactor": [(col[0] * blend).min(1.0), (col[1] * blend).min(1.0), (col[2] * blend).min(1.0)],
+                "sheenRoughnessFactor": rough,
+            });
+        }
+    }
+
+    // 4. KHR_materials_iridescence for thin-film iridescence shaders (`thinfilmior`, `thinfilmmaxthickness`, `iridescencetex`).
+    if sname.contains("iridescence") {
+        let ior = const_f("e2990fcc").unwrap_or(1.3).clamp(1.0, 3.0);
+        let raw_t = const_f("9e64d03b").unwrap_or(0.6);
+        let max_nm = if raw_t <= 10.0 { raw_t * 1000.0 } else { raw_t }.clamp(100.0, 1200.0);
+        let mut ir = json!({
+            "iridescenceFactor": 1.0,
+            "iridescenceIor": (ior * 1000.0).round() / 1000.0,
+            "iridescenceThicknessMaximum": max_nm.round(),
+        });
+        if let Some(uri) = slot_png("4a9601ba") {
+            ir["iridescenceThicknessTexture"] = json!({"uri": uri});
+        }
+        g["extensions"]["KHR_materials_iridescence"] = ir;
+    }
+
+    // 5. KHR_materials_transmission for frosted/blurred glass (`standard_blur_transmission`).
+    if shader.name_hash == "8f4813d5" || sname == "standard_blur_transmission" {
+        g["extensions"]["KHR_materials_transmission"] = json!({"transmissionFactor": 0.85});
+    }
 }
 
 /// Paint block for car-paint materials: what a converter needs to rebuild it.
@@ -1508,5 +1750,77 @@ mod paint_tests {
         assert!(is_wheel_rim_shader("c5cdbdd2") && is_wheel_rim_shader("570fcace"));
         assert!(is_tyre_shader("99ad6fc9") && is_tyre_shader("b994d670") && is_tyre_shader("42ac0460"));
         assert!(is_paint("697bdce1") && is_paint("3f30e16e") && !is_paint("a60379a6"));
+    }
+
+    #[test]
+    fn retail_pbr_shading_models_and_extensions() {
+        let opaque = [0, 0, 0, 0, 1, 0, 0, 0];
+        let alpha = [0, 0, 0, 0, 2, 0, 0, 0];
+        // Deferred PBR shading model IDs verified against PS_MIRROR_PBR_MATERIAL_* (0..29)
+        assert_eq!(classify("89a1cf72", &opaque)["shading_model"], json!({"id": 21, "name": "EYE"}));
+        assert_eq!(classify("379efcef", &opaque)["shading_model"], json!({"id": 29, "name": "SKIN"}));
+        assert_eq!(classify("8f4813d5", &alpha)["shading_model"], json!({"id": 28, "name": "BLURTRANSMISSION"}));
+        assert_eq!(classify("a65e1613", &opaque)["shading_model"], json!({"id": 1, "name": "CLEARCOAT"}));
+        assert_eq!(classify("0ba8f32e", &opaque)["shading_model"], json!({"id": 17, "name": "CLEARCOAT_GLINTS"}));
+        assert_eq!(classify("84027b84", &opaque)["shading_model"], json!({"id": 7, "name": "SHEEN"}));
+        assert_eq!(classify("0b11a70e", &opaque)["shading_model"], json!({"id": 9, "name": "RETROREFLECTION"}));
+        assert_eq!(classify("5f562f3f", &opaque)["shading_model"], json!({"id": 11, "name": "DIFFRACTION"}));
+        assert_eq!(classify("07a9e517", &opaque)["shading_model"], json!({"id": 20, "name": "SHEEN_IRIDESCENCE"}));
+        assert_eq!(classify("281e9287", &opaque)["class"], "opaque");
+        assert_eq!(classify("f119f925", &opaque)["class"], "emissive");
+        assert_eq!(classify("0b220a0d", &[0, 0, 0, 0, 4, 0, 0, 0])["class"], "decal");
+        // Disassembled per-shader slot roles
+        assert!(slot_role_in("89a1cf72", "c6f46e79").unwrap().contains("only G (roughness)"));
+        assert!(slot_role_in("379efcef", "12f4ebeb").unwrap().contains("Overlay"));
+        assert!(slot_role_in("0b11a70e", "d9511328").unwrap().contains("RETROREFLECTION"));
+        // Cornea IOR from ped_standard_eye specularfresnel = -0.374 -> F0 = 0.02504 -> IOR = 1.376
+        let eye_ior = fresnel_to_ior(-0.374).unwrap();
+        assert!((eye_ior - 1.376).abs() < 0.005, "eye_ior={eye_ior}");
+        assert_eq!(fresnel_to_ior(0.0), None);
+        // apply_pbr_extensions: eye IOR, clearcoat+tex, fabric sheen, iridescence+tex, frosted transmission
+        let k = |hash: &str, v: [f32; 4]| crate::drawable::ShaderConst {
+            hash: hash.into(), desc: String::new(), offset: 0, values: Some(v), buffer: 7, count: 4, ty: None,
+        };
+        let mk_sh = |h: &str, constants| crate::drawable::Shader {
+            index: 0, record_off: 0, name_hash: h.into(), param_hashes: vec![], textures: vec![], flags: vec![], constants,
+        };
+        // 1. Eye IOR
+        let sh_eye = mk_sh("89a1cf72", vec![k("27b9b2fa", [-0.374, 0.0, 0.0, 0.0])]);
+        let mut g = json!({});
+        apply_pbr_extensions(&sh_eye, &classify("89a1cf72", &opaque), &[], &mut g);
+        assert!((g["extensions"]["KHR_materials_ior"]["ior"].as_f64().unwrap() - 1.376).abs() < 0.005);
+        // 2. Clearcoat + clearcoattex
+        let sh_cc = mk_sh("a65e1613", vec![]);
+        let mut g = json!({});
+        let cc_entries = vec![json!({"param_hash": "dc7cd7b2", "status": "ok", "png": "textures/cc.png"})];
+        apply_pbr_extensions(&sh_cc, &classify("a65e1613", &opaque), &cc_entries, &mut g);
+        assert_eq!(g["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"], 1.0);
+        assert_eq!(g["extensions"]["KHR_materials_clearcoat"]["clearcoatTexture"]["uri"], "textures/cc.png");
+        // 3. Fabric sheen
+        let sh_fab = mk_sh("84027b84", vec![
+            k("803a49c2", [0.8, 0.0, 0.0, 0.0]),
+            k("574b9ecb", [0.5, 0.25, 1.0, 0.0]),
+            k("a1997d41", [0.65, 0.0, 0.0, 0.0]),
+        ]);
+        let mut g = json!({});
+        apply_pbr_extensions(&sh_fab, &classify("84027b84", &opaque), &[], &mut g);
+        assert!((g["extensions"]["KHR_materials_sheen"]["sheenColorFactor"][0].as_f64().unwrap() - 0.4).abs() < 1e-4);
+        assert!((g["extensions"]["KHR_materials_sheen"]["sheenRoughnessFactor"].as_f64().unwrap() - 0.65).abs() < 1e-4);
+        // 4. Thin-film iridescence + iridescencetex
+        let sh_ir = mk_sh("0e371966", vec![
+            k("e2990fcc", [1.45, 0.0, 0.0, 0.0]),
+            k("9e64d03b", [0.75, 0.0, 0.0, 0.0]),
+        ]);
+        let mut g = json!({});
+        let ir_entries = vec![json!({"param_hash": "4a9601ba", "status": "ok", "png": "textures/ir.png"})];
+        apply_pbr_extensions(&sh_ir, &classify("0e371966", &alpha), &ir_entries, &mut g);
+        assert!((g["extensions"]["KHR_materials_iridescence"]["iridescenceIor"].as_f64().unwrap() - 1.45).abs() < 1e-3);
+        assert_eq!(g["extensions"]["KHR_materials_iridescence"]["iridescenceThicknessMaximum"], 750.0);
+        assert_eq!(g["extensions"]["KHR_materials_iridescence"]["iridescenceThicknessTexture"]["uri"], "textures/ir.png");
+        // 5. Frosted glass blur transmission
+        let sh_bt = mk_sh("8f4813d5", vec![]);
+        let mut g = json!({});
+        apply_pbr_extensions(&sh_bt, &classify("8f4813d5", &alpha), &[], &mut g);
+        assert_eq!(g["extensions"]["KHR_materials_transmission"]["transmissionFactor"], 0.85);
     }
 }
