@@ -878,7 +878,7 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
-    /// Bink videos in movies.rpf (stored uncompressed, so the stream index has none): lists every video with size, resolution, frame rate, duration and audio tracks in <out>/movies/movies.json. With --extract, writes the .bk2 files as they are (playable in any Bink 2 player); all of them take about 8.8 GB, so --only picks some.
+    /// Bink videos in movies.rpf (or story000.rpf): lists every video with size, resolution, frame rate, duration, audio tracks, and recovered path/category (matched from RPF9 TOC file ids and BINK_FILE XMLs) in <out>/movies/movies.json. With --extract, writes the .bk2 files as they are (playable in any Bink 2 player); --only or --name picks a subset.
     Movies {
         /// Archive (default movies).
         #[arg(default_value = "movies")]
@@ -886,12 +886,15 @@ enum Cmd {
         /// Output directory.
         #[arg(long, short)]
         out: PathBuf,
-        /// Write the .bk2 files (all, or those given with --only).
+        /// Write the .bk2 files (all, or those matching --only / --name).
         #[arg(long)]
         extract: bool,
         /// Comma-separated hex offsets (from movies.json) to extract.
         #[arg(long)]
         only: Option<String>,
+        /// Case-insensitive regex on recovered movie path/name (or hex offset) to extract.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Interior membership of every placement: per map file its space (world, interior-local, group-local) and per entity its interior, room and entity set: <work>/index/interior_entities.jsonl. Placements carry the same fields.
     InteriorEntities {
@@ -3577,33 +3580,59 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             out.print(&payload);
         }
-        Cmd::Movies { archive, out: po, extract, only } => {
+        Cmd::Movies { archive, out: po, extract, only, name } => {
             let a = ws.resolve(archive)?;
             let t = Instant::now();
-            let movies = sixng_core::bink::scan(&a.path, &pr)?;
+            let mut movies = sixng_core::bink::scan(&a.path, &pr)?;
+            let (with_id, named) = sixng_core::bink::resolve_names(&ws.game, &ws.work, &a.path, &mut movies);
             let dir = po.join("movies");
             std::fs::create_dir_all(&dir)?;
             let pick: Option<Vec<String>> = only.as_ref().map(|s| s.split(',').map(|x| x.trim().trim_start_matches("0x").to_ascii_lowercase()).filter(|x| !x.is_empty()).collect());
+            let name_re = name.as_deref().map(|pat| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
             let mut written = Vec::new();
             if *extract {
                 for m in &movies {
                     if pick.as_ref().is_some_and(|p| !p.contains(&m.offset_hex)) {
                         continue;
                     }
-                    let dest = dir.join(format!("{}_{}x{}.bk2", m.offset_hex, m.width, m.height));
+                    if let Some(re) = &name_re {
+                        let hay = m.name.as_deref().unwrap_or(&m.offset_hex);
+                        if !re.is_match(hay) && !re.is_match(&m.offset_hex) {
+                            continue;
+                        }
+                    }
+                    let dest = match &m.name {
+                        Some(rel) => {
+                            let mut p = dir.clone();
+                            for seg in rel.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..") {
+                                p.push(seg);
+                            }
+                            if let Some(parent) = p.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            p
+                        }
+                        None => dir.join(format!("{}_{}x{}.bk2", m.offset_hex, m.width, m.height)),
+                    };
                     sixng_core::bink::extract(&a.path, m, &dest)?;
                     written.push(dest);
                 }
             }
             let total: u64 = movies.iter().map(|m| m.size).sum();
             let secs: f64 = movies.iter().map(|m| m.seconds).sum();
+            let mut categories: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for m in &movies {
+                if let Some(c) = &m.category {
+                    *categories.entry(c.clone()).or_insert(0) += 1;
+                }
+            }
             let file = dir.join("movies.json");
             sixng_core::atomic::write(&file, serde_json::to_vec_pretty(&json!({
-                "note": "Bink videos carved from the archive by their headers (4 KiB aligned; names are not recovered, so each is named by its offset). Frames are not decoded; the .bk2 files play in any Bink 2 player.",
-                "archive": a.id, "count": movies.len(), "bytes": total, "seconds": secs, "movies": movies,
+                "note": "Bink videos carved from the archive by their headers (4 KiB aligned). When the RPF9 table of contents and BINK_FILE XMLs are available, each entry's file id, relative path and category are attached. Frames are not decoded; the .bk2 files play in any Bink 2 player.",
+                "archive": a.id, "count": movies.len(), "with_file_id": with_id, "named": named, "categories": categories, "bytes": total, "seconds": secs, "movies": movies,
             }))?)?;
             let bad = movies.iter().filter(|m| !m.frame_table_ok).count();
-            out.print(&json!({"ok": true, "archive": a.id, "movies": movies.len(), "frame_table_not_checked": bad, "bytes": total, "minutes": secs / 60.0, "extracted": written.len(), "file": file, "seconds": t.elapsed().as_secs_f64()}));
+            out.print(&json!({"ok": true, "archive": a.id, "movies": movies.len(), "with_file_id": with_id, "named": named, "categories": categories, "frame_table_not_checked": bad, "bytes": total, "minutes": secs / 60.0, "extracted": written.len(), "file": file, "seconds": t.elapsed().as_secs_f64()}));
         }
         Cmd::InteriorEntities { archive } => {
             let a = ws.resolve(archive)?;

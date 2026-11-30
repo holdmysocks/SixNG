@@ -45,6 +45,16 @@ pub struct Movie {
     pub audio: Vec<AudioTrack>,
     /// Frame table checked: offsets rise and the last equals the file size.
     pub frame_table_ok: bool,
+    /// 64-bit RPF9 table-of-contents file id (`COL_FILE_ID`), when the TOC is readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    /// Recovered relative movie path (e.g. `category/example_video.bk2`),
+    /// matched from `BINK_FILE` content XMLs against `COL_FILE_ID`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Top-level folder of `name` (e.g. `category`), when nested in a subfolder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -122,7 +132,141 @@ fn parse(b: &[u8], offset: u64, left: u64) -> Option<Movie> {
         keyframes,
         audio,
         frame_table_ok: ok && complete,
+        file_id: None,
+        name: None,
+        category: None,
     })
+}
+
+/// Normalize a `BINK_FILE` XML `<filename>` (such as
+/// `$(common)/movies/category/example_video.bk2`) into a clean relative
+/// path (`category/example_video.bk2`).
+pub fn normalize_movie_path(raw: &str) -> Option<String> {
+    let s = raw.trim().replace('\\', "/");
+    if s.is_empty() {
+        return None;
+    }
+    let s = if let Some(rest) = s.strip_prefix("$(") {
+        rest.split_once(")/").map(|(_, r)| r).unwrap_or(&s)
+    } else {
+        s.as_str()
+    };
+    let s = s.trim_start_matches('/');
+    let lower = s.to_ascii_lowercase();
+    let rel = if lower.starts_with("movies/") { &s["movies/".len()..] } else { s };
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() {
+        None
+    } else {
+        Some(rel.to_string())
+    }
+}
+
+/// Top-level folder category of a normalized movie path, if it is inside a folder.
+pub fn movie_category(rel: &str) -> Option<String> {
+    rel.split_once('/').map(|(dir, _)| dir.to_string()).filter(|d| !d.is_empty())
+}
+
+/// Extract `.bk2` / `.bik` `<filename>` paths from a `BINK_FILE` content XML.
+pub fn parse_bink_xml_paths(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<filename>") {
+        let after = &rest[i + "<filename>".len()..];
+        let Some(end) = after.find("</filename>") else { break };
+        let val = after[..end].trim();
+        let low = val.to_ascii_lowercase();
+        if low.ends_with(".bk2") || low.ends_with(".bik") {
+            if let Some(norm) = normalize_movie_path(val) {
+                out.push(norm);
+            }
+        }
+        rest = &after[end + "</filename>".len()..];
+    }
+    out
+}
+
+/// Candidate `meta7a::asset_id` hashes for a normalized movie relative path
+/// (`category/example_video.bk2`). RPF9 `COL_FILE_ID` hashes the lower-case
+/// archive path including the `movies/` prefix and `.bk2` extension
+/// (`movies/category/example_video.bk2`).
+fn path_hash_candidates(rel: &str) -> [u64; 2] {
+    let low = rel.to_ascii_lowercase();
+    [crate::meta7a::asset_id(&format!("movies/{low}")), crate::meta7a::asset_id(&low)]
+}
+
+/// Build a `COL_FILE_ID -> normalized relative path` lookup from candidate movie paths.
+pub fn build_name_map(paths: &[String]) -> std::collections::HashMap<u64, String> {
+    let mut map = std::collections::HashMap::new();
+    for p in paths {
+        for h in path_hash_candidates(p) {
+            map.entry(h).or_insert_with(|| p.clone());
+        }
+    }
+    map
+}
+
+/// Collect `BINK_FILE` `.bk2`/`.bik` movie paths from indexed archives (`common.rpf`,
+/// `pack/story000/story000.rpf`, and any other indexed archive containing Bink XMLs).
+pub fn collect_xml_paths(game_root: &Path, work_dir: &Path) -> Vec<String> {
+    use std::collections::HashSet;
+    let idx_dir = work_dir.join("index");
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let archives = ["common.rpf", "pack/story000/story000.rpf", "pack/shared_minigame000/shared_minigame000.rpf", "data.rpf"];
+    for arch in archives {
+        let ixp = crate::scan::index_path(&idx_dir, arch);
+        let Ok(ix) = crate::scan::load_index(&ixp) else { continue };
+        let arch_path = game_root.join(arch);
+        if !arch_path.exists() {
+            continue;
+        }
+        for e in ix.entries.iter().filter(|e| e.kind == crate::classify::Kind::Xml) {
+            let Ok(bytes) = crate::scan::read_entry(&arch_path, e) else { continue };
+            if !bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b".bk2") || w.eq_ignore_ascii_case(b".bik")) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            for p in parse_bink_xml_paths(&text) {
+                if seen.insert(p.to_ascii_lowercase()) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Attach `file_id`, `name`, and `category` to carved `movies` using the archive's
+/// RPF9 table of contents (`COL_FILE_ID`) and `BINK_FILE` XML paths. Returns
+/// `(with_file_id, named)` counts; silently returns `(0, 0)` when the TOC cannot
+/// be read (e.g. non-Windows hosts or missing game executable).
+pub fn resolve_names(game_root: &Path, work_dir: &Path, archive: &Path, movies: &mut [Movie]) -> (usize, usize) {
+    let Ok(mut cipher) = crate::gamecipher::open(game_root) else { return (0, 0) };
+    let Ok(mut f) = std::fs::File::open(archive) else { return (0, 0) };
+    let Ok(ids) = crate::rpf9toc::file_ids(cipher.as_mut(), &mut f) else { return (0, 0) };
+    let mut off_to_id = std::collections::HashMap::with_capacity(ids.len());
+    for (fid, offs) in ids {
+        for off in offs {
+            off_to_id.insert(off, fid);
+        }
+    }
+    let paths = collect_xml_paths(game_root, work_dir);
+    let name_map = build_name_map(&paths);
+    let (mut with_id, mut named) = (0usize, 0usize);
+    for m in movies.iter_mut() {
+        if let Some(&fid) = off_to_id.get(&m.offset) {
+            m.file_id = Some(format!("{fid:016x}"));
+            with_id += 1;
+            if let Some(rel) = name_map.get(&fid) {
+                m.category = movie_category(rel);
+                m.name = Some(rel.clone());
+                named += 1;
+            }
+        }
+    }
+    (with_id, named)
 }
 
 /// Find every Bink file in `archive`: check each 4 KiB boundary, skip to the
@@ -222,5 +366,35 @@ mod tests {
         assert_eq!((m.width, m.height, m.frames, m.keyframes), (1920, 1080, 2, 1));
         assert_eq!(m.audio[0].sample_rate, 48000);
         assert!(m.audio[0].stereo && m.frame_table_ok);
+    }
+
+    #[test]
+    fn normalizes_bink_paths_and_categories() {
+        assert_eq!(normalize_movie_path("$(common)/movies/cat_a/CLIP_01.bk2").as_deref(), Some("cat_a/CLIP_01.bk2"));
+        assert_eq!(normalize_movie_path(r"$(pack)\movies\sub\dir\clip_02.BIK").as_deref(), Some("sub/dir/clip_02.BIK"));
+        assert_eq!(normalize_movie_path("movies/root_clip.bk2").as_deref(), Some("root_clip.bk2"));
+        assert_eq!(normalize_movie_path("   "), None);
+        assert_eq!(movie_category("cat_a/CLIP_01.bk2").as_deref(), Some("cat_a"));
+        assert_eq!(movie_category("root_clip.bk2"), None);
+    }
+
+    #[test]
+    fn parses_bink_xml_and_matches_asset_ids() {
+        let xml = r#"
+            <CDataFileMgr__ContentsOfDataFileXml>
+              <dataFiles>
+                <Item><filename>$(common)/movies/alpha/INTRO_01.bk2</filename><fileType>BINK_FILE</fileType></Item>
+                <Item><filename>$(common)/data/other.meta</filename><fileType>META_FILE</fileType></Item>
+                <Item><filename>$(story)/movies/beta/CLIP_02.BIK</filename><fileType>BINK_FILE</fileType></Item>
+              </dataFiles>
+            </CDataFileMgr__ContentsOfDataFileXml>
+        "#;
+        let paths = parse_bink_xml_paths(xml);
+        assert_eq!(paths, vec!["alpha/INTRO_01.bk2", "beta/CLIP_02.BIK"]);
+        let map = build_name_map(&paths);
+        let h1 = crate::meta7a::asset_id("movies/alpha/intro_01.bk2");
+        let h2 = crate::meta7a::asset_id("movies/beta/clip_02.bik");
+        assert_eq!(map.get(&h1).map(String::as_str), Some("alpha/INTRO_01.bk2"));
+        assert_eq!(map.get(&h2).map(String::as_str), Some("beta/CLIP_02.BIK"));
     }
 }
