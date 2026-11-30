@@ -861,7 +861,7 @@ enum Cmd {
         #[arg(default_value = "levels")]
         archive: String,
         /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
         /// Filter nodes written to nodes.jsonl by component name or 8-hex struct hash.
         #[arg(long)]
@@ -869,6 +869,36 @@ enum Cmd {
         /// Also write every matching GameShape__Node to nodes.jsonl.
         #[arg(long)]
         all: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// Pedestrian pavement / sidewalk & walkway network (`CPavementRegion`
+    /// PSOs in levels.rpf). Decodes every 512 m x 512 m tile (`CPavementNode`
+    /// positions, CCW headings, flags; `CPavementNodeLink` left/right widths,
+    /// ped density, direction & link flag bitsets with `LENM` hashes) and
+    /// stitches cross-tile boundary links across the whole world. With -o
+    /// writes <out>/pavement/{summary.json,regions.jsonl} (plus nodes.jsonl,
+    /// links.jsonl and 3D LineString pavement.geojson when --graph or --bbox
+    /// is passed).
+    Pavement {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Keep only links with ped_density >= this value.
+        #[arg(long)]
+        min_density: Option<u8>,
+        /// Keep only links with this flag bit (0..31) set.
+        #[arg(long)]
+        flag_bit: Option<u32>,
+        /// Keep only links that cross between two 512 m pavement regions.
+        #[arg(long)]
+        cross_region: bool,
+        /// Also write nodes.jsonl, links.jsonl and pavement.geojson (enabled automatically with --bbox).
+        #[arg(long)]
+        graph: bool,
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
@@ -3755,6 +3785,37 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             };
             let r = sixng_core::gameshapes::export(&ws, po.as_deref(), &o)?;
             out.print(&json!({"ok": true, "result": r}));
+        }
+        Cmd::Pavement { archive, bbox, min_density, flag_bit, cross_region, graph, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::pavement::Filter {
+                bbox: bbox_arr,
+                min_density: *min_density,
+                flag_bit: *flag_bit,
+                cross_region_only: *cross_region,
+            };
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::pavement::scan_archive(&a, &entries);
+            if let Some(po) = po {
+                let write_graph = *graph || bbox_arr.is_some();
+                let r = sixng_core::pavement::export_dataset(&a.id, &ds, &filter, write_graph, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::pavement::summarize(&a.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
         }
         Cmd::Water { fog_px, height_px, shore_px, height_tiles, inland, pools, detail, out: po } => {
             for (n, v, max) in [("--fog-px", *fog_px, 128), ("--height-px", *height_px, 512), ("--shore-px", *shore_px, 256)] {

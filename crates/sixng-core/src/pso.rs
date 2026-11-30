@@ -14,19 +14,41 @@
 //!   sensitive), u32 offset, u8 type, u8 sub, u16 reference, u32 extra}`.
 //!   Struct references (`extra`) and block hashes use the low 32 bits of
 //!   the 64-bit struct hash.
-//! - `LENM`: enums (64-bit hashes; not decoded yet), `LSNS` (not decoded),
-//!   `LGID`, `LRSC` (a copy of the meta resource header: `0DRPz`, then at
-//!   +0x38 u16 struct count, u16 root block, u16 block count), `CHKS`.
+//! - `LENM`: enum tables. 24-byte headers `{u64 enum hash, 8 x ee, u32 value
+//!   count, u32 0}` followed by all values in header order as 16-byte entries
+//!   `{i64 value, u32 name hash (case-sensitive joaat), u32 0}`.
+//! - `LSNS` (not decoded), `LGID`, `LRSC` (a copy of the meta resource
+//!   header: `0DRPz`, then at +0x38 u16 struct count, u16 root block, u16
+//!   block count), `CHKS`.
 
 use crate::meta7a::{Member, Meta, StructDef};
 use crate::resource::Resource;
 use std::collections::HashMap;
+
+/// One value in a PSO `LENM` enum definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumValue {
+    pub value: i64,
+    /// Case-sensitive joaat hash of the enum value's identifier.
+    pub name_hash: u32,
+}
+
+/// One enum table decoded from a PSO `LENM` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDef {
+    pub hash64: u64,
+    /// Low 32 bits of `hash64` (matches `Member::extra` in `LSCH`).
+    pub hash: u32,
+    pub values: Vec<EnumValue>,
+}
 
 pub struct Pso {
     pub res: Resource,
     pub structs: HashMap<u32, StructDef>,
     /// Full 64-bit struct hashes by their low 32 bits.
     pub struct64: HashMap<u32, u64>,
+    /// Enum definitions from `LENM`, keyed by low 32 bits of the enum hash.
+    pub enums: HashMap<u32, EnumDef>,
     pub blocks: Vec<(u32, u32, usize)>,
     /// 1-based root block, if the header copy is present.
     pub root: Option<usize>,
@@ -64,6 +86,35 @@ pub fn is_pso(d: &[u8]) -> bool {
     d.starts_with(b"PSIN")
 }
 
+/// Parse the `LENM` section payload (after the 8-byte section header) into
+/// enum definitions keyed by the low 32 bits of each 64-bit enum hash.
+pub fn parse_lenm(e: &[u8]) -> HashMap<u32, EnumDef> {
+    let mut hdrs = Vec::new();
+    let mut k = 0;
+    while k + 24 <= e.len() && e[k + 8..k + 16] == [0xee; 8] {
+        let hash64 = le64(e, k);
+        let count = le32(e, k + 16) as usize;
+        hdrs.push((hash64, count));
+        k += 24;
+    }
+    let mut enums = HashMap::with_capacity(hdrs.len());
+    for (hash64, count) in hdrs {
+        let mut values = Vec::with_capacity(count.min((e.len().saturating_sub(k)) / 16));
+        for _ in 0..count {
+            if k + 16 > e.len() {
+                break;
+            }
+            let value = le64(e, k) as i64;
+            let name_hash = le32(e, k + 8);
+            values.push(EnumValue { value, name_hash });
+            k += 16;
+        }
+        let hash = hash64 as u32;
+        enums.insert(hash, EnumDef { hash64, hash, values });
+    }
+    enums
+}
+
 pub fn parse(d: &[u8]) -> Option<Pso> {
     let sec = sections(d);
     let &(pi, pl) = sec.get(b"PSIN")?;
@@ -91,6 +142,7 @@ pub fn parse(d: &[u8]) -> Option<Pso> {
         struct64.insert(h32, h);
         structs.insert(h32, StructDef { hash: h32, size, members });
     }
+    let enums = sec.get(b"LENM").map(|&(ei, el)| parse_lenm(&d[ei..ei + el])).unwrap_or_default();
     // Block table, offsets relative to `sys` (which starts at the PSIN magic).
     let mut tab = Vec::new();
     let mut o = 8;
@@ -107,12 +159,23 @@ pub fn parse(d: &[u8]) -> Option<Pso> {
     let root = sec.get(b"LRSC").and_then(|&(ri, _)| {
         (d.get(ri..ri + 5) == Some(b"0DRPz")).then(|| le16(d, ri + 0x3A) as usize).filter(|&b| b >= 1 && b <= blocks.len())
     });
-    Some(Pso { res: Resource { sys, gfx: Vec::new(), gfx_base: 0 }, structs, struct64, blocks, root })
+    Some(Pso { res: Resource { sys, gfx: Vec::new(), gfx_base: 0 }, structs, struct64, enums, blocks, root })
 }
 
 impl Pso {
     pub fn meta(&self) -> Meta<'_> {
         Meta { r: &self.res, structs: self.structs.clone(), blocks: self.blocks.clone(), pso: true }
+    }
+
+    /// Look up an enum value's name hash from `LENM`.
+    pub fn enum_value_hash(&self, enum_hash: u32, value: i64) -> Option<u32> {
+        self.enums.get(&enum_hash)?.values.iter().find(|v| v.value == value).map(|v| v.name_hash)
+    }
+
+    /// Look up an enum value's resolved identifier name (via the executable's
+    /// `enum_values.txt` table), if known.
+    pub fn enum_value_name(&self, enum_hash: u32, value: i64) -> Option<&'static str> {
+        crate::meta7a::enum_value_name(enum_hash, value)
     }
 
     /// The root object decoded to JSON (struct names as 64-bit hex).
@@ -128,7 +191,8 @@ impl Pso {
 }
 
 impl Pso {
-    /// Root plus every block's objects by struct (64-bit hex keys).
+    /// Root plus every block's objects by struct (64-bit hex keys) and any
+    /// `LENM` enum definitions.
     pub fn to_json(&self) -> serde_json::Value {
         let m = self.meta();
         let mut objs = serde_json::Map::new();
@@ -141,7 +205,23 @@ impl Pso {
                 objs.insert(self.struct64.get(&h).map(|x| format!("{x:016x}")).unwrap_or(format!("{h:08x}")), serde_json::Value::Array(v));
             }
         }
-        serde_json::json!({"root": self.root_json(0), "objects": objs})
+        if self.enums.is_empty() {
+            return serde_json::json!({"root": self.root_json(0), "objects": objs});
+        }
+        let mut enum_list: Vec<&EnumDef> = self.enums.values().collect();
+        enum_list.sort_by_key(|e| e.hash64);
+        let mut enums_map = serde_json::Map::new();
+        for ed in enum_list {
+            let vals: Vec<_> = ed.values.iter().map(|v| {
+                let mut obj = serde_json::json!({"value": v.value, "hash": format!("{:08x}", v.name_hash)});
+                if let Some(name) = crate::meta7a::enum_value_name(ed.hash, v.value) {
+                    obj["name"] = serde_json::json!(name);
+                }
+                obj
+            }).collect();
+            enums_map.insert(format!("{:016x}", ed.hash64), serde_json::Value::Array(vals));
+        }
+        serde_json::json!({"root": self.root_json(0), "objects": objs, "enums": enums_map})
     }
 }
 
@@ -437,5 +517,78 @@ mod tests {
         assert!((a.front - 1.570796).abs() < 1e-5);
         assert!((a.rear - 2.0).abs() < 1e-5);
         assert!((a.rear_mid - 1.9).abs() < 1e-5);
+    }
+
+    fn push_sec(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+
+    #[test]
+    fn parses_lenm_section_and_signed_values() {
+        let mut lenm = Vec::new();
+        // Enum 1: hash64=0x1111_2222_3333_4444, 2 values (-1, 0)
+        lenm.extend_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        lenm.extend_from_slice(&[0xee; 8]);
+        lenm.extend_from_slice(&2u32.to_le_bytes());
+        lenm.extend_from_slice(&0u32.to_le_bytes());
+        // Enum 2: hash64=0x59f5_bb8a_6269_70e3 (BlendMode: 0=Alpha, 1=Additive), 2 values
+        lenm.extend_from_slice(&0x59f5_bb8a_6269_70e3u64.to_le_bytes());
+        lenm.extend_from_slice(&[0xee; 8]);
+        lenm.extend_from_slice(&2u32.to_le_bytes());
+        lenm.extend_from_slice(&0u32.to_le_bytes());
+        // Values for Enum 1
+        lenm.extend_from_slice(&(-1i64).to_le_bytes());
+        lenm.extend_from_slice(&0xaaaa_0001u32.to_le_bytes());
+        lenm.extend_from_slice(&0u32.to_le_bytes());
+        lenm.extend_from_slice(&0i64.to_le_bytes());
+        lenm.extend_from_slice(&0xaaaa_0002u32.to_le_bytes());
+        lenm.extend_from_slice(&0u32.to_le_bytes());
+        // Values for Enum 2
+        lenm.extend_from_slice(&0i64.to_le_bytes());
+        lenm.extend_from_slice(&0xbe14_289fu32.to_le_bytes());
+        lenm.extend_from_slice(&0u32.to_le_bytes());
+        lenm.extend_from_slice(&1i64.to_le_bytes());
+        lenm.extend_from_slice(&0xb87d_4973u32.to_le_bytes());
+        lenm.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut pso_bytes = Vec::new();
+        push_sec(&mut pso_bytes, b"PSIN", &[]);
+        push_sec(&mut pso_bytes, b"LSCH", &[]);
+        push_sec(&mut pso_bytes, b"LENM", &lenm);
+
+        let p = parse(&pso_bytes).expect("parse minimal pso with LENM");
+        assert_eq!(p.enums.len(), 2);
+        let e1 = &p.enums[&0x3333_4444];
+        assert_eq!(e1.hash64, 0x1111_2222_3333_4444);
+        assert_eq!(e1.values, vec![
+            EnumValue { value: -1, name_hash: 0xaaaa_0001 },
+            EnumValue { value: 0, name_hash: 0xaaaa_0002 },
+        ]);
+        assert_eq!(p.enum_value_hash(0x3333_4444, -1), Some(0xaaaa_0001));
+        assert_eq!(p.enum_value_hash(0x6269_70e3, 0), Some(0xbe14_289f));
+        assert_eq!(p.enum_value_name(0x6269_70e3, 0), Some("Alpha"));
+        assert_eq!(p.enum_value_name(0x6269_70e3, 1), Some("Additive"));
+
+        let j = p.to_json();
+        assert_eq!(j["enums"]["59f5bb8a626970e3"][0]["name"], "Alpha");
+    }
+
+    #[test]
+    fn handles_empty_or_truncated_lenm() {
+        assert!(parse_lenm(&[]).is_empty());
+        // Header claims 5 values, payload only has 1
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&0x1234_5678u64.to_le_bytes());
+        bad.extend_from_slice(&[0xee; 8]);
+        bad.extend_from_slice(&5u32.to_le_bytes());
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        bad.extend_from_slice(&7i64.to_le_bytes());
+        bad.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        let m = parse_lenm(&bad);
+        assert_eq!(m[&0x1234_5678].values.len(), 1);
+        assert_eq!(m[&0x1234_5678].values[0].value, 7);
     }
 }

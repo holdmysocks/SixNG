@@ -134,7 +134,10 @@ pub const DERIVED_EXACT: &[&str] = &["fMass", "fInitialDragCoeff", "fDriveBiasFr
     "fRudderForce", "fSeatMass", "fSkidFriction", "fSteerAngleScale", "fSteerSpeed",
     "fSteerTorque", "fStickLeanMult", "fTorqueCurve", "fTractionBias", "fTractionPeak",
     "fTurbulenceMult", "fUpShiftDelay", "fVelocityResistance", "fWheelieSteerMult",
-    "fYawStabilise", "vBaseOffset", "vecMoveResistance"];
+    "fYawStabilise", "vBaseOffset", "vecMoveResistance",
+    // pedestrian pavement / sidewalk network (CPavementRegion 79986c4a, CPavementNode 45210129,
+    // CPavementNodeLink 06191e31, CPavementNodeAddress 04da4a78) fields: exact case-sensitive joaat matches
+    "PavementNodes", "PavementLinks", "Region", "Position", "Heading", "TargetNode", "WidthLeft", "WidthRight", "PedDensity"];
 
 /// Meta field and struct names matched against the executable's parser
 /// table (`names_exe.txt`, case-sensitive joaat; see the file's header).

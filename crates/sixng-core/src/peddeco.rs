@@ -1751,7 +1751,7 @@ mod tests {
         let mut structs = HashMap::new();
         structs.insert(RECORD, StructDef { hash: RECORD, size: 224, members: vec![m(0xacec_22be, 4), m(0x8765_2efd, 12), m(0xb536_67be, 108), m(0x50c3_948e, 120), m(0xef88_8d7e, 160)] });
         structs.insert(LAYER, StructDef { hash: LAYER, size: 320, members: vec![m(0x5ada_ff50, 8), m(0x0d23_ee2d, 68), m(0x207e_ec03, 80), m(0x4b62_1302, 208), m(0xc88b_9e6d, 212), m(0x0d4d_d331, 216), m(0x8765_2efd, 220), m(0x8b42_4621, 224), m(0x6eea_8588, 144)] });
-        let p = Pso { res: crate::resource::Resource { sys, gfx: Vec::new(), gfx_base: 0 }, structs, struct64: HashMap::new(), blocks: vec![(RECORD, 224, rec_at), (LAYER, 320, lay_at)], root: None };
+        let p = Pso { res: crate::resource::Resource { sys, gfx: Vec::new(), gfx_base: 0 }, structs, struct64: HashMap::new(), enums: HashMap::new(), blocks: vec![(RECORD, 224, rec_at), (LAYER, 320, lay_at)], root: None };
         let c = Catalogue::from_pso(&p, "test").unwrap();
         let d = c.get(0x6b3b_2e6f).unwrap();
         assert_eq!(d.category, 0x3817_131d);
