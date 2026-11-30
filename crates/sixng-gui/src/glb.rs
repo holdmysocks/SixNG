@@ -349,7 +349,96 @@ pub struct Material {
     /// Ped glass (`ped_standard_muv_alpha` lenses): the material library's
     /// transmission record of the glass sub-material, drawn by the viewer's
     /// tinted-glass blend. Set by the model view, not read from the GLB.
+    /// Transmission record (`matlib::Transmission`), used by ped glass
+    /// (`ped_standard_muv_alpha`) and retail vehicle glass / polycarbonate
+    /// lamp lenses (`standard_vehicle_glass*`, `standard_vehicle_alpha*`).
     pub glass: Option<sixng_core::matlib::Transmission>,
+}
+
+/// Retail vehicle window shader hashes (`standard_vehicle_glass*` + `standard_vehicle_2lyr_alpha`).
+pub fn is_vehicle_window_shader(hash: &str) -> bool {
+    matches!(hash, "fa9cc069" | "4917c9a9" | "886e660c" | "4dc0ac6a")
+}
+
+/// Retail vehicle lamp lens shader hashes (`standard_vehicle_alpha*` + `standard_vehicle_iridescence_alpha`).
+pub fn is_vehicle_lens_shader(hash: &str) -> bool {
+    matches!(hash, "389206d1" | "31212453" | "c53bc240" | "0e371966")
+}
+
+/// Retail vehicle license plate shader hash (`standard_vehicle_2lyr_licenseplate`).
+pub fn is_vehicle_plate_shader(hash: &str) -> bool {
+    hash == "0b11a70e"
+}
+
+/// Build the dual-source Beer-Lambert `Transmission` record for a retail
+/// vehicle window or polycarbonate lamp lens.
+///
+/// Matches the analytical Beer-Lambert shader equation (`T = exp(-sigma * d)`
+/// with grazing-angle optical path lengthening `1 / |N·V|` capped at `path_cap`,
+/// ceramic frit opacity threshold `opaque_from`, and optional retail `ef71c095`
+/// window tint override).
+pub fn vehicle_glass_transmission(is_window: bool, tint_rgba: Option<[u8; 4]>) -> sixng_core::matlib::Transmission {
+    if is_window {
+        // Safety glass (`0f2e7960 = 0.005 m`, `5775351a = 0.01 m`, `4c844830 = 1.0`).
+        // Clear pane alpha in `diffusetex` is ~0.50; black ceramic frit border is 1.0.
+        let d_base = 0.005_f32;
+        let absorption = match tint_rgba {
+            Some(rgba) if rgba[0] < 128 && rgba[1] < 128 && rgba[2] < 128 => {
+                // Dark smoke / limo / pure black (`ef71c095`): convert target opacity
+                // to Beer-Lambert extinction sigma = -ln(1 - a) / d_base.
+                let a = (rgba[3] as f32 / 255.0).clamp(0.0, 0.99);
+                let t = (1.0 - a).max(0.02);
+                let sig = -t.ln() / d_base;
+                [sig * 1.04, sig * 0.96, sig * 1.02]
+            }
+            _ => {
+                // Stock automotive green-grey safety glass (~78–83% head-on transmittance).
+                [48.0, 36.0, 44.0]
+            }
+        };
+        sixng_core::matlib::Transmission {
+            absorption,
+            absorption_albedo: 0.0,
+            scattering: [0.0; 3],
+            scattering_albedo: 0.0,
+            thickness: d_base,
+            thickness_mask: 0.0,
+            path_cap: 0.01,
+            anisotropy: 1.0,
+            back_front: -0.1,
+            alpha_divisor: 0.45,
+            opaque_from: 0.72,
+            profile: 0,
+        }
+    } else {
+        // Polycarbonate headlight / taillight / indicator lens (`0f2e7960 = 0.0025 m`,
+        // `fdb5d5a7 = 1.584` IOR). Colour-weighted Beer-Lambert absorption transmits
+        // clear headlight lenses cleanly (~91%) and tints red/amber lenses physically.
+        sixng_core::matlib::Transmission {
+            absorption: [160.0, 160.0, 160.0],
+            absorption_albedo: 0.95,
+            scattering: [0.0; 3],
+            scattering_albedo: 0.0,
+            thickness: 0.0025,
+            thickness_mask: 0.0,
+            path_cap: 0.008,
+            anisotropy: 0.5,
+            back_front: -0.1,
+            alpha_divisor: 0.30,
+            opaque_from: 0.88,
+            profile: 0,
+        }
+    }
+}
+
+/// Convert a `matlib::Transmission` record to the 4×vec4 uniform layout used by `shader.wgsl`.
+pub fn transmission_uniform(g: sixng_core::matlib::Transmission) -> [[f32; 4]; 4] {
+    [
+        [g.absorption[0], g.absorption[1], g.absorption[2], g.absorption_albedo],
+        [g.scattering[0], g.scattering[1], g.scattering[2], g.scattering_albedo],
+        [g.thickness, g.path_cap, g.anisotropy, g.back_front],
+        [g.alpha_divisor, g.opaque_from, g.thickness_mask, 1.0],
+    ]
 }
 
 pub struct Joint {
@@ -1540,6 +1629,9 @@ fn load_materials_and_images(
             } else {
                 (alpha_mode, base_factor)
             };
+        let veh_win = is_vehicle_window_shader(shader_hash_str) && alpha_mode == "BLEND";
+        let veh_lens = is_vehicle_lens_shader(shader_hash_str) && alpha_mode == "BLEND";
+        let veh_glass = (veh_win || veh_lens).then(|| vehicle_glass_transmission(veh_win, None));
         let emissive_scale = emissive_scale(&m);
         materials.push(Material {
             name: m["name"].as_str().unwrap_or("").into(),
@@ -1591,7 +1683,7 @@ fn load_materials_and_images(
             gap: gap.into(),
             shader_hash: shader_hash_str.into(),
             decal,
-            glass: None,
+            glass: veh_glass,
         });
     }
     (images, materials)
@@ -2436,6 +2528,30 @@ mod merge_tests {
             })
         );
         assert_eq!(a.images.len(), 11);
+    }
+
+    #[test]
+    fn vehicle_glass_transmission_models_windows_tints_and_lenses() {
+        let stock = vehicle_glass_transmission(true, Some([255, 255, 255, 46]));
+        let limo = vehicle_glass_transmission(true, Some([0, 0, 0, 199]));
+        let black = vehicle_glass_transmission(true, Some([0, 0, 0, 255]));
+        // Darker retail tints must strictly increase Beer-Lambert absorption.
+        assert!(stock.absorption[0] < limo.absorption[0]);
+        assert!(limo.absorption[0] < black.absorption[0]);
+        // Stock head-on transmittance (~0.75-0.85) vs limo (~0.22) vs pure black (~0.02).
+        let t_stock = (-stock.absorption[1] * stock.thickness).exp();
+        let t_limo = (-limo.absorption[1] * limo.thickness).exp();
+        let t_black = (-black.absorption[1] * black.thickness).exp();
+        assert!((0.70..0.90).contains(&t_stock), "t_stock={t_stock}");
+        assert!((0.15..0.30).contains(&t_limo), "t_limo={t_limo}");
+        assert!(t_black < 0.05, "t_black={t_black}");
+        // Polycarbonate lens transmits clear light strongly and uses albedo-weighted absorption.
+        let lens = vehicle_glass_transmission(false, None);
+        assert!(lens.absorption_albedo > 0.9);
+        assert!(lens.thickness < stock.thickness);
+        assert!(is_vehicle_window_shader("fa9cc069"));
+        assert!(is_vehicle_lens_shader("389206d1"));
+        assert!(is_vehicle_plate_shader("0b11a70e"));
     }
 }
 

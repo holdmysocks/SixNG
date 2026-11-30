@@ -668,6 +668,31 @@ enum Cmd {
         /// Override wheel tyre model name (with or without `_hi` / `_mid`).
         #[arg(long)]
         tyre: Option<String>,
+        /// License plate design (hex id, preset id, label substring, "leonida",
+        /// "default", or "none" to leave placeholder unbound; default: "leonida").
+        #[arg(long)]
+        plate: Option<String>,
+        /// Custom license plate text (up to 8 alphanumeric characters; default:
+        /// deterministic authentic text matching the plate's format mask).
+        #[arg(long)]
+        plate_text: Option<String>,
+    },
+    /// Retail license plate designs (95 plates) and window tints (5 tints):
+    /// writes <out>/vehicles/plates.json, and with --plate or --all composites
+    /// plate albedo & embossed normal PNGs.
+    Plates {
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Composite one plate by hex id, preset id, label substring, "leonida", or "default".
+        #[arg(long)]
+        plate: Option<String>,
+        /// Custom text to stamp onto composited plate(s) (up to 8 chars).
+        #[arg(long)]
+        text: Option<String>,
+        /// Composite every retail plate to <out>/vehicles/plates/.
+        #[arg(long)]
+        all: bool,
     },
     Vehicles {
         /// Archive (default packs).
@@ -3117,7 +3142,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -3166,9 +3191,37 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 _ => lod_sel.resolve_levels(1),
             };
+            let (comp_plate, plate_label): (Option<sixng_core::vehplates::CompositedPlate>, Option<String>) =
+                if plate.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("none") || p.eq_ignore_ascii_case("off")) {
+                    (None, None)
+                } else {
+                    match sixng_core::vehplates::load_catalog_cached(&ws) {
+                        Ok(cat) => {
+                            let chosen = match plate.as_deref() {
+                                Some(q) => cat.find(q),
+                                None => cat.default_plate(),
+                            };
+                            if let Some(pdef) = chosen {
+                                let seed = sixng_core::meta7a::joaat(&want) ^ (*config as u32).wrapping_mul(0x9e37_79b9);
+                                match sixng_core::vehplates::composite_plate(&ws.game, pdef, plate_text.as_deref(), seed) {
+                                    Ok(cp) => (Some(cp), Some(pdef.label.clone())),
+                                    Err(_) => (None, None),
+                                }
+                            } else {
+                                (None, None)
+                            }
+                        }
+                        Err(_) => (None, None),
+                    }
+                };
             let multi_lod = target_lods.len() > 1;
             let mut results = Vec::with_capacity(target_lods.len());
-            let overrides = sixng_core::vehexport::VehicleExportOverrides { rim: rim.as_deref(), tyre: tyre.as_deref() };
+            let overrides = sixng_core::vehexport::VehicleExportOverrides {
+                rim: rim.as_deref(),
+                tyre: tyre.as_deref(),
+                plate: comp_plate.as_ref(),
+                plate_label: plate_label.as_deref(),
+            };
             for &lod_level in &target_lods {
                 eo.lod = export::LodSelection::Only(vec![lod_level]);
                 let target_path = export::LodSelection::glb_path_for_lod(glb, lod_level, multi_lod);
@@ -3185,6 +3238,39 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             } else {
                 out.print(&json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()}));
             }
+        }
+        Cmd::Plates { out: po, plate, text, all } => {
+            let t = Instant::now();
+            let cat = sixng_core::vehplates::load_catalog_cached(&ws)?;
+            let vdir = po.join("vehicles");
+            std::fs::create_dir_all(&vdir)?;
+            let cat_path = vdir.join("plates.json");
+            sixng_core::atomic::write(&cat_path, &serde_json::to_vec_pretty(&cat)?)?;
+            let mut rendered = Vec::new();
+            if *all {
+                let pdir = vdir.join("plates");
+                for pdef in &cat.plates {
+                    if let Ok(cp) = sixng_core::vehplates::composite_plate(&ws.game, pdef, text.as_deref(), pdef.id) {
+                        if let Ok((alb, nrm)) = sixng_core::vehplates::write_plate_pngs(&cp, &pdir, &pdef.id_hex) {
+                            rendered.push(json!({"id": pdef.id_hex, "label": pdef.label, "text": cp.text, "albedo": alb, "normal": nrm}));
+                        }
+                    }
+                }
+            } else if let Some(q) = plate.as_deref() {
+                let pdef = cat.find(q).ok_or_else(|| anyhow::anyhow!("no license plate matching '{q}'"))?;
+                let cp = sixng_core::vehplates::composite_plate(&ws.game, pdef, text.as_deref(), pdef.id)?;
+                let (alb, nrm) = sixng_core::vehplates::write_plate_pngs(&cp, &vdir.join("plates"), &pdef.id_hex)?;
+                rendered.push(json!({"id": pdef.id_hex, "label": pdef.label, "text": cp.text, "albedo": alb, "normal": nrm}));
+            }
+            out.print(&json!({
+                "ok": true,
+                "catalog": cat_path,
+                "plates": cat.plates.len(),
+                "presets": cat.presets.len(),
+                "window_tints": cat.window_tints.len(),
+                "rendered": rendered,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
         }
         Cmd::Vehicles { archive, out: po } => {
             let a = ws.resolve(archive)?;

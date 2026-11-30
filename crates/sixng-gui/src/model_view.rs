@@ -845,6 +845,18 @@ pub struct ModelView {
     /// direction along the glass and a point on its bottom edge, both in
     /// the joint's own space.
     window_movers: Vec<(usize, Vec3, Vec3)>,
+    /// Retail vehicle window tint index (`ef71c095`: 0 Stock/Clear .. 4 Pure Black).
+    pub window_tint: usize,
+    window_tint_applied: Option<(PathBuf, usize)>,
+    /// Cached retail license plate & window tint catalog (`af8b78f0` + `ef71c095`).
+    plate_catalog: Option<Arc<sixng_core::vehplates::PlateCatalog>>,
+    plate_catalog_pending: Arc<Mutex<Option<sixng_core::vehplates::PlateCatalog>>>,
+    plate_catalog_loading: bool,
+    /// Selected license plate index: 0 = blank/placeholder, 1..=N = `plate_catalog.plates[i - 1]`.
+    pub plate_idx: usize,
+    /// Custom plate text (empty = deterministic authentic text from plate's `085e175b` format).
+    pub plate_text: String,
+    plate_applied: Option<(PathBuf, usize, String)>,
     /// A reload asked for by a configuration: its parts with models.
     parts_request: Option<String>,
     /// The paint finish follows the model: a vehicle's own where its export
@@ -1293,6 +1305,14 @@ impl ModelView {
             brake_heat: 0.0,
             windows_down: 0.0,
             window_movers: Vec::new(),
+            window_tint: 0,
+            window_tint_applied: None,
+            plate_catalog: None,
+            plate_catalog_pending: Arc::new(Mutex::new(None)),
+            plate_catalog_loading: false,
+            plate_idx: 1,
+            plate_text: String::new(),
+            plate_applied: None,
             parts_request: None,
             finish_auto: true,
             air: Vec::new(),
@@ -2482,7 +2502,16 @@ impl ModelView {
                 }
             }
         }
-        crate::livery_ui::VehicleExportChoice { config, with, without, wheels, paint, rim, tyre }
+        let plate = if self.plate_idx == 0 {
+            Some("none".to_string())
+        } else {
+            self.plate_catalog
+                .as_ref()
+                .and_then(|c| c.plates.get(self.plate_idx - 1))
+                .map(|p| p.id_hex.clone())
+        };
+        let plate_text = (!self.plate_text.trim().is_empty()).then(|| self.plate_text.clone());
+        crate::livery_ui::VehicleExportChoice { config, with, without, wheels, paint, rim, tyre, plate, plate_text }
     }
 
     /// True when `name` is a known assembled vehicle in the loaded `vehicles.json`
@@ -2593,6 +2622,12 @@ fn build_vehicle_export_args(
     }
     if let Some(t) = choice.tyre.as_deref().filter(|s| !s.is_empty()) {
         args.extend(["--tyre".into(), t.into()]);
+    }
+    if let Some(p) = choice.plate.as_deref().filter(|s| !s.is_empty()) {
+        args.extend(["--plate".into(), p.into()]);
+    }
+    if let Some(pt) = choice.plate_text.as_deref().filter(|s| !s.trim().is_empty()) {
+        args.extend(["--plate-text".into(), pt.into()]);
     }
     if let Some(d) = data {
         args.extend(["--data".into(), d.display().to_string()]);
@@ -3321,6 +3356,8 @@ impl ModelView {
                     );
                 }
                 self.gpu = Some(g);
+                self.plate_applied = None;
+                self.window_tint_applied = None;
                 self.hair.on_loaded(&l.fur, &l.fur_skin, &l.source);
                 self.hair.rig = (l.look.is_none() && l.fur.is_some()).then(|| FurRig::of(&l.model)).flatten().map(Arc::new);
                 if std::env::var_os("SIXNG_DEBUG_RIG").is_some() {
@@ -4227,7 +4264,134 @@ impl ModelView {
         let mut g = ren.upload(rs, &l.model, &[]);
         ren.ensure_edges(rs, &mut g, &l.model);
         self.gpu = Some(g);
+        self.plate_applied = None;
+        self.window_tint_applied = None;
         self.apply_paint(rs);
+    }
+
+    /// Retail GTA VI window tints (`ef71c095`) fallback table used immediately
+    /// before the async plate catalog finishes loading.
+    const DEFAULT_WINDOW_TINTS: [(&'static str, [u8; 4]); 5] = [
+        ("Stock / Clear", [255, 255, 255, 46]),
+        ("Light Smoke", [0, 0, 0, 73]),
+        ("Dark Smoke", [0, 0, 0, 150]),
+        ("Limo", [0, 0, 0, 199]),
+        ("Pure Black", [0, 0, 0, 255]),
+    ];
+
+    fn window_tint_rgba(&self, idx: usize) -> [u8; 4] {
+        if let Some(cat) = &self.plate_catalog {
+            if let Some(t) = cat.window_tints.get(idx) {
+                return t.rgba;
+            }
+        }
+        Self::DEFAULT_WINDOW_TINTS.get(idx).map(|x| x.1).unwrap_or([255, 255, 255, 46])
+    }
+
+    /// Keep retail vehicle Beer-Lambert window tint (`ef71c095`) and composited
+    /// license plate textures (`af8b78f0` + `47cb0e95` + `085e175b`) synced on GPU.
+    fn sync_plate_and_tint(&mut self, rs: &egui_wgpu::RenderState, ctx: &egui::Context) {
+        if let Ok(mut slot) = self.plate_catalog_pending.try_lock() {
+            if let Some(cat) = slot.take() {
+                self.plate_catalog = Some(Arc::new(cat));
+                self.plate_catalog_loading = false;
+                self.plate_applied = None;
+                self.window_tint_applied = None;
+            }
+        }
+        let Some(l) = &self.loaded else { return };
+        let has_tint = l.model.materials.iter().any(|m| glb::is_vehicle_window_shader(&m.shader_hash) && m.alpha_mode == "BLEND");
+        let has_plate = l.model.materials.iter().any(|m| glb::is_vehicle_plate_shader(&m.shader_hash));
+        if !has_tint && !has_plate {
+            return;
+        }
+        if has_tint && self.window_tint_applied.as_ref() != Some(&(l.model.path.clone(), self.window_tint)) {
+            let rgba = self.window_tint_rgba(self.window_tint);
+            let u = glb::transmission_uniform(glb::vehicle_glass_transmission(true, Some(rgba)));
+            let mats: Vec<usize> = l
+                .model
+                .materials
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| glb::is_vehicle_window_shader(&m.shader_hash) && m.alpha_mode == "BLEND")
+                .map(|(k, _)| k)
+                .collect();
+            let path = l.model.path.clone();
+            if let (Some(ren), Some(g)) = (&self.renderer, self.gpu.as_mut()) {
+                for k in mats {
+                    ren.set_material_glass(rs, g, k, u);
+                }
+                self.window_tint_applied = Some((path, self.window_tint));
+            }
+        }
+        if !has_plate || self.game.is_empty() {
+            return;
+        }
+        if self.plate_catalog.is_none() {
+            if !self.plate_catalog_loading {
+                self.plate_catalog_loading = true;
+                let game = self.game.clone();
+                let work = self.work.clone();
+                let pending = self.plate_catalog_pending.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let ws = sixng_core::export::Workspace::new(&game, &work);
+                    let cat = sixng_core::vehplates::load_catalog_cached(&ws).unwrap_or_default();
+                    if let Ok(mut s) = pending.lock() {
+                        *s = Some(cat);
+                    }
+                    ctx.request_repaint();
+                });
+            }
+            return;
+        }
+        let Some(l) = &self.loaded else { return };
+        let key = (l.model.path.clone(), self.plate_idx, self.plate_text.clone());
+        if self.plate_applied.as_ref() == Some(&key) {
+            return;
+        }
+        let plate_mats: Vec<usize> = l
+            .model
+            .materials
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| glb::is_vehicle_plate_shader(&m.shader_hash))
+            .map(|(k, _)| k)
+            .collect();
+        if plate_mats.is_empty() {
+            self.plate_applied = Some(key);
+            return;
+        }
+        let seed = sixng_core::meta7a::joaat(&crate::vehicle_db::model_key(&l.source))
+            ^ (self.veh_cfg.unwrap_or(0) as u32).wrapping_mul(0x9e37_79b9);
+        let text_override = (!self.plate_text.trim().is_empty()).then_some(self.plate_text.as_str());
+        let comp = if self.plate_idx == 0 {
+            // Blank placeholder plate (clean light-grey metal + flat normal).
+            Some(sixng_core::vehplates::CompositedPlate {
+                width: 4,
+                height: 4,
+                albedo: vec![225, 228, 226, 255].repeat(16),
+                normal: vec![128, 128, 255, 255].repeat(16),
+                text: String::new(),
+            })
+        } else {
+            self.plate_catalog
+                .as_ref()
+                .and_then(|c| c.plates.get(self.plate_idx - 1))
+                .and_then(|pdef| sixng_core::vehplates::composite_plate(Path::new(&self.game), pdef, text_override, seed).ok())
+        };
+        if let (Some(cp), Some(ren), Some(g)) = (comp, &self.renderer, self.gpu.as_mut()) {
+            for k in plate_mats {
+                ren.set_material_plate_textures(
+                    rs,
+                    g,
+                    k,
+                    (cp.width, cp.height, cp.albedo.clone()),
+                    (cp.width, cp.height, cp.normal.clone()),
+                );
+            }
+        }
+        self.plate_applied = Some(key);
     }
 
     /// A vehicle is loaded: it has wheels, or part colours (boats, aircraft).
@@ -5202,6 +5366,7 @@ impl ModelView {
             self.livery.panel(&ctx, rect, &env);
         }
         self.sync_livery(rs);
+        self.sync_plate_and_tint(rs, &ctx);
         if self.rotor_speed > 0.0 && self.air.iter().any(|p| p.kind == AirKind::Spin) {
             // slow enough to see the blades below half speed; the blurred
             // set turns slowly, as a blur does
@@ -5995,6 +6160,59 @@ impl ModelView {
                     ui.add(egui::Slider::new(&mut self.windows_down, 0.0..=1.0).text("windows down")).on_hover_text("Lowers each side window by its mover bone (window_lf_mover ...): the glass is drawn down to its bottom edge, so its top edge drops to the sill. The bones are the game's; the path the game moves the glass along inside the door is not read from the files, so the glass is shortened instead of slid.");
                     let windows: Vec<usize> = self.window_movers.iter().map(|w| w.0).collect();
                     self.panel_boxes(ui, windows);
+                }
+                if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| glb::is_vehicle_window_shader(&m.shader_hash) && m.alpha_mode == "BLEND")) {
+                    let count = self.plate_catalog.as_ref().map(|c| c.window_tints.len()).filter(|&n| n > 0).unwrap_or(Self::DEFAULT_WINDOW_TINTS.len());
+                    let cur_label = self
+                        .plate_catalog
+                        .as_ref()
+                        .and_then(|c| c.window_tints.get(self.window_tint))
+                        .map(|t| t.label.as_str())
+                        .or_else(|| Self::DEFAULT_WINDOW_TINTS.get(self.window_tint).map(|x| x.0))
+                        .unwrap_or("Stock / Clear");
+                    egui::ComboBox::from_label("window tint")
+                        .selected_text(cur_label)
+                        .show_ui(ui, |ui| {
+                            for i in 0..count {
+                                let lbl = self
+                                    .plate_catalog
+                                    .as_ref()
+                                    .and_then(|c| c.window_tints.get(i))
+                                    .map(|t| t.label.as_str())
+                                    .or_else(|| Self::DEFAULT_WINDOW_TINTS.get(i).map(|x| x.0))
+                                    .unwrap_or("Tint");
+                                ui.selectable_value(&mut self.window_tint, i, lbl);
+                            }
+                        })
+                        .response
+                        .on_hover_text("Retail GTA VI vehicle window tints (ef71c095 in data.rpf), rendered via analytical Beer-Lambert dual-source absorption while preserving opaque ceramic frit borders.");
+                }
+                if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| glb::is_vehicle_plate_shader(&m.shader_hash))) {
+                    let selected_label = if self.plate_idx == 0 {
+                        "Blank".to_string()
+                    } else if let Some(cat) = &self.plate_catalog {
+                        cat.plates.get(self.plate_idx - 1).map(|p| p.label.clone()).unwrap_or_else(|| "Leonida".into())
+                    } else {
+                        "Loading plates...".to_string()
+                    };
+                    egui::ComboBox::from_label("license plate")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.plate_idx, 0, "Blank");
+                            if let Some(cat) = &self.plate_catalog {
+                                for (i, p) in cat.plates.iter().enumerate() {
+                                    ui.selectable_value(&mut self.plate_idx, i + 1, &p.label);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Retail GTA VI license plates (95 af8b78f0 designs + 14 47cb0e95 SDF text layouts + 7 085e175b format masks). Also preserved when exporting the vehicle to GLB/OBJ.");
+                    if self.plate_idx > 0 {
+                        ui.horizontal(|ui| {
+                            ui.label("plate text");
+                            ui.add(egui::TextEdit::singleline(&mut self.plate_text).char_limit(8).desired_width(96.0).hint_text("auto"));
+                        });
+                    }
                 }
                 if !self.brakes.is_empty() {
                     ui.add(egui::Slider::new(&mut self.brake_heat, 0.0..=1.0).text("brake glow")).on_hover_text("Makes the brake discs glow as if hot, from dull red to orange. A viewer effect on the fitted disc models: how the game heats and lights its discs is not read from the files.");
@@ -11229,6 +11447,8 @@ mod tests {
             paint: Some(sixng_core::material::parse_paint("1040c0").unwrap()),
             rim: Some("rim_sport_001".into()),
             tyre: Some("tyre_car_002".into()),
+            plate: Some("333e05a7".into()),
+            plate_text: Some("VICE 06".into()),
         };
         let (file, args) = super::build_vehicle_export_args(
             "buffalo",
@@ -11250,6 +11470,8 @@ mod tests {
         assert_eq!(val("--paint"), Some("1040c0"));
         assert_eq!(val("--rim"), Some("rim_sport_001"));
         assert_eq!(val("--tyre"), Some("tyre_car_002"));
+        assert_eq!(val("--plate"), Some("333e05a7"));
+        assert_eq!(val("--plate-text"), Some("VICE 06"));
         assert_eq!(val("--lod"), Some("1"));
         assert!(args.iter().any(|x| x == "--obj"));
         assert!(!args.iter().any(|x| x == "--no-wheels"));

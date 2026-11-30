@@ -3467,6 +3467,85 @@ impl Renderer3D {
             .unwrap_or(false)
     }
 
+    /// Update a material's Beer-Lambert glass uniform live (e.g. retail vehicle window tint).
+    pub fn set_material_glass(
+        &self,
+        rs: &egui_wgpu::RenderState,
+        gm: &mut GpuModel,
+        k: usize,
+        glass: [[f32; 4]; 4],
+    ) {
+        if let Some(u) = gm.mat_cpu.get_mut(k) {
+            u.glass = glass;
+            if let Some((ub, _)) = gm.old_mats.get() {
+                rs.queue
+                    .write_buffer(ub, k as u64 * MAT_STRIDE, bytemuck::bytes_of(u));
+            }
+            if let Some(h) = &gm.gd {
+                h.write_mat(k, bytemuck::bytes_of(u));
+            }
+            self.bump_accum(bytemuck::bytes_of(u));
+        }
+    }
+
+    /// Replace a material's base albedo (sRGB) and tangent-space normal (linear)
+    /// textures in place (used for live GTA VI license plate compositing).
+    pub fn set_material_plate_textures(
+        &self,
+        rs: &egui_wgpu::RenderState,
+        gm: &mut GpuModel,
+        k: usize,
+        albedo: (u32, u32, Vec<u8>),
+        normal: (u32, u32, Vec<u8>),
+    ) {
+        if k >= gm.mat_cpu.len() || k >= gm.mat_src.len() {
+            return;
+        }
+        let alb_img = glb::Image {
+            key: String::new(),
+            mips: glb::mip_chain(albedo.0, albedo.1, albedo.2),
+            srgb: true,
+            bc: None,
+        };
+        let nrm_img = glb::Image {
+            key: String::new(),
+            mips: glb::mip_chain(normal.0, normal.1, normal.2),
+            srgb: false,
+            bc: None,
+        };
+        let alb_tex = Tex::own(tex_rgba(&rs.device, &rs.queue, &alb_img));
+        let nrm_tex = Tex::own(tex_rgba(&rs.device, &rs.queue, &nrm_img));
+        let mut put = |slot: usize, tex: Tex| {
+            let reusable = gm.mat_src[k][slot].filter(|&idx| {
+                idx < gm.img_tex.len()
+                    && !gm
+                        .mat_src
+                        .iter()
+                        .enumerate()
+                        .any(|(m, s)| m != k && s.contains(&Some(idx)))
+            });
+            let idx = if let Some(i) = reusable {
+                gm.img_tex[i] = Some(tex);
+                i
+            } else {
+                let i = gm.img_tex.len();
+                gm.img_tex.push(Some(tex));
+                i
+            };
+            gm.mat_src[k][slot] = Some(idx);
+        };
+        put(0, alb_tex);
+        put(1, nrm_tex);
+        let u = &mut gm.mat_cpu[k];
+        u.base = [1.0, 1.0, 1.0, 1.0];
+        u.flags[0] |= 1 | 2;
+        if let Some(h) = &gm.gd {
+            h.write_mat(k, bytemuck::bytes_of(u));
+        }
+        let _ = gm.old_mats.take();
+        self.bump_accum(bytemuck::bytes_of(u));
+    }
+
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2]) {
         let want_fg = self.frame_gen_mode.enabled();
         if self

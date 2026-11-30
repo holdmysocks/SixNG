@@ -2502,7 +2502,9 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     }
     if (cls == 5u || cls == 6u) {
         rough = 0.05; metal = 0.0;
-        alpha = min(alpha, 0.45);
+        if (M.glass[3].w < 0.5) {
+            alpha = min(alpha, 0.45);
+        }
         if (F.misc3.z > 0.5) {
             // map: building glass reads as architectural low-E reflective glass
             // (keeps subtle mullion/facade tone instead of crushing head-on towers to black)
@@ -2748,7 +2750,8 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         glass_t = (1.0 - go) * (1.0 - ga + ga * tr * (1.0 - ga * fr_v));
         let diffuse = (kd * albedo / 3.14159 * sun_lit * ndl + kd * albedo / 3.14159 * loc_lit) * sh * ao_direct + kd * albedo * amb_d * ao;
         let specular = spec * sun_lit * ndl * sh * ao_direct + env_s * fr_v * ao_s;
-        col = go * diffuse + ga * specular;
+        col = go * diffuse + ga * specular + emissive;
+        alpha = clamp(1.0 - (glass_t.r + glass_t.g + glass_t.b) / 3.0, 0.08, 1.0);
     }
     // Sheen (velvet, suede): fibres standing on the surface catch light
     // towards the silhouette. The reflectance is the share seen head-on;

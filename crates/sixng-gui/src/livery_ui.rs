@@ -73,11 +73,13 @@ pub struct VehicleExportChoice {
     pub paint: Option<[f32; 3]>,
     pub rim: Option<String>,
     pub tyre: Option<String>,
+    pub plate: Option<String>,
+    pub plate_text: Option<String>,
 }
 
 impl Default for VehicleExportChoice {
     fn default() -> Self {
-        Self { config: 0, with: Vec::new(), without: Vec::new(), wheels: true, paint: None, rim: None, tyre: None }
+        Self { config: 0, with: Vec::new(), without: Vec::new(), wheels: true, paint: None, rim: None, tyre: None, plate: None, plate_text: None }
     }
 }
 
@@ -129,7 +131,31 @@ fn export_glb(game: &str, work: &str, vehicle: &str, choice: &VehicleExportChoic
         skin_tone: 0,
         part_layers: Default::default(),
     };
-    let overrides = sixng_core::vehexport::VehicleExportOverrides { rim: choice.rim.as_deref(), tyre: choice.tyre.as_deref() };
+    let (comp_plate, plate_label) = if choice.plate.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("none") || p.eq_ignore_ascii_case("off")) {
+        (None, None)
+    } else if let Ok(cat) = sixng_core::vehplates::load_catalog_cached(&ws) {
+        let pdef = match choice.plate.as_deref() {
+            Some(q) => cat.find(q),
+            None => cat.default_plate(),
+        };
+        if let Some(pdef) = pdef {
+            let seed = sixng_core::meta7a::joaat(&vehicle.to_ascii_lowercase()) ^ (choice.config as u32).wrapping_mul(0x9e37_79b9);
+            match sixng_core::vehplates::composite_plate(&ws.game, pdef, choice.plate_text.as_deref(), seed) {
+                Ok(cp) => (Some(cp), Some(pdef.label.clone())),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    let overrides = sixng_core::vehexport::VehicleExportOverrides {
+        rim: choice.rim.as_deref(),
+        tyre: choice.tyre.as_deref(),
+        plate: comp_plate.as_ref(),
+        plate_label: plate_label.as_deref(),
+    };
     let r = sixng_core::vehexport::export_vehicle_with(&a, &ix, v, choice.config, &choice.with, &choice.without, choice.wheels, &decals, &overrides, glb, &o)?;
     let on = r["livery"]["stickers"].as_array().map_or(0, |s| s.iter().filter(|s| s["on"].as_array().is_some_and(|o| !o.is_empty())).count());
     let mut msg = format!("exported {} with {on} of {} sticker(s), configuration {}", glb.display(), decals.len() + left.len(), choice.config + 1);
