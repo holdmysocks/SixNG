@@ -1099,6 +1099,8 @@ pub struct ModelView {
     /// Set when the user asks for a character's cutscenes (outfit prefix).
     pub open_scenes: Option<String>,
     pub show_picker: bool,
+    /// Opt-in pure-WGSL 2× frame generation (`framegen.rs`).
+    pub frame_gen: crate::framegen::FrameGenMode,
     pub hair: Hair,
 }
 
@@ -1453,6 +1455,7 @@ impl ModelView {
             picker: crate::model_picker::ModelPicker::new(work),
             view_texture: None,
             show_picker: true,
+            frame_gen: crate::framegen::FrameGenMode::from_env(),
             hair: Hair::default(),
             open_scenes: None,
         }
@@ -4915,6 +4918,32 @@ impl ModelView {
             if let Some(s) = &self.last_shot {
                 ui.label(egui::RichText::new(s).small());
             }
+            ui.separator();
+            let mut fg_on = self.frame_gen.enabled();
+            let fg_tip = if fg_on {
+                let s = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.frame_gen_stats())
+                    .unwrap_or_default();
+                format!(
+                    "Pure-WGSL 2× frame generation (Rg16Float motion vectors + depth-aware reprojection).\nReal: {} · Interpolated: {} · Fallback: {}",
+                    s.real_presents, s.interpolated_presents, s.fallback_presents
+                )
+            } else {
+                "Enable opt-in pure-WGSL 2× frame generation (motion vectors + depth-aware interpolation while moving camera)".into()
+            };
+            if ui
+                .toggle_value(&mut fg_on, "⚡ FG 2×")
+                .on_hover_text(fg_tip)
+                .changed()
+            {
+                self.frame_gen = if fg_on {
+                    crate::framegen::FrameGenMode::On
+                } else {
+                    crate::framegen::FrameGenMode::Off
+                };
+            }
         });
         ui.label(egui::RichText::new(&self.status).small());
         ui.separator();
@@ -5181,8 +5210,9 @@ impl ModelView {
         ren.ground = ground;
         // a still view settles into the mean of many dither patterns (SIXNG_ACCUM=0: each frame on its own)
         ren.accumulate = std::env::var("SIXNG_ACCUM").map_or(true, |v| v != "0");
+        ren.set_frame_gen_mode(self.frame_gen);
         let tid = ren.render(rs, px, &self.cam, &self.look, &models, &under, &top);
-        if ren.accumulating() {
+        if ren.accumulating() || ren.frame_gen_needs_present() {
             ctx.request_repaint();
         }
         ui.painter().image(
@@ -5285,8 +5315,9 @@ impl ModelView {
             // dither pattern (the game averages its per-frame dither over time)
             let frames = std::env::var("SIXNG_SHOT_FRAMES").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1).clamp(1, 64);
             let mut averaged = None;
-            // a plain shot waits for the still-camera mean to settle
-            let ready = ready && (frames > 1 || !ren.accumulating());
+            // a plain shot waits for the still-camera mean and any pending real
+            // frame-gen follow-up to settle
+            let ready = ready && (frames > 1 || !ren.accumulating()) && !ren.frame_gen_needs_present();
             let ready = ready && (frames == 1 || match ren.read_back(rs) {
                 Some((w, h, px)) => {
                     if self.shot_acc.1.len() != px.len() {
