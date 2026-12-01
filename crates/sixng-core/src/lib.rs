@@ -98,6 +98,7 @@ pub mod vehlights;
 pub mod vehplates;
 pub mod weapon;
 pub mod rpf9;
+pub mod recordings;
 pub mod rpf9toc;
 pub mod gamecipher;
 pub mod gameexe;

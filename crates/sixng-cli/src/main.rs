@@ -705,6 +705,15 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Waypoint recordings (`0xc90d1c34`) and story driving corridor / chase splines (`0x25a62b77`) from `data.rpf` or `pack/story000/story000.rpf`: exports structured JSONL plus a GeoJSON FeatureCollection (`recordings.geojson`) with 3D waypoint LineStrings, corridor racing-line LineStrings, left/right curb road-ribbon Polygons, and event Point markers into <out>/recordings/.
+    Recordings {
+        /// Archive (default pack/story000/story000.rpf).
+        #[arg(default_value = "pack/story000/story000.rpf")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -3771,6 +3780,42 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 "archive": a.id,
                 "summary": dump.summary,
                 "summary_file": summary_file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::Recordings { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let (summary, waypoints, corridors) = sixng_core::recordings::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("recordings");
+            std::fs::create_dir_all(&dir)?;
+            let summary_file = dir.join("summary.json");
+            sixng_core::atomic::write(&summary_file, serde_json::to_vec_pretty(&summary)?)?;
+            if !waypoints.is_empty() {
+                let mut buf = Vec::with_capacity(waypoints.len() * 512);
+                for w in &waypoints {
+                    serde_json::to_writer(&mut buf, w)?;
+                    buf.push(b'\n');
+                }
+                sixng_core::atomic::write(dir.join("waypoint_recordings.jsonl"), &buf)?;
+            }
+            if !corridors.is_empty() {
+                let mut buf = Vec::with_capacity(corridors.len() * 2048);
+                for c in &corridors {
+                    serde_json::to_writer(&mut buf, c)?;
+                    buf.push(b'\n');
+                }
+                sixng_core::atomic::write(dir.join("corridor_splines.jsonl"), &buf)?;
+            }
+            let geojson_file = dir.join("recordings.geojson");
+            let gj = sixng_core::recordings::to_geojson(&waypoints, &corridors);
+            sixng_core::atomic::write(&geojson_file, serde_json::to_vec(&gj)?)?;
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": summary,
+                "summary_file": summary_file,
+                "geojson_file": geojson_file,
                 "seconds": t.elapsed().as_secs_f64(),
             }));
         }
