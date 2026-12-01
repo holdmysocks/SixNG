@@ -372,7 +372,10 @@ pub const SLOTS: &[(&str, &str)] = &[
     ("fb03ae36", "vehicle mask pack (green-dominant)"),
     ("19df25d7", "vehicle material palette (128x256 RGBA8 colour bands, one texture shared by the two-layer vehicle shaders; how it is indexed is not decoded, so it is never a base colour)"),
     ("8e0d63ee", "emissive map (emissivetex: the lit parts of a lamp or panel)"),
-    ("e5b043d3", "animated emissive map (emissiveanimatedtexture)"),
+    ("e5b043d3", "animated emissive map (emissiveanimatedtexture: 2D UV-rotated via aee83fa0 and multiplied with emissivetex in standard_emissive_animated*)"),
+    ("6f5ab90c", "animated emissive UV-distortion map (emissivedistortiontexture, linear RG remapped [-1, 1] * scale offsetting emissivetex UV in standard_emissive_animated_distortion)"),
+    ("5737dcca", "third animated emissive layer (RGBA, blended with emissivetex via b62a61fc modes 0=replace/1=darken/2=multiply/3=screen/4=overlay in standard_emissive_animated_3lyr)"),
+    ("815bad47", "vehicle glass micro-scratch & dust haze map (R coarse scratches, G uniform dust/haze, B fine hairline scratches)"),
     ("2c8d7182", "tint palette (embedded in the model: rows of RGBA8 colours, picked per instance by the placement tint row)"),
     ("dc7cd7b2", "clearcoat map (clearcoattex, RGBA: clearcoat normal / roughness / mask)"),
     ("4a9601ba", "thin-film iridescence thickness map (iridescencetex, linear R channel: thickness = thinfilmmaxthickness * R^thinfilmthicknessexponent)"),
@@ -380,9 +383,9 @@ pub const SLOTS: &[(&str, &str)] = &[
     ("25598509", "anisotropy direction / strength map (anisotex)"),
     ("d9511328", "retro-reflection intensity mask (retroreflectiontex, linear R: non-zero switches GBuffer0.A to PBR model 9)"),
     ("decba2cd", "retro-reflection intensity mask (retroreflectiontexture, linear R)"),
-    ("17d3b5c2", "building parallax interior room cubemap (interiordiffusemap, TextureCube with calibrated corner mip-bias sentinel)"),
-    ("6994ef3f", "building parallax interior mid-plane cubemap (interiorlayerdiffusemap, curtains / blinds / furniture layer)"),
-    ("633aef4d", "building parallax interior mask atlas (interiordiffusemaskmap, 2x2 room quadrant RGBA)"),
+    ("17d3b5c2", "building parallax interior room cubemap (interiordiffusemap, TextureCube with (-0.99,-0.99,-1.0) mip 0 corner sentinel: 0.4335->0, 0.20898->-1, 0.03->-2, <0.01->-3)"),
+    ("6994ef3f", "building parallax interior mid-plane 2x2 quadrant RGBA atlas (interiorlayerdiffusemap, curtains / blinds / furniture with per-room H-flip & +0.5 quadrant offset)"),
+    ("633aef4d", "building parallax interior lit-room mask cubemap (interiordiffusemaskmap, TextureCube emissive room mask)"),
     ("12f4ebeb", "ped head material-C map (materialctexture, RGB: R/G SSS-cavity weight, B Photoshop Overlay micro-cavity contrast)"),
     ("0814a7fc", "ped head 3-channel wrinkle stretch/compression bloodflow mask (RGB paired with the 3 active facial wrinkle channels)"),
     ("150ee289", "glass refraction normal map (refractionbumptexture, linear RG)"),
@@ -430,12 +433,25 @@ pub const SHADER_SLOTS: &[(&str, &str, &str)] = &[
     // world LOD wetness (`structure_lod_wetness`, `PS_TexturedDeferred_062b2704`):
     ("5e1dcc16", "ffb38cd5", "structure LOD material-B map (materialbtexture, linear RGB): B * 381999f3 (tintmaskweight) blends vertex/palette tint (1 - B*w) and splits into sRGB-to-linear tintsplitcolor when enabletintsplit is active"),
     ("d76ad078", "ffb38cd5", "terrain LOD material-B map (materialbtexture, linear RGB): grass / wetness modulation masks"),
+    // foliage wind (`trees_standard_wind`, `PS_PropFoliageDeferred_ColorPass` & `PS_PropFoliageDeferredTo_GBuffer`):
+    ("255417c3", "c6f46e79", "foliage spec map (speculartex, linear): R = 1 - translucency/AO, G = roughness, A = region-tint mask (view-angle cutout discards when alpha < min(alphamin, alphaoffset + (1 - |Ng.V|^alphapower)))"),
+    // vehicle glass (`standard_vehicle_glass`, `fa9cc069`):
+    ("fa9cc069", "f151c063", "windshield wiper-arc dirt/mud/splatter map (R heavy mud cleared inside wiper sweep fans, G residual wiper-blade streak arcs, B outer wiper-arc mud/water ridge)"),
 ];
 
 /// Slot role for a slot as one shader uses it, else the generic role.
 pub fn slot_role_in(shader_hash: &str, param_hash: &str) -> Option<&'static str> {
     if let Some(s) = SHADER_SLOTS.iter().find(|s| s.0 == shader_hash && s.1 == param_hash) {
         return Some(s.2);
+    }
+    if param_hash == "739e3d0d" {
+        let is_pxm = FAMILIES.iter().find(|f| f.0 == shader_hash).is_some_and(|f| f.1.contains("_pxm"))
+            || crate::names::shader(shader_hash).is_some_and(|n| n.contains("_pxm"));
+        if is_pxm {
+            return Some(
+                "parallax occlusion height & material map (speculartex2, linear, read from standard_pxm*): B = POM raymarch height channel (distance-adaptive 3..18 m fade with IGN jitter + linear intersection refinement), A = tint mask / inverse translucency",
+            );
+        }
     }
     if is_clothing_shader(shader_hash) {
         match param_hash {
@@ -557,7 +573,7 @@ pub fn pbr_shading_model(shader_name: &str) -> Option<(u8, &'static str)> {
         n if n.contains("diffraction") => Some((11, "DIFFRACTION")),
         n if n.contains("iridescence") => Some((3, "IRIDESCENCE")),
         n if n.contains("anisotropy") => Some((2, "ANISOTROPY")),
-        n if n.starts_with("trees_") => Some((5, "TRANSLUCENCY")),
+        n if n.starts_with("trees_") || n.starts_with("grass_") || n.contains("foliage") => Some((5, "TRANSLUCENCY")),
         n if n.contains("emissive") || n == "standard_vehicle_adverts" => Some((4, "EMISSIVE")),
         _ => None,
     }
@@ -1997,5 +2013,15 @@ mod paint_tests {
         let wopt_gltf = gltf_fields(&wopt, false);
         assert_eq!(wopt_gltf["pbrMetallicRoughness"]["roughnessFactor"], 0.05);
         assert!(wopt_gltf["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64().unwrap() < 0.5);
+        // 8. Wave 2 disassembled slot roles: corrected interior cubemap/atlas, animated emissive distortion/3lyr, POM height, foliage, glass
+        assert!(slot_role("6994ef3f").unwrap().contains("2x2 quadrant RGBA atlas"));
+        assert!(slot_role("633aef4d").unwrap().contains("TextureCube"));
+        assert!(slot_role("6f5ab90c").unwrap().contains("emissivedistortiontexture"));
+        assert!(slot_role("5737dcca").unwrap().contains("b62a61fc"));
+        assert!(slot_role("815bad47").unwrap().contains("micro-scratch"));
+        assert!(slot_role_in("255417c3", "c6f46e79").unwrap().contains("alphapower"));
+        assert!(slot_role_in("ea9cce3a", "739e3d0d").unwrap().contains("POM raymarch height channel"));
+        assert!(slot_role_in("fa9cc069", "f151c063").unwrap().contains("wiper-arc"));
+        assert_eq!(classify("255417c3", &[0, 0, 0, 0, 8, 0, 0, 0])["shading_model"], json!({"id": 5, "name": "TRANSLUCENCY"}));
     }
 }
