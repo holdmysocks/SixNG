@@ -8,6 +8,7 @@ pub mod cutscene_events;
 pub mod audio;
 pub mod audiodata;
 pub mod audiometa;
+pub mod speechmeta;
 pub mod radio;
 pub mod dialogue;
 pub mod dispatch;

@@ -705,6 +705,15 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Complete retail `Schema 18` (`Speech`) audio metadata decoder (standard & extended open-world voice tables, numbered bank refs, context-to-voice reverse indexes, speech variation sets, exchange/redirect rules, and offset tables) plus the plaintext `WaveSlotsList` manifest (`AMB_STREAM_*`) into <out>/speech_meta/.
+    SpeechMeta {
+        /// Archive (default audio).
+        #[arg(default_value = "audio")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Waypoint recordings (`0xc90d1c34`) and story driving corridor / chase splines (`0x25a62b77`) from `data.rpf` or `pack/story000/story000.rpf`: exports structured JSONL plus a GeoJSON FeatureCollection (`recordings.geojson`) with 3D waypoint LineStrings, corridor racing-line LineStrings, left/right curb road-ribbon Polygons, and event Point markers into <out>/recordings/.
     Recordings {
         /// Archive (default pack/story000/story000.rpf).
@@ -3851,6 +3860,58 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 "ok": true,
                 "archive": a.id,
                 "summary": dump.summary,
+                "summary_file": summary_file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::SpeechMeta { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let (summary, decoded, wave_manifests) = sixng_core::speechmeta::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("speech_meta");
+            std::fs::create_dir_all(&dir)?;
+            let summary_file = dir.join("summary.json");
+            sixng_core::atomic::write(&summary_file, serde_json::to_vec_pretty(&summary)?)?;
+            let write_jsonl = |name: &str, rows: Vec<Vec<u8>>| -> Result<()> {
+                if !rows.is_empty() {
+                    let mut buf = Vec::with_capacity(rows.len() * 128);
+                    for r in rows {
+                        buf.extend_from_slice(&r);
+                        buf.push(b'\n');
+                    }
+                    sixng_core::atomic::write(dir.join(name), &buf)?;
+                }
+                Ok(())
+            };
+            let mut voices_b = Vec::new();
+            let mut ctx_b = Vec::new();
+            let mut var_b = Vec::new();
+            let mut exch_b = Vec::new();
+            for f in &decoded {
+                for v in &f.voices {
+                    voices_b.push(serde_json::to_vec(v)?);
+                }
+                for c in &f.context_lists {
+                    ctx_b.push(serde_json::to_vec(c)?);
+                }
+                for v in &f.variations {
+                    var_b.push(serde_json::to_vec(v)?);
+                }
+                for x in &f.exchanges {
+                    exch_b.push(serde_json::to_vec(x)?);
+                }
+            }
+            write_jsonl("voices.jsonl", voices_b)?;
+            write_jsonl("context_voice_lists.jsonl", ctx_b)?;
+            write_jsonl("variation_sets.jsonl", var_b)?;
+            write_jsonl("exchange_rules.jsonl", exch_b)?;
+            if !wave_manifests.is_empty() {
+                sixng_core::atomic::write(dir.join("wave_slots.json"), serde_json::to_vec_pretty(&wave_manifests)?)?;
+            }
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": summary,
                 "summary_file": summary_file,
                 "seconds": t.elapsed().as_secs_f64(),
             }));
