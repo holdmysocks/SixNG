@@ -290,6 +290,9 @@ fn readable_materials(model: &str, shaders: &[crate::drawable::Shader], mats: &s
                 "interior_parallax",
                 "parallax",
                 "foliage_cutout",
+                "fur_shell",
+                "water_surface",
+                "breakable_glass",
                 "paint",
                 "multilayer",
                 "stitches",
@@ -1552,6 +1555,57 @@ fn foliage_cutout_json(s: &crate::drawable::Shader) -> Option<serde_json::Value>
     Some(serde_json::Value::Object(out))
 }
 
+/// Decoded `standard_fur*` / `standard_with_fur*` / `standard_alpha_with_fur*`
+/// shell-layer shading metadata (verified against `shaders.rpf` `PS_DeferredTextured`).
+fn fur_shell_json(s: &crate::drawable::Shader) -> Option<serde_json::Value> {
+    let is_fur = matches!(
+        s.name_hash.as_str(),
+        "4fd1f714" | "9b45dc3d" | "6a00337c" | "038e4490"
+    ) || crate::names::shader(&s.name_hash)
+        .is_some_and(|n| n.starts_with("standard_fur") || n.contains("_with_fur"));
+    if !is_fur {
+        return None;
+    }
+    Some(serde_json::json!({
+        "shell_offset": "0.33 - layer",
+        "root_to_tip_ao": "1.0 - 0.25 * ao",
+        "tip_alpha_fade": "saturate(1.0 - 10.0 * t)",
+        "rain_slope_scale": 1.538462,
+    }))
+}
+
+/// Decoded `standard_alpha_water*` / `water_*` optical surface constants
+/// (verified against `shaders.rpf` `PS_AlphaTransmission` & `PS_WaterReflectionMap`).
+fn water_surface_json(s: &crate::drawable::Shader) -> Option<serde_json::Value> {
+    let is_water = matches!(s.name_hash.as_str(), "97596162" | "735d2de6")
+        || crate::names::shader(&s.name_hash)
+            .is_some_and(|n| n.starts_with("standard_alpha_water") || n.starts_with("water_"));
+    if !is_water {
+        return None;
+    }
+    Some(serde_json::json!({
+        "ior": 1.333,
+        "fresnel_f0": 0.02,
+        "specular_aa_cap": 0.18,
+        "ripple_lattice": "simplex/triangular",
+    }))
+}
+
+/// Decoded `standard_glass_breakable*` crack/dirt transmission metadata
+/// (verified against `shaders.rpf` `PS_BreakableGlass_AlphaTransmission_Bump`).
+fn breakable_glass_json(s: &crate::drawable::Shader) -> Option<serde_json::Value> {
+    let is_glass = matches!(s.name_hash.as_str(), "298c4c0f" | "653582a4" | "6a817597")
+        || crate::names::shader(&s.name_hash)
+            .is_some_and(|n| n.starts_with("standard_glass_breakable"));
+    if !is_glass {
+        return None;
+    }
+    Some(serde_json::json!({
+        "crack_alpha_ramp": "saturate((x - 0.8) * 10.0)",
+        "specular_aa_cap": 0.18,
+    }))
+}
+
 /// Whether a shader lights where the alpha of its colour map says: the LED
 /// strip without an `emissivetex`, and a vehicle lamp without one or with
 /// its colour map bound there again.
@@ -2095,6 +2149,15 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                     if let Some(fc) = foliage_cutout_json(s) {
                         m["foliage_cutout"] = fc;
                     }
+                    if let Some(fs) = fur_shell_json(s) {
+                        m["fur_shell"] = fs;
+                    }
+                    if let Some(ws) = water_surface_json(s) {
+                        m["water_surface"] = ws;
+                    }
+                    if let Some(bg) = breakable_glass_json(s) {
+                        m["breakable_glass"] = bg;
+                    }
                     m["tint_weight"] = tint_weight_json(s, st);
                     if let Some(fb) = &st.fallback {
                         m["texture_fallback"] = fb.clone();
@@ -2612,6 +2675,14 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 g["pbrMetallicRoughness"]["roughnessFactor"] = serde_json::json!(1.0);
             }
             crate::material::apply_pbr_extensions(s, &cls, &st.entries, &mut g);
+            if water_surface_json(s).is_some() {
+                if g["extensions"]["KHR_materials_ior"].is_null() {
+                    g["extensions"]["KHR_materials_ior"] = serde_json::json!({"ior": 1.333});
+                }
+                if g["extensions"]["KHR_materials_transmission"].is_null() {
+                    g["extensions"]["KHR_materials_transmission"] = serde_json::json!({"transmissionFactor": 0.85});
+                }
+            }
             g
         },
         extras: {
@@ -2651,6 +2722,15 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             }
             if let Some(fc) = foliage_cutout_json(s) {
                 x["foliage_cutout"] = fc;
+            }
+            if let Some(fs) = fur_shell_json(s) {
+                x["fur_shell"] = fs;
+            }
+            if let Some(ws) = water_surface_json(s) {
+                x["water_surface"] = ws;
+            }
+            if let Some(bg) = breakable_glass_json(s) {
+                x["breakable_glass"] = bg;
             }
             x
         },
@@ -6426,5 +6506,30 @@ mod dictionary_tests {
         fs::remove_file(dir.join("model_lod2.glb")).unwrap();
         assert!(!model_cache_ok(&dir, &marker, &LodSelection::Only(vec![2]), false, false));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave3_fur_water_and_breakable_glass_metadata() {
+        let mk = |hash: &str| crate::drawable::Shader {
+            index: 0,
+            record_off: 0,
+            name_hash: hash.into(),
+            param_hashes: vec![],
+            flags: vec![],
+            textures: vec![],
+            constants: vec![],
+        };
+        let fur = fur_shell_json(&mk("4fd1f714")).unwrap();
+        assert_eq!(fur["shell_offset"], "0.33 - layer");
+        assert!(fur_shell_json(&mk("97596162")).is_none());
+
+        let water = water_surface_json(&mk("97596162")).unwrap();
+        assert_eq!(water["ior"], 1.333);
+        assert_eq!(water["fresnel_f0"], 0.02);
+        assert!(water_surface_json(&mk("4fd1f714")).is_none());
+
+        let glass = breakable_glass_json(&mk("6a817597")).unwrap();
+        assert_eq!(glass["specular_aa_cap"], 0.18);
+        assert!(breakable_glass_json(&mk("97596162")).is_none());
     }
 }

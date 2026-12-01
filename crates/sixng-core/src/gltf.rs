@@ -464,16 +464,11 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
                 mat["occlusionTexture"] = json!({"index": textures.len() - 1, "strength": st});
             }
             // {"uri": …} textures inside KHR_materials_* extensions.
-            for (ext, key) in [
-                ("KHR_materials_diffuse_transmission", "diffuseTransmissionTexture"),
-                ("KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture"),
-                ("KHR_materials_clearcoat", "clearcoatTexture"),
-                ("KHR_materials_iridescence", "iridescenceThicknessTexture"),
-            ] {
+            for &(ext, key) in PBR_EXT_TEX_SLOTS {
                 if let Some(uri) = mat["extensions"][ext][key]["uri"].as_str().map(|u| u.to_string()) {
                     images.push(json!({"uri": uri}));
                     textures.push(json!({"source": images.len() - 1}));
-                    mat["extensions"][ext][key] = json!({"index": textures.len() - 1});
+                    rewrite_ext_tex_uri(&mut mat["extensions"][ext][key], textures.len() - 1);
                 }
             }
             // "emissiveTexture": "base" = light with the base-colour texture;
@@ -736,6 +731,35 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
     pack(&doc, b.bin)
 }
 
+/// Standard glTF 2.0 `KHR_materials_*` extension texture slots whose `{"uri": ...}`
+/// entries are rewritten into embedded/referenced `images` + `textures` indices.
+const PBR_EXT_TEX_SLOTS: &[(&str, &str)] = &[
+    ("KHR_materials_diffuse_transmission", "diffuseTransmissionTexture"),
+    ("KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture"),
+    ("KHR_materials_clearcoat", "clearcoatTexture"),
+    ("KHR_materials_clearcoat", "clearcoatRoughnessTexture"),
+    ("KHR_materials_clearcoat", "clearcoatNormalTexture"),
+    ("KHR_materials_iridescence", "iridescenceTexture"),
+    ("KHR_materials_iridescence", "iridescenceThicknessTexture"),
+    ("KHR_materials_anisotropy", "anisotropyTexture"),
+    ("KHR_materials_sheen", "sheenColorTexture"),
+    ("KHR_materials_sheen", "sheenRoughnessTexture"),
+    ("KHR_materials_transmission", "transmissionTexture"),
+    ("KHR_materials_specular", "specularTexture"),
+    ("KHR_materials_specular", "specularColorTexture"),
+];
+
+/// Replace `"uri"` with `"index": idx` on a glTF `textureInfo` object while
+/// preserving sibling fields such as `"texCoord"` or `"scale"`.
+fn rewrite_ext_tex_uri(slot: &mut Value, idx: usize) {
+    if let Some(obj) = slot.as_object_mut() {
+        obj.remove("uri");
+        obj.insert("index".into(), json!(idx));
+    } else {
+        *slot = json!({"index": idx});
+    }
+}
+
 /// The glTF extensions the materials use (`KHR_materials_emissive_strength`),
 /// sorted, for `extensionsUsed`.
 fn extensions_used(materials: &Value) -> Vec<String> {
@@ -942,15 +966,10 @@ pub fn scene_glb_with_lights(
                 let st = mat["occlusionTexture"]["strength"].clone();
                 mat["occlusionTexture"] = json!({"index": ti, "strength": st});
             }
-            for (ext, key) in [
-                ("KHR_materials_diffuse_transmission", "diffuseTransmissionTexture"),
-                ("KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture"),
-                ("KHR_materials_clearcoat", "clearcoatTexture"),
-                ("KHR_materials_iridescence", "iridescenceThicknessTexture"),
-            ] {
+            for &(ext, key) in PBR_EXT_TEX_SLOTS {
                 if let Some(uri) = mat["extensions"][ext][key]["uri"].as_str().map(|u| u.to_string()) {
                     let ti = add_tex(&uri, false, &mut images, &mut textures);
-                    mat["extensions"][ext][key] = json!({"index": ti});
+                    rewrite_ext_tex_uri(&mut mat["extensions"][ext][key], ti);
                 }
             }
             if let Some(uri) = mat["emissiveTexture"]["uri"].as_str().map(|u| u.to_string()) {
@@ -1362,19 +1381,62 @@ mod tests {
                 "extensions": {
                     "KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatTexture": {"uri": "textures/cc.png"}},
                     "KHR_materials_iridescence": {"iridescenceFactor": 1.0, "iridescenceThicknessTexture": {"uri": "textures/ir.png"}},
+                    "KHR_materials_anisotropy": {"anisotropyStrength": 0.8, "anisotropyTexture": {"uri": "textures/aniso.png", "texCoord": 1}},
+                    "KHR_materials_sheen": {"sheenColorFactor": [0.5, 0.7, 0.9], "sheenColorTexture": {"uri": "textures/sheen.png"}},
+                    "KHR_materials_specular": {"specularFactor": 1.0, "specularTexture": {"uri": "textures/spec.png"}},
+                    "KHR_materials_transmission": {"transmissionFactor": 0.85, "transmissionTexture": {"uri": "textures/trans.png"}},
                 }
             }),
             extras: json!({}),
         }];
-        let glb = mesh_glb("m", &[NodeGroup { name: "g".into(), prims: vec![prim] }], &mats, &[], json!({}));
+        let glb = mesh_glb("m", &[NodeGroup { name: "g".into(), prims: vec![prim.clone()] }], &mats, &[], json!({}));
         let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let doc: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
         let exts = &doc["materials"][0]["extensions"];
         assert_eq!(exts["KHR_materials_clearcoat"]["clearcoatTexture"]["index"], 0);
         assert_eq!(exts["KHR_materials_iridescence"]["iridescenceThicknessTexture"]["index"], 1);
-        assert_eq!(doc["images"][0]["uri"], "textures/cc.png");
-        assert_eq!(doc["images"][1]["uri"], "textures/ir.png");
-        assert_eq!(doc["extensionsUsed"], json!(["KHR_materials_clearcoat", "KHR_materials_iridescence"]));
+        assert_eq!(exts["KHR_materials_anisotropy"]["anisotropyTexture"]["index"], 2);
+        assert_eq!(exts["KHR_materials_anisotropy"]["anisotropyTexture"]["texCoord"], 1);
+        assert!(exts["KHR_materials_anisotropy"]["anisotropyTexture"]["uri"].is_null());
+        assert_eq!(exts["KHR_materials_sheen"]["sheenColorTexture"]["index"], 3);
+        assert_eq!(exts["KHR_materials_transmission"]["transmissionTexture"]["index"], 4);
+        assert_eq!(exts["KHR_materials_specular"]["specularTexture"]["index"], 5);
+        assert_eq!(doc["images"][2]["uri"], "textures/aniso.png");
+        assert_eq!(
+            doc["extensionsUsed"],
+            json!([
+                "KHR_materials_anisotropy",
+                "KHR_materials_clearcoat",
+                "KHR_materials_iridescence",
+                "KHR_materials_sheen",
+                "KHR_materials_specular",
+                "KHR_materials_transmission"
+            ])
+        );
+
+        // Verify `scene_glb` resolves the same extension textures and preserves `texCoord`.
+        let scene = scene_glb(
+            "s",
+            &[SceneAsset { name: "a".into(), groups: vec![NodeGroup { name: "g".into(), prims: vec![prim] }], materials: mats }],
+            &[SceneInstance {
+                name: "i0".into(),
+                asset: 0,
+                group: "g".into(),
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+                extras: json!({}),
+            }],
+            None,
+            json!({}),
+        );
+        let sjlen = u32::from_le_bytes(scene[12..16].try_into().unwrap()) as usize;
+        let sdoc: Value = serde_json::from_slice(&scene[20..20 + sjlen]).unwrap();
+        let sexts = &sdoc["materials"][0]["extensions"];
+        assert_eq!(sexts["KHR_materials_anisotropy"]["anisotropyTexture"]["texCoord"], 1);
+        assert!(sexts["KHR_materials_anisotropy"]["anisotropyTexture"]["index"].is_u64());
+        assert!(sexts["KHR_materials_anisotropy"]["anisotropyTexture"]["uri"].is_null());
+        assert!(sexts["KHR_materials_sheen"]["sheenColorTexture"]["index"].is_u64());
     }
 
     #[test]
