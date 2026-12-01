@@ -1529,6 +1529,13 @@ enum Cmd {
         /// the body's colliders)
         #[arg(long)]
         hair_no_settle: bool,
+        /// Target skeleton mode: `native` (full RAGE skeleton) or `simple`
+        /// (clean ~68-bone `SKEL_*` humanoid rig with active body-shape /
+        /// `BM_*` / `GM_*` baked into rest-pose geometry and helper weights
+        /// merged onto their nearest `SKEL_*` parent — ideal for Blender
+        /// Rigify, Mixamo, Unity Humanoid, and Unreal).
+        #[arg(long, default_value = "native")]
+        rig: String,
     },
     /// The outfits of a character model, from the game's outfit list and the
     /// model's wardrobe resource (needs the `texture-users` index): per
@@ -2235,7 +2242,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, rig } => {
+            let rig_mode = sixng_core::outfit::RigMode::parse(rig)?;
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let prefix = character.to_ascii_lowercase();
@@ -2556,7 +2564,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 if li == 0 {
                     first_glb = target_path.clone();
                 }
-                let r = sixng_core::outfit::export_outfit_lod_with_under(
+                let r = sixng_core::outfit::export_outfit_lod_with_rig(
                     &a,
                     Some(&ix),
                     &sel,
@@ -2570,6 +2578,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     parsed_pose.as_ref(),
                     &parsed_expr,
                     &under_paints,
+                    rig_mode,
                 )?;
                 results.push(r);
             }
@@ -2618,7 +2627,20 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     let (mut prims, mut rows) = (Vec::new(), Vec::new());
                     // the head as written, to find which of its UV sets the root UVs are in
                     let model = std::fs::read(&first_glb).ok();
-                    let head = model.as_deref().and_then(sixng_core::hairexport::head_from_glb);
+                    let mut head = model.as_deref().and_then(sixng_core::hairexport::head_from_glb);
+                    let baked_head_rage: Option<[f32; 16]> = results
+                        .first()
+                        .and_then(|r| r["rig"]["baked_head_skin_rage"].as_array())
+                        .filter(|a| a.len() == 16)
+                        .map(|a| std::array::from_fn(|i| a[i].as_f64().unwrap_or(0.0) as f32));
+                    let baked_head_gltf: Option<[f32; 16]> = results
+                        .first()
+                        .and_then(|r| r["rig"]["baked_head_skin_gltf"].as_array())
+                        .filter(|a| a.len() == 16)
+                        .map(|a| std::array::from_fn(|i| a[i].as_f64().unwrap_or(0.0) as f32));
+                    if let (Some(h), Some(bg)) = (head.as_mut(), baked_head_gltf.as_ref()) {
+                        sixng_core::outfit::unshape_head_uvs_for_hair(h, bg);
+                    }
                     // body-shape / pose skinning transforms of the model's bones, placed on each hair node
                     let joint_skins = model.as_deref().map(sixng_core::hairexport::glb_joint_skins).unwrap_or_default();
                     // animal fur blends strand colour tables with the animal's baked skin colours
@@ -2631,7 +2653,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     for (slot, placeholder, grooms, confidence) in &pieces {
                         for off in grooms {
                             let g = sixng_core::groom::load(&a, &ix.entries, *off)?;
-                            let bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
+                            let mut bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
+                            let is_head_hair = matches!(slot.to_ascii_lowercase().as_str(), "hair" | "brows" | "lashes" | "beard")
+                                || bones.iter().any(|b| b.to_ascii_lowercase().ends_with("_head"));
+                            if rig_mode == sixng_core::outfit::RigMode::Simple && is_head_hair {
+                                // Simple rig strips BM_Head and keeps SKEL_Head; attach head/facial
+                                // hair to SKEL_Head so Blender and glTF viewers track head posing.
+                                bones = vec!["SKEL_Head".to_string()];
+                            }
                             let name = format!("{}_{off:x}", slot.replace(' ', "_"));
                             let mut ex = json!({"slot": slot, "placeholder": placeholder, "groom": format!("{off:x}"), "bones": bones});
                             let uv_set = sixng_core::hairexport::tag_uv_set(&g, head.as_ref(), &mut ex);
@@ -2674,6 +2703,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 hat.as_ref().filter(|_| slot == "hair"),
                                 ex,
                             );
+                            if let (true, Some(br)) = (is_head_hair, baked_head_rage.as_ref()) {
+                                sixng_core::outfit::bake_head_skin_into_strands(&mut p, br);
+                            }
                             if let Some(xform) = sixng_core::hairexport::piece_skin_transform(slot, &bones, &joint_skins) {
                                 for sp in &mut p {
                                     sp.transform = Some(xform);

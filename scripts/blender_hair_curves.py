@@ -287,7 +287,7 @@ def _pick_bone(ex, arm):
     if (is_head_slot or has_head_bone) and "BM_Head" in bones:
         return "BM_Head"
     if is_head_slot or has_head_bone:
-        return next((b for b in named if b.lower().endswith("_head")), None)
+        return next((b for b in named if b.lower().endswith("_head")), "SKEL_Head" if "SKEL_Head" in bones else None)
     return named[0] if len(named) == 1 else None
 
 

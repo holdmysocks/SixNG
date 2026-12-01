@@ -1529,6 +1529,420 @@ pub fn export_outfit_lod_posed(
     export_outfit_lod_with_under(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, &[])
 }
 
+/// Target skeleton mode for character outfit exports (`sixng outfit --rig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RigMode {
+    /// Full native RAGE skeleton (`SKEL_*`, `BM_*`, `GM_*`, `MH_*`, `RB_*`, `FACIAL_*`, etc.).
+    #[default]
+    Native,
+    /// Clean humanoid skeleton (~68 core `SKEL_*` bones) for Blender Rigify,
+    /// Mixamo, Unity Humanoid, and Unreal: bakes active body-shape / `BM_*` /
+    /// `GM_*` deformation into rest-pose geometry & morph targets, normalizes
+    /// kept `SKEL_*` bind matrices to unit scale, and merges all helper bone
+    /// weights onto their nearest kept `SKEL_*` ancestor (top-4 `JOINTS_0`).
+    Simple,
+}
+
+impl RigMode {
+    pub fn parse(s: &str) -> Result<RigMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "native" | "full" => Ok(RigMode::Native),
+            "simple" | "skel" | "humanoid" => Ok(RigMode::Simple),
+            other => bail!("unknown --rig mode {other:?} (expected `native` or `simple`)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RigMode::Native => "native",
+            RigMode::Simple => "simple",
+        }
+    }
+}
+
+/// Summary returned by [`simplify_rig`].
+#[derive(Debug, Clone)]
+pub struct SimpleRigReport {
+    pub original_joints: usize,
+    pub kept_joints: usize,
+    pub baked_body_shape: bool,
+    pub baked_head_skin_rage: Option<[f32; 16]>,
+    pub baked_head_skin_gltf: Option<[f32; 16]>,
+    pub remapped_primitives: usize,
+}
+
+/// True for the core humanoid `SKEL_*` bones kept by [`RigMode::Simple`]
+/// (~68 bones on retail GTA VI human skeletons: root, pelvis, spine, neck,
+/// head, clavicles, arms, hands, 5 fingers, legs, feet, and main toes —
+/// excluding `BM_`/`MH_`-parented shoulder correctives and secondary little toes).
+pub fn is_simple_skel_bone(name: &str) -> bool {
+    if !name.starts_with("SKEL_") {
+        return false;
+    }
+    !matches!(
+        name,
+        "SKEL_L_Acromion"
+            | "SKEL_R_Acromion"
+            | "SKEL_L_Scapula"
+            | "SKEL_R_Scapula"
+            | "SKEL_L_Collarbone"
+            | "SKEL_R_Collarbone"
+            | "SKEL_L_Toe10"
+            | "SKEL_L_Toe20"
+            | "SKEL_R_Toe10"
+            | "SKEL_R_Toe20"
+    )
+}
+
+/// Orthonormalize a column-major 4x4 matrix to unit scale (`[1, 1, 1]`, right-handed
+/// rotation) while preserving its exact translation column.
+fn orthonormalize_bind(m: glam::Mat4) -> glam::Mat4 {
+    use glam::{Mat4, Vec3};
+    let x = m.x_axis.truncate();
+    let y = m.y_axis.truncate();
+    let t = m.w_axis.truncate();
+    let ex = if x.length_squared() > 1e-12 { x.normalize() } else { Vec3::X };
+    let y_orth = y - ex * y.dot(ex);
+    let ey = if y_orth.length_squared() > 1e-12 {
+        y_orth.normalize()
+    } else {
+        let alt = if ex.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        (alt - ex * alt.dot(ex)).normalize()
+    };
+    let ez = ex.cross(ey).normalize();
+    Mat4::from_cols(ex.extend(0.0), ey.extend(0.0), ez.extend(0.0), t.extend(1.0))
+}
+
+/// Quantize up to 4 non-negative weights into `u8` values summing to exactly 255
+/// (largest-remainder rounding).
+fn quantize_weights_255(raw: &[(u16, f32)]) -> ([u16; 4], [u8; 4]) {
+    let mut js = [0u16; 4];
+    let mut ws = [0u8; 4];
+    let total: f32 = raw.iter().take(4).map(|x| x.1.max(0.0)).sum();
+    if total <= 0.0 {
+        ws[0] = 255;
+        return (js, ws);
+    }
+    let k = raw.len().min(4);
+    let mut floors = [0u32; 4];
+    let mut frac = [0.0f32; 4];
+    let mut sum = 0u32;
+    for i in 0..k {
+        js[i] = raw[i].0;
+        let scaled = (raw[i].1.max(0.0) / total) * 255.0;
+        let f = scaled.floor() as u32;
+        floors[i] = f;
+        frac[i] = scaled - f as f32;
+        sum += f;
+    }
+    let mut order = [0usize, 1, 2, 3];
+    order[..k].sort_by(|&a, &b| frac[b].total_cmp(&frac[a]));
+    let mut rem = 255u32.saturating_sub(sum);
+    let mut idx = 0;
+    while rem > 0 && k > 0 {
+        let slot = order[idx % k];
+        if floors[slot] < 255 {
+            floors[slot] += 1;
+            rem -= 1;
+        }
+        idx += 1;
+    }
+    for i in 0..k {
+        ws[i] = floors[i] as u8;
+    }
+    (js, ws)
+}
+
+/// Convert a full RAGE character skeleton into a clean ~68-bone `SKEL_*`
+/// humanoid rig (`RigMode::Simple`):
+/// 1. Bakes each old joint's bind-to-pose delta `P_i * B_i^-1` (active body-shape,
+///    `BM_*`, `GM_*`) into skinned vertex positions, normals (inverse-transpose),
+///    tangents, and facial/jaw morph-target deltas.
+/// 2. Orthonormalizes kept `SKEL_*` bind matrices at their shaped joint pivots
+///    (`pose = None`, unit scale `[1, 1, 1]`).
+/// 3. Merges all 8 skin influences (`JOINTS_0` + `JOINTS_1`) onto the nearest
+///    kept `SKEL_*` ancestor, keeping the top 4 normalized to sum to 255 and
+///    dropping `JOINTS_1`/`WEIGHTS_1`.
+///
+/// Returns `None` (leaving `groups` and `joints` unchanged) if the skeleton has
+/// no core `SKEL_*` bones (e.g. animals or non-humanoid props).
+pub fn simplify_rig(groups: &mut [NodeGroup], joints: &mut Vec<Joint>) -> Option<SimpleRigReport> {
+    use glam::{Mat3, Mat4, Vec3};
+    let old_n = joints.len();
+    if old_n == 0 {
+        return None;
+    }
+    let mut keep_new: Vec<Option<usize>> = vec![None; old_n];
+    let mut kept_old: Vec<usize> = Vec::new();
+    for (i, j) in joints.iter().enumerate() {
+        if is_simple_skel_bone(&j.name) {
+            keep_new[i] = Some(kept_old.len());
+            kept_old.push(i);
+        }
+    }
+    if kept_old.is_empty() {
+        return None;
+    }
+    let root_new = joints
+        .iter()
+        .enumerate()
+        .find_map(|(i, j)| (j.name == "SKEL_ROOT").then(|| keep_new[i]).flatten())
+        .unwrap_or(0);
+    let toe_l_new = joints
+        .iter()
+        .enumerate()
+        .find_map(|(i, j)| (j.name == "SKEL_L_Toe0").then(|| keep_new[i]).flatten());
+    let toe_r_new = joints
+        .iter()
+        .enumerate()
+        .find_map(|(i, j)| (j.name == "SKEL_R_Toe0").then(|| keep_new[i]).flatten());
+
+    // Map every old joint to its target kept SKEL_* joint.
+    let mut old_to_new: Vec<usize> = vec![root_new; old_n];
+    for i in 0..old_n {
+        if let Some(ni) = keep_new[i] {
+            old_to_new[i] = ni;
+            continue;
+        }
+        if matches!(joints[i].name.as_str(), "SKEL_L_Toe10" | "SKEL_L_Toe20") {
+            if let Some(t) = toe_l_new {
+                old_to_new[i] = t;
+                continue;
+            }
+        }
+        if matches!(joints[i].name.as_str(), "SKEL_R_Toe10" | "SKEL_R_Toe20") {
+            if let Some(t) = toe_r_new {
+                old_to_new[i] = t;
+                continue;
+            }
+        }
+        let mut cur = joints[i].parent;
+        let mut steps = 0usize;
+        while let Some(p) = cur {
+            if steps > old_n {
+                break;
+            }
+            if let Some(ni) = keep_new[p] {
+                old_to_new[i] = ni;
+                break;
+            }
+            cur = joints[p].parent;
+            steps += 1;
+        }
+    }
+
+    // Bind-to-pose skinning delta S_i = P_i * B_i^-1 for every old joint (RAGE Z-up).
+    let mut skin_mats: Vec<Mat4> = Vec::with_capacity(old_n);
+    let mut any_delta = false;
+    for j in joints.iter() {
+        let b = Mat4::from_cols_array(&j.bind);
+        let p = j.pose.map(|m| Mat4::from_cols_array(&m)).unwrap_or(b);
+        let s = if j.pose.is_some() && b.determinant().abs() > 1e-12 {
+            let m = p * b.inverse();
+            if m.is_finite() { m } else { Mat4::IDENTITY }
+        } else {
+            Mat4::IDENTITY
+        };
+        if !s.abs_diff_eq(Mat4::IDENTITY, 1e-5) {
+            any_delta = true;
+        }
+        skin_mats.push(s);
+    }
+
+    // Capture BM_Head (or SKEL_Head) baked head skin transform for `--hair` alignment.
+    let head_old = joints
+        .iter()
+        .position(|j| j.name == "BM_Head")
+        .or_else(|| joints.iter().position(|j| j.name == "SKEL_Head"));
+    let baked_head_skin_rage = head_old
+        .map(|i| skin_mats[i])
+        .filter(|m| !m.abs_diff_eq(Mat4::IDENTITY, 1e-4))
+        .map(|m| m.to_cols_array());
+    let baked_head_skin_gltf = baked_head_skin_rage.map(|m| crate::gltf::yup_mat(&m));
+
+    // Bake skin_mats into geometry + morph deltas and merge weights onto kept SKEL_* joints.
+    let mut remapped_primitives = 0usize;
+    for g in groups.iter_mut() {
+        for p in &mut g.prims {
+            let (Some(js0), Some(ws0)) = (p.joints.as_mut(), p.weights.as_mut()) else {
+                continue;
+            };
+            let nverts = p.positions.len();
+            if js0.len() != nverts || ws0.len() != nverts {
+                continue;
+            }
+            let js1 = p.joints1.as_ref().filter(|v| v.len() == nverts);
+            let ws1 = p.weights1.as_ref().filter(|v| v.len() == nverts);
+            let mut lin3: Vec<Mat3> = if any_delta && (!p.morphs.is_empty() || p.normals.is_some() || p.tangents.is_some()) {
+                Vec::with_capacity(nverts)
+            } else {
+                Vec::new()
+            };
+            let mut acc: Vec<(u16, f32)> = Vec::with_capacity(8);
+            for v in 0..nverts {
+                let mut m_cols = [glam::Vec4::ZERO; 4];
+                let mut w_sum = 0.0f32;
+                acc.clear();
+                let mut add_inf = |j: u16, w: u8| {
+                    if w == 0 || (j as usize) >= old_n {
+                        return;
+                    }
+                    let wf = w as f32;
+                    w_sum += wf;
+                    if any_delta {
+                        let sm = skin_mats[j as usize];
+                        m_cols[0] += sm.x_axis * wf;
+                        m_cols[1] += sm.y_axis * wf;
+                        m_cols[2] += sm.z_axis * wf;
+                        m_cols[3] += sm.w_axis * wf;
+                    }
+                    let target = old_to_new[j as usize] as u16;
+                    if let Some(slot) = acc.iter_mut().find(|x| x.0 == target) {
+                        slot.1 += wf;
+                    } else {
+                        acc.push((target, wf));
+                    }
+                };
+                for k in 0..4 {
+                    add_inf(js0[v][k], ws0[v][k]);
+                }
+                if let (Some(j1), Some(w1)) = (js1, ws1) {
+                    for k in 0..4 {
+                        add_inf(j1[v][k], w1[v][k]);
+                    }
+                }
+                if any_delta {
+                    let mv = if w_sum > 0.0 {
+                        let inv = 1.0 / w_sum;
+                        Mat4::from_cols(m_cols[0] * inv, m_cols[1] * inv, m_cols[2] * inv, m_cols[3] * inv)
+                    } else {
+                        Mat4::IDENTITY
+                    };
+                    let pos = Vec3::from_array(p.positions[v]);
+                    p.positions[v] = mv.transform_point3(pos).to_array();
+                    if !lin3.is_empty() || !p.morphs.is_empty() || p.normals.is_some() || p.tangents.is_some() {
+                        lin3.push(Mat3::from_mat4(mv));
+                    }
+                }
+                acc.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let (nj, nw) = if acc.is_empty() {
+                    ([root_new as u16, 0, 0, 0], [255, 0, 0, 0])
+                } else {
+                    quantize_weights_255(&acc)
+                };
+                js0[v] = nj;
+                ws0[v] = nw;
+            }
+            p.joints1 = None;
+            p.weights1 = None;
+            if any_delta && lin3.len() == nverts {
+                if let Some(norms) = p.normals.as_mut().filter(|n| n.len() == nverts) {
+                    for (n, m3) in norms.iter_mut().zip(&lin3) {
+                        let nv = Vec3::from_array(*n);
+                        let nmat = if m3.determinant().abs() > 1e-10 { m3.inverse().transpose() } else { *m3 };
+                        let out = nmat * nv;
+                        if out.length_squared() > 1e-12 {
+                            *n = out.normalize().to_array();
+                        }
+                    }
+                }
+                if let Some(tans) = p.tangents.as_mut().filter(|t| t.len() == nverts) {
+                    for (t, m3) in tans.iter_mut().zip(&lin3) {
+                        let tv = Vec3::new(t[0], t[1], t[2]);
+                        let out = *m3 * tv;
+                        if out.length_squared() > 1e-12 {
+                            let u = out.normalize();
+                            let w = if m3.determinant() < 0.0 { -t[3] } else { t[3] };
+                            *t = [u.x, u.y, u.z, w];
+                        }
+                    }
+                }
+                for (_, deltas) in &mut p.morphs {
+                    if deltas.len() == nverts {
+                        for (d, m3) in deltas.iter_mut().zip(&lin3) {
+                            if *d != [0.0, 0.0, 0.0] {
+                                *d = (*m3 * Vec3::from_array(*d)).to_array();
+                            }
+                        }
+                    }
+                }
+            }
+            remapped_primitives += 1;
+        }
+    }
+
+    // Build clean kept SKEL_* skeleton with unit-scale orthonormal bind transforms and no pose offset.
+    let mut new_joints: Vec<Joint> = Vec::with_capacity(kept_old.len());
+    for &oi in &kept_old {
+        let j = &joints[oi];
+        let mut parent_new = None;
+        let mut cur = j.parent;
+        let mut steps = 0usize;
+        while let Some(p) = cur {
+            if steps > old_n {
+                break;
+            }
+            if let Some(ni) = keep_new[p] {
+                parent_new = Some(ni);
+                break;
+            }
+            cur = joints[p].parent;
+            steps += 1;
+        }
+        let posed = Mat4::from_cols_array(&j.pose.unwrap_or(j.bind));
+        let clean_bind = orthonormalize_bind(posed).to_cols_array();
+        new_joints.push(Joint { name: j.name.clone(), parent: parent_new, bind: clean_bind, pose: None });
+    }
+    *joints = new_joints;
+
+    Some(SimpleRigReport {
+        original_joints: old_n,
+        kept_joints: joints.len(),
+        baked_body_shape: any_delta,
+        baked_head_skin_rage,
+        baked_head_skin_gltf,
+        remapped_primitives,
+    })
+}
+
+/// Unshape `head.pos` (glTF Y-up) by the inverse of `baked_head_skin_gltf`
+/// so `hairexport::tag_uv_set` matches neutral groom roots against a head mesh
+/// whose body-shape `BM_Head` transform was baked by [`RigMode::Simple`].
+pub fn unshape_head_uvs_for_hair(head: &mut crate::hairexport::HeadUvs, baked_head_skin_gltf: &[f32; 16]) {
+    let m = glam::Mat4::from_cols_array(baked_head_skin_gltf);
+    if m.determinant().abs() <= 1e-12 {
+        return;
+    }
+    let inv = m.inverse();
+    for p in &mut head.pos {
+        *p = inv.transform_point3(glam::Vec3::from_array(*p)).to_array();
+    }
+}
+
+/// Bake `baked_head_skin_rage` (RAGE Z-up) directly into a head/facial
+/// [`crate::gltf::StrandPrim`]'s rest-pose positions (and scale `_WIDTH` by
+/// the cube root of its volume determinant) so `.hair.glb` aligns 1:1 with a
+/// `--rig simple` model whose `BM_Head` scale/offset was baked into rest geometry.
+pub fn bake_head_skin_into_strands(prims: &mut [crate::gltf::StrandPrim], baked_head_skin_rage: &[f32; 16]) {
+    let m = glam::Mat4::from_cols_array(baked_head_skin_rage);
+    let det = glam::Mat3::from_mat4(m).determinant().abs();
+    let w_scale = if det > 1e-9 { det.cbrt() } else { 1.0 };
+    for sp in prims {
+        for p in &mut sp.positions {
+            *p = m.transform_point3(glam::Vec3::from_array(*p)).to_array();
+        }
+        if (w_scale - 1.0).abs() > 1e-4 {
+            for (name, vals) in &mut sp.attrs {
+                if name == "_WIDTH" {
+                    for v in vals {
+                        *v *= w_scale;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Like [`export_outfit_lod_posed`], also baking painted hair/brow under-layers
 /// (`under`) onto exported head diffuse textures and writing standalone UV0
 /// scalp/brow overlay PNGs plus raw `mask`/`direction`/`detail` maps into
@@ -1548,6 +1962,28 @@ pub fn export_outfit_lod_with_under(
     pose: Option<&crate::pedpose::PedPose>,
     expr: &[(String, f32)],
     under: &[crate::hairtone::UnderPaint],
+) -> Result<serde_json::Value> {
+    export_outfit_lod_with_rig(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, under, RigMode::Native)
+}
+
+/// Like [`export_outfit_lod_with_under`], selecting the target skeleton mode
+/// (`rig`: [`RigMode::Native`] or [`RigMode::Simple`]).
+#[allow(clippy::too_many_arguments)]
+pub fn export_outfit_lod_with_rig(
+    a: &ArchiveInfo,
+    ix: Option<&ArchiveIndex>,
+    parts: &[&Entry],
+    lod: usize,
+    name: &str,
+    out: &Path,
+    o: &ExportOptions,
+    clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)],
+    anim_only: bool,
+    in_place: bool,
+    pose: Option<&crate::pedpose::PedPose>,
+    expr: &[(String, f32)],
+    under: &[crate::hairtone::UnderPaint],
+    rig: RigMode,
 ) -> Result<serde_json::Value> {
     if parts.is_empty() {
         bail!("no parts selected");
@@ -1693,6 +2129,18 @@ pub fn export_outfit_lod_with_under(
     let attached = attach_accessories(&mut joints, &groups);
     // the head's jaw shape keys on the teeth, tongue and inner mouth
     let jaw_keys = crate::jawkeys::follow_jaw(&mut groups, &joints);
+    // Optional `--rig simple`: bake active body-shape / BM_* / GM_* deformation
+    // into rest-pose geometry & morph targets, orthonormalize kept SKEL_* bind
+    // transforms, and merge all helper weights onto nearest SKEL_* ancestor.
+    let simple_rig = if rig == RigMode::Simple {
+        let rep = simplify_rig(&mut groups, &mut joints);
+        if rep.is_none() {
+            warnings.push("rig=simple: no core SKEL_* humanoid bones found; native skeleton kept".into());
+        }
+        rep
+    } else {
+        None
+    };
     let pose_joints_turned = pose.filter(|p| !p.is_zero()).map_or(0, |p| p.apply_to_joints(&mut joints));
     let mut anims = Vec::new();
     let mut clip_reports = Vec::new();
@@ -1787,7 +2235,12 @@ pub fn export_outfit_lod_with_under(
     let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
     let write_obj = out_is_obj || o.obj;
     let glb_len = if !out_is_obj {
-        let extras = serde_json::json!({"outfit": name, "lod": lod, "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
+        let mut extras = serde_json::json!({"outfit": name, "lod": lod, "rig": rig.as_str(), "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
+        if let Some(sr) = &simple_rig {
+            if let Some(hs) = sr.baked_head_skin_gltf {
+                extras["baked_head_skin"] = serde_json::json!(hs);
+            }
+        }
         let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true, morph_weights: expr };
         let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
         crate::atomic::write(out, &glb)?;
@@ -1831,6 +2284,17 @@ pub fn export_outfit_lod_with_under(
         "jaw_keys": jaw_keys,
         "clip": clip_report, "warnings": warnings,
     });
+    if let Some(sr) = &simple_rig {
+        rep["rig"] = serde_json::json!({
+            "mode": "simple",
+            "original_joints": sr.original_joints,
+            "kept_joints": sr.kept_joints,
+            "baked_body_shape": sr.baked_body_shape,
+            "baked_head_skin_rage": sr.baked_head_skin_rage,
+            "baked_head_skin_gltf": sr.baked_head_skin_gltf,
+            "remapped_primitives": sr.remapped_primitives,
+        });
+    }
     if let Some(p) = pose.filter(|p| !p.is_zero()) {
         rep["pose"] = serde_json::json!({"spec": p.spec(), "joints_turned": pose_joints_turned});
     }
@@ -2371,5 +2835,90 @@ mod tests {
         let r_ch = ch.iter().find(|x| x.joint == 1 && x.path == AnimPath::Rotation).unwrap();
         let ang = quat_to_euler_xyz_deg(r_ch.values[1]);
         assert!((ang[2] - 30.0).abs() < 1e-2, "{ang:?}");
+    }
+
+    #[test]
+    fn simplify_rig_bakes_body_shape_morphs_and_merges_helper_weights() {
+        use glam::{Mat4, Vec3};
+        let tmat = |v: Vec3| Mat4::from_translation(v).to_cols_array();
+        // Hierarchy:
+        // 0 SKEL_ROOT
+        // 1 SKEL_Pelvis (parent 0)
+        // 2 SKEL_Head (parent 1, z=1.60)
+        // 3 BM_Head (parent 2, bind z=1.60, posed: scale 1.08 around pivot (0,0,1.60) + shift +0.02 z)
+        // 4 GM_Chest (parent 1, bind z=1.20, posed: shift +0.05 y)
+        // 5 SKEL_L_Foot (parent 1, z=0.10)
+        // 6 SKEL_L_Toe0 (parent 5, y=-0.10, z=0.02)
+        // 7 SKEL_L_Toe10 (parent 5, y=-0.10, z=0.02) -> merges into SKEL_L_Toe0
+        // 8 SKEL_L_Acromion (parent 4) -> merges into SKEL_Pelvis
+        let bm_head_bind = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.60));
+        let bm_head_pose = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.62)) * Mat4::from_scale(Vec3::splat(1.08));
+        let gm_chest_bind = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.20));
+        let gm_chest_pose = Mat4::from_translation(Vec3::new(0.0, 0.05, 1.20));
+        let mut joints = vec![
+            Joint { name: "SKEL_ROOT".into(), parent: None, bind: tmat(Vec3::ZERO), pose: None },
+            Joint { name: "SKEL_Pelvis".into(), parent: Some(0), bind: tmat(Vec3::new(0.0, 0.0, 0.95)), pose: Some((Mat4::from_translation(Vec3::new(0.0, 0.0, 0.97)) * Mat4::from_scale(Vec3::splat(1.05))).to_cols_array()) },
+            Joint { name: "SKEL_Head".into(), parent: Some(1), bind: bm_head_bind.to_cols_array(), pose: None },
+            Joint { name: "BM_Head".into(), parent: Some(2), bind: bm_head_bind.to_cols_array(), pose: Some(bm_head_pose.to_cols_array()) },
+            Joint { name: "GM_Chest".into(), parent: Some(1), bind: gm_chest_bind.to_cols_array(), pose: Some(gm_chest_pose.to_cols_array()) },
+            Joint { name: "SKEL_L_Foot".into(), parent: Some(1), bind: tmat(Vec3::new(0.1, 0.0, 0.10)), pose: None },
+            Joint { name: "SKEL_L_Toe0".into(), parent: Some(5), bind: tmat(Vec3::new(0.1, -0.1, 0.02)), pose: None },
+            Joint { name: "SKEL_L_Toe10".into(), parent: Some(5), bind: tmat(Vec3::new(0.12, -0.1, 0.02)), pose: None },
+            Joint { name: "SKEL_L_Acromion".into(), parent: Some(4), bind: tmat(Vec3::new(0.15, 0.0, 1.40)), pose: None },
+        ];
+        // v0: 100% BM_Head at (0.1, 0.0, 1.70), morph delta (0.01, 0, 0)
+        // v1: 50% GM_Chest + 30% SKEL_L_Acromion (both -> SKEL_Pelvis) + 20% SKEL_L_Toe10 (in joints1 -> SKEL_L_Toe0)
+        let prim = TriPrim {
+            name: "head".into(),
+            positions: vec![[0.1, 0.0, 1.70], [0.0, 0.0, 1.20]],
+            normals: Some(vec![[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
+            tangents: Some(vec![[1.0, 0.0, 0.0, -1.0], [1.0, 0.0, 0.0, 1.0]]),
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 0],
+            material: None,
+            joints: Some(vec![[3, 0, 0, 0], [4, 8, 0, 0]]),
+            weights: Some(vec![[255, 0, 0, 0], [128, 77, 0, 0]]),
+            joints1: Some(vec![[0, 0, 0, 0], [7, 0, 0, 0]]),
+            weights1: Some(vec![[0, 0, 0, 0], [50, 0, 0, 0]]),
+            morphs: vec![("face_000".into(), vec![[0.01, 0.0, 0.0], [0.0, 0.0, 0.0]])],
+        };
+        let mut groups = vec![NodeGroup { name: "part".into(), prims: vec![prim] }];
+        let rep = simplify_rig(&mut groups, &mut joints).expect("humanoid skeleton should simplify");
+        assert_eq!(rep.original_joints, 9);
+        assert_eq!(rep.kept_joints, 5); // ROOT, Pelvis, Head, L_Foot, L_Toe0
+        assert!(rep.baked_body_shape);
+        assert!(rep.baked_head_skin_rage.is_some());
+        assert!(rep.baked_head_skin_gltf.is_some());
+
+        // Kept joints have unit scale and pose == None
+        let pelvis = joints.iter().find(|j| j.name == "SKEL_Pelvis").unwrap();
+        assert!(pelvis.pose.is_none());
+        let pm = Mat4::from_cols_array(&pelvis.bind);
+        assert!((pm.x_axis.truncate().length() - 1.0).abs() < 1e-5);
+        assert!((pm.w_axis.z - 0.97).abs() < 1e-5);
+
+        let p = &groups[0].prims[0];
+        // v0 position baked by BM_Head: 1.62 + (1.70 - 1.60) * 1.08 = 1.728, x = 0.1 * 1.08 = 0.108
+        assert!((p.positions[0][0] - 0.108).abs() < 1e-4, "{:?}", p.positions[0]);
+        assert!((p.positions[0][2] - 1.728).abs() < 1e-4, "{:?}", p.positions[0]);
+        // v0 morph delta scaled by 1.08 -> 0.0108
+        assert!((p.morphs[0].1[0][0] - 0.0108).abs() < 1e-5, "{:?}", p.morphs[0].1[0]);
+        // v0 tangent handedness preserved
+        assert_eq!(p.tangents.as_ref().unwrap()[0][3], -1.0);
+        // joints1/weights1 dropped, weights merged & sum to 255
+        assert!(p.joints1.is_none() && p.weights1.is_none());
+        let head_idx = joints.iter().position(|j| j.name == "SKEL_Head").unwrap() as u16;
+        let pelvis_idx = joints.iter().position(|j| j.name == "SKEL_Pelvis").unwrap() as u16;
+        let toe0_idx = joints.iter().position(|j| j.name == "SKEL_L_Toe0").unwrap() as u16;
+        assert_eq!(p.joints.as_ref().unwrap()[0][0], head_idx);
+        assert_eq!(p.weights.as_ref().unwrap()[0][0], 255);
+        assert_eq!(p.joints.as_ref().unwrap()[1][0], pelvis_idx);
+        assert_eq!(p.joints.as_ref().unwrap()[1][1], toe0_idx);
+        assert_eq!(p.weights.as_ref().unwrap()[1], [205, 50, 0, 0]);
+        assert_eq!(p.weights.as_ref().unwrap()[1].iter().map(|&w| w as u32).sum::<u32>(), 255);
     }
 }

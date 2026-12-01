@@ -1064,6 +1064,9 @@ pub struct ModelView {
     pub out: String,
     /// Include Wavefront `.obj` + `.mtl` when clicking Export in Model Viewer.
     pub export_obj: bool,
+    /// Export character outfits with `--rig simple` (clean ~68-bone `SKEL_*`
+    /// humanoid skeleton with body-shape baked into rest geometry).
+    pub export_simple_rig: bool,
     /// Set when the user clicks Export in the Model Viewer toolbar; drained into `App.jobs`.
     pub export_request: Option<(String, Vec<String>)>,
     pub size: [u32; 2],
@@ -1602,6 +1605,7 @@ impl ModelView {
             work: work.into(),
             out: Path::new(work).join("out").display().to_string(),
             export_obj: false,
+            export_simple_rig: false,
             export_request: None,
             size: [0, 0],
             last_shot: None,
@@ -2736,6 +2740,9 @@ impl ModelView {
         }
         if obj {
             args.push("--obj".into());
+        }
+        if self.export_simple_rig {
+            args.extend(["--rig".into(), "simple".into()]);
         }
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
@@ -5866,6 +5873,10 @@ impl ModelView {
             }
             ui.checkbox(&mut self.export_obj, "+OBJ")
                 .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
+            if self.loaded.as_ref().is_some_and(|l| l.source.contains("#outfit:")) {
+                ui.checkbox(&mut self.export_simple_rig, "Simple rig")
+                    .on_hover_text("Export with `--rig simple`: bakes body-shape / BM_* / GM_* into rest-pose geometry and merges helper bone weights onto a clean ~68-bone SKEL_* humanoid skeleton (for Blender Rigify, Mixamo, Unity, Unreal)");
+            }
             ui.separator();
             if ui.button("📷 Screenshot").clicked() {
                 let name = self
@@ -12379,6 +12390,13 @@ mod tests {
         let idx = aall.iter().position(|x| x == "--lod").unwrap();
         assert_eq!(aall[idx + 1], "all");
         assert!(!aall.iter().any(|x| x == "--obj"));
+        assert!(!aall.iter().any(|x| x == "--rig"));
+
+        let mut mv_simple = super::ModelView::new("", "");
+        mv_simple.export_simple_rig = true;
+        let (_, asimple) = mv_simple.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        let ridx = asimple.iter().position(|x| x == "--rig").unwrap();
+        assert_eq!(asimple[ridx + 1], "simple");
     }
 
     #[test]
