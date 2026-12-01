@@ -143,9 +143,9 @@ pub const TAG: u32 = 0xd9f1_087b;
 /// them when no part has that item category.
 pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4492_5bfd, "body lower"), (0x378a_d10c, "head")];
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 17;
+pub const BAKE_RULE: u32 = 18;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -157,12 +157,17 @@ pub const DEFAULT_SKIN_TONE: u32 = 0xac23_15da;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     /// Decal texture slots in PSO order (`0` diffuse, `1` normal, `2` spec,
-    /// `3` spec2, `4` fifth target), with trailing zeros omitted.
+    /// `3` spec_aux, `4` spec2 / detail target), with trailing zeros omitted.
     pub textures: Vec<u64>,
     /// Constant diffuse colour (`10c4c2d8[0]`, `0xAABBGGRR` sRGB), used
     /// when [`CONST_DIFFUSE`] (`0x0010_0000`) is set.
     #[serde(default)]
     pub const_diffuse: u32,
+    /// Constant target words for slots 1..5 (`10c4c2d8[1..5]`, `0xAABBGGRR`
+    /// linear): `[normal, spec, spec_aux, spec2]`, used when [`CONST_NORMAL`],
+    /// [`CONST_SPEC`], or [`CONST_SPEC2`] are set.
+    #[serde(default)]
+    pub const_extra: [u32; 4],
     /// Ink words, `0xAAVVSSHH` (HSV and alpha; see [`ink_stops`]).
     pub colours: [u32; 3],
     /// Clip quad: four edges `[x0, y0, x1, y1]` in the part's UV
@@ -268,6 +273,7 @@ fn read_layer(p: &Pso, o: usize, m: &impl Fn(u32) -> Option<usize>) -> Option<La
     Some(Layer {
         textures,
         const_diffuse: at(0x10c4_c2d8).map_or(0, |x| le32(d, x)),
+        const_extra: at(0x10c4_c2d8).map_or([0; 4], |x| std::array::from_fn(|i| le32(d, x + 4 * (i + 1)))),
         colours: std::array::from_fn(|i| le32(d, col + 4 * i)),
         clip: std::array::from_fn(|i| std::array::from_fn(|k| f32at(d, clip + 16 * i + 4 * k))),
         flags: at(0x4b62_1302).map_or(0, |x| le32(d, x)),
@@ -736,6 +742,51 @@ impl Layer {
         self.textures.first().copied().filter(|&h| h != 0)
     }
 
+    /// Slot 1 (normal) decal texture hash, if present.
+    pub fn normal_texture(&self) -> Option<u64> {
+        self.textures.get(1).copied().filter(|&h| h != 0)
+    }
+
+    /// Slot 2 (spec/roughness) decal texture hash, if present.
+    pub fn spec_texture(&self) -> Option<u64> {
+        self.textures.get(2).copied().filter(|&h| h != 0)
+    }
+
+    /// Slot 4 (`SV_Target4` / `speculartex2` detail mask + region ID) decal texture hash, if present.
+    pub fn spec2_texture(&self) -> Option<u64> {
+        self.textures.get(4).copied().filter(|&h| h != 0)
+    }
+
+    /// Constant normal word (`10c4c2d8[1]`, linear `0xAABBGGRR`) when [`CONST_NORMAL`] is set and non-zero.
+    pub fn const_normal_word(&self) -> Option<u32> {
+        (self.flags & CONST_NORMAL != 0 && self.const_extra[0] != 0).then_some(self.const_extra[0])
+    }
+
+    /// Constant spec/roughness word (`10c4c2d8[2]`, linear `0xAABBGGRR`) when [`CONST_SPEC`] is set and non-zero.
+    pub fn const_spec_word(&self) -> Option<u32> {
+        (self.flags & CONST_SPEC != 0 && self.const_extra[1] != 0).then_some(self.const_extra[1])
+    }
+
+    /// Constant `SV_Target4` / `speculartex2` word (`10c4c2d8[4]`, linear `0xAABBGGRR`) when [`CONST_SPEC2`] is set and non-zero.
+    pub fn const_spec2_word(&self) -> Option<u32> {
+        (self.flags & CONST_SPEC2 != 0 && self.const_extra[3] != 0).then_some(self.const_extra[3])
+    }
+
+    /// True if this layer carries a normal decal texture or a non-zero [`CONST_NORMAL`] override.
+    pub fn has_normal_target(&self) -> bool {
+        self.const_normal_word().is_some() || (self.flags & CONST_NORMAL == 0 && self.normal_texture().is_some())
+    }
+
+    /// True if this layer carries a spec/roughness decal texture or a non-zero [`CONST_SPEC`] override.
+    pub fn has_spec_target(&self) -> bool {
+        self.const_spec_word().is_some() || (self.flags & CONST_SPEC == 0 && self.spec_texture().is_some())
+    }
+
+    /// True if this layer carries a `speculartex2` (`SV_Target4`) decal texture or a non-zero [`CONST_SPEC2`] override.
+    pub fn has_spec2_target(&self) -> bool {
+        self.const_spec2_word().is_some() || (self.flags & CONST_SPEC2 == 0 && self.spec2_texture().is_some())
+    }
+
     /// Constant diffuse RGBA in linear light when [`CONST_DIFFUSE`] is set:
     /// `const_diffuse` (`0xAABBGGRR` sRGB) converted to linear RGB (quantised
     /// to bytes as the game's CPU baker packs it) plus linear alpha.
@@ -992,9 +1043,29 @@ pub const WRAP_V: u32 = 0x10;
 /// Layer flag: shift decal U by `±m00` and V by `±m11` when that lands
 /// inside `0..1`, keeping a decal continuous across a `0/1` UV wrap seam.
 pub const SEAM_WRAP: u32 = 0x20;
+/// Layer flag (`ped_standard_muv` runtime overlay / garment prints): linear
+/// normal lerp flag paired with [`CONST_NORMAL`] to flatten underlying fabric
+/// weave under smooth vinyl/screenprint decals.
+pub const NORMAL_LERP: u32 = 0x0000_0200;
+/// Layer flag (`ped_standard_muv` runtime overlay / garment prints): replace
+/// base normal (`lerp(base_N, overlay_N, w)`) instead of additive/RNM detail
+/// normal blending.
+pub const NORMAL_REPLACE: u32 = 0x0000_8000;
 /// Layer flag: skip diffuse texture sampling and use [`Layer::const_diffuse`]
 /// (`10c4c2d8[0]`, sRGB `0xAABBGGRR`) directly.
 pub const CONST_DIFFUSE: u32 = 0x0010_0000;
+/// Layer flag (`PS_BakeDecorations` `SV_Target1`): skip normal decal texture
+/// sampling (`textures[1]`) and use `const_extra[0]` (`10c4c2d8[1]`, linear
+/// `0xAABBGGRR`) directly.
+pub const CONST_NORMAL: u32 = 0x0020_0000;
+/// Layer flag (`PS_BakeDecorations` `SV_Target2` + `SV_Target3`): skip spec
+/// decal texture sampling (`textures[2]`) and use `const_extra[1]`
+/// (`10c4c2d8[2]`, linear `0xAABBGGRR`) directly.
+pub const CONST_SPEC: u32 = 0x0040_0000;
+/// Layer flag (`PS_BakeDecorations` `SV_Target4`): skip `speculartex2` decal
+/// texture sampling (`textures[4]`) and use `const_extra[3]` (`10c4c2d8[4]`,
+/// linear `0xAABBGGRR`) directly.
+pub const CONST_SPEC2: u32 = 0x0100_0000;
 /// Layer flag: stochastic screen-door alpha dither against
 /// `fract(127507 * cos(23.1407 * du + 2.66514 * dv))`.
 pub const STOCHASTIC_DITHER: u32 = 0x2000_0000;
@@ -1296,13 +1367,148 @@ pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
     bake_mapped_with_overlay(skin, None, layers, caps, uvs, decal, skin_tone, space)
 }
 
+/// Target layout for baking `SV_Target2` (spec / roughness / metallic decals
+/// and [`CONST_SPEC`] overrides).
+pub enum SpecTarget<'a> {
+    /// Skin / head `speculartex` (R = translucency, G = roughness, B = occlusion).
+    SkinSpec(&'a mut Image),
+    /// Garment glTF `metallicRoughnessTexture` (G = roughness from RT2.G,
+    /// B = metallic from RT2.R).
+    GltfMetallicRoughness(&'a mut Image),
+}
+
+/// Optional auxiliary PBR targets updated alongside diffuse during
+/// [`bake_pbr_mapped`]. Targets may have any resolution; each is rasterised at
+/// its own size while sharing the layer's exact UV transform and coverage.
+#[derive(Default)]
+pub struct PbrTargets<'a> {
+    /// Standalone sRGB straight-alpha RGBA8 decal overlay (same size as `skin`).
+    pub overlay: Option<&'a mut [u8]>,
+    /// Tangent-space normal map (`SV_Target1`, DirectX +Y down).
+    pub normal: Option<&'a mut Image>,
+    /// Spec / roughness / metallic map (`SV_Target2`).
+    pub spec: Option<SpecTarget<'a>>,
+    /// Secondary detail / region-ID map (`SV_Target4` / `speculartex2`: R = detail
+    /// strength, G = discrete detail-atlas region ID, B = auxiliary).
+    pub spec2: Option<&'a mut Image>,
+}
+
+/// Summary of a [`bake_pbr_mapped`] pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PbrStats {
+    pub skipped: Skipped,
+    /// Layers that contributed a normal decal or non-zero [`CONST_NORMAL`].
+    pub normal_layers: usize,
+    /// Layers that contributed a spec/roughness decal or non-zero [`CONST_SPEC`].
+    pub spec_layers: usize,
+    /// Layers that contributed a `speculartex2` (`SV_Target4`) decal or non-zero [`CONST_SPEC2`].
+    pub spec2_layers: usize,
+}
+
+/// Orthonormal 2x2 tangent-space rotation/reflection mapping decal tangent
+/// `(nx, ny)` back to part tangent `(nx', ny')` for the layer's UV transform
+/// (`zone`, `fold`, and `uv`). Each Jacobian row is unit-normalised so decal
+/// scaling does not distort normal slopes.
+fn normal_uv_rot(l: &Layer, u: f32, v: f32) -> [[f32; 2]; 2] {
+    let su = if l.flags & 0x400 != 0 && u > 0.5 { -1.0 } else { 1.0 };
+    let sv = if l.flags & 0x800 != 0 && v > 0.5 { -1.0 } else { 1.0 };
+    let z = l.zone;
+    let m = if l.flags & SKIP_UV_TRANSFORM != 0 { identity() } else { l.uv };
+    // J = M_2x2 * diag(su, sv) * Z_2x2 (row-vector convention: [u v 1] * Z * fold * M)
+    let j00 = z[0][0] * su * m[0][0] + z[0][1] * sv * m[1][0]; // d(du)/du_part
+    let j01 = z[1][0] * su * m[0][0] + z[1][1] * sv * m[1][0]; // d(du)/dv_part
+    let j10 = z[0][0] * su * m[0][1] + z[0][1] * sv * m[1][1]; // d(dv)/du_part
+    let j11 = z[1][0] * su * m[0][1] + z[1][1] * sv * m[1][1]; // d(dv)/dv_part
+    let norm2 = |a: f32, b: f32, fallback: [f32; 2]| {
+        let len = (a * a + b * b).sqrt();
+        if len > 1e-6 { [a / len, b / len] } else { fallback }
+    };
+    let r0 = norm2(j00, j01, [1.0, 0.0]);
+    let r1 = norm2(j10, j11, [0.0, 1.0]);
+    // Transpose maps decal gradient (nx, ny) -> part gradient (nx', ny')
+    [[r0[0], r1[0]], [r0[1], r1[1]]]
+}
+
+/// Blend a tangent-space decal normal onto `dst` (`[r, g, b]` in `0..=255`),
+/// weighted by `w` (`0..=1`), matching `PS_BakeDecorations` (`SV_Target1`)
+/// Reoriented Normal Mapping (RNM) or `ped_standard_muv` linear replace
+/// (`replace == true`, used for [`NORMAL_REPLACE`] and flat [`CONST_NORMAL`] +
+/// [`NORMAL_LERP`] layers).
+pub fn blend_normal_rnm(dst: [u8; 3], src_nx: f32, src_ny: f32, src_b: f32, w: f32, replace: bool) -> [u8; 3] {
+    if w <= 0.0 {
+        return dst;
+    }
+    let out = if replace {
+        let mut bx = dst[0] as f32 / 255.0 * 2.0 - 1.0;
+        let mut by = dst[1] as f32 / 255.0 * 2.0 - 1.0;
+        let mut bz = if dst[2] == 0 {
+            (1.0 - bx * bx - by * by).max(0.0).sqrt()
+        } else {
+            dst[2] as f32 / 255.0 * 2.0 - 1.0
+        };
+        let bl = (bx * bx + by * by + bz * bz).sqrt();
+        if bl > 1e-6 {
+            bx /= bl;
+            by /= bl;
+            bz /= bl;
+        } else {
+            bx = 0.0;
+            by = 0.0;
+            bz = 1.0;
+        }
+        let sz = (1.0 - src_nx * src_nx - src_ny * src_ny).max(0.0).sqrt();
+        let ox = bx + (src_nx - bx) * w;
+        let oy = by + (src_ny - by) * w;
+        let oz = bz + (sz - bz) * w;
+        let ol = (ox * ox + oy * oy + oz * oz).sqrt().max(1e-6);
+        [ox / ol, oy / ol, oz / ol]
+    } else {
+        // Retail PS_BakeDecorations RNM:
+        // t = (dst.r*2-1, dst.g*2-1, dst.b*2)
+        // u = (-nx*w, -ny*w, lerp(1, b*2-1, w))
+        // d = dot(t, u)
+        // out = normalize((d/t.z)*t.x + nx*w, (d/t.z)*t.y + ny*w, d - u.z)
+        let tx = dst[0] as f32 / 255.0 * 2.0 - 1.0;
+        let ty = dst[1] as f32 / 255.0 * 2.0 - 1.0;
+        let tz = if dst[2] == 0 {
+            (1.0 - tx * tx - ty * ty).max(0.0).sqrt() + 1.0
+        } else {
+            (dst[2] as f32 / 255.0 * 2.0).max(1e-5)
+        };
+        let ux = -src_nx * w;
+        let uy = -src_ny * w;
+        let uz = 1.0 + (src_b * 2.0 - 2.0) * w;
+        let d = tx * ux + ty * uy + tz * uz;
+        let ox = (d / tz) * tx + src_nx * w;
+        let oy = (d / tz) * ty + src_ny * w;
+        let oz = d - uz;
+        let ol = (ox * ox + oy * oy + oz * oz).sqrt().max(1e-6);
+        [ox / ol, oy / ol, oz / ol]
+    };
+    [
+        ((out[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((out[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((out[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct SampledPixel {
+    u: f32,
+    v: f32,
+    du: f32,
+    dv: f32,
+    c: [f32; 3],
+    k: f32,
+}
+
 /// Like [`bake_mapped`], optionally also compositing all painted decoration
 /// pixels onto a standalone RGBA8 `overlay` buffer (same `w * h * 4` layout,
 /// sRGB straight alpha, transparent where unpainted).
 #[allow(clippy::too_many_arguments)]
 pub fn bake_mapped_with_overlay(
     skin: &mut Image,
-    mut overlay: Option<&mut [u8]>,
+    overlay: Option<&mut [u8]>,
     layers: &[(&Layer, Option<&Layer>)],
     caps: &[Option<&[u8]>],
     uvs: &[LayerUv],
@@ -1310,15 +1516,34 @@ pub fn bake_mapped_with_overlay(
     skin_tone: Option<u32>,
     space: Space,
 ) -> Skipped {
-    let mut skipped = Skipped::default();
+    bake_pbr_mapped(skin, PbrTargets { overlay, ..Default::default() }, layers, caps, uvs, decal, skin_tone, space).skipped
+}
+
+/// Multi-target PBR decoration baker matching `PS_BakeDecorations`: composites
+/// diffuse (`skin` + optional `overlay`) along with normal (`SV_Target1`, RNM
+/// or replace), spec/roughness/metallic (`SV_Target2`, linear lerp), and
+/// `speculartex2` detail-strength / discrete region ID (`SV_Target4`, linear
+/// lerp on R/B and binary overwrite on G).
+#[allow(clippy::too_many_arguments)]
+pub fn bake_pbr_mapped(
+    skin: &mut Image,
+    mut targets: PbrTargets<'_>,
+    layers: &[(&Layer, Option<&Layer>)],
+    caps: &[Option<&[u8]>],
+    uvs: &[LayerUv],
+    decal: &dyn Fn(u64) -> Option<std::sync::Arc<Image>>,
+    skin_tone: Option<u32>,
+    space: Space,
+) -> PbrStats {
+    let mut stats = PbrStats::default();
     let (w, h) = (skin.w as usize, skin.h as usize);
-    let mut ov = overlay.take().filter(|o| o.len() == w * h * 4);
+    let mut ov = targets.overlay.take().filter(|o| o.len() == w * h * 4);
     for (li, &(l, mask)) in layers.iter().enumerate() {
         let cap = caps.get(li).copied().flatten().filter(|c| c.len() == w * h);
         let luv = uvs.get(li).copied().unwrap_or_default();
         if let LayerUv::Map(m) | LayerUv::MappedRecord(m) = luv {
             if m.w != w || m.h != h {
-                skipped.missing += 1;
+                stats.skipped.missing += 1;
                 continue;
             }
         }
@@ -1327,7 +1552,7 @@ pub fn bake_mapped_with_overlay(
         let made;
         let l = if l.is_makeup() {
             let Some(base) = skin_tone else {
-                skipped.makeup += 1;
+                stats.skipped.makeup += 1;
                 continue;
             };
             made = l.with_makeup(base);
@@ -1340,11 +1565,11 @@ pub fn bake_mapped_with_overlay(
             None
         } else {
             let Some(t) = l.diffuse_texture().and_then(decal) else {
-                skipped.missing += 1;
+                stats.skipped.missing += 1;
                 continue;
             };
             if !l.uses_ink() && t.is_mask() {
-                skipped.uncoloured_masks += 1;
+                stats.skipped.uncoloured_masks += 1;
                 continue;
             }
             Some(t)
@@ -1359,82 +1584,86 @@ pub fn bake_mapped_with_overlay(
         let blend = l.blend();
         // a whole sheet (no transform) is drawn in the part's own layout:
         // on the upper body that is its second UV set, both sides
-        let space = if l.is_sheet() { Space::Part } else { space };
-        let paint_row = |y: usize, row: &mut [u8], mut ov_row: Option<&mut [u8]>| {
-            let v = (y as f32 + 0.5) / h as f32;
-            for x in 0..w {
-                let tu = (x as f32 + 0.5) / w as f32;
-                let (su, sv) = match luv {
-                    LayerUv::Space => space.place(tu, v),
-                    LayerUv::MappedRecord(m) => match m.uv[y * w + x] {
-                        Some([mu, mv]) => (mu, mv),
-                        None => continue,
-                    },
-                    _ => (tu, v),
-                };
-                let Some((u, v)) = l.zone_uv(su, sv) else { continue };
-                let (u, v) = match luv {
-                    LayerUv::Map(m) => match m.uv[y * w + x] {
-                        Some([mu, mv]) => (mu, mv),
-                        None => continue,
-                    },
-                    _ => (u, v),
-                };
-                if !inside_clip(&l.clip, u, v) {
-                    continue;
+        let layer_space = if l.is_sheet() { Space::Part } else { space };
+
+        // Evaluate layer UV + coverage at pixel `(x, y)` of any `(tw, th)` target,
+        // mapping `cap` and `UvMap` from `(w, h)` when resolutions differ.
+        let eval_at = |x: usize, y: usize, tw: usize, th: usize| -> Option<SampledPixel> {
+            let tu = (x as f32 + 0.5) / tw as f32;
+            let tv = (y as f32 + 0.5) / th as f32;
+            let sx = if tw == w { x } else { ((tu * w as f32).floor() as usize).min(w.saturating_sub(1)) };
+            let sy = if th == h { y } else { ((tv * h as f32).floor() as usize).min(h.saturating_sub(1)) };
+            let (su, sv) = match luv {
+                LayerUv::Space => layer_space.place(tu, tv),
+                LayerUv::MappedRecord(m) => {
+                    let [mu, mv] = m.uv[sy * w + sx]?;
+                    (mu, mv)
                 }
-                let (fu, fv) = l.fold(u, v);
-                let (du, dv) = if skip_uv {
-                    (fu, fv)
-                } else {
-                    let Some(uv) = decal_uv(&l.uv, fu, fv) else { continue };
-                    uv
-                };
-                let (du, dv) = l.seam_wrap(du, dv);
-                let (c, decal_a) = if let Some(cr) = const_rgba {
-                    cr
-                } else {
-                    if (!wrap_u && !(0.0..=1.0).contains(&du)) || (!wrap_v && !(0.0..=1.0).contains(&dv)) {
-                        continue;
-                    }
-                    let t = tex.as_ref().unwrap().shader_sample_wrapped(du, dv, wrap_u, wrap_v);
-                    shade_raw(l, t)
-                };
-                // the shader starts coverage at min(opacity, z), scales by
-                // mask_factor, then multiplies by decal_a
-                let mut cov_scale = l.opacity;
-                if let Some(cap) = cap {
-                    let z = cap[y * w + x] as f32 / 255.0;
-                    cov_scale = cov_scale.min(z);
+                _ => (tu, tv),
+            };
+            let (u, v) = l.zone_uv(su, sv)?;
+            let (u, v) = match luv {
+                LayerUv::Map(m) => {
+                    let [mu, mv] = m.uv[sy * w + sx]?;
+                    (mu, mv)
                 }
-                if let Some((m, mt)) = &mask {
-                    cov_scale *= m.mask_factor(mt, u, v);
+                _ => (u, v),
+            };
+            if !inside_clip(&l.clip, u, v) {
+                return None;
+            }
+            let (fu, fv) = l.fold(u, v);
+            let (du, dv) = if skip_uv { (fu, fv) } else { decal_uv(&l.uv, fu, fv)? };
+            let (du, dv) = l.seam_wrap(du, dv);
+            let (c, decal_a) = if let Some(cr) = const_rgba {
+                cr
+            } else {
+                if (!wrap_u && !(0.0..=1.0).contains(&du)) || (!wrap_v && !(0.0..=1.0).contains(&dv)) {
+                    return None;
                 }
-                let mut k = (decal_a * cov_scale).clamp(0.0, 1.0);
+                let t = tex.as_ref().unwrap().shader_sample_wrapped(du, dv, wrap_u, wrap_v);
+                shade_raw(l, t)
+            };
+            let mut cov_scale = l.opacity;
+            if let Some(cap) = cap {
+                let z = cap[sy * w + sx] as f32 / 255.0;
+                cov_scale = cov_scale.min(z);
+            }
+            if let Some((m, mt)) = &mask {
+                cov_scale *= m.mask_factor(mt, u, v);
+            }
+            let mut k = (decal_a * cov_scale).clamp(0.0, 1.0);
+            if k <= 0.0 {
+                return None;
+            }
+            if dither {
+                let hash = (127_507.0f32 * (23.1407 * du + 2.66514 * dv).cos()).rem_euclid(1.0);
+                k = if k >= hash { decal_a } else { 0.0 };
                 if k <= 0.0 {
-                    continue;
+                    return None;
                 }
-                if dither {
-                    let h = (127_507.0f32 * (23.1407 * du + 2.66514 * dv).cos()).rem_euclid(1.0);
-                    k = if k >= h { decal_a } else { 0.0 };
-                    if k <= 0.0 {
-                        continue;
-                    }
-                }
+            }
+            Some(SampledPixel { u, v, du, dv, c, k })
+        };
+
+        // Pass 1: diffuse + optional straight-alpha overlay at `(w, h)`.
+        let paint_row = |y: usize, row: &mut [u8], mut ov_row: Option<&mut [u8]>| {
+            for x in 0..w {
+                let Some(sp) = eval_at(x, y, w, h) else { continue };
                 let p = &mut row[4 * x..4 * x + 3];
                 for i in 0..3 {
                     let s = srgb_to_lin(p[i] as f32 / 255.0);
-                    let d = blend.apply(s, c[i].clamp(0.0, 1.0));
-                    p[i] = (lin_to_srgb(s + (d - s) * k) * 255.0).round() as u8;
+                    let d = blend.apply(s, sp.c[i].clamp(0.0, 1.0));
+                    p[i] = (lin_to_srgb(s + (d - s) * sp.k) * 255.0).round() as u8;
                 }
                 if let Some(or) = ov_row.as_deref_mut() {
                     let op = &mut or[4 * x..4 * x + 4];
                     let da = op[3] as f32 / 255.0;
-                    let oa = (k + da * (1.0 - k)).clamp(0.0, 1.0);
+                    let oa = (sp.k + da * (1.0 - sp.k)).clamp(0.0, 1.0);
                     if oa > 1e-6 {
                         for i in 0..3 {
                             let d_lin = srgb_to_lin(op[i] as f32 / 255.0);
-                            let out_lin = (c[i].clamp(0.0, 1.0) * k + d_lin * da * (1.0 - k)) / oa;
+                            let out_lin = (sp.c[i].clamp(0.0, 1.0) * sp.k + d_lin * da * (1.0 - sp.k)) / oa;
                             op[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
                         }
                         op[3] = (oa * 255.0).round() as u8;
@@ -1451,8 +1680,115 @@ pub fn bake_mapped_with_overlay(
                 paint_row(y, row, None);
             });
         }
+
+        // Pass 2: normal (`SV_Target1`) — RNM or replace at `normal`'s native size.
+        if let Some(nrm_dst) = targets.normal.as_deref_mut() {
+            let const_n = l.const_normal_word().map(|cw| cw.to_le_bytes().map(|b| b as f32 / 255.0));
+            let nrm_tex = if l.flags & CONST_NORMAL != 0 { None } else { l.normal_texture().and_then(decal) };
+            let replace = (l.flags & NORMAL_REPLACE != 0) || (const_n.is_some() && l.flags & NORMAL_LERP != 0);
+            let is_const_identity = const_n.is_some_and(|c| !replace && (c[0] - 0.5).abs() < 0.01 && (c[1] - 0.5).abs() < 0.01 && c[2] > 0.99);
+            if !is_const_identity && (const_n.is_some() || nrm_tex.is_some()) {
+                stats.normal_layers += 1;
+                let (nw, nh) = (nrm_dst.w as usize, nrm_dst.h as usize);
+                nrm_dst.rgba.par_chunks_mut(4 * nw).enumerate().for_each(|(y, row)| {
+                    for x in 0..nw {
+                        let Some(sp) = eval_at(x, y, nw, nh) else { continue };
+                        let (raw_nx, raw_ny, src_b) = if let Some(cn) = const_n {
+                            (cn[0] * 2.0 - 1.0, cn[1] * 2.0 - 1.0, cn[2])
+                        } else {
+                            let s = nrm_tex.as_ref().unwrap().sample_wrapped(sp.du, sp.dv, wrap_u, wrap_v);
+                            // PS_BakeDecorations samples RG only (`dmask:0x3`) and forces B = 1.0.
+                            (s[0] * 2.0 - 1.0, s[1] * 2.0 - 1.0, 1.0)
+                        };
+                        let rot = normal_uv_rot(l, sp.u, sp.v);
+                        let nx = rot[0][0] * raw_nx + rot[0][1] * raw_ny;
+                        let ny = rot[1][0] * raw_nx + rot[1][1] * raw_ny;
+                        let p = &mut row[4 * x..4 * x + 4];
+                        let out = blend_normal_rnm([p[0], p[1], p[2]], nx, ny, src_b, sp.k, replace);
+                        p[0] = out[0];
+                        p[1] = out[1];
+                        p[2] = out[2];
+                        p[3] = 255;
+                    }
+                });
+            }
+        }
+
+        // Pass 3: spec / roughness / metallic (`SV_Target2`) — linear alpha lerp.
+        if let Some(spec_dst) = targets.spec.as_mut() {
+            let const_s = l.const_spec_word().map(|cw| cw.to_le_bytes().map(|b| b as f32 / 255.0));
+            let spec_tex = if l.flags & CONST_SPEC != 0 { None } else { l.spec_texture().and_then(decal) };
+            if const_s.is_some() || spec_tex.is_some() {
+                stats.spec_layers += 1;
+                let (dst_img, is_gltf_mr) = match spec_dst {
+                    SpecTarget::SkinSpec(im) => (&mut **im, false),
+                    SpecTarget::GltfMetallicRoughness(im) => (&mut **im, true),
+                };
+                let (sw, sh) = (dst_img.w as usize, dst_img.h as usize);
+                dst_img.rgba.par_chunks_mut(4 * sw).enumerate().for_each(|(y, row)| {
+                    for x in 0..sw {
+                        let Some(sp) = eval_at(x, y, sw, sh) else { continue };
+                        let s = if let Some(cs) = const_s {
+                            cs
+                        } else {
+                            spec_tex.as_ref().unwrap().sample_wrapped(sp.du, sp.dv, wrap_u, wrap_v)
+                        };
+                        let p = &mut row[4 * x..4 * x + 4];
+                        let lerp_u8 = |dst_b: u8, src_f: f32, k: f32| -> u8 {
+                            let d = dst_b as f32 / 255.0;
+                            ((d + (src_f.clamp(0.0, 1.0) - d) * k) * 255.0).round() as u8
+                        };
+                        if is_gltf_mr {
+                            // Garment RT2: R = metallic -> glTF B; G = roughness -> glTF G.
+                            p[1] = lerp_u8(p[1], s[1], sp.k);
+                            p[2] = lerp_u8(p[2], s[0], sp.k);
+                            p[3] = 255;
+                        } else {
+                            // Skin/head speculartex: R = translucency, G = roughness, B = occlusion.
+                            // Preserve dst.B on CONST_SPEC artist layers that leave B = 0.
+                            p[0] = lerp_u8(p[0], s[0], sp.k);
+                            p[1] = lerp_u8(p[1], s[1], sp.k);
+                            if const_s.is_none() || s[2] > 0.0 {
+                                p[2] = lerp_u8(p[2], s[2], sp.k);
+                            }
+                            p[3] = 255;
+                        }
+                    }
+                });
+            }
+        }
+
+        // Pass 4: `speculartex2` (`SV_Target4`) — linear lerp on R & B, hard
+        // binary overwrite on G (discrete detail-atlas region ID), A = 255.
+        if let Some(s2_dst) = targets.spec2.as_deref_mut() {
+            let const_s2 = l.const_spec2_word().map(|cw| cw.to_le_bytes().map(|b| b as f32 / 255.0));
+            let s2_tex = if l.flags & CONST_SPEC2 != 0 { None } else { l.spec2_texture().and_then(decal) };
+            if const_s2.is_some() || s2_tex.is_some() {
+                stats.spec2_layers += 1;
+                let (s2w, s2h) = (s2_dst.w as usize, s2_dst.h as usize);
+                s2_dst.rgba.par_chunks_mut(4 * s2w).enumerate().for_each(|(y, row)| {
+                    for x in 0..s2w {
+                        let Some(sp) = eval_at(x, y, s2w, s2h) else { continue };
+                        let s = if let Some(cs) = const_s2 {
+                            cs
+                        } else {
+                            s2_tex.as_ref().unwrap().sample_wrapped(sp.du, sp.dv, wrap_u, wrap_v)
+                        };
+                        let p = &mut row[4 * x..4 * x + 4];
+                        let lerp_u8 = |dst_b: u8, src_f: f32, k: f32| -> u8 {
+                            let d = dst_b as f32 / 255.0;
+                            ((d + (src_f.clamp(0.0, 1.0) - d) * k) * 255.0).round() as u8
+                        };
+                        p[0] = lerp_u8(p[0], s[0], sp.k);
+                        p[1] = (s[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        p[2] = lerp_u8(p[2], s[2], sp.k);
+                        p[3] = 255;
+                    }
+                });
+            }
+        }
     }
-    skipped
+    stats
 }
 
 #[cfg(test)]
@@ -1461,7 +1797,7 @@ mod tests {
 
     fn layer() -> Layer {
         let none = [0.0, f32::MAX, f32::MAX, f32::MAX];
-        Layer { textures: vec![1], const_diffuse: 0, colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity(), record_uv: 0 }
+        Layer { textures: vec![1], const_diffuse: 0, const_extra: [0; 4], colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity(), record_uv: 0 }
     }
 
     fn corner(u: f32, v: f32, colours: [u8; 8]) -> Corner {
@@ -2147,5 +2483,100 @@ mod tests {
         // Covered triangle on the right (outside the carried UV set) stays None.
         assert!(m.uv[6].is_none());
         assert!(m.uv[7].is_none());
+    }
+
+    #[test]
+    fn blend_normal_rnm_and_uv_rotation_match_shader() {
+        // Identity when weight is 0 or flat detail normal under RNM on a unit base normal.
+        let tilted = [184u8, 98, 238];
+        assert_eq!(blend_normal_rnm(tilted, 0.5, -0.3, 1.0, 0.0, false), tilted);
+        let flat_rnm = blend_normal_rnm(tilted, 0.0, 0.0, 1.0, 1.0, false);
+        for i in 0..3 {
+            assert!((flat_rnm[i] as i32 - tilted[i] as i32).abs() <= 2, "expected near-identity RNM, got {flat_rnm:?} vs {tilted:?}");
+        }
+        // Replace mode with flat detail normal flattens a bumpy base to (128, 128, 255).
+        let flattened = blend_normal_rnm(tilted, 0.0, 0.0, 1.0, 1.0, true);
+        assert!((flattened[0] as i32 - 128).abs() <= 1 && (flattened[1] as i32 - 128).abs() <= 1 && flattened[2] >= 254, "{flattened:?}");
+        // On a flat base, positive detail nx tilts +X in output.
+        let bumped = blend_normal_rnm([128, 128, 255], 0.5, 0.0, 1.0, 1.0, false);
+        assert!(bumped[0] > 180 && (bumped[1] as i32 - 128).abs() <= 2 && bumped[2] > 230, "{bumped:?}");
+        // UV fold (0x400) mirrors nx for u > 0.5 and keeps nx for u < 0.5.
+        let mut fl = layer();
+        fl.flags = 0x400;
+        let rl = normal_uv_rot(&fl, 0.25, 0.5);
+        let rr = normal_uv_rot(&fl, 0.75, 0.5);
+        assert!((rl[0][0] - 1.0).abs() < 1e-5 && (rr[0][0] + 1.0).abs() < 1e-5);
+        // 90-degree UV rotation (du = v, dv = -u) maps decal +X bump into part +Y bump.
+        let mut r90 = layer();
+        r90.uv = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]];
+        let rm = normal_uv_rot(&r90, 0.5, 0.5);
+        let nx = rm[0][0] * 1.0 + rm[0][1] * 0.0;
+        let ny = rm[1][0] * 1.0 + rm[1][1] * 0.0;
+        assert!(nx.abs() < 1e-5 && (ny - 1.0).abs() < 1e-5, "rm={rm:?}");
+    }
+
+    #[test]
+    fn bake_pbr_mapped_updates_normal_spec_and_spec2_across_resolutions() {
+        // Diffuse is 4x4; normal, skin spec, and spec2 are 2x2 (tests mismatched target resolution).
+        let diff_tex = std::sync::Arc::new(Image { w: 1, h: 1, rgba: vec![200, 40, 40, 255], srgb: true });
+        // Normal decal (BC7-style RG normal with B=0, like retail makeup/scar decals).
+        let nrm_tex = std::sync::Arc::new(Image { w: 1, h: 1, rgba: vec![200, 128, 0, 255], srgb: false });
+        let mut l = layer();
+        l.textures = vec![10, 11];
+        // Glossy lipstick CONST_SPEC (R=0, G=25 rough, B=255 AO, A=255) + CONST_SPEC2 (R=64 detail, G=100 region ID, B=255).
+        l.flags = CONST_SPEC | CONST_SPEC2;
+        l.const_extra = [0, 0xffff_1900, 0, 0xffff_6440];
+        l.opacity = 0.5;
+        let decal = |h: u64| match h {
+            10 => Some(diff_tex.clone()),
+            11 => Some(nrm_tex.clone()),
+            _ => None,
+        };
+        let mut skin = Image { w: 4, h: 4, rgba: vec![120, 100, 90, 255].repeat(16), srgb: true };
+        let mut normal = Image { w: 2, h: 2, rgba: vec![128, 128, 255, 255].repeat(4), srgb: false };
+        let mut spec = Image { w: 2, h: 2, rgba: vec![40, 200, 220, 255].repeat(4), srgb: false };
+        let mut spec2 = Image { w: 2, h: 2, rgba: vec![200, 16, 100, 255].repeat(4), srgb: false };
+        let stats = bake_pbr_mapped(
+            &mut skin,
+            PbrTargets { overlay: None, normal: Some(&mut normal), spec: Some(SpecTarget::SkinSpec(&mut spec)), spec2: Some(&mut spec2) },
+            &[(&l, None)],
+            &[],
+            &[],
+            &decal,
+            None,
+            Space::Part,
+        );
+        assert_eq!(stats.skipped, Skipped::default());
+        assert_eq!((stats.normal_layers, stats.spec_layers, stats.spec2_layers), (1, 1, 1));
+        // Normal tilted +X despite B=0 in source decal.
+        assert!(normal.rgba[0] > 150 && normal.rgba[2] > 235 && normal.rgba[3] == 255, "normal={:?}", &normal.rgba[..4]);
+        // SkinSpec lerped half-way toward R=0, G=25, B=255.
+        assert!((spec.rgba[0] as i32 - 20).abs() <= 1 && (spec.rgba[1] as i32 - 113).abs() <= 1 && (spec.rgba[2] as i32 - 238).abs() <= 1, "spec={:?}", &spec.rgba[..4]);
+        // Spec2: R & B lerped half-way (200->64 => 132, 100->255 => 178), G hard-overwritten to 100!
+        assert!((spec2.rgba[0] as i32 - 132).abs() <= 1 && spec2.rgba[1] == 100 && (spec2.rgba[2] as i32 - 178).abs() <= 1, "spec2={:?}", &spec2.rgba[..4]);
+
+        // Garment glTF metallicRoughness target maps RT2.G -> glTF G (roughness) and RT2.R -> glTF B (metallic).
+        let mut gl = layer();
+        gl.textures = vec![10];
+        gl.flags = CONST_NORMAL | NORMAL_LERP | CONST_SPEC;
+        gl.const_extra = [0xffff_8080, 0xff00_64c8, 0, 0]; // flat normal + R=200 metallic, G=100 roughness
+        let mut g_diff = Image { w: 2, h: 2, rgba: vec![30, 30, 30, 255].repeat(4), srgb: true };
+        let mut g_nrm = Image { w: 2, h: 2, rgba: vec![190, 90, 220, 255].repeat(4), srgb: false };
+        let mut g_mr = Image { w: 2, h: 2, rgba: vec![255, 220, 0, 255].repeat(4), srgb: false };
+        let gstats = bake_pbr_mapped(
+            &mut g_diff,
+            PbrTargets { overlay: None, normal: Some(&mut g_nrm), spec: Some(SpecTarget::GltfMetallicRoughness(&mut g_mr)), spec2: None },
+            &[(&gl, None)],
+            &[],
+            &[],
+            &decal,
+            None,
+            Space::Part,
+        );
+        assert_eq!((gstats.normal_layers, gstats.spec_layers), (1, 1));
+        // Flat CONST_NORMAL + NORMAL_LERP flattened bumpy fabric normal to ~(128, 128, 255).
+        assert!((g_nrm.rgba[0] as i32 - 128).abs() <= 2 && (g_nrm.rgba[1] as i32 - 128).abs() <= 2 && g_nrm.rgba[2] >= 253, "g_nrm={:?}", &g_nrm.rgba[..4]);
+        // glTF MR: R preserved (255), G = 100 (roughness), B = 200 (metallic).
+        assert_eq!(&g_mr.rgba[..4], &[255, 100, 200, 255]);
     }
 }

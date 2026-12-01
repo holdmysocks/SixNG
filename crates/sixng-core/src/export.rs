@@ -2544,7 +2544,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // garment prints (shirt logos, patches) bake on top of the garment's
     // fabric/tinted UV0 diffuse via its record UV set (typically TEXCOORD_1).
     if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
-        bake_decorations(a, &mut shader_tex, names, dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
+        bake_decorations(a, &mut shader_tex, &info.shaders, names, dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
     }
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let mut bones: Vec<&str> = mesh_meta.iter().filter(|m| m["shader_index"] == si).flat_map(|m| m["bones"].as_array().into_iter().flatten()).filter_map(|b| b.as_str()).collect();
@@ -2922,7 +2922,15 @@ fn decoration_corners(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize,
     out
 }
 
-fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &[u32], dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) {
+fn replace_uri_filename(uri: &str, name: &str) -> String {
+    match uri.rfind('/') {
+        Some(i) => format!("{}{name}", &uri[..=i]),
+        None => name.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     let root = game_root(a);
@@ -2992,15 +3000,25 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         })
         .collect();
     let any_garment = found.iter().any(|d| crate::peddeco::skin_slot(d.category).is_none());
+    let any_normal = layers.iter().any(|(l, _)| l.has_normal_target());
+    let any_spec = layers.iter().any(|(l, _)| l.has_spec_target());
+    let any_spec2 = layers.iter().any(|(l, _)| l.has_spec2_target());
     // For garment prints, also export the raw source decal PNG(s) into
     // `<out>/textures/ttpf/<hash>.png` so artists can grab the original logo
-    // directly alongside the baked garment diffuse and UV0 overlay.
+    // (and any normal/spec decal maps) directly alongside the baked maps.
     let mut garment_decals: Vec<serde_json::Value> = Vec::new();
     if any_garment {
         let tdir = o.out.join("textures").join("ttpf");
         let mut seen_h = std::collections::BTreeSet::new();
         for &(l, mask) in &layers {
-            for h in l.diffuse_texture().into_iter().chain(mask.and_then(|m| m.diffuse_texture())) {
+            let entries = l
+                .diffuse_texture()
+                .map(|h| (h, None))
+                .into_iter()
+                .chain(mask.and_then(|m| m.diffuse_texture()).map(|h| (h, None)))
+                .chain(l.normal_texture().map(|h| (h, Some("normal"))))
+                .chain(l.spec_texture().map(|h| (h, Some("spec"))));
+            for (h, slot) in entries {
                 if !seen_h.insert(h) {
                     continue;
                 }
@@ -3011,10 +3029,14 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
                     }
                 }
                 if p.exists() {
-                    garment_decals.push(serde_json::json!({
+                    let mut v = serde_json::json!({
                         "hash": format!("{h:016x}"),
                         "png": rel(&o.out, &p),
-                    }));
+                    });
+                    if let Some(s) = slot {
+                        v["slot"] = s.into();
+                    }
+                    garment_decals.push(v);
                 }
             }
         }
@@ -3038,8 +3060,52 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
             crate::peddeco::Space::Part
         };
         let second = space != crate::peddeco::Space::Part;
+        let is_skin = shaders.get(si).is_some_and(|s| crate::skinspec::is_skin_shader(&s.name_hash));
+        let is_eye = shaders.get(si).is_some_and(|s| crate::skinspec::is_eye_or_cap_shader(&s.name_hash));
         let out = src.with_file_name(format!("{stem}_deco{key:016x}{}.png", if second { "_uv1" } else { "" }));
         let ov_out = src.with_file_name(format!("{stem}_deco{key:016x}_overlay.png"));
+        // Auxiliary PBR targets are only baked in UV0 (`Space::Part`) and never
+        // on eye/eye-cap shaders (whose UV0 is separate from head skin).
+        let nrm_paths: Option<(Option<String>, Option<std::path::PathBuf>, std::path::PathBuf)> = if !second && !is_eye && any_normal {
+            if let Some(uri) = st.normal.clone() {
+                let nsrc = dir.join(&uri);
+                let nstem = nsrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let nout = nsrc.with_file_name(format!("{nstem}_deco{key:016x}.png"));
+                Some((Some(uri), Some(nsrc), nout))
+            } else {
+                let nout = src.with_file_name(format!("{stem}_deco{key:016x}_normal.png"));
+                Some((None, None, nout))
+            }
+        } else {
+            None
+        };
+        let mr_paths: Option<(Option<String>, Option<std::path::PathBuf>, std::path::PathBuf)> = if !second && !is_eye && any_garment && any_spec {
+            if let Some(uri) = st.metallic_roughness.clone() {
+                let msrc = dir.join(&uri);
+                let mstem = msrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let mout = msrc.with_file_name(format!("{mstem}_deco{key:016x}.png"));
+                Some((Some(uri), Some(msrc), mout))
+            } else {
+                let mout = src.with_file_name(format!("{stem}_deco{key:016x}_mr.png"));
+                Some((None, None, mout))
+            }
+        } else {
+            None
+        };
+        let find_slot = |slot: &str| -> Option<(usize, std::path::PathBuf, std::path::PathBuf)> {
+            st.entries.iter().enumerate().find_map(|(ei, e)| {
+                if e["param_hash"] != slot {
+                    return None;
+                }
+                let p = e["png"].as_str()?;
+                let ssrc = o.out.join(p);
+                let sstem = ssrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let sout = ssrc.with_file_name(format!("{sstem}_deco{key:016x}.png"));
+                Some((ei, ssrc, sout))
+            })
+        };
+        let spec_paths = if !second && !any_garment && is_skin && any_spec { find_slot(crate::skinspec::SLOT_SPEC) } else { None };
+        let spec2_paths = if !second && !any_garment && is_skin && any_spec2 { find_slot(crate::skinspec::SLOT_SPEC2) } else { None };
         let mut rec = serde_json::json!({
             "names": names.iter().map(|n| format!("{n:08x}")).collect::<Vec<_>>(),
             "categories": found.iter().map(|d| format!("{:08x}", d.category)).collect::<Vec<_>>(),
@@ -3081,9 +3147,9 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         }
         let cached = out.exists() && !(o.force && crate::ttpf::first_write_this_run(&out));
         let made = if cached {
-            Ok(crate::peddeco::Skipped::default())
+            Ok(crate::peddeco::PbrStats::default())
         } else {
-            (|| -> anyhow::Result<crate::peddeco::Skipped> {
+            (|| -> anyhow::Result<crate::peddeco::PbrStats> {
                 let img = image::open(&src)?.to_rgba8();
                 let (w, h) = img.dimensions();
                 let mut skin = crate::peddeco::Image { w, h, rgba: img.into_raw(), srgb: true };
@@ -3137,23 +3203,106 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
                         _ => crate::peddeco::LayerUv::Space,
                     })
                     .collect();
+                let load_linear = |p: &Path| -> Option<crate::peddeco::Image> {
+                    let im = image::open(p).ok()?.to_rgba8();
+                    let (iw, ih) = im.dimensions();
+                    Some(crate::peddeco::Image { w: iw, h: ih, rgba: im.into_raw(), srgb: false })
+                };
                 let mut overlay = any_garment.then(|| vec![0u8; (skin.w as usize) * (skin.h as usize) * 4]);
-                let skipped = crate::peddeco::bake_mapped_with_overlay(&mut skin, overlay.as_deref_mut(), &layers, &per_layer, &per_uv, &decal, tone, space);
+                let mut nrm_synthesized = false;
+                let mut nrm_img = nrm_paths.as_ref().and_then(|(_, nsrc, _)| match nsrc {
+                    Some(p) => load_linear(p),
+                    None => {
+                        nrm_synthesized = true;
+                        let mut rgba = vec![0u8; (skin.w as usize) * (skin.h as usize) * 4];
+                        for px in rgba.chunks_exact_mut(4) {
+                            px.copy_from_slice(&[128, 128, 255, 255]);
+                        }
+                        Some(crate::peddeco::Image { w: skin.w, h: skin.h, rgba, srgb: false })
+                    }
+                });
+                let mut mr_synthesized = false;
+                let mut mr_img = mr_paths.as_ref().and_then(|(_, msrc, _)| match msrc {
+                    Some(p) => load_linear(p),
+                    None => {
+                        mr_synthesized = true;
+                        let mut rgba = vec![0u8; (skin.w as usize) * (skin.h as usize) * 4];
+                        for px in rgba.chunks_exact_mut(4) {
+                            px.copy_from_slice(&[255, 217, 0, 255]);
+                        }
+                        Some(crate::peddeco::Image { w: skin.w, h: skin.h, rgba, srgb: false })
+                    }
+                });
+                let mut spec_img = spec_paths.as_ref().and_then(|(_, ssrc, _)| load_linear(ssrc));
+                let mut spec2_img = spec2_paths.as_ref().and_then(|(_, s2src, _)| load_linear(s2src));
+                let spec_target = if let Some(im) = mr_img.as_mut() {
+                    Some(crate::peddeco::SpecTarget::GltfMetallicRoughness(im))
+                } else {
+                    spec_img.as_mut().map(crate::peddeco::SpecTarget::SkinSpec)
+                };
+                let stats = crate::peddeco::bake_pbr_mapped(
+                    &mut skin,
+                    crate::peddeco::PbrTargets {
+                        overlay: overlay.as_deref_mut(),
+                        normal: nrm_img.as_mut(),
+                        spec: spec_target,
+                        spec2: spec2_img.as_mut(),
+                    },
+                    &layers,
+                    &per_layer,
+                    &per_uv,
+                    &decal,
+                    tone,
+                    space,
+                );
                 texture::save_png(&out, &skin.rgba, skin.w, skin.h)?;
                 if let Some(ov) = overlay.filter(|b| b.chunks_exact(4).any(|p| p[3] > 0)) {
                     let _ = texture::save_png(&ov_out, &ov, skin.w, skin.h);
                 }
-                Ok(skipped)
+                if stats.normal_layers > 0 {
+                    if let (Some((_, _, nout)), Some(im)) = (&nrm_paths, &nrm_img) {
+                        let changed = !nrm_synthesized || im.rgba.chunks_exact(4).any(|p| p[0] != 128 || p[1] != 128 || p[2] != 255);
+                        if changed {
+                            let _ = texture::save_png(nout, &im.rgba, im.w, im.h);
+                        }
+                    }
+                }
+                if stats.spec_layers > 0 {
+                    if let (Some((_, _, mout)), Some(im)) = (&mr_paths, &mr_img) {
+                        let changed = !mr_synthesized || im.rgba.chunks_exact(4).any(|p| p[1] != 217 || p[2] != 0);
+                        if changed {
+                            let _ = texture::save_png(mout, &im.rgba, im.w, im.h);
+                        }
+                    }
+                    if let (Some((_, _, sout)), Some(im)) = (&spec_paths, &spec_img) {
+                        let _ = texture::save_png(sout, &im.rgba, im.w, im.h);
+                    }
+                }
+                if stats.spec2_layers > 0 {
+                    if let (Some((_, _, s2out)), Some(im)) = (&spec2_paths, &spec2_img) {
+                        let _ = texture::save_png(s2out, &im.rgba, im.w, im.h);
+                    }
+                }
+                Ok(stats)
             })()
         };
         let done = match made {
-            Ok(skipped) => {
-                if skipped.missing > 0 {
-                    rec["layers_without_decal"] = skipped.missing.into();
+            Ok(stats) => {
+                if stats.skipped.missing > 0 {
+                    rec["layers_without_decal"] = stats.skipped.missing.into();
                 }
                 if !cached {
-                    rec["makeup_layers_left_out"] = skipped.makeup.into();
-                    rec["uncoloured_masks_left_out"] = skipped.uncoloured_masks.into();
+                    rec["makeup_layers_left_out"] = stats.skipped.makeup.into();
+                    rec["uncoloured_masks_left_out"] = stats.skipped.uncoloured_masks.into();
+                    if stats.normal_layers > 0 {
+                        rec["normal_layers"] = stats.normal_layers.into();
+                    }
+                    if stats.spec_layers > 0 {
+                        rec["spec_layers"] = stats.spec_layers.into();
+                    }
+                    if stats.spec2_layers > 0 {
+                        rec["spec2_layers"] = stats.spec2_layers.into();
+                    }
                 }
                 true
             }
@@ -3164,10 +3313,46 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         };
         rec["applied"] = done.into();
         if done {
-            st.base = Some(format!("{}{}", base.strip_suffix(&format!("{stem}.png")).unwrap_or(""), out.file_name().unwrap().to_string_lossy()));
+            st.base = Some(replace_uri_filename(&base, &out.file_name().unwrap().to_string_lossy()));
             rec["png"] = rel(&o.out, &out).into();
             if any_garment && ov_out.exists() {
                 rec["overlay_png"] = rel(&o.out, &ov_out).into();
+            }
+            let mut any_pbr_written = false;
+            if let Some((nrm_uri, _, nrm_out)) = &nrm_paths {
+                if nrm_out.exists() {
+                    let base_uri = nrm_uri.as_deref().unwrap_or(&base);
+                    st.normal = Some(replace_uri_filename(base_uri, &nrm_out.file_name().unwrap().to_string_lossy()));
+                    rec["normal_png"] = rel(&o.out, nrm_out).into();
+                    any_pbr_written = true;
+                }
+            }
+            if let Some((mr_uri, _, mr_out)) = &mr_paths {
+                if mr_out.exists() {
+                    let base_uri = mr_uri.as_deref().unwrap_or(&base);
+                    st.metallic_roughness = Some(replace_uri_filename(base_uri, &mr_out.file_name().unwrap().to_string_lossy()));
+                    rec["metallic_roughness_png"] = rel(&o.out, mr_out).into();
+                    any_pbr_written = true;
+                }
+            }
+            if let Some((ei, _, spec_out)) = &spec_paths {
+                if spec_out.exists() {
+                    let rel_p = rel(&o.out, spec_out);
+                    st.entries[*ei]["png"] = rel_p.clone().into();
+                    rec["spec_png"] = rel_p.into();
+                    any_pbr_written = true;
+                }
+            }
+            if let Some((ei, _, spec2_out)) = &spec2_paths {
+                if spec2_out.exists() {
+                    let rel_p = rel(&o.out, spec2_out);
+                    st.entries[*ei]["png"] = rel_p.clone().into();
+                    rec["spec2_png"] = rel_p.into();
+                    any_pbr_written = true;
+                }
+            }
+            if any_pbr_written {
+                rec["pbr_rule"] = "PS_BakeDecorations multi-target PBR bake (UV0): SV_Target1 normal (textures[1] RG / CONST_NORMAL 0x00200000) rotated by UV Jacobian and blended via RNM (or linear replace for 0x8000 / flat 0x00200200); SV_Target2 spec/roughness (textures[2] / CONST_SPEC 0x00400000) linearly lerped into skin speculartex (R translucency, G roughness, B occlusion) or garment glTF metallicRoughness (G roughness, B metallic from RT2.R); SV_Target4 speculartex2 (textures[4] / CONST_SPEC2 0x01000000) linearly lerped on R/B with discrete overwrite on G (detail-atlas region ID)".into();
             }
             if second {
                 st.base_uv = 1;
