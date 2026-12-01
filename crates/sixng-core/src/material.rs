@@ -1221,7 +1221,7 @@ const CLOTHING_SHADERS: [&str; 22] = [
     "_retroreflection_secmo", "_secmo",
 ];
 
-fn is_clothing_shader(name_hash: &str) -> bool {
+pub fn is_clothing_shader(name_hash: &str) -> bool {
     let Ok(hash) = u32::from_str_radix(name_hash.trim(), 16) else { return false };
     CLOTHING_SHADERS.iter().any(|v| crate::meta7a::joaat(&format!("ped_standard_muv{v}")) == hash)
 }

@@ -3,7 +3,33 @@
 //! the triangles from the viewer's meshes.
 
 use crate::glb;
-pub use sixng_core::fabric::{fabric, transmission, Fabric};
+pub use sixng_core::fabric::{fabric, stitch_atlas, transmission, Fabric, StitchAtlas};
+
+/// Decode IEEE-754 binary16 (`f16`) bits back to `f32` (for `Vertex::uv23`).
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let mant = (bits & 0x03ff) as u32;
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | (((exp + 112) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
 
 /// Convert glTF `metallicRoughness` RGBA (`[255, rough, metal, 255]`) in-place
 /// into the viewer's `verified_rg_pbr` RGBA (`[metal, rough, 255, 255]`).
@@ -29,11 +55,12 @@ pub fn verified_rg_to_gltf_mr(px: &[u8]) -> Vec<u8> {
 }
 
 /// Bake the fabric into base image `image` (and per-pixel `verified_rg_pbr`
-/// metallic/roughness `packed` image) of `m`, shared by the materials `mats`
-/// (`sixng_core::fabric::bake`). The materials in `by_vertex` have no
-/// `materialid` texture of their own (a lens that shares its frame's
-/// texture): their texels take the vertex's part number even where the
-/// frame's map has one. The texels of the materials in `glass`
+/// metallic/roughness `packed` image, plus stitched normal image when seam
+/// stitches paint non-zero coverage) of `m`, shared by the materials `mats`
+/// (`sixng_core::fabric::bake` + `sixng_core::fabric::bake_stitches`). The
+/// materials in `by_vertex` have no `materialid` texture of their own (a lens
+/// that shares its frame's texture): their texels take the vertex's part number
+/// even where the frame's map has one. The texels of the materials in `glass`
 /// (`ped_standard_muv_alpha*`) take `speculartex.A * tilematerialmap.A`, and
 /// `cutout` (`ped_standard_muv_cutout*`) take `min(speculartex.A, tilematerialmap.A)`.
 /// None (and nothing changed) when no triangle maps into the texture; else the
@@ -48,17 +75,22 @@ pub fn bake(
     image: usize,
     spec: Option<(u32, u32, &[u8])>,
     spec2: Option<(u32, u32, &[u8])>,
+    normal: Option<(u32, u32, Vec<u8>)>,
     fab: &Fabric,
+    stitch_atlas: Option<&StitchAtlas>,
     preset: u32,
     ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
     detail: bool,
 ) -> Option<Option<usize>> {
     let (sw, sh) = (m.images[image].mips[0].0, m.images[image].mips[0].1);
     let mut tris = Vec::new();
+    let mut stitch_tris = Vec::new();
+    let want_stitches = stitch_atlas.is_some() && fab.stitches.blend > 0.0;
     for me in m.meshes.iter().filter(|me| me.material.is_some_and(|k| mats.contains(&k)) && me.uv_sets >= 2) {
         let per_vertex = me.material.is_some_and(|k| by_vertex.contains(&k));
         let cutout = me.material.is_some_and(|k| cutout.contains(&k));
         let glass = !cutout && me.material.is_some_and(|k| glass.contains(&k));
+        let has_uv2 = want_stitches && me.uv_sets >= 3;
         for t in me.indices.chunks_exact(3) {
             let v = [&me.verts[t[0] as usize], &me.verts[t[1] as usize], &me.verts[t[2] as usize]];
             tris.push(sixng_core::fabric::Tri {
@@ -70,10 +102,47 @@ pub fn bake(
                 cutout,
                 hard_alpha: 0.0,
             });
+            if has_uv2 {
+                stitch_tris.push(sixng_core::fabric::StitchTri {
+                    uv0: v.map(|v| v.uv0),
+                    uv2: v.map(|v| [f16_to_f32(v.uv23[0]), f16_to_f32(v.uv23[1])]),
+                });
+            }
         }
     }
-    let b = sixng_core::fabric::bake(sw, sh, &m.images[image].mips[0].2, spec, spec2, &tris, fab, ids, detail, true)?;
+    let mut b = sixng_core::fabric::bake(sw, sh, &m.images[image].mips[0].2, spec, spec2, &tris, fab, ids, detail, true)?;
+    let mut stitched_nrm: Option<(u32, u32, Vec<u8>)> = None;
+    if let Some(atlas) = stitch_atlas.filter(|_| !stitch_tris.is_empty()) {
+        let mut nrm = normal.unwrap_or_else(|| {
+            let mut px = vec![0u8; (b.w as usize) * (b.h as usize) * 4];
+            for chunk in px.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&[128, 128, 255, 255]);
+            }
+            (b.w, b.h, px)
+        });
+        let painted = sixng_core::fabric::bake_stitches(
+            b.w,
+            b.h,
+            &mut b.px,
+            b.mr_px.as_deref_mut(),
+            Some((&mut nrm.2, nrm.0, nrm.1)),
+            &stitch_tris,
+            atlas,
+            &fab.stitches,
+        );
+        if painted > 0 {
+            stitched_nrm = Some(nrm);
+        }
+    }
     m.images[image].mips = glb::mip_chain(b.w, b.h, b.px);
+    if let Some((nw, nh, nrm_px)) = stitched_nrm {
+        let key = format!("{}#fabric2_{preset:08x}#nrm", m.images[image].key);
+        m.images.push(glb::Image { key, mips: glb::mip_chain(nw, nh, nrm_px), srgb: false, bc: None });
+        let nrm_idx = m.images.len() - 1;
+        for &k in mats {
+            m.materials[k].normal = Some(nrm_idx);
+        }
+    }
     if let Some(mut mr) = b.mr_px {
         gltf_mr_to_verified_rg(&mut mr);
         let key = format!("{}#fabric2_{preset:08x}#mr", m.images[image].key);
@@ -100,5 +169,14 @@ mod tests {
         assert_eq!(px, vec![210, 140, 255, 255, 0, 45, 255, 255]);
         let back = verified_rg_to_gltf_mr(&px);
         assert_eq!(back, vec![255, 140, 210, 255, 255, 45, 0, 255]);
+    }
+
+    #[test]
+    fn f16_to_f32_roundtrips_atmo_f16_bits() {
+        for v in [0.0f32, -0.0, 1.0, -2.5, 0.25, 0.75, 42.5, 128.0, 5.960_464_5e-8] {
+            let bits = crate::atmo::f16_bits(v);
+            let back = f16_to_f32(bits);
+            assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-7, "v={v} bits={bits:#06x} back={back}");
+        }
     }
 }

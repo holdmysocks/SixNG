@@ -1067,6 +1067,9 @@ pub struct ModelView {
     /// Export character outfits with `--rig simple` (clean ~68-bone `SKEL_*`
     /// humanoid skeleton with body-shape baked into rest geometry).
     pub export_simple_rig: bool,
+    /// Also export companion `.cloth.glb` (`--cloth`: garment Verlet cloth
+    /// surfaces, pin weights, constraints, and bone-attached collision hulls).
+    pub export_cloth: bool,
     /// Set when the user clicks Export in the Model Viewer toolbar; drained into `App.jobs`.
     pub export_request: Option<(String, Vec<String>)>,
     pub size: [u32; 2],
@@ -1609,6 +1612,7 @@ impl ModelView {
             out: Path::new(work).join("out").display().to_string(),
             export_obj: false,
             export_simple_rig: false,
+            export_cloth: false,
             export_request: None,
             size: [0, 0],
             last_shot: None,
@@ -2748,6 +2752,9 @@ impl ModelView {
         }
         if self.export_simple_rig {
             args.extend(["--rig".into(), "simple".into()]);
+        }
+        if self.export_cloth {
+            args.push("--cloth".into());
         }
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
@@ -6025,6 +6032,8 @@ impl ModelView {
             if self.loaded.as_ref().is_some_and(|l| l.source.contains("#outfit:")) {
                 ui.checkbox(&mut self.export_simple_rig, "Simple rig")
                     .on_hover_text("Export with `--rig simple`: bakes body-shape / BM_* / GM_* into rest-pose geometry and merges helper bone weights onto a clean ~68-bone SKEL_* humanoid skeleton (for Blender Rigify, Mixamo, Unity, Unreal)");
+                ui.checkbox(&mut self.export_cloth, "+Cloth")
+                    .on_hover_text("Export with `--cloth`: writes a companion `.cloth.glb` with paired garment Verlet cloth surfaces, pin weights, stretch/bend constraints, and bone-attached collision hulls");
             }
             ui.separator();
             if ui.button("📷 Screenshot").clicked() {
@@ -8674,8 +8683,48 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                 let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
                 let spec2 = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR2_PARAM);
                 let spec2_arg = spec2.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                let stitch_atlas = (fab.stitches.blend > 0.0).then(|| crate::fabric::stitch_atlas(game).ok()).flatten();
+                let normal = stitch_atlas.as_ref().and_then(|_| {
+                    m.materials[mi]
+                        .normal
+                        .and_then(|ni| m.images.get(ni))
+                        .and_then(|im| {
+                            if im.bc.is_none() && !im.mips.is_empty() && !im.mips[0].2.is_empty() {
+                                let (nw, nh, ref px) = im.mips[0];
+                                Some((nw, nh, px.clone()))
+                            } else {
+                                let path_str = im.key.split('#').next().unwrap_or(&im.key);
+                                image::open(path_str).ok().map(|img| {
+                                    let rgba = img.to_rgba8();
+                                    let (nw, nh) = rgba.dimensions();
+                                    (nw, nh, rgba.into_raw())
+                                })
+                            }
+                        })
+                        .or_else(|| {
+                            let png = mat.slots.iter().find(|s| s.role == "normal").and_then(|s| s.png.as_ref())?;
+                            let img = [cache, shaped.as_path()].iter().find_map(|r| image::open(r.join(png)).ok())?.to_rgba8();
+                            let (nw, nh) = img.dimensions();
+                            Some((nw, nh, img.into_raw()))
+                        })
+                });
                 let preset_id = f.preset.unwrap_or(0);
-                if let Some(main) = crate::fabric::bake(m, &mats, &by_vertex, &glass, &cutout, i, spec_arg, spec2_arg, &fab, preset_id, &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h), detail) {
+                if let Some(main) = crate::fabric::bake(
+                    m,
+                    &mats,
+                    &by_vertex,
+                    &glass,
+                    &cutout,
+                    i,
+                    spec_arg,
+                    spec2_arg,
+                    normal,
+                    &fab,
+                    stitch_atlas,
+                    preset_id,
+                    &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h),
+                    detail,
+                ) {
                     m.images[i].key = format!("{}#fabric2_{:08x}{}", m.images[i].key, preset_id, if main.is_some() { "d" } else { "" });
                     if let Some((tile, scale, rot)) = main.and_then(|s| fab.detail(s)) {
                         let (w, h, px) = tile.rgba();
@@ -12684,9 +12733,12 @@ mod tests {
 
         let mut mv_simple = super::ModelView::new("", "");
         mv_simple.export_simple_rig = true;
+        mv_simple.export_cloth = true;
         let (_, asimple) = mv_simple.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
         let ridx = asimple.iter().position(|x| x == "--rig").unwrap();
         assert_eq!(asimple[ridx + 1], "simple");
+        assert!(asimple.iter().any(|x| x == "--cloth"));
+        assert!(!aall.iter().any(|x| x == "--cloth"));
     }
 
     #[test]

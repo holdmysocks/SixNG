@@ -2589,7 +2589,18 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // colours, laid out in UV0
     let part_preset = e.name.as_deref().and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase()))).copied();
     if let Some(preset) = part_preset.filter(|_| o.png) {
-        let baked = bake_fabric(a, &mut shader_tex, &info.shaders, preset, e.name.as_deref().unwrap_or(""), dir, o, &mut item.warnings, &|si| fabric_triangles(&lod_groups, si));
+        let baked = bake_fabric(
+            a,
+            &mut shader_tex,
+            &info.shaders,
+            preset,
+            e.name.as_deref().unwrap_or(""),
+            dir,
+            o,
+            &mut item.warnings,
+            &|si| fabric_triangles(&lod_groups, si),
+            &|si| stitch_triangles(&lod_groups, si),
+        );
         // the colour is in the texture now: no per-vertex preset colour on top
         for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
             if p.material.is_some_and(|m| baked.contains(&m)) {
@@ -2833,10 +2844,29 @@ fn fabric_triangles(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize) -
     out
 }
 
+/// The first LOD's triangles of a shader's meshes carrying both UV0 and UV2
+/// (the seam-stitch atlas coordinates for `ped_standard_muv*`).
+fn stitch_triangles(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize) -> Vec<crate::fabric::StitchTri> {
+    let lod = lod_groups.iter().find(|g| g.iter().any(|n| !n.prims.is_empty()));
+    let mut out = Vec::new();
+    for p in lod.into_iter().flatten().flat_map(|n| &n.prims).filter(|p| p.material == Some(shader)) {
+        let (Some(u0), Some(u2)) = (p.uvs.first(), p.uvs.get(2)) else { continue };
+        for t in p.indices.chunks_exact(3) {
+            let i = [t[0] as usize, t[1] as usize, t[2] as usize];
+            out.push(crate::fabric::StitchTri {
+                uv0: i.map(|k| u0[k]),
+                uv2: i.map(|k| u2[k]),
+            });
+        }
+    }
+    out
+}
+
 /// Bake the fabric of garment preset `preset` into the colour texture of
 /// each shader that `bake_ped_tint` coloured from that preset's colours
 /// (`fabric::bake`): the preset's tiles under its colour gradients, then
-/// its tint-mask layers, times the fabric shade. The sub-material of a
+/// its tint-mask layers, times the fabric shade, and seam stitches
+/// (`fabric::bake_stitches`) on UV2 where present. The sub-material of a
 /// texel comes from the shader's `materialid` texture, else from the
 /// triangle's part number. A lens (`ped_standard_muv_alpha`) takes the
 /// tile's material map alpha as its alpha. Returns the shaders baked.
@@ -2851,6 +2881,7 @@ fn bake_fabric(
     o: &ExportOptions,
     warnings: &mut Vec<String>,
     triangles: &dyn Fn(usize) -> Vec<crate::fabric::Tri>,
+    stitch_tris: &dyn Fn(usize) -> Vec<crate::fabric::StitchTri>,
 ) -> Vec<usize> {
     let mut done = Vec::new();
     let root = game_root(a);
@@ -2862,6 +2893,7 @@ fn bake_fabric(
         }
         return done;
     };
+    let stitch_atlas = (fab.stitches.blend > 0.0).then(|| crate::fabric::stitch_atlas(&root).ok()).flatten();
     let tdir = o.out.join("textures").join("ttpf");
     let up = dir.strip_prefix(&o.out).map(|r| r.components().count()).unwrap_or(3);
     let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
@@ -2909,6 +2941,12 @@ fn bake_fabric(
             t.cutout = cutout;
             t.hard_alpha = hard_alpha;
         });
+        let st_tris = if stitch_atlas.is_some() && shader.is_none_or(|s| crate::material::is_clothing_shader(&s.name_hash)) {
+            stitch_tris(si)
+        } else {
+            Vec::new()
+        };
+        let has_stitches = stitch_atlas.is_some() && !st_tris.is_empty();
         let ids_png = st.entries.iter().find(|x| x["param_hash"] == idp.as_str()).and_then(|x| x["png"].as_str()).map(|p| o.out.join(p));
         let ids = |w: u32, h: u32| -> Option<Vec<u8>> {
             let m = image::open(ids_png.as_ref()?).ok()?.to_rgba8();
@@ -2916,21 +2954,23 @@ fn bake_fabric(
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
         let key = crate::meta7a::joaat(&format!(
-            "v4:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}",
+            "v5:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
             glass,
             cutout,
-            hard_alpha
+            hard_alpha,
+            has_stitches
         ));
         let p = tdir.join(format!("fabric_{preset:08x}_{key:08x}.png"));
         let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
+        let p_nrm = tdir.join(format!("fabric_{preset:08x}_{key:08x}_nrm.png"));
         if o.force || !p.exists() || !p_mr.exists() {
             let (w, h) = shade.dimensions();
             let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
             let spec2_arg = spec2_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
-            let Some(b) = crate::fabric::bake(w, h, shade.as_raw(), spec_arg, spec2_arg, &tris, &fab, &ids, false, true) else {
+            let Some(mut b) = crate::fabric::bake(w, h, shade.as_raw(), spec_arg, spec2_arg, &tris, &fab, &ids, false, true) else {
                 // `bake_ped_tint` deferred writing the fallback PNG when `fab` loaded;
                 // write it now so the GLB never references a missing file if no UV1 tris exist.
                 let keep_alpha = rec["alpha_preserved"].as_bool().unwrap_or(false);
@@ -2961,6 +3001,37 @@ fn bake_fabric(
                 }
                 continue;
             };
+            if let Some(atlas) = stitch_atlas.filter(|_| !st_tris.is_empty()) {
+                let mut nrm_buf: (u32, u32, Vec<u8>) = st
+                    .normal
+                    .as_ref()
+                    .and_then(|uri| image::open(dir.join(uri)).ok())
+                    .map(|im| {
+                        let rgba = im.to_rgba8();
+                        let (nw, nh) = rgba.dimensions();
+                        (nw, nh, rgba.into_raw())
+                    })
+                    .unwrap_or_else(|| {
+                        let mut px = vec![0u8; (b.w as usize) * (b.h as usize) * 4];
+                        for chunk in px.chunks_exact_mut(4) {
+                            chunk.copy_from_slice(&[128, 128, 255, 255]);
+                        }
+                        (b.w, b.h, px)
+                    });
+                let painted = crate::fabric::bake_stitches(
+                    b.w,
+                    b.h,
+                    &mut b.px,
+                    b.mr_px.as_deref_mut(),
+                    Some((&mut nrm_buf.2, nrm_buf.0, nrm_buf.1)),
+                    &st_tris,
+                    atlas,
+                    &fab.stitches,
+                );
+                if painted > 0 {
+                    let _ = texture::save_png(&p_nrm, &nrm_buf.2, nrm_buf.0, nrm_buf.1);
+                }
+            }
             if texture::save_png(&p, &b.px, b.w, b.h).is_err() {
                 continue;
             }
@@ -2973,10 +3044,14 @@ fn bake_fabric(
             st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr)));
             rec["metallic_roughness_png"] = rel(&o.out, &p_mr).into();
         }
+        if p_nrm.exists() {
+            st.normal = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_nrm)));
+            rec["normal_png"] = rel(&o.out, &p_nrm).into();
+        }
         rec["png"] = rel(&o.out, &p).into();
         rec["per_vertex"] = false.into();
         rec["preset"] = format!("{preset:08x}").into();
-        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), and speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light); metallicRoughnessTexture (G = roughness, B = metallic) = tilematerialmap.R * tileroughnessmultiplier (and tilemetallic, or tilematerialmap.B when tileflags/tilepresetflags bit 0x10000 is set), speculartex2.G pivoted Overlay, and tint-mask roughness/metallic layers; the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, the tile normal map, stitches, dirt and sheen".into();
+        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light), and seam stitches (ped_stitches_d/ma/n on TEXCOORD_2 via stitchesblendamount + stitchtint[0..2]); metallicRoughnessTexture (G = roughness, B = metallic) = tilematerialmap.R * tileroughnessmultiplier (and tilemetallic, or tilematerialmap.B when tileflags/tilepresetflags bit 0x10000 is set), speculartex2.G pivoted Overlay, tint-mask roughness/metallic layers, and stitch metallic/roughness; normal = garment bumptex RNM-blended with ped_stitches_n on stitched seams; the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, the tile normal map, dirt and sheen".into();
         done.push(si);
     }
     done

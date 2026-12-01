@@ -607,16 +607,19 @@ impl Library {
 
     /// Preset-level `ped_standard_muv` seam-stitch parameters (`stitchesblendamount`
     /// and `stitchtint[0..=2]`).
+    ///
+    /// Retail presets that author neither `stitchesblendamount` nor any
+    /// non-transparent `stitchtint[0..=2]` (e.g. plain garments whose non-seam
+    /// `TEXCOORD_2` shells are not parked in an empty atlas cell) resolve to
+    /// `blend = 0.0`; presets with any `stitchtint` authored fall back to the
+    /// library default (`1.0`).
     pub fn stitches(&self, preset: u32) -> StitchParams {
         let Some(p) = self.presets.get(&preset) else { return StitchParams::default() };
-        let blend = p
+        let explicit_blend = p
             .floats
             .iter()
             .find(|x| x.0 == STITCHES_BLEND && (x.1 == 0 || x.1 == 255) && x.2 == 255)
-            .map(|x| x.3)
-            .or_else(|| self.defaults.float(STITCHES_BLEND))
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
+            .map(|x| x.3);
         let tint_at = |idx: u8| {
             p.colours
                 .iter()
@@ -624,7 +627,14 @@ impl Library {
                 .map(|c| rgba(c.3))
                 .filter(|c| c[3] > 0)
         };
-        StitchParams { blend, tints: [tint_at(0), tint_at(1), tint_at(2)] }
+        let tints = [tint_at(0), tint_at(1), tint_at(2)];
+        let blend = match explicit_blend {
+            Some(v) => v,
+            None if tints.iter().any(Option::is_some) => self.defaults.float(STITCHES_BLEND).unwrap_or(1.0),
+            None => 0.0,
+        }
+        .clamp(0.0, 1.0);
+        StitchParams { blend, tints }
     }
 
     /// Per-sub-material clothing roughness and metallic parameters (at wear = 0):
@@ -1396,5 +1406,17 @@ mod tests {
         assert_eq!(st.tints[0], Some([0xff, 0xd1, 0x85, 0xff]));
         assert_eq!(st.tints[1], None);
         assert_eq!(st.tints[2], Some([0xba, 0xba, 0xba, 0xc0]));
+
+        // A preset with no explicit `stitchesblendamount` and no authored
+        // `stitchtint[0..=2]` disables stitches (`blend = 0.0`).
+        lib.presets.insert(0x43, Record::default());
+        assert_eq!(lib.stitches(0x43).blend, 0.0);
+
+        // A preset with an authored `stitchtint` and no explicit blend takes the
+        // library default (`1.0`).
+        let mut p_tint = Record::default();
+        p_tint.colours.push((STITCH_TINT, 0, 255, 0xff85_d1ff));
+        lib.presets.insert(0x44, p_tint);
+        assert!((lib.stitches(0x44).blend - 1.0).abs() < 1e-6);
     }
 }

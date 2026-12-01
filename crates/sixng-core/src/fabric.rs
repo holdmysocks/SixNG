@@ -952,14 +952,17 @@ pub struct StitchAtlas {
 }
 
 impl StitchAtlas {
-    fn sample_wrapped(px: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    /// Bilinear sample with `AddressU = CLAMP` (`[0, 1]`, keeping out-of-range
+    /// non-seam `U2 < 0` / `U2 > 1` vertices on the empty atlas borders) and
+    /// `AddressV = WRAP` (so stitch strips tile seamlessly along seams).
+    fn sample(px: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
         let (wf, hf) = (w as f32, h as f32);
-        let (x, y) = (u * wf - 0.5, v * hf - 0.5);
+        let (x, y) = (u.clamp(0.0, 1.0) * wf - 0.5, v * hf - 0.5);
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let (wi, hi) = (w as i64, h as i64);
         let at = |dx: i64, dy: i64| -> [f32; 4] {
-            let ix = (x0 as i64 + dx).rem_euclid(wi) as usize;
+            let ix = (x0 as i64 + dx).clamp(0, wi - 1) as usize;
             let iy = (y0 as i64 + dy).rem_euclid(hi) as usize;
             let o = (iy * w as usize + ix) * 4;
             [px[o] as f32 / 255.0, px[o + 1] as f32 / 255.0, px[o + 2] as f32 / 255.0, px[o + 3] as f32 / 255.0]
@@ -1060,13 +1063,25 @@ pub fn bake_stitches(
         c.filter(|x| x[3] > 0).map(|x| (matlib::stops([x[0], x[1], x[2]]), x[3] as f32 / 255.0))
     });
     let n = (w * h) as usize;
-    // Rasterize only seam triangles (skip non-seam triangles whose UV2 is collapsed to a point).
+    // Rasterize only active seam triangles: skip collapsed UV2 triangles AND
+    // shrunk non-seam UV2 parking boxes (`max_edge_uv2 / max_edge_uv0 < 0.5`,
+    // where artists scaled full body UV islands down to ~7%..40% to park them
+    // off seams, occasionally clipping an adjacent atlas column).
     let mut uv2_map: Vec<[f32; 2]> = vec![[f32::NAN; 2]; n];
     let mut any_seam = false;
+    let max_edge = |tri: [[f32; 2]; 3]| -> f32 {
+        let d = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        d(tri[0], tri[1]).max(d(tri[1], tri[2])).max(d(tri[2], tri[0]))
+    };
     for t in tris {
         let u2_span = t.uv2.iter().map(|q| q[0]).fold(f32::MIN, f32::max) - t.uv2.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
         let v2_span = t.uv2.iter().map(|q| q[1]).fold(f32::MIN, f32::max) - t.uv2.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
         if !u2_span.is_finite() || !v2_span.is_finite() || (u2_span.abs() < 1e-4 && v2_span.abs() < 1e-4) {
+            continue;
+        }
+        let e0 = max_edge(t.uv0);
+        let e2 = max_edge(t.uv2);
+        if !e0.is_finite() || !e2.is_finite() || e2 < 0.5 * e0 {
             continue;
         }
         let p = t.uv0.map(|q| [q[0] * w as f32, q[1] * h as f32]);
@@ -1105,38 +1120,38 @@ pub fn bake_stitches(
         if !u2.is_finite() || !v2.is_finite() {
             continue;
         }
-        let d = StitchAtlas::sample_wrapped(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
+        let d = StitchAtlas::sample(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
         let weight = (blend * d[3]).clamp(0.0, 1.0);
         if weight <= 1e-4 {
             continue;
         }
         painted += 1;
-        // Thread colour: 3-stop gradient indexed by greyscale g (d[1]), then tint1 (d[0]) and tint2 (d[2]).
-        let g = d[1].clamp(0.0, 1.0);
-        let g_lin = srgb_to_linear(g);
-        let mut sc = if let Some((st0, a0)) = tints[0] {
-            let k0 = gradient(&st0, g);
-            [0, 1, 2].map(|i| g_lin * (1.0 - a0) + k0[i] * a0)
-        } else {
-            [g_lin; 3]
-        };
-        if let Some((st1, a1)) = tints[1] {
-            let t1 = (a1 * d[0]).clamp(0.0, 1.0);
-            let k1 = gradient(&st1, g);
-            sc = [0, 1, 2].map(|i| sc[i] + (k1[i] - sc[i]) * t1);
-        }
-        if let Some((st2, a2)) = tints[2] {
-            let t2 = (a2 * d[2]).clamp(0.0, 1.0);
-            let k2 = gradient(&st2, g);
-            sc = [0, 1, 2].map(|i| sc[i] + (k2[i] - sc[i]) * t2);
-        }
         let o = k * 4;
-        for i in 0..3 {
-            let base = srgb_to_linear(diffuse_px[o + i] as f32 / 255.0);
-            diffuse_px[o + i] = (srgb(base + (sc[i] - base) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+        // Retail `ped_standard_muv` PS gates the stitch albedo blend on
+        // `stitchtint[0].a >= 1/255`; when `stitchtint[0]` is unset, base
+        // diffuse is preserved while metallic/roughness and normal still blend.
+        if let Some((st0, a0)) = tints[0] {
+            let g = d[1].clamp(0.0, 1.0);
+            let g_lin = srgb_to_linear(g);
+            let k0 = gradient(&st0, g);
+            let mut sc = [0, 1, 2].map(|i| g_lin * (1.0 - a0) + k0[i] * a0);
+            if let Some((st1, a1)) = tints[1] {
+                let t1 = (a1 * d[0]).clamp(0.0, 1.0);
+                let k1 = gradient(&st1, g);
+                sc = [0, 1, 2].map(|i| sc[i] + (k1[i] - sc[i]) * t1);
+            }
+            if let Some((st2, a2)) = tints[2] {
+                let t2 = (a2 * d[2]).clamp(0.0, 1.0);
+                let k2 = gradient(&st2, g);
+                sc = [0, 1, 2].map(|i| sc[i] + (k2[i] - sc[i]) * t2);
+            }
+            for i in 0..3 {
+                let base = srgb_to_linear(diffuse_px[o + i] as f32 / 255.0);
+                diffuse_px[o + i] = (srgb(base + (sc[i] - base) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
         }
         if mr_valid {
-            let ma = StitchAtlas::sample_wrapped(&atlas.ma, atlas.w, atlas.h, u2, v2);
+            let ma = StitchAtlas::sample(&atlas.ma, atlas.w, atlas.h, u2, v2);
             let mp = mr_px.as_deref_mut().unwrap();
             let dst_r = mp[o + 1] as f32 / 255.0;
             let dst_m = mp[o + 2] as f32 / 255.0;
@@ -1158,12 +1173,12 @@ pub fn bake_stitches(
                     if !u2.is_finite() || !v2.is_finite() {
                         continue;
                     }
-                    let d = StitchAtlas::sample_wrapped(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
+                    let d = StitchAtlas::sample(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
                     let weight = (blend * d[3]).clamp(0.0, 1.0);
                     if weight <= 1e-4 {
                         continue;
                     }
-                    let sn = StitchAtlas::sample_wrapped(&atlas.normal, atlas.w, atlas.h, u2, v2);
+                    let sn = StitchAtlas::sample(&atlas.normal, atlas.w, atlas.h, u2, v2);
                     let o = (ny as usize * *nw as usize + nx as usize) * 4;
                     let out = crate::peddeco::blend_normal_rnm([npx[o], npx[o + 1], npx[o + 2]], sn[0] * 2.0 - 1.0, sn[1] * 2.0 - 1.0, 1.0, weight, false);
                     npx[o] = out[0];
@@ -1554,5 +1569,28 @@ mod tests {
         assert_eq!(&diff[b..b + 4], &[20, 40, 120, 255]);
         assert_eq!(&mr[b..b + 4], &[255, 240, 0, 255]);
         assert_eq!(&nrm[b..b + 4], &[128, 128, 255, 255]);
+
+        // Shrunk non-seam parking island (`e2 / e0 = 0.07 < 0.5`) must be skipped
+        // even when its UV2 overlaps an opaque atlas column.
+        let shrunk = vec![
+            StitchTri { uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], uv2: [[0.27, 0.52], [0.34, 0.52], [0.27, 0.59]] },
+        ];
+        let mut diff_s = vec![20, 40, 120, 255].repeat(8 * 8);
+        assert_eq!(bake_stitches(8, 8, &mut diff_s, None, None, &shrunk, &atlas, &params), 0);
+
+        // Out-of-range U2 < 0 clamps to U=0 border (transparent alpha=0) instead of wrapping onto stitch columns.
+        let mut border_diff = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 1..3 {
+                let o = (y * 4 + x) * 4;
+                border_diff[o..o + 4].copy_from_slice(&[0, 128, 0, 255]);
+            }
+        }
+        let border_atlas = StitchAtlas { w: 4, h: 4, diffuse: border_diff, ma: atlas.ma.clone(), normal: atlas.normal.clone() };
+        let neg_u = vec![
+            StitchTri { uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], uv2: [[-2.6, 0.0], [-2.5, 0.0], [-2.6, 10.0]] },
+        ];
+        let mut diff_n = vec![20, 40, 120, 255].repeat(8 * 8);
+        assert_eq!(bake_stitches(8, 8, &mut diff_n, None, None, &neg_u, &border_atlas, &params), 0);
     }
 }
