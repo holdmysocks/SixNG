@@ -47,18 +47,139 @@ fn wheel_material(name: &str) -> bool {
 }
 
 /// Optional per-export overrides on top of a vehicle configuration (e.g.
-/// viewer-selected wheel rim/tyre model names or composited license plate).
+/// viewer-selected wheel rim/tyre model names, composited license plate,
+/// or retail window tint).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VehicleExportOverrides<'a> {
     pub rim: Option<&'a str>,
     pub tyre: Option<&'a str>,
     pub plate: Option<&'a crate::vehplates::CompositedPlate>,
     pub plate_label: Option<&'a str>,
+    pub window_tint: Option<[u8; 4]>,
+    pub window_tint_label: Option<&'a str>,
+}
+
+/// Retail GTA VI vehicle window tint presets (`ef71c095`) fallback table used
+/// when the `vehplates` catalog is unavailable or queried by index/name.
+pub const DEFAULT_WINDOW_TINTS: [(&str, [u8; 4]); 5] = [
+    ("Stock / Clear", [255, 255, 255, 46]),
+    ("Light Smoke", [0, 0, 0, 73]),
+    ("Dark Smoke", [0, 0, 0, 150]),
+    ("Limo", [0, 0, 0, 199]),
+    ("Pure Black", [0, 0, 0, 255]),
+];
+
+/// Resolve a `--window-tint` query (numeric index `0..=4`, hex id, or
+/// case-insensitive label substring like `"limo"` / `"dark smoke"`) against the
+/// loaded `PlateCatalog`, falling back to [`DEFAULT_WINDOW_TINTS`].
+pub fn resolve_window_tint(
+    query: &str,
+    catalog: Option<&crate::vehplates::PlateCatalog>,
+) -> Option<(String, [u8; 4])> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let ql = q.to_ascii_lowercase();
+    if let Some(cat) = catalog.filter(|c| !c.window_tints.is_empty()) {
+        if let Ok(idx) = q.parse::<usize>() {
+            if let Some(t) = cat.window_tints.get(idx) {
+                return Some((t.label.clone(), t.rgba));
+            }
+        }
+        if let Some(t) = cat
+            .window_tints
+            .iter()
+            .find(|t| t.id_hex.eq_ignore_ascii_case(&ql) || t.label.to_ascii_lowercase().contains(&ql))
+        {
+            return Some((t.label.clone(), t.rgba));
+        }
+    }
+    if let Ok(idx) = q.parse::<usize>() {
+        if let Some((lbl, rgba)) = DEFAULT_WINDOW_TINTS.get(idx) {
+            return Some(((*lbl).to_string(), *rgba));
+        }
+    }
+    DEFAULT_WINDOW_TINTS
+        .iter()
+        .find(|(lbl, _)| lbl.to_ascii_lowercase().contains(&ql))
+        .map(|(lbl, rgba)| ((*lbl).to_string(), *rgba))
 }
 
 fn is_license_plate_material(m: &crate::gltf::Material) -> bool {
     m.name.len() >= 8 && m.name.get(m.name.len() - 8..) == Some("0b11a70e")
         || m.extras.get("shader").and_then(|v| v.as_str()) == Some("standard_vehicle_2lyr_licenseplate")
+}
+
+fn is_vehicle_window_material(m: &crate::gltf::Material) -> bool {
+    let suffix = m.name.len().checked_sub(8).and_then(|i| m.name.get(i..));
+    matches!(suffix, Some("fa9cc069" | "4917c9a9" | "886e660c" | "4dc0ac6a"))
+        || m.extras
+            .get("shader")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("standard_vehicle_glass"))
+}
+
+/// Apply a retail GTA VI window tint (`ef71c095`) to every translucent
+/// (`alphaMode == "BLEND"`) vehicle window glass material, updating
+/// `baseColorFactor`, `KHR_materials_transmission` / `KHR_materials_ior`,
+/// and `extras.window_tint` so both glTF path tracers and OBJ+MTL preserve
+/// the chosen tint level.
+fn apply_window_tint_materials(
+    materials: &mut [crate::gltf::Material],
+    rgba: [u8; 4],
+    label: Option<&str>,
+) -> usize {
+    let srgb_to_lin = |b: u8| -> f32 {
+        let v = b as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let alpha = (rgba[3] as f32 / 255.0).clamp(0.08, 0.96);
+    let rgb = [srgb_to_lin(rgba[0]), srgb_to_lin(rgba[1]), srgb_to_lin(rgba[2])];
+    // Tint darkness shifts glass base colour toward the tint swatch while
+    // keeping clear stock glass near neutral white and matching optical transmission.
+    let darken = ((alpha - 0.18) / 0.78).clamp(0.0, 1.0);
+    let base = [
+        rgb[0] * darken + (1.0 - darken) * (0.88 + 0.12 * rgb[0]),
+        rgb[1] * darken + (1.0 - darken) * (0.92 + 0.08 * rgb[1]),
+        rgb[2] * darken + (1.0 - darken) * (0.90 + 0.10 * rgb[2]),
+        alpha,
+    ];
+    let transmission = (1.0 - alpha).clamp(0.03, 0.92);
+    let mut n = 0usize;
+    for m in materials.iter_mut() {
+        if !is_vehicle_window_material(m) || m.gltf["alphaMode"].as_str() != Some("BLEND") {
+            continue;
+        }
+        if let Some(pbr) = m.gltf.get_mut("pbrMetallicRoughness").and_then(|v| v.as_object_mut()) {
+            pbr.insert("baseColorFactor".to_string(), json!(base));
+            pbr.insert("metallicFactor".to_string(), json!(0.0));
+            pbr.insert("roughnessFactor".to_string(), json!(0.05));
+        }
+        let exts = m
+            .gltf
+            .as_object_mut()
+            .map(|o| o.entry("extensions").or_insert_with(|| json!({})));
+        if let Some(eo) = exts.and_then(|v| v.as_object_mut()) {
+            eo.insert(
+                "KHR_materials_transmission".to_string(),
+                json!({ "transmissionFactor": transmission }),
+            );
+            eo.insert("KHR_materials_ior".to_string(), json!({ "ior": 1.52 }));
+        }
+        if let Some(ex) = m.extras.as_object_mut() {
+            ex.insert(
+                "window_tint".to_string(),
+                json!({ "label": label, "rgba": rgba }),
+            );
+        }
+        n += 1;
+    }
+    n
 }
 
 /// Bind a composited retail license plate's albedo & embossed normal PNGs to
@@ -827,6 +948,10 @@ pub fn export_vehicle_with<'x>(
         Some(plate) => apply_plate_materials(&mut groups, &mut materials, plate, &dir)?,
         None => 0,
     };
+    let tint_materials = match overrides.window_tint {
+        Some(rgba) => apply_window_tint_materials(&mut materials, rgba, overrides.window_tint_label),
+        None => 0,
+    };
     let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
     let write_obj = out_is_obj || o.obj;
     let glb_len = if !out_is_obj {
@@ -851,6 +976,7 @@ pub fn export_vehicle_with<'x>(
         "paint": paint, "paint_override": paint_override, "paint_coat": paint_coat, "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
         "livery": if livery.is_empty() { Value::Null } else { json!({"stickers": stickers, "note": "each sticker is a mesh of its own, cut out of the faces under it and lifted off them (0.8 mm, 0.2 mm more per sticker), with the picture as a blended material"}) },
         "plate": overrides.plate.map(|p| json!({"label": overrides.plate_label, "text": p.text, "materials": plate_materials})),
+        "window_tint": overrides.window_tint.map(|rgba| json!({"label": overrides.window_tint_label, "rgba": rgba, "materials": tint_materials})),
     });
     if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
         rep["obj"] = json!(op);
@@ -1049,5 +1175,44 @@ mod tests {
         assert_eq!(strip_lod_stem("Rim_Sport_001_hi"), "rim_sport_001");
         assert_eq!(strip_lod_stem("tyre_car_002_mid"), "tyre_car_002");
         assert_eq!(strip_lod_stem("tyre_car_002"), "tyre_car_002");
+    }
+
+    #[test]
+    fn resolve_and_apply_window_tint_updates_vehicle_glass_only() {
+        assert_eq!(resolve_window_tint("3", None), Some(("Limo".into(), [0, 0, 0, 199])));
+        assert_eq!(resolve_window_tint("dark smoke", None), Some(("Dark Smoke".into(), [0, 0, 0, 150])));
+        assert_eq!(resolve_window_tint("pure black", None), Some(("Pure Black".into(), [0, 0, 0, 255])));
+
+        let mut mats = vec![
+            crate::gltf::Material {
+                name: "mat_0_fa9cc069".into(),
+                gltf: json!({
+                    "alphaMode": "BLEND",
+                    "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 0.25]}
+                }),
+                extras: json!({"shader": "standard_vehicle_glass"}),
+                base_color_uri: None,
+                normal_uri: None,
+            },
+            crate::gltf::Material {
+                name: "mat_1_4aa38282".into(),
+                gltf: json!({
+                    "alphaMode": "OPAQUE",
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1.0]}
+                }),
+                extras: json!({"shader": "standard_vehicle_paint"}),
+                base_color_uri: None,
+                normal_uri: None,
+            },
+        ];
+        let changed = apply_window_tint_materials(&mut mats, [0, 0, 0, 199], Some("Limo"));
+        assert_eq!(changed, 1);
+        let alpha = mats[0].gltf["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64().unwrap();
+        assert!((alpha - (199.0 / 255.0)).abs() < 1e-3);
+        let tr = mats[0].gltf["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().unwrap();
+        assert!(tr < 0.30 && tr > 0.15);
+        assert_eq!(mats[0].extras["window_tint"]["label"], json!("Limo"));
+        // Paint material untouched
+        assert_eq!(mats[1].gltf["pbrMetallicRoughness"]["baseColorFactor"][0], json!(0.8));
     }
 }

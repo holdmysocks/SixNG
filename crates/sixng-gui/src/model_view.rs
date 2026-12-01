@@ -2621,6 +2621,13 @@ impl ModelView {
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
         }
+        let coat = ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed);
+        if coat > 0 {
+            let bound = ANIMAL_COAT_ROOT.lock().unwrap().clone();
+            if !bound.is_empty() && prefix.eq_ignore_ascii_case(&bound) {
+                args.extend(["--coat".into(), coat.to_string()]);
+            }
+        }
         if let Some(li) = shown {
             args.extend(["--body-shape".into(), body_shape_spec(&self.body_shape_shown)]);
             let head_skin = HEAD_SKIN.load(std::sync::atomic::Ordering::Relaxed);
@@ -2653,6 +2660,9 @@ impl ModelView {
                     args.extend(["--hair-slots".into(), slots.join(",")]);
                     if (self.hair.density - 1.0).abs() > 1e-3 {
                         args.extend(["--hair-density".into(), format!("{:.3}", self.hair.density.clamp(0.05, 1.0))]);
+                    }
+                    if let Some(style) = self.auto.hair_style.as_deref().filter(|s| !s.trim().is_empty()) {
+                        args.extend(["--hair-style".into(), style.trim().to_string()]);
                     }
                 }
             }
@@ -2755,7 +2765,8 @@ impl ModelView {
                 .map(|p| p.id_hex.clone())
         };
         let plate_text = (!self.plate_text.trim().is_empty()).then(|| self.plate_text.clone());
-        crate::livery_ui::VehicleExportChoice { config, with, without, wheels, paint, rim, tyre, plate, plate_text }
+        let window_tint = (self.window_tint > 0).then_some(self.window_tint);
+        crate::livery_ui::VehicleExportChoice { config, with, without, wheels, paint, rim, tyre, plate, plate_text, window_tint }
     }
 
     /// True when `name` is a known assembled vehicle in the loaded `vehicles.json`
@@ -2899,6 +2910,50 @@ impl ModelView {
         }
         Some((name_tok.to_string(), args))
     }
+
+    /// Build an assembled MLO interior export command (`sixng interior-export`)
+    /// when the currently viewed model belongs to the Interiors category.
+    pub(crate) fn current_interior_export(&self, out_root: &str, obj: bool) -> Option<(String, Vec<String>)> {
+        let l = self.loaded.as_ref()?;
+        let first_tok = l.source.split_whitespace().next()?;
+        if !first_tok.contains('@') {
+            return None;
+        }
+        let name_tok = l.source.split_whitespace().nth(1).unwrap_or(first_tok);
+        let name_low = name_tok.to_ascii_lowercase();
+        let is_int = self
+            .picker
+            .items()
+            .and_then(|items| items.iter().find(|i| i.id == first_tok).map(|i| i.cat))
+            == Some(crate::model_picker::Cat::Interiors)
+            || name_low.starts_with("int_")
+            || name_low.starts_with("v_")
+            || name_low.contains("_int_");
+        if !is_int {
+            return None;
+        }
+        let archive = first_tok
+            .split('@')
+            .next()
+            .unwrap_or("levels")
+            .strip_suffix(".rpf")
+            .unwrap_or("levels");
+        let active_lod = l
+            .lods
+            .get(l.lod)
+            .and_then(|p| lod_level(p))
+            .unwrap_or_else(|| primary_lod(&l.info));
+        let args = crate::library::build_interior_export_args(
+            name_tok,
+            archive,
+            out_root,
+            Some(active_lod),
+            false,
+            false,
+            obj,
+        );
+        Some((name_tok.to_string(), args))
+    }
 }
 
 /// Convert linear RGB `[0..1]` to 6-digit sRGB hex `RRGGBB` (matching
@@ -2964,6 +3019,9 @@ fn build_vehicle_export_args(
     }
     if let Some(pt) = choice.plate_text.as_deref().filter(|s| !s.trim().is_empty()) {
         args.extend(["--plate-text".into(), pt.into()]);
+    }
+    if let Some(wt) = choice.window_tint {
+        args.extend(["--window-tint".into(), wt.to_string()]);
     }
     if let Some(d) = data {
         args.extend(["--data".into(), d.display().to_string()]);
@@ -5672,6 +5730,19 @@ impl ModelView {
             {
                 if let Some((label, args)) = self.current_export(&out_root, self.export_obj) {
                     self.export_request = Some((format!("export {label}"), args));
+                }
+            }
+            if !self.loading {
+                if let Some((int_label, int_args)) = self.current_interior_export(&out_root, self.export_obj) {
+                    if ui
+                        .button("🏠 Assembled")
+                        .on_hover_text(format!(
+                            "Queue `sixng interior-export`: exports the full assembled MLO interior (shell + all placed props) to {out_root}/interiors/"
+                        ))
+                        .clicked()
+                    {
+                        self.export_request = Some((format!("export interior {int_label}"), int_args));
+                    }
                 }
             }
             ui.checkbox(&mut self.export_obj, "+OBJ")
@@ -12158,6 +12229,7 @@ mod tests {
             tyre: Some("tyre_car_002".into()),
             plate: Some("333e05a7".into()),
             plate_text: Some("VICE 06".into()),
+            window_tint: Some(3),
         };
         let (file, args) = super::build_vehicle_export_args(
             "buffalo",
@@ -12181,6 +12253,7 @@ mod tests {
         assert_eq!(val("--tyre"), Some("tyre_car_002"));
         assert_eq!(val("--plate"), Some("333e05a7"));
         assert_eq!(val("--plate-text"), Some("VICE 06"));
+        assert_eq!(val("--window-tint"), Some("3"));
         assert_eq!(val("--lod"), Some("1"));
         assert!(args.iter().any(|x| x == "--obj"));
         assert!(!args.iter().any(|x| x == "--no-wheels"));
@@ -12314,6 +12387,10 @@ mod tests {
         let mv = super::ModelView::new("", "/work_dir");
         let extra = mv.extract_extra_args("packs.rpf@1234", "a_c_cat_01");
         assert_eq!(extra, vec!["--coat".to_string(), "2".to_string()]);
+        let (_, outfit_args) = mv
+            .outfit_export("packs.rpf#outfit:a_c_cat_01", "/tmp/out", Some(0), false)
+            .expect("animal outfit_export args");
+        assert!(outfit_args.windows(2).any(|w| w == ["--coat", "2"]));
         let unrelated = mv.extract_extra_args("levels.rpf@5678", "prop_bench_01");
         assert!(unrelated.is_empty());
         super::ANIMAL_COAT.store(prev_coat, Ordering::Relaxed);

@@ -800,6 +800,10 @@ enum Cmd {
         /// deterministic authentic text matching the plate's format mask).
         #[arg(long)]
         plate_text: Option<String>,
+        /// Retail window tint (0=Stock/Clear, 1=Light Smoke, 2=Dark Smoke,
+        /// 3=Limo, 4=Pure Black, or label/hex id).
+        #[arg(long)]
+        window_tint: Option<String>,
     },
     /// Retail license plate designs (95 plates) and window tints (5 tints):
     /// writes <out>/vehicles/plates.json, and with --plate or --all composites
@@ -3749,7 +3753,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -3798,29 +3802,30 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 _ => lod_sel.resolve_levels(1),
             };
+            let plate_cat = sixng_core::vehplates::load_catalog_cached(&ws).ok();
             let (comp_plate, plate_label): (Option<sixng_core::vehplates::CompositedPlate>, Option<String>) =
                 if plate.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("none") || p.eq_ignore_ascii_case("off")) {
                     (None, None)
-                } else {
-                    match sixng_core::vehplates::load_catalog_cached(&ws) {
-                        Ok(cat) => {
-                            let chosen = match plate.as_deref() {
-                                Some(q) => cat.find(q),
-                                None => cat.default_plate(),
-                            };
-                            if let Some(pdef) = chosen {
-                                let seed = sixng_core::meta7a::joaat(&want) ^ (*config as u32).wrapping_mul(0x9e37_79b9);
-                                match sixng_core::vehplates::composite_plate(&ws.game, pdef, plate_text.as_deref(), seed) {
-                                    Ok(cp) => (Some(cp), Some(pdef.label.clone())),
-                                    Err(_) => (None, None),
-                                }
-                            } else {
-                                (None, None)
-                            }
+                } else if let Some(cat) = plate_cat.as_ref() {
+                    let chosen = match plate.as_deref() {
+                        Some(q) => cat.find(q),
+                        None => cat.default_plate(),
+                    };
+                    if let Some(pdef) = chosen {
+                        let seed = sixng_core::meta7a::joaat(&want) ^ (*config as u32).wrapping_mul(0x9e37_79b9);
+                        match sixng_core::vehplates::composite_plate(&ws.game, pdef, plate_text.as_deref(), seed) {
+                            Ok(cp) => (Some(cp), Some(pdef.label.clone())),
+                            Err(_) => (None, None),
                         }
-                        Err(_) => (None, None),
+                    } else {
+                        (None, None)
                     }
+                } else {
+                    (None, None)
                 };
+            let resolved_tint = window_tint
+                .as_deref()
+                .and_then(|q| sixng_core::vehexport::resolve_window_tint(q, plate_cat.as_ref()));
             let multi_lod = target_lods.len() > 1;
             let mut results = Vec::with_capacity(target_lods.len());
             let overrides = sixng_core::vehexport::VehicleExportOverrides {
@@ -3828,6 +3833,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 tyre: tyre.as_deref(),
                 plate: comp_plate.as_ref(),
                 plate_label: plate_label.as_deref(),
+                window_tint: resolved_tint.as_ref().map(|(_, rgba)| *rgba),
+                window_tint_label: resolved_tint.as_ref().map(|(lbl, _)| lbl.as_str()),
             };
             for &lod_level in &target_lods {
                 eo.lod = export::LodSelection::Only(vec![lod_level]);

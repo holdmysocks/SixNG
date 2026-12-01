@@ -87,6 +87,44 @@ pub struct Library {
     model_export_lod: ExportLod,
     /// Also write Wavefront `.obj` + `.mtl` alongside `.glb` on Library exports.
     export_obj: bool,
+    /// Include all optional MLO entity sets on assembled interior exports (`--all-entity-sets`).
+    interior_entity_sets: bool,
+    /// Place assembled interior exports in RAGE world space (`--world`).
+    interior_world: bool,
+}
+
+/// Build CLI args for `sixng interior-export` (assembled MLO interior GLB/OBJ
+/// with placed props, rooms, and optional entity sets / world transform).
+pub(crate) fn build_interior_export_args(
+    query: &str,
+    archive: &str,
+    out_root: &str,
+    lod: Option<usize>,
+    all_entity_sets: bool,
+    world: bool,
+    obj: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "interior-export".into(),
+        query.into(),
+        "--archive".into(),
+        archive.into(),
+        "-o".into(),
+        out_root.into(),
+    ];
+    if let Some(n) = lod {
+        args.extend(["--lod".into(), n.to_string()]);
+    }
+    if all_entity_sets {
+        args.push("--all-entity-sets".into());
+    }
+    if world {
+        args.push("--world".into());
+    }
+    if obj {
+        args.push("--obj".into());
+    }
+    args
 }
 
 /// Readable name from a model name: `phoenix_hi` → "Phoenix",
@@ -212,6 +250,8 @@ impl Library {
             character_export_lod: ExportLod::Level(0),
             model_export_lod: ExportLod::All,
             export_obj: false,
+            interior_entity_sets: false,
+            interior_world: false,
         }
     }
 
@@ -725,6 +765,30 @@ impl Library {
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                     });
                 } else {
+                if it.is_some_and(|i| i.cat == Cat::Interiors) {
+                    ui.horizontal_wrapped(|ui| {
+                        let hover = format!(
+                            "Queues `sixng interior-export`: exports the full assembled MLO interior (shell + all placed room props at their exact transforms) to {out_root}/interiors/<name>/"
+                        );
+                        if ui.button("🏠 Export Assembled Interior (GLB + props)").on_hover_text(hover).clicked() {
+                            let arch = archive_of(id);
+                            let args = build_interior_export_args(
+                                &name,
+                                arch,
+                                out_root,
+                                self.model_export_lod.as_option(),
+                                self.interior_entity_sets,
+                                self.interior_world,
+                                self.export_obj,
+                            );
+                            *act = Some(Action::Job(format!("export interior {name}"), args));
+                        }
+                        ui.checkbox(&mut self.interior_entity_sets, "+ entity sets")
+                            .on_hover_text("Include all optional MLO entity sets under separate EntitySet_* nodes (--all-entity-sets)");
+                        ui.checkbox(&mut self.interior_world, "world space")
+                            .on_hover_text("Place the assembled interior at its world transform instead of local origin (--world)");
+                    });
+                }
                 ui.horizontal(|ui| {
                     let (ids, hover) = match &parts {
                         Some(p) => (p.join(","), format!("Queues a job: extract the {} parts to {out_root} at the selected LOD level (one glTF each, in the same bind pose, so they line up when imported together)", p.len())),
@@ -878,5 +942,27 @@ mod query_tests {
         assert_eq!(query_label(&items, "data.rpf@12fd1010#finish=963ad5a5:9b638b47"), ("Pi duke 01 (finish)".to_string(), "w_pi_duke_01".to_string()));
         assert_eq!(query_label(&items, "data.rpf@12fd1010").0, "Pi duke 01");
         assert_eq!(query_label(&items, "data.rpf@12495010#finish=1:2"), ("data.rpf@12495010".to_string(), "not in the index".to_string()));
+    }
+
+    #[test]
+    fn build_interior_export_args_preserves_all_options() {
+        let args = build_interior_export_args(
+            "int_delights_shell",
+            "levels",
+            "/tmp/out",
+            Some(1),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(args[0], "interior-export");
+        assert_eq!(args[1], "int_delights_shell");
+        let val = |flag: &str| args.iter().position(|x| x == flag).map(|i| args[i + 1].as_str());
+        assert_eq!(val("--archive"), Some("levels"));
+        assert_eq!(val("-o"), Some("/tmp/out"));
+        assert_eq!(val("--lod"), Some("1"));
+        assert!(args.iter().any(|x| x == "--all-entity-sets"));
+        assert!(args.iter().any(|x| x == "--world"));
+        assert!(args.iter().any(|x| x == "--obj"));
     }
 }
