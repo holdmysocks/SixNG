@@ -1092,6 +1092,33 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World reflection probes (`7bef699e`, 96 B): exterior `CMapData.4d4a0635`
+    /// probes plus interior `CMloRoomDef.4b496f93` probes transformed into world
+    /// space through placed `CMloInstanceDef` instances. With -o writes
+    /// `<out>/probes/{summary.json,probes.jsonl,probes.geojson}` plus a 2-material
+    /// 3D `probes.glb` when `--glb` or `--bbox` is set.
+    Probes {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Include only exterior `CMapData` reflection probes.
+        #[arg(long)]
+        exterior_only: bool,
+        /// Include only interior MLO room reflection probes.
+        #[arg(long)]
+        interior_only: bool,
+        /// Minimum probe priority (`0..=255`).
+        #[arg(long)]
+        min_priority: Option<u8>,
+        /// Also write 2-material 3D `probes.glb` (enabled automatically with `--bbox`).
+        #[arg(long)]
+        glb: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Water system export: the water fog atlas (scattering and extinction,
     /// textures.rpf), the water height map and the shoreline wave grid
     /// (levels.rpf), each placed on its 32 x 66 grid of 512 m cells; the
@@ -4342,6 +4369,37 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let sum = sixng_core::world_env::summarize(&a.id, &ds);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::Probes { archive, bbox, exterior_only, interior_only, min_priority, glb, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::probes::Filter {
+                bbox: bbox_arr,
+                exterior_only: *exterior_only,
+                interior_only: *interior_only,
+                min_priority: *min_priority,
+            };
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::probes::scan_archive(&a, &entries);
+            if let Some(po) = po {
+                let write_glb = *glb || bbox_arr.is_some();
+                let r = sixng_core::probes::export_dataset(&a.id, &ds, &filter, write_glb, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::probes::summarize(&a.id, &ds, &filter);
                 out.print(&json!({"ok": true, "result": sum}));
             }
         }
