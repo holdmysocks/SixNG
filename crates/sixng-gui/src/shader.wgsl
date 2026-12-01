@@ -1864,6 +1864,19 @@ fn model_ground_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, px: vec2<f32
     return model_sun_shadow(wp, dx, dy);
 }
 
+// Model-viewer opaque-body shadow cast onto hair/fur strands (patched by gpu_rt.rs on RT GPUs).
+fn model_hair_body_shadow(wp: vec3<f32>, px: vec2<f32>) -> f32 {
+    return 1.0;
+}
+
+// Model-viewer environment reflection with self-reflection bounce (patched by gpu_rt.rs on RT GPUs).
+fn model_rt_env(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>, gn: vec3<f32>, r: vec3<f32>, env: vec3<f32>, albedo: vec3<f32>, amb_d: vec3<f32>, rough: f32) -> vec3<f32> {
+    if (rough >= 0.5) {
+        return mix(env, albedo * amb_d, reflection_blocked(clip, wp + n * 0.002, r));
+    }
+    return env;
+}
+
 // The scene's depth for the blended draws (the opaque pass's, multisampled).
 @group(2) @binding(0) var t_scene_depth: texture_depth_multisampled_2d;
 
@@ -2835,24 +2848,36 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // turned shadow ribbons stands in for that denoise
     let wp_dx = dpdx(i.world);
     let wp_dy = dpdy(i.world);
+    let gn_raw = cross(wp_dx, wp_dy);
+    let gn_ok = dot(gn_raw, gn_raw) > 1.0e-18 && all(gn_raw == gn_raw);
+    let gn_u = select(n, normalize(gn_raw), gn_ok);
+    let gn = select(-gn_u, gn_u, dot(gn_u, n) >= 0.0);
     var sh = 1.0;
     if (cls == 12u && i.uv1.y > 0.5) {
-        sh = model_sun_shadow(i.world, wp_dx * 3.0, wp_dy * 3.0);
+        sh = min(model_sun_shadow(i.world, wp_dx * 3.0, wp_dy * 3.0), model_hair_body_shadow(i.world, i.clip.xy));
     } else {
         sh = model_sun_shadow_n(i.world, n, ndl, i.clip.xy, wp_dx, wp_dy);
     }
     // ped skin with occlusion: the specular ambient takes its fourth root
-    var ao_s = select(ao, sqrt(sqrt(ao)), (M.flags.w & 160u) == 160u);
+    let is_skin = (M.flags.w & 160u) == 160u;
+    var ao_s = select(ao, sqrt(sqrt(ao)), is_skin);
     // strength = max(0, I - 2 x roughness), I = 1 (the game's value in every weather and hour): no effect from
     // roughness 0.5 upward, so next to none on skin
     let occ_k = max(0.0, 1.0 - 2.0 * rough);
-    if (cls != 12u && occ_k > 0.0) { ao_s = ao_s * (1.0 + occ_k * (screen_occlusion(i.clip, i.world, n) - 1.0)); }
-    // From roughness 0.5 up the cone test is off and only the traced reflections keep the model's own
-    // body out of the mirrored surroundings: where the mirror ray meets the model, what it sees is that
-    // surface in the ambient light (taken with this pixel's colour) instead of the sky and ground.
+    if (cls != 12u) {
+        if (!hdr() && SH.params.x > 1.5) {
+            let rt_ao = screen_occlusion(i.clip, i.world, gn);
+            if (occ_k > 0.0) { ao_s = ao_s * (1.0 + occ_k * (rt_ao - 1.0)); }
+            if (!is_skin) { ao = ao * mix(1.0, rt_ao, 0.35); }
+        } else if (occ_k > 0.0) {
+            ao_s = ao_s * (1.0 + occ_k * (screen_occlusion(i.clip, i.world, n) - 1.0));
+        }
+    }
+    // Self-reflection occlusion & colored hardware RT bounce (all roughnesses on RT GPUs;
+    // screen-space march on rough surfaces >= 0.5 when RT is off).
     var env_s = env;
-    if (cls != 12u && occ_k == 0.0) {
-        env_s = mix(env, albedo * amb_d, reflection_blocked(i.clip, i.world + n * 0.002, r));
+    if (cls != 12u) {
+        env_s = model_rt_env(i.clip, i.world, n, gn, r, env, albedo, amb_d, rough);
     }
     // the game applies its horizon occlusion to the specular ambient only (never to diffuse ambient, never to hair)
     var col = direct * sh * ao_direct + kd * albedo * amb_d * ao + env_s * fr_v * ao_s + emissive;
@@ -2931,8 +2956,9 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let cF = 0.04 + 0.96 * pow(1.0 - max(dot(h, v), 0.0), 5.0);
         let cspec = ca2 / (3.14159 * cdd * cdd) * cG * cF / max(4.0 * ndl * ndv, 0.001);
         let cfv = 0.04 + (max(1.0 - cr, 0.04) - 0.04) * pow(1.0 - ndv, 5.0);
+        let coat_env = model_rt_env(i.clip, i.world, n, gn, r, environment(r, cr) * F.misc.w, albedo, amb_d, cr);
         col = (col - emissive) * (1.0 - coat.x * cfv) + emissive
-            + coat.x * (cspec * sun_lit * ndl * sh * ao_direct + environment(r, cr) * F.misc.w * cfv * ao_s);
+            + coat.x * (cspec * sun_lit * ndl * sh * ao_direct + coat_env * cfv * ao_s);
     }
     col += pearl * pow(1.0 - ndv, 2.0) * 0.6;
     if (cls == 12u) {

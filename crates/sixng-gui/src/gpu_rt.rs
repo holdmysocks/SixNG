@@ -18,7 +18,7 @@
 //!   skip this path completely and fall back to CSM / `t_sun_map` + screen-space
 //!   occlusion unchanged.
 
-use crate::render3d::{CellGpu, GpuModel};
+use crate::render3d::{CellGpu, GpuModel, Look};
 use eframe::egui_wgpu::wgpu;
 use glam::Vec3;
 use std::collections::HashMap;
@@ -154,12 +154,13 @@ fn cs_skin(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 /// Patch `shader.wgsl` (or `gpu_draw::shader(...)` output) to add inline
-/// hardware RT queries at `@group(3) @binding(0)` when `SH.params.x > 1.5`:
+/// hardware RT queries at `@group(3) @binding(0..1)` when `SH.params.x > 1.5`:
 /// - Map 3D (`hdr()`): inline hardware RT sun/moon shadows (`sun_shadow_n`).
-/// - Model Viewer (`!hdr()`): physical soft-penumbra sun shadows
-///   (`model_sun_shadow_n`), real cast ground shadows (`model_ground_shadow`),
-///   true 3D self-reflection occlusion (`reflection_blocked`), and 2-ray
-///   cosine-weighted hemisphere RT AO (`screen_occlusion`).
+/// - Model Viewer (`!hdr()`): 4-tap stratified Vogel-disk soft-penumbra sun
+///   shadows (`model_sun_shadow_n`, `model_ground_shadow`, `model_hair_body_shadow`),
+///   colored glossy/clearcoat/glass RT self-reflections (`model_rt_env` via
+///   `RT_MATS`), and 4-ray stratified cosine-weighted hemisphere RT AO
+///   (`screen_occlusion`).
 pub fn patch_shader(src: &str) -> Option<String> {
     let mut s = src.replace("\r\n", "\n");
     let anchor_bind = "@group(0) @binding(14) var samp_shadow: sampler_comparison;";
@@ -168,6 +169,8 @@ pub fn patch_shader(src: &str) -> Option<String> {
     let anchor_occ = "fn screen_occlusion(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>) -> f32 {\n    if (F.light_vp[3][3] == 0.0) { return 1.0; }";
     let anchor_mv_sh = "fn model_sun_shadow_n(wp: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>) -> f32 {\n    return model_sun_shadow(wp, dx, dy);\n}";
     let anchor_mv_gnd = "fn model_ground_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, px: vec2<f32>) -> f32 {\n    return model_sun_shadow(wp, dx, dy);\n}";
+    let anchor_mv_hair = "fn model_hair_body_shadow(wp: vec3<f32>, px: vec2<f32>) -> f32 {\n    return 1.0;\n}";
+    let anchor_mv_env = "fn model_rt_env(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>, gn: vec3<f32>, r: vec3<f32>, env: vec3<f32>, albedo: vec3<f32>, amb_d: vec3<f32>, rough: f32) -> vec3<f32> {\n    if (rough >= 0.5) {\n        return mix(env, albedo * amb_d, reflection_blocked(clip, wp + n * 0.002, r));\n    }\n    return env;\n}";
 
     if !s.contains(anchor_bind)
         || !s.contains(anchor_map_sh)
@@ -175,6 +178,8 @@ pub fn patch_shader(src: &str) -> Option<String> {
         || !s.contains(anchor_occ)
         || !s.contains(anchor_mv_sh)
         || !s.contains(anchor_mv_gnd)
+        || !s.contains(anchor_mv_hair)
+        || !s.contains(anchor_mv_env)
     {
         eprintln!("[rt] hardware RT: off (shader hook not found)");
         return None;
@@ -183,20 +188,44 @@ pub fn patch_shader(src: &str) -> Option<String> {
     let rt_helpers = format!(
         "{anchor_bind}\n\
 @group(3) @binding(0) var RT_TLAS: acceleration_structure;\n\
+@group(3) @binding(1) var<storage, read> RT_MATS: array<vec4<f32>>;\n\
 \n\
 fn rt_onb_t(n: vec3<f32>) -> vec3<f32> {{\n\
     let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.9);\n\
     return normalize(cross(up, n));\n\
 }}\n\
 \n\
-fn rt_jitter_sun(sun_dir: vec3<f32>, px: vec2<f32>, tap: f32) -> vec3<f32> {{\n\
-    let j0 = ign(px + vec2<f32>(F.frame.w * 7.13 + tap * 13.7, F.frame.w * 3.71));\n\
-    let j1 = ign(px * 0.83 + vec2<f32>(F.frame.w * 2.41, 19.0 + tap * 23.1));\n\
-    let r = sqrt(j0) * 0.0085;\n\
-    let ang = j1 * 6.2831853;\n\
+fn rt_pcg(v_in: u32) -> u32 {{\n\
+    var s = v_in * 747796405u + 2891336453u;\n\
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;\n\
+    return (w >> 22u) ^ w;\n\
+}}\n\
+\n\
+fn rt_hash01(px: vec2<f32>, salt: u32) -> f32 {{\n\
+    let p = vec2<u32>(vec2<i32>(floor(px)));\n\
+    let fr = u32(max(F.frame.w, 0.0));\n\
+    let h = rt_pcg(p.x ^ rt_pcg(p.y ^ rt_pcg(fr * 1664525u + salt * 1013904223u)));\n\
+    return f32(h & 0x00FFFFFFu) * (1.0 / 16777216.0);\n\
+}}\n\
+\n\
+fn rt_vogel_sun(sun_dir: vec3<f32>, px: vec2<f32>, tap: u32, n_taps: f32) -> vec3<f32> {{\n\
+    let phi0 = rt_hash01(px, 1u) * 6.2831853;\n\
+    let rj = rt_hash01(px, 17u + tap * 7u);\n\
+    let r = sqrt(clamp((f32(tap) + 0.5 + (rj - 0.5) * 0.5) / n_taps, 0.01, 1.0)) * 0.0095;\n\
+    let ang = phi0 + f32(tap) * 2.39996323;\n\
     let t = rt_onb_t(sun_dir);\n\
     let b = cross(sun_dir, t);\n\
     return normalize(sun_dir + (t * cos(ang) + b * sin(ang)) * r);\n\
+}}\n\
+\n\
+fn rt_cone_dir(dir: vec3<f32>, px: vec2<f32>, tap: u32, n_taps: f32, spread: f32) -> vec3<f32> {{\n\
+    let phi0 = rt_hash01(px, 53u) * 6.2831853;\n\
+    let rj = rt_hash01(px, 71u + tap * 11u);\n\
+    let r = sqrt(clamp((f32(tap) + 0.5 + (rj - 0.5) * 0.5) / n_taps, 0.01, 1.0)) * spread;\n\
+    let ang = phi0 + f32(tap) * 2.39996323;\n\
+    let t = rt_onb_t(dir);\n\
+    let b = cross(dir, t);\n\
+    return normalize(dir + (t * cos(ang) + b * sin(ang)) * r);\n\
 }}"
     );
     s = s.replacen(anchor_bind, &rt_helpers, 1);
@@ -246,28 +275,29 @@ fn screen_occlusion(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>) -> f32 {
         let ns = normalize(n);
         let t = rt_onb_t(ns);
         let b = cross(ns, t);
+        let dist = length(wp - F.cam_pos.xyz);
         let max_t = clamp(SH.params.z, 0.35, 3.0);
-        let org = wp + ns * 0.004;
+        let org = wp + ns * max(0.008, dist * 0.0014);
+        let phi0 = rt_hash01(clip.xy, 31u) * 6.2831853;
         var open = 0.0;
-        for (var k = 0; k < 2; k = k + 1) {
-            let fk = f32(k) * 17.3;
-            let u0 = ign(clip.xy + vec2<f32>(F.frame.w * 5.71 + fk, F.frame.w * 2.13));
-            let u1 = ign(clip.xy * 1.19 + vec2<f32>(F.frame.w * 3.37, 11.0 + fk));
-            let sin_th = sqrt(clamp(u0, 0.0, 0.99));
-            let cos_th = sqrt(max(1.0 - sin_th * sin_th, 0.0));
-            let phi = u1 * 6.2831853;
+        for (var k = 0u; k < 8u; k = k + 1u) {
+            let j0 = rt_hash01(clip.xy, 101u + k * 13u);
+            let u0 = clamp((f32(k) + 0.5 + (j0 - 0.5) * 0.5) * 0.125, 0.01, 0.90);
+            let sin_th = sqrt(u0);
+            let cos_th = sqrt(max(1.0 - u0, 0.0));
+            let phi = phi0 + f32(k) * 2.39996323;
             let rd = normalize(t * (sin_th * cos(phi)) + b * (sin_th * sin(phi)) + ns * cos_th);
             var rq: ray_query;
-            rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x01u, 0xFFu, 0.003, max_t, org, rd));
+            rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x01u, 0xFFu, 0.012, max_t, org, rd));
             rayQueryProceed(&rq);
             let hit = rayQueryGetCommittedIntersection(&rq);
             if (hit.kind == 0u) {
                 open = open + 1.0;
             } else {
-                open = open + smoothstep(0.0, max_t, hit.t) * 0.65;
+                open = open + smoothstep(0.0, max_t, hit.t) * 0.72;
             }
         }
-        return clamp(open * 0.5, 0.08, 1.0);
+        return clamp(open * 0.125, 0.16, 1.0);
     }
     if (F.light_vp[3][3] == 0.0) { return 1.0; }";
     s = s.replacen(anchor_occ, rt_occ, 1);
@@ -281,19 +311,24 @@ fn model_sun_shadow_n(wp: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>, dx: 
     let base_dir = F.sun_dir.xyz / sun_len;
     let n_ok = all(n == n) && dot(n, n) > 1e-8;
     let ns = select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), n_ok);
+    let gn_c = cross(dx, dy);
+    let gn_ok = dot(gn_c, gn_c) > 1.0e-18 && all(gn_c == gn_c);
+    let gn_u = select(ns, normalize(gn_c), gn_ok);
+    let gn = select(-gn_u, gn_u, dot(gn_u, ns) >= 0.0);
     let dist = length(wp - F.cam_pos.xyz);
-    let bias = max(0.004, dist * 0.0004) + (1.0 - ndl) * 0.012;
-    let org = wp + ns * bias + base_dir * (bias * 0.35);
+    let g_ndl = max(dot(gn, base_dir), 0.0);
+    let g_bias = max(0.008, dist * 0.0014) + (1.0 - g_ndl) * 0.020;
+    let org = wp + gn * g_bias + ns * ((1.0 - ndl) * 0.012) + base_dir * 0.004;
     if (!all(org == org) || !all(base_dir == base_dir)) { return 1.0; }
     var lit = 0.0;
-    for (var k = 0; k < 2; k = k + 1) {
-        let sun_dir = rt_jitter_sun(base_dir, px, f32(k));
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let sun_dir = rt_vogel_sun(base_dir, px, k, 8.0);
         var rq: ray_query;
-        rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.001, 150.0, org, sun_dir));
+        rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.006, 150.0, org, sun_dir));
         rayQueryProceed(&rq);
         lit = lit + select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
     }
-    let rt_vis = lit * 0.5;
+    let rt_vis = lit * 0.125;
     if (SH.params.w > 0.5) {
         return min(rt_vis, model_sun_shadow(wp, dx, dy));
     }
@@ -310,20 +345,85 @@ fn model_ground_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, px: vec2<f32
     let org = wp + vec3<f32>(0.0, 0.004, 0.0);
     if (!all(org == org) || !all(base_dir == base_dir)) { return 1.0; }
     var lit = 0.0;
-    for (var k = 0; k < 2; k = k + 1) {
-        let sun_dir = rt_jitter_sun(base_dir, px, f32(k));
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let sun_dir = rt_vogel_sun(base_dir, px, k, 8.0);
         var rq: ray_query;
         rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.001, 150.0, org, sun_dir));
         rayQueryProceed(&rq);
         lit = lit + select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
     }
-    let rt_vis = lit * 0.5;
+    let rt_vis = lit * 0.125;
     if (SH.params.w > 0.5) {
         return min(rt_vis, model_sun_shadow(wp, dx, dy));
     }
     return rt_vis;
 }";
     s = s.replacen(anchor_mv_gnd, rt_mv_gnd, 1);
+
+    let rt_mv_hair = "\
+fn model_hair_body_shadow(wp: vec3<f32>, px: vec2<f32>) -> f32 {
+    if (hdr() || SH.params.x < 1.5) { return 1.0; }
+    let sun_len = length(F.sun_dir.xyz);
+    if (sun_len < 1e-5) { return 1.0; }
+    let base_dir = F.sun_dir.xyz / sun_len;
+    let org = wp + base_dir * 0.008;
+    if (!all(org == org) || !all(base_dir == base_dir)) { return 1.0; }
+    var lit = 0.0;
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let sun_dir = rt_vogel_sun(base_dir, px, k, 8.0);
+        var rq: ray_query;
+        rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x05u, 0xFFu, 0.002, 150.0, org, sun_dir));
+        rayQueryProceed(&rq);
+        lit = lit + select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
+    }
+    return lit * 0.125;
+}";
+    s = s.replacen(anchor_mv_hair, rt_mv_hair, 1);
+
+    let rt_mv_env = "\
+fn model_rt_env(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>, gn: vec3<f32>, r: vec3<f32>, env: vec3<f32>, albedo: vec3<f32>, amb_d: vec3<f32>, rough: f32) -> vec3<f32> {
+    if (!hdr() && SH.params.x > 1.5) {
+        let r_ok = all(r == r) && dot(r, r) > 1e-8;
+        let gn_ok = all(gn == gn) && dot(gn, gn) > 1e-8;
+        if (!r_ok || !gn_ok || !all(wp == wp)) { return env; }
+        let gns = normalize(gn);
+        let r0 = normalize(r);
+        let dist = length(wp - F.cam_pos.xyz);
+        let org = wp + gns * max(0.010, dist * 0.0018);
+        let sun_bounce = F.sun_col.rgb * (F.sun_dir.w * 0.35);
+        let mat_len = arrayLength(&RT_MATS);
+        let n_rays = select(4u, 1u, rough < 0.25);
+        let spread = rough * rough * 0.35;
+        var acc = vec3<f32>(0.0);
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            if (k >= n_rays) { break; }
+            var rd = select(rt_cone_dir(r0, clip.xy, k, 4.0, spread), r0, n_rays == 1u);
+            let dg = dot(rd, gns);
+            if (dg < 0.06) {
+                rd = normalize(rd + gns * (0.08 - dg));
+            }
+            var rq: ray_query;
+            rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x01u, 0xFFu, 0.018, 16.0, org, rd));
+            rayQueryProceed(&rq);
+            let hit = rayQueryGetCommittedIntersection(&rq);
+            if (hit.kind != 0u) {
+                let idx = hit.instance_custom_data + hit.geometry_index;
+                let m = select(vec4<f32>(albedo, 0.0), RT_MATS[idx], idx < mat_len);
+                let bounce = m.rgb * (amb_d * 0.85 + sun_bounce) + m.rgb * m.w;
+                let near_k = (1.0 - smoothstep(2.0, 14.0, hit.t) * 0.35) * mix(1.0, 0.85, clamp(rough, 0.0, 1.0));
+                acc = acc + mix(env, bounce, near_k);
+            } else {
+                acc = acc + env;
+            }
+        }
+        return acc / f32(n_rays);
+    }
+    if (rough >= 0.5) {
+        return mix(env, albedo * amb_d, reflection_blocked(clip, wp + n * 0.002, r));
+    }
+    return env;
+}";
+    s = s.replacen(anchor_mv_env, rt_mv_env, 1);
 
     Some(format!("enable wgpu_ray_query;\n{s}"))
 }
@@ -349,16 +449,25 @@ struct CachedBlas {
     /// `None` caches that this model/group has zero opaque shadow-caster geometry.
     blas: Option<wgpu::Blas>,
     vis_hash: u64,
+    /// Tracks `gm.joints_ver` on rigid meshes too so live `update_verts` morphs
+    /// or cloth deformations invalidate and rebuild their BLAS cleanly.
+    last_verts_ver: u64,
+    /// Material index per triangle geometry in `blas` (1:1 with `geometry_index`
+    /// in WGSL `RayIntersection`, used to populate `RT_MATS`).
+    geo_mats: Vec<usize>,
     skinned: Option<SkinnedState>,
     last_seen: u64,
 }
 
 /// Manages per-model (rigid & GPU-skinned) and per-cell BLASes plus the
-/// scene-wide TLAS for inline hardware RT queries.
+/// scene-wide TLAS and per-geometry reflection material table (`RT_MATS`).
 pub struct RtScene {
     pub bgl: wgpu::BindGroupLayout,
     pub bg: wgpu::BindGroup,
     tlas: wgpu::Tlas,
+    mat_buf: wgpu::Buffer,
+    mat_cap: usize,
+    last_mats_hash: u64,
     skin_bgl: wgpu::BindGroupLayout,
     skin_pipe: wgpu::ComputePipeline,
     model_blases: HashMap<u64, CachedBlas>,
@@ -380,18 +489,52 @@ fn model_vis_hash(gm: &GpuModel) -> u64 {
     h.finish()
 }
 
+fn make_rt_bg(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    tlas: &wgpu::Tlas,
+    mat_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rt shadow tlas bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: tlas.as_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: mat_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
 impl RtScene {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt shadow tlas"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::AccelerationStructure {
-                    vertex_return: false,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("rt scene tlas"),
@@ -405,14 +548,15 @@ impl RtScene {
         });
         enc.build_acceleration_structures(std::iter::empty(), std::iter::once(&tlas));
         queue.submit(Some(enc.finish()));
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt shadow tlas bg"),
-            layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: tlas.as_binding(),
-            }],
+        let mat_cap = 256usize;
+        let mut init_mats = vec![[0.18f32, 0.18, 0.18, 0.0]; mat_cap];
+        init_mats[0] = [0.18, 0.18, 0.18, 0.0];
+        let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt reflection mats"),
+            contents: bytemuck::cast_slice(&init_mats),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let bg = make_rt_bg(device, &bgl, &tlas, &mat_buf);
 
         let skin_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt skinning"),
@@ -481,6 +625,9 @@ impl RtScene {
             bgl,
             bg,
             tlas,
+            mat_buf,
+            mat_cap,
+            last_mats_hash: 0,
             skin_bgl,
             skin_pipe,
             model_blases: HashMap::new(),
@@ -494,16 +641,18 @@ impl RtScene {
         }
     }
 
-    /// Synchronize BLASes (both zero-copy rigid and live GPU-skinned) and the
-    /// scene TLAS with the current frame's models and active map cells. No-ops
-    /// when the caster set, visibility, and poses are unchanged.
+    /// Synchronize BLASes (both zero-copy rigid and live GPU-skinned), the
+    /// scene TLAS, and (in Model Viewer, when `look.is_some()`) the per-geometry
+    /// reflection bounce material table (`RT_MATS`). No-ops when unchanged.
     pub fn sync(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
         models: &[&GpuModel],
         cells: &[(std::sync::Arc<CellGpu>, Vec<u16>)],
         eye: Vec3,
+        look: Option<&Look>,
     ) {
         self.frame = self.frame.wrapping_add(1);
         let f = self.frame;
@@ -527,8 +676,25 @@ impl RtScene {
         }
         let scene_hash = h.finish();
 
+        // Hash material reflection colors for Model Viewer so live paint/plate/emissive
+        // edits upload updated RT_MATS without rebuilding BLAS/TLAS geometry.
+        let mats_hash = if let Some(lk) = look {
+            let mut mh = std::collections::hash_map::DefaultHasher::new();
+            scene_hash.hash(&mut mh);
+            for c in lk.paint.iter().chain(&lk.paint2nd) {
+                c.to_bits().hash(&mut mh);
+            }
+            lk.emissive.to_bits().hash(&mut mh);
+            for &gm in models {
+                gm.mat_rt_ver.load(Ordering::Relaxed).hash(&mut mh);
+            }
+            mh.finish() | 1
+        } else {
+            0
+        };
+
         enum PendingKey {
-            Model(u64, u64),
+            Model(u64, u64, u64, Vec<usize>),
             Cell(u64, u16),
         }
         let mut candidates: Vec<(f32, PendingKey, Vec<PendingGeo>)> = Vec::new();
@@ -544,21 +710,40 @@ impl RtScene {
             let jv = gm.joints_ver.load(Ordering::Relaxed);
             if let Some(entry) = self.model_blases.get_mut(&gm.rt_id) {
                 if entry.vis_hash == vh {
-                    entry.last_seen = f;
                     if let Some(sk) = entry.skinned.as_mut() {
+                        entry.last_seen = f;
                         if sk.last_joints_ver != jv {
                             sk.last_joints_ver = jv;
+                            entry.last_verts_ver = jv;
                             skin_refits.push(gm.rt_id);
                         }
+                        continue;
+                    } else if entry.last_verts_ver == jv {
+                        entry.last_seen = f;
+                        continue;
                     }
-                    continue;
                 }
-                // Part visibility toggled: drop stale BLAS and rebuild cleanly.
+                // Part visibility toggled or rigid vertices updated via `update_verts`:
+                // drop stale BLAS and rebuild cleanly.
                 self.model_blases.remove(&gm.rt_id);
             }
 
             let is_skinned = gm.meshes.iter().any(|m| m.skinned);
             let first_v = gm.base_vertex.max(0) as u32;
+
+            // Exclude alpha-tested cutouts (`mat_alpha == 1`, e.g. eyelashes, hair cards,
+            // foliage leaves, fences) from opaque RT BLASes so they never cast solid
+            // opaque box shadows; the hybrid `t_sun_map` pass casts true alpha-tested
+            // shadows for cutouts and hair strands alongside pure opaque RT shadows.
+            let is_rt_caster = |me: &crate::render3d::GpuMesh| -> bool {
+                me.visible
+                    && me.strand_lod.is_none()
+                    && me.n_idx >= 3
+                    && me.n_idx % 3 == 0
+                    && gm.mat_decal[me.material].is_none()
+                    && gm.mat_alpha[me.material] == 0
+                    && !matches!(gm.mat_class[me.material], 5 | 6 | 8 | 12)
+            };
 
             // Skinned non-pooled Model Viewer meshes: GPU-skin into a tightly-packed
             // 12 B/vert position buffer so posed characters & articulated vehicles
@@ -573,6 +758,8 @@ impl RtScene {
                         CachedBlas {
                             blas: None,
                             vis_hash: vh,
+                            last_verts_ver: jv,
+                            geo_mats: Vec::new(),
                             skinned: None,
                             last_seen: f,
                         },
@@ -586,15 +773,9 @@ impl RtScene {
                     mapped_at_creation: false,
                 });
                 let mut geos = Vec::new();
+                let mut geo_mats = Vec::new();
                 for me in &gm.meshes {
-                    if !me.visible
-                        || me.strand_lod.is_some()
-                        || me.n_idx < 3
-                        || me.n_idx % 3 != 0
-                        || gm.mat_decal[me.material].is_some()
-                        || gm.mat_alpha[me.material] == 2
-                        || matches!(gm.mat_class[me.material], 5 | 6 | 8 | 12)
-                    {
+                    if !is_rt_caster(me) {
                         continue;
                     }
                     let first_i = (me.ib_range.start / 4) as u32;
@@ -602,6 +783,11 @@ impl RtScene {
                     if i_end > me.ib.size() {
                         continue;
                     }
+                    let (geo_vb, geo_first_v, geo_stride) = if me.skinned {
+                        (out_pos.clone(), 0u32, 12u64)
+                    } else {
+                        (me.vb.clone(), first_v, v_stride)
+                    };
                     geos.push(PendingGeo {
                         size: wgpu::BlasTriangleGeometrySizeDescriptor {
                             vertex_format: wgpu::VertexFormat::Float32x3,
@@ -610,12 +796,13 @@ impl RtScene {
                             index_count: Some(me.n_idx),
                             flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
                         },
-                        vb: out_pos.clone(),
-                        first_vertex: 0,
-                        vertex_stride: 12,
+                        vb: geo_vb,
+                        first_vertex: geo_first_v,
+                        vertex_stride: geo_stride,
                         ib: me.ib.clone(),
                         first_index: first_i,
                     });
+                    geo_mats.push(me.material);
                 }
                 if geos.is_empty() {
                     self.model_blases.insert(
@@ -623,6 +810,8 @@ impl RtScene {
                         CachedBlas {
                             blas: None,
                             vis_hash: vh,
+                            last_verts_ver: jv,
+                            geo_mats: Vec::new(),
                             skinned: None,
                             last_seen: f,
                         },
@@ -672,6 +861,8 @@ impl RtScene {
                     CachedBlas {
                         blas: Some(blas),
                         vis_hash: vh,
+                        last_verts_ver: jv,
+                        geo_mats,
                         skinned: Some(SkinnedState {
                             skin_bg,
                             vert_count: gm.rt_n_verts,
@@ -686,15 +877,9 @@ impl RtScene {
             }
 
             let mut geos = Vec::new();
+            let mut geo_mats = Vec::new();
             for me in &gm.meshes {
-                if !me.visible
-                    || me.strand_lod.is_some()
-                    || me.n_idx < 3
-                    || me.n_idx % 3 != 0
-                    || gm.mat_decal[me.material].is_some()
-                    || gm.mat_alpha[me.material] == 2
-                    || matches!(gm.mat_class[me.material], 5 | 6 | 8 | 12)
-                {
+                if !is_rt_caster(me) {
                     continue;
                 }
                 let first_i = (me.ib_range.start / 4) as u32;
@@ -717,6 +902,7 @@ impl RtScene {
                     ib: me.ib.clone(),
                     first_index: first_i,
                 });
+                geo_mats.push(me.material);
             }
             if geos.is_empty() {
                 self.model_blases.insert(
@@ -724,6 +910,8 @@ impl RtScene {
                     CachedBlas {
                         blas: None,
                         vis_hash: vh,
+                        last_verts_ver: jv,
+                        geo_mats: Vec::new(),
                         skinned: None,
                         last_seen: f,
                     },
@@ -735,7 +923,7 @@ impl RtScene {
                 .iter()
                 .map(|x| Vec3::new(x[3], x[7], x[11]).distance_squared(eye))
                 .fold(f32::INFINITY, f32::min);
-            candidates.push((d2, PendingKey::Model(gm.rt_id, vh), geos));
+            candidates.push((d2, PendingKey::Model(gm.rt_id, vh, jv, geo_mats), geos));
         }
 
         for (cell, active) in cells {
@@ -756,6 +944,8 @@ impl RtScene {
                         CachedBlas {
                             blas: None,
                             vis_hash: 0,
+                            last_verts_ver: 0,
+                            geo_mats: Vec::new(),
                             skinned: None,
                             last_seen: f,
                         },
@@ -796,6 +986,8 @@ impl RtScene {
                         CachedBlas {
                             blas: None,
                             vis_hash: 0,
+                            last_verts_ver: 0,
+                            geo_mats: Vec::new(),
                             skinned: None,
                             last_seen: f,
                         },
@@ -817,8 +1009,8 @@ impl RtScene {
             .into_iter()
             .map(|(_, key, geos)| {
                 let label = match key {
-                    PendingKey::Model(_, _) => Some("model shadow blas"),
-                    PendingKey::Cell(_, _) => Some("cell shadow blas"),
+                    PendingKey::Model(..) => Some("model shadow blas"),
+                    PendingKey::Cell(..) => Some("cell shadow blas"),
                 };
                 let size_descs: Vec<_> = geos.iter().map(|g| g.size.clone()).collect();
                 let blas = device.create_blas(
@@ -837,6 +1029,87 @@ impl RtScene {
 
         let need_tlas =
             !pending.is_empty() || !skin_refits.is_empty() || scene_hash != self.last_scene_hash;
+        let need_mats = look.is_some() && (need_tlas || mats_hash != self.last_mats_hash);
+        if !need_tlas && !need_mats {
+            self.maybe_prune(f);
+            return;
+        }
+
+        // Insert newly created rigid BLASes into caches before packing RT_MATS / TLAS.
+        for (key, blas, _) in &pending {
+            match key {
+                PendingKey::Model(id, vh, jv, geo_mats) => {
+                    self.model_blases.insert(
+                        *id,
+                        CachedBlas {
+                            blas: Some(blas.clone()),
+                            vis_hash: *vh,
+                            last_verts_ver: *jv,
+                            geo_mats: geo_mats.clone(),
+                            skinned: None,
+                            last_seen: f,
+                        },
+                    );
+                }
+                PendingKey::Cell(id, g) => {
+                    self.cell_blases.insert(
+                        (*id, *g),
+                        CachedBlas {
+                            blas: Some(blas.clone()),
+                            vis_hash: 0,
+                            last_verts_ver: 0,
+                            geo_mats: Vec::new(),
+                            skinned: None,
+                            last_seen: f,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Pack per-geometry linear albedo + emissive colors for Model Viewer colored RT reflections.
+        let mut model_mat_base: HashMap<u64, u32> = HashMap::new();
+        if let Some(lk) = look {
+            if need_mats {
+                let mut rt_mats: Vec<[f32; 4]> = vec![[0.18, 0.18, 0.18, 0.0]];
+                for &gm in models {
+                    if gm.n_normal() == 0 || gm.rt_transforms.is_empty() {
+                        continue;
+                    }
+                    let Some(entry) = self.model_blases.get(&gm.rt_id) else {
+                        continue;
+                    };
+                    if entry.blas.is_none() || entry.geo_mats.is_empty() {
+                        continue;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(v) =
+                        model_mat_base.entry(gm.rt_id)
+                    {
+                        let base = rt_mats.len().min(0x00FF_FFFF) as u32;
+                        v.insert(base);
+                        for &m_idx in &entry.geo_mats {
+                            rt_mats.push(gm.rt_material_color(m_idx, lk));
+                        }
+                    }
+                }
+                if rt_mats.len() > self.mat_cap {
+                    let new_cap = rt_mats.len().next_power_of_two().max(256);
+                    let mut padded = rt_mats;
+                    padded.resize(new_cap, [0.18, 0.18, 0.18, 0.0]);
+                    self.mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("rt reflection mats"),
+                        contents: bytemuck::cast_slice(&padded),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    });
+                    self.mat_cap = new_cap;
+                    self.bg = make_rt_bg(device, &self.bgl, &self.tlas, &self.mat_buf);
+                } else {
+                    queue.write_buffer(&self.mat_buf, 0, bytemuck::cast_slice(&rt_mats));
+                }
+                self.last_mats_hash = mats_hash;
+            }
+        }
+
         if !need_tlas {
             self.maybe_prune(f);
             return;
@@ -858,34 +1131,6 @@ impl RtScene {
             }
         }
 
-        // Insert newly created rigid BLASes into caches before building TLAS.
-        for (key, blas, _) in &pending {
-            match *key {
-                PendingKey::Model(id, vh) => {
-                    self.model_blases.insert(
-                        id,
-                        CachedBlas {
-                            blas: Some(blas.clone()),
-                            vis_hash: vh,
-                            skinned: None,
-                            last_seen: f,
-                        },
-                    );
-                }
-                PendingKey::Cell(id, g) => {
-                    self.cell_blases.insert(
-                        (id, g),
-                        CachedBlas {
-                            blas: Some(blas.clone()),
-                            vis_hash: 0,
-                            skinned: None,
-                            last_seen: f,
-                        },
-                    );
-                }
-            }
-        }
-
         // 2. Gather TLAS instances (nearest first if over MAX_TLAS_INSTANCES).
         let mut insts: Vec<(f32, wgpu::TlasInstance)> = Vec::new();
         for &gm in models {
@@ -895,7 +1140,7 @@ impl RtScene {
             let Some(Some(blas)) = self.model_blases.get(&gm.rt_id).map(|e| &e.blas) else {
                 continue;
             };
-            let custom = (gm.rt_id as u32) & 0x00FF_FFFF;
+            let custom = model_mat_base.get(&gm.rt_id).copied().unwrap_or(0) & 0x00FF_FFFF;
             for &xform in &gm.rt_transforms {
                 let pos = Vec3::new(xform[3], xform[7], xform[11]);
                 let d2 = pos.distance_squared(eye);
@@ -909,8 +1154,7 @@ impl RtScene {
             for &gidx in active {
                 if let Some(Some(blas)) = self.cell_blases.get(&(cell.rt_id, gidx)).map(|e| &e.blas)
                 {
-                    let custom = (cell.rt_id as u32) & 0x00FF_FFFF;
-                    insts.push((d2, wgpu::TlasInstance::new(blas, xform, custom, 0x02)));
+                    insts.push((d2, wgpu::TlasInstance::new(blas, xform, 0, 0x02)));
                 }
             }
         }
@@ -1042,6 +1286,10 @@ mod tests {
             include_str!("shader.wgsl")
         );
         let rt_base = patch_shader(&base).expect("patch_shader on base shader.wgsl");
+        assert!(rt_base.contains("var<storage, read> RT_MATS: array<vec4<f32>>;"));
+        assert!(rt_base.contains("hit.instance_custom_data + hit.geometry_index"));
+        assert!(rt_base.contains("fn model_hair_body_shadow("));
+        assert!(rt_base.contains("fn rt_vogel_sun("));
         let caps = naga::valid::Capabilities::RAY_QUERY
             | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
             | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;

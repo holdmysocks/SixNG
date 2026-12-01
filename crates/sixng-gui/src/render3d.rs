@@ -664,6 +664,12 @@ pub struct GpuModel {
     /// device has dual-source blending.
     pub mat_glass: Vec<bool>,
     mat_cpu: Vec<MatU>,
+    /// Per-material average linear base-texture albedo (`[1, 1, 1]` untextured)
+    /// used by `gpu_rt::RtScene` for colored hardware RT self-reflections.
+    pub mat_tex_mean: Vec<[f32; 3]>,
+    /// Bumped whenever live material base/paint/plate/emissive changes so
+    /// `gpu_rt::RtScene` refreshes `RT_MATS` without rebuilding BLAS/TLAS.
+    pub mat_rt_ver: std::sync::atomic::AtomicU64,
     /// Per-material image indices bound to slots 0..8 (None: white).
     mat_src: Vec<[Option<usize>; 8]>,
     /// Uploaded textures indexed 1:1 by model image index (holds `gpu_draw::Layer` refs).
@@ -731,6 +737,41 @@ impl GpuModel {
                 )
             })
             .collect()
+    }
+
+    /// Compute the average linear bounce albedo + emissive scalar `[r, g, b, emis]`
+    /// for material `k` (used by `gpu_rt::RtScene` to populate `RT_MATS` for
+    /// colored glossy/clearcoat/glass hardware RT self-reflections).
+    pub fn rt_material_color(&self, k: usize, look: &Look) -> [f32; 4] {
+        let Some(u) = self.mat_cpu.get(k) else {
+            return [0.18, 0.18, 0.18, 0.0];
+        };
+        let tm = self.mat_tex_mean.get(k).copied().unwrap_or([1.0, 1.0, 1.0]);
+        let cls = u.flags[1];
+        let mut rgb = if cls == 4 {
+            let p = if (u.flags[0] & 16) != 0 { look.paint2nd } else { look.paint };
+            [p[0] * tm[0], p[1] * tm[1], p[2] * tm[2]]
+        } else {
+            [u.base[0] * tm[0], u.base[1] * tm[1], u.base[2] * tm[2]]
+        };
+        for c in &mut rgb {
+            *c = c.clamp(0.01, 1.0);
+        }
+        let emis = if u.emis[0] > 0.0 || cls == 7 {
+            let scale = if u.emis[0] > 0.0 { u.emis[0] } else { 1.0 };
+            let e = (scale * look.emissive * 0.45).clamp(0.0, 4.0);
+            if u.emis[0] > 0.0 {
+                rgb = [
+                    (rgb[0] * u.emis[1]).clamp(0.02, 1.0),
+                    (rgb[1] * u.emis[2]).clamp(0.02, 1.0),
+                    (rgb[2] * u.emis[3]).clamp(0.02, 1.0),
+                ];
+            }
+            e
+        } else {
+            0.0
+        };
+        [rgb[0], rgb[1], rgb[2], emis]
     }
 
     /// Instances drawn normally (the fallbacks come after them).
@@ -2575,6 +2616,32 @@ pub static SHADOW_TRIS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static RTIME: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Average linear RGB of an uncompressed `glb::Image` from its smallest mip
+/// (O(1) on full mip chains; returns `None` for block-compressed map images).
+fn image_mean_linear(img: &glb::Image) -> Option<[f32; 3]> {
+    let (_, _, px) = img.mips.last()?;
+    if px.len() < 4 {
+        return None;
+    }
+    let n = (px.len() / 4) as f32;
+    let mut sum = [0.0f32; 3];
+    for c in px.chunks_exact(4) {
+        for k in 0..3 {
+            let v = c[k] as f32 / 255.0;
+            sum[k] += if img.srgb {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            } else {
+                v
+            };
+        }
+    }
+    Some([sum[0] / n, sum[1] / n, sum[2] / n])
+}
+
 #[derive(Clone)]
 pub struct Uploader {
     bgl_mat: wgpu::BindGroupLayout,
@@ -2755,6 +2822,7 @@ impl Uploader {
             img_tex.push(t);
         }
         let mut mat_cpu = Vec::new();
+        let mut mat_tex_mean = Vec::new();
         let mut mat_alpha = Vec::new();
         let mut mat_glass = Vec::new();
         let mut mat_class = Vec::new();
@@ -2778,6 +2846,12 @@ impl Uploader {
             mat_class.push(u.flags[1]);
             mat_decal.push(mt.decal);
             mat_glass.push(mt.glass.is_some());
+            let mean = mt
+                .base
+                .and_then(|bi| m.images.get(bi))
+                .and_then(image_mean_linear)
+                .unwrap_or([1.0, 1.0, 1.0]);
+            mat_tex_mean.push(mean);
             mat_cpu.push(u);
         }
         let vsz = std::mem::size_of::<glb::Vertex>() as u64;
@@ -2965,6 +3039,8 @@ impl Uploader {
             mat_class,
             mat_decal,
             mat_cpu,
+            mat_tex_mean,
+            mat_rt_ver: std::sync::atomic::AtomicU64::new(0),
             mat_src,
             img_tex,
             gd,
@@ -3489,6 +3565,8 @@ impl Renderer3D {
             if let Some(h) = &gm.gd {
                 h.write_mat(k, bytemuck::bytes_of(u));
             }
+            gm.mat_rt_ver
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.bump_accum(bytemuck::bytes_of(u));
         }
     }
@@ -3514,6 +3592,8 @@ impl Renderer3D {
             if let Some(h) = &gm.gd {
                 h.write_mat(k, bytemuck::bytes_of(u));
             }
+            gm.mat_rt_ver
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.bump_accum(bytemuck::bytes_of(u));
         }
     }
@@ -3610,6 +3690,13 @@ impl Renderer3D {
             h.write_mat(k, bytemuck::bytes_of(u));
         }
         let _ = gm.old_mats.take();
+        if let Some(mean) = image_mean_linear(&alb_img) {
+            if let Some(slot) = gm.mat_tex_mean.get_mut(k) {
+                *slot = mean;
+            }
+        }
+        gm.mat_rt_ver
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bump_accum(bytemuck::bytes_of(u));
     }
 
@@ -3802,7 +3889,16 @@ impl Renderer3D {
     /// with the main pass's frame group); the character viewer poses its
     /// parts on the CPU.
     /// `eye`: the camera depth pre-pass instead (the strands of the main pass, one frame group).
-    fn record_sun_map(pipe: &wgpu::RenderPipeline, frame_bg: &wgpu::BindGroup, extra: &[(wgpu::Buffer, wgpu::BindGroup)], be: &mut wgpu::RenderPass<'_>, models: &[&GpuModel], eye: bool, ctx: MatCtx<'_>) {
+    fn record_sun_map(
+        pipe: &wgpu::RenderPipeline,
+        frame_bg: &wgpu::BindGroup,
+        extra: &[(wgpu::Buffer, wgpu::BindGroup)],
+        be: &mut wgpu::RenderPass<'_>,
+        models: &[&GpuModel],
+        eye: bool,
+        only_cutouts_and_strands: bool,
+        ctx: MatCtx<'_>,
+    ) {
         be.set_pipeline(pipe);
         be.set_bind_group(0, Some(frame_bg), &[]);
         let mut slot = 0usize;
@@ -3815,6 +3911,13 @@ impl Renderer3D {
             let mat_bg = &gm.ensure_old_mats(ctx).1;
             for me in gm.ordered().filter(|m| m.visible && m.n_idx > 0) {
                 if gm.mat_alpha[me.material] == 2 || matches!(gm.mat_class[me.material], 5 | 6 | 8) || gm.mat_decal[me.material].is_some() {
+                    continue;
+                }
+                if only_cutouts_and_strands
+                    && me.strand_lod.is_none()
+                    && gm.mat_class[me.material] != 12
+                    && gm.mat_alpha[me.material] != 1
+                {
                     continue;
                 }
                 let want = if eye { 0 } else { (me.shadow_slot.load(std::sync::atomic::Ordering::Relaxed) as usize).min(extra.len()) };
@@ -4774,7 +4877,7 @@ impl Renderer3D {
         SHADOW_TRIS.store(gd.map_or(0, |f| f.tris), std::sync::atomic::Ordering::Relaxed);
         if self.rt_shadows_active(look) {
             if let Some(rt) = self.rt.as_mut() {
-                rt.sync(device, enc, models, &self.cells, cam.eye());
+                rt.sync(device, queue, enc, models, &self.cells, cam.eye(), None);
             }
             self.shadow.drawn = [None; CASCADES];
             self.shadow.scene_hash = [0; CASCADES];
@@ -4786,20 +4889,24 @@ impl Renderer3D {
         }
         if self.rt_viewer_active(look, models) {
             if let Some(rt) = self.rt.as_mut() {
-                rt.sync(device, enc, models, &[], cam.eye());
+                rt.sync(device, queue, enc, models, &[], cam.eye(), Some(look));
             }
             let model_r = models
                 .iter()
                 .map(|gm| (gm.bbox[1] - gm.bbox[0]).length() * 0.5)
                 .fold(0.5f32, f32::max);
             let ao_radius = (model_r * 0.35).clamp(0.45, 2.5);
-            let has_strands = models.iter().any(|gm| {
-                gm.meshes
-                    .iter()
-                    .any(|m| m.visible && (m.strand_lod.is_some() || gm.mat_class[m.material] == 12))
+            let has_cutouts_or_strands = models.iter().any(|gm| {
+                !gm.meshes.iter().any(|m| m.skinned)
+                    && gm.meshes.iter().any(|m| {
+                        m.visible
+                            && (m.strand_lod.is_some()
+                                || gm.mat_class[m.material] == 12
+                                || gm.mat_alpha[m.material] == 1)
+                    })
             });
             let mut u = ShadowU::default();
-            u.params = [2.0, 1.0, ao_radius, if has_strands { 1.0 } else { 0.0 }];
+            u.params = [2.0, 1.0, ao_radius, if has_cutouts_or_strands { 1.0 } else { 0.0 }];
             queue.write_buffer(&self.shadow.ub, 0, bytemuck::bytes_of(&u));
             self.shadow.frame += 1;
             return;
@@ -5064,10 +5171,24 @@ impl Renderer3D {
             }
             self.dither_frame = base_dither + self.accum_n as f32;
         }
-        // the sun shadow map: one orthographic view from the sun over the models
+        // the sun shadow map: one orthographic view from the sun over the models.
+        // When Model Viewer Hardware RT is active, opaque geometry casts exact RT
+        // shadows directly, so `t_sun_map` is only needed for alpha-tested cutouts
+        // (`mat_alpha == 1`) and hair/fur strands, and `cam_depth` is skipped.
+        let rt_viewer = self.rt_viewer_active(look, models);
+        let rt_need_sun_map = !rt_viewer
+            || models.iter().any(|gm| {
+                !gm.meshes.iter().any(|m| m.skinned)
+                    && gm.meshes.iter().any(|m| {
+                        m.visible
+                            && (m.strand_lod.is_some()
+                                || gm.mat_class[m.material] == 12
+                                || gm.mat_alpha[m.material] == 1)
+                    })
+            });
         let mut shadow_fu = None;
         self.light_vp = [[0.0; 4]; 4];
-        if self.sun_maps && !models.is_empty() && models.len() < 64 {
+        if self.sun_maps && rt_need_sun_map && !models.is_empty() && models.len() < 256 {
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
             for gm in models {
                 if !gm.meshes.iter().any(|m| m.visible) {
@@ -5281,9 +5402,18 @@ impl Renderer3D {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            Self::record_sun_map(&self.pipe_sun_map, &self.shadow_frame_bg, &self.shadow_extra, &mut sp, models, false, mat_ctx);
+            Self::record_sun_map(
+                &self.pipe_sun_map,
+                &self.shadow_frame_bg,
+                &self.shadow_extra,
+                &mut sp,
+                models,
+                false,
+                rt_viewer,
+                mat_ctx,
+            );
         }
-        if shadow_fu.is_some() {
+        if shadow_fu.is_some() && !rt_viewer {
             // the camera depth pre-pass, into the corner of its texture (cleared to far; a view larger than the texture
             // leaves it so, which reads as nothing in front anywhere)
             queue.write_buffer(&self.depth_ub, 0, bytemuck::bytes_of(&fu));
@@ -5301,7 +5431,7 @@ impl Renderer3D {
             });
             if size[0] <= CAM_DEPTH_SIZE && size[1] <= CAM_DEPTH_SIZE {
                 dp.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-                Self::record_sun_map(&self.pipe_cam_depth, &self.depth_frame_bg, &[], &mut dp, models, true, mat_ctx);
+                Self::record_sun_map(&self.pipe_cam_depth, &self.depth_frame_bg, &[], &mut dp, models, true, false, mat_ctx);
             }
         }
         {
