@@ -741,6 +741,15 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Gameplay & story animation scene dictionaries (`0x233fa41b`), standalone animation scenes (`0x1ebddb5b`), and cutscene streaming prefetch manifests (`0xa6a75949`) from `anim.rpf` or `pack/story000/story000.rpf`: exports structured JSONL plus a 3D camera trajectory GeoJSON (`prefetch_cameras.geojson`) into <out>/anim_scenes/.
+    AnimScenes {
+        /// Archive (default anim.rpf).
+        #[arg(default_value = "anim")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -4142,6 +4151,45 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     "top_shaders": d.top_shaders,
                 })).collect::<Vec<_>>(),
                 "file": out_file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::AnimScenes { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let (summary, scenes, prefetches) = sixng_core::animscenes::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("anim_scenes");
+            std::fs::create_dir_all(&dir)?;
+            let summary_file = dir.join("summary.json");
+            sixng_core::atomic::write(&summary_file, serde_json::to_vec_pretty(&summary)?)?;
+            if !scenes.is_empty() {
+                let mut buf = Vec::with_capacity(scenes.len() * 512);
+                for s in &scenes {
+                    serde_json::to_writer(&mut buf, s)?;
+                    buf.push(b'\n');
+                }
+                sixng_core::atomic::write(dir.join("anim_scenes.jsonl"), &buf)?;
+            }
+            let geojson_file = if !prefetches.is_empty() {
+                let mut buf = Vec::with_capacity(prefetches.len() * 2048);
+                for p in &prefetches {
+                    serde_json::to_writer(&mut buf, p)?;
+                    buf.push(b'\n');
+                }
+                sixng_core::atomic::write(dir.join("prefetch_manifests.jsonl"), &buf)?;
+                let gj_path = dir.join("prefetch_cameras.geojson");
+                let gj = sixng_core::animscenes::prefetch_to_geojson(&prefetches);
+                sixng_core::atomic::write(&gj_path, serde_json::to_vec(&gj)?)?;
+                Some(gj_path)
+            } else {
+                None
+            };
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": summary,
+                "summary_file": summary_file,
+                "geojson_file": geojson_file,
                 "seconds": t.elapsed().as_secs_f64(),
             }));
         }
