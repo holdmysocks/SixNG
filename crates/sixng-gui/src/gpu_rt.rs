@@ -403,14 +403,14 @@ fn model_rt_env(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>, gn: vec3<f32>, r: 
                 rd = normalize(rd + gns * (0.08 - dg));
             }
             var rq: ray_query;
-            rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x01u, 0xFFu, 0.018, 16.0, org, rd));
+            rayQueryInitialize(&rq, RT_TLAS, RayDesc(0x01u, 0xFFu, 0.018, 28.0, org, rd));
             rayQueryProceed(&rq);
             let hit = rayQueryGetCommittedIntersection(&rq);
             if (hit.kind != 0u) {
                 let idx = hit.instance_custom_data + hit.geometry_index;
                 let m = select(vec4<f32>(albedo, 0.0), RT_MATS[idx], idx < mat_len);
                 let bounce = m.rgb * (amb_d * 0.85 + sun_bounce) + m.rgb * m.w;
-                let near_k = (1.0 - smoothstep(2.0, 14.0, hit.t) * 0.35) * mix(1.0, 0.85, clamp(rough, 0.0, 1.0));
+                let near_k = (1.0 - smoothstep(6.0, 26.0, hit.t) * 0.25) * mix(1.0, 0.88, clamp(rough, 0.0, 1.0));
                 acc = acc + mix(env, bounce, near_k);
             } else {
                 acc = acc + env;

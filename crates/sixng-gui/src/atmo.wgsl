@@ -463,3 +463,98 @@ fn fs_tonemap(i: FsOut) -> @location(0) vec4<f32> {
     c = max(mix(vec3(l), c, S.post.w), vec3(0.0));
     return vec4(aces_fit(c * 1.6), 1.0);
 }
+
+// ---- Model Viewer HDR thresholded bloom & ACES 1.3 RGC tonemap -------------
+
+// Soft-knee emissive / highlight extraction using peak channel (so saturated
+// blue sirens & red taillights trigger bloom as cleanly as white headlights).
+fn viewer_bloom_tap(uv: vec2<f32>, o: vec2<f32>, px: vec2<f32>, threshold: f32) -> vec3<f32> {
+    let v = tap(uv, o, px);
+    let peak = max(max(v.r, v.g), max(v.b, 0.0));
+    let knee = clamp(threshold * 0.2, 0.12, 0.35);
+    let soft = clamp(peak - threshold + knee, 0.0, 2.0 * knee);
+    let contrib = max(peak - threshold, 0.0) + (soft * soft) / (4.0 * knee + 1e-5);
+    let out_c = v * (contrib / max(peak, 1e-5));
+    // Soft-cap extreme sub-pixel specular fireflies so halos remain smooth.
+    let ol = dot(out_c, vec3(0.2126, 0.7152, 0.0722));
+    return out_c / (1.0 + max(ol - 4.0, 0.0) / 4.0);
+}
+
+// Level-0 Model Viewer bloom downsample: soft-knee threshold + Karis 13-tap Jimenez filter.
+@fragment
+fn fs_down_viewer(i: FsOut) -> @location(0) vec4<f32> {
+    let px = 1.0 / vec2<f32>(textureDimensions(t_src));
+    let uv = i.uv;
+    let th = max(S.post.y, 0.25);
+    let a = viewer_bloom_tap(uv, vec2(-2.0, -2.0), px, th);
+    let b = viewer_bloom_tap(uv, vec2( 0.0, -2.0), px, th);
+    let c = viewer_bloom_tap(uv, vec2( 2.0, -2.0), px, th);
+    let d = viewer_bloom_tap(uv, vec2(-1.0, -1.0), px, th);
+    let e = viewer_bloom_tap(uv, vec2( 1.0, -1.0), px, th);
+    let f = viewer_bloom_tap(uv, vec2(-2.0,  0.0), px, th);
+    let g = viewer_bloom_tap(uv, vec2( 0.0,  0.0), px, th);
+    let h = viewer_bloom_tap(uv, vec2( 2.0,  0.0), px, th);
+    let j = viewer_bloom_tap(uv, vec2(-1.0,  1.0), px, th);
+    let k = viewer_bloom_tap(uv, vec2( 1.0,  1.0), px, th);
+    let l = viewer_bloom_tap(uv, vec2(-2.0,  2.0), px, th);
+    let m = viewer_bloom_tap(uv, vec2( 0.0,  2.0), px, th);
+    let n = viewer_bloom_tap(uv, vec2( 2.0,  2.0), px, th);
+    let g0 = karis_box(d, e, j, k) * 0.5;
+    let g1 = karis_box(a, b, f, g) * 0.125;
+    let g2 = karis_box(b, c, g, h) * 0.125;
+    let g3 = karis_box(f, g, l, m) * 0.125;
+    let g4 = karis_box(g, h, m, n) * 0.125;
+    let sum = g0 + g1 + g2 + g3 + g4;
+    return vec4(sum.rgb / max(sum.w, 1e-4), 1.0);
+}
+
+// Retail ACES 1.3 Reference Gamut Compression (matches shader.wgsl `aces()`).
+fn aces13_rgc_ch(d: f32, lim: f32, thr: f32, pwr: f32) -> f32 {
+    if (d <= thr) { return d; }
+    let s = (lim - thr) / pow(max(pow((1.0 - thr) / (lim - thr), -pwr) - 1.0, 1e-4), 1.0 / pwr);
+    let nd = (d - thr) / max(s, 1e-4);
+    return thr + s * nd / pow(1.0 + pow(max(nd, 0.0), pwr), 1.0 / pwr);
+}
+
+fn aces13_fit(x: vec3<f32>) -> vec3<f32> {
+    let c = max(x, vec3(0.0));
+    var ap1 = vec3(
+        0.59719 * c.r + 0.35458 * c.g + 0.04823 * c.b,
+        0.07600 * c.r + 0.90834 * c.g + 0.01566 * c.b,
+        0.02840 * c.r + 0.13383 * c.g + 0.83777 * c.b,
+    );
+    let ach = max(ap1.r, max(ap1.g, ap1.b));
+    if (ach > 1e-5) {
+        let inv_ach = 1.0 / ach;
+        let dr = aces13_rgc_ch((ach - ap1.r) * inv_ach, 1.147, 0.815, 1.2);
+        let dg = aces13_rgc_ch((ach - ap1.g) * inv_ach, 1.264, 0.803, 1.2);
+        let db = aces13_rgc_ch((ach - ap1.b) * inv_ach, 1.312, 0.880, 1.2);
+        ap1 = vec3(ach - dr * ach, ach - dg * ach, ach - db * ach);
+    }
+    let v = ap1 * 1.65;
+    let a = v * (v + 0.0245786) - 0.000090537;
+    let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    let o = a / b;
+    let rgb = vec3(
+        1.60475 * o.r - 0.53108 * o.g - 0.07367 * o.b,
+       -0.10208 * o.r + 1.10813 * o.g - 0.00605 * o.b,
+       -0.00327 * o.r - 0.07276 * o.g + 1.07602 * o.b,
+    );
+    return clamp(rgb, vec3(0.0), vec3(1.0));
+}
+
+// Model Viewer post-process composite: additive emissive bloom + ACES 1.3 RGC.
+// S.post = [bloom_intensity, bloom_threshold, tonemap_on (1/0), 0].
+@fragment
+fn fs_tonemap_viewer(i: FsOut) -> @location(0) vec4<f32> {
+    var c = safe_rgb(textureSampleLevel(t_src, lin_clamp, i.uv, 0.0).rgb);
+    if (S.post.z < 0.5) {
+        return vec4(clamp(c, vec3(0.0), vec3(1.0)), 1.0);
+    }
+    let bloom_k = max(S.post.x, 0.0);
+    if (bloom_k > 1e-4) {
+        let bloom = safe_rgb(textureSampleLevel(t_add, lin_clamp, i.uv, 0.0).rgb);
+        c = c + bloom * (bloom_k * 0.45);
+    }
+    return vec4(aces13_fit(c), 1.0);
+}

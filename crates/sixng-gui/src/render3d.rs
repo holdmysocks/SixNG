@@ -234,6 +234,8 @@ pub struct Look {
     pub bounce: f32,
     pub wet: f32,
     pub emissive: f32,
+    /// Model Viewer HDR emissive bloom / glare strength (0 = off, default 0.35).
+    pub bloom: f32,
     pub fog: f32,
     pub wire: bool,
     /// Multiply the model's tint palette colour (GLB COLOR_0) into the base colour.
@@ -278,6 +280,11 @@ impl Default for Look {
             bounce: BOUNCE,
             wet: 0.0,
             emissive: 2.0,
+            bloom: std::env::var("SIXNG_BLOOM")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .map(|v| v.clamp(0.0, 2.0))
+                .unwrap_or(0.35),
             fog: 0.0,
             wire: false,
             skin_detail: std::env::var("SIXNG_SKIN_DETAIL").map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("off")),
@@ -1124,6 +1131,8 @@ pub struct Renderer3D {
     atmo: crate::atmo::Atmosphere,
     /// HDR frame with the game's sky and light (the 3D map).
     hdr: bool,
+    /// Model Viewer HDR target (`Rgba16Float`) -> thresholded bloom + ACES 1.3 RGC post pass.
+    viewer_postfx: bool,
     /// The sky of this frame (HDR frame only).
     pub sky: Option<crate::atmo::Sky>,
     last_frame: Option<std::time::Instant>,
@@ -1458,25 +1467,26 @@ pub fn tex_upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &glb::Image, 
 
 impl Renderer3D {
     pub fn new(rs: &egui_wgpu::RenderState) -> Self {
-        Self::new_with(rs, false, false)
+        Self::new_with(rs, false, false, false)
     }
 
-    /// The model viewer's renderer: as `new`, with the sun shadow map on
-    /// (SIXNG_SHADOWS=0 turns it off).
+    /// The model viewer's renderer: HDR linear target with soft-knee emissive
+    /// bloom + ACES 1.3 RGC post-process, and the sun shadow map on
+    /// (SIXNG_SHADOWS=0 turns shadows off; SIXNG_BLOOM=0 disables bloom).
     pub fn new_viewer(rs: &egui_wgpu::RenderState) -> Self {
-        Self::new_with(rs, false, true)
+        Self::new_with(rs, false, true, true)
     }
 
     /// The 3D map's renderer: HDR frame with the game's sky, light and
     /// exposure (atmo.rs), tone mapped for display.
     pub fn new_map(rs: &egui_wgpu::RenderState) -> Self {
-        Self::new_with(rs, true, false)
+        Self::new_with(rs, true, false, false)
     }
 
     /// `sun_default`: the sun shadow map is on unless SIXNG_SHADOWS says otherwise.
-    fn new_with(rs: &egui_wgpu::RenderState, hdr: bool, sun_default: bool) -> Self {
+    fn new_with(rs: &egui_wgpu::RenderState, hdr: bool, sun_default: bool, viewer_postfx: bool) -> Self {
         let device = &rs.device;
-        let color_fmt = if hdr { crate::atmo::HDR_FMT } else { COLOR_FMT };
+        let color_fmt = if hdr || viewer_postfx { crate::atmo::HDR_FMT } else { COLOR_FMT };
         let shadow = crate::shadow::ShadowGpu::new(device, hdr, std::mem::size_of::<FrameU>() as u64);
         let atmo = crate::atmo::Atmosphere::new(device, &rs.queue, &shadow);
         let mut shader_src = format!("{}\n{}", include_str!("atmo_common.wgsl"), include_str!("shader.wgsl"));
@@ -2523,6 +2533,7 @@ impl Renderer3D {
             fb_draws: [0, 0],
             atmo,
             hdr,
+            viewer_postfx,
             sky: None,
             last_frame: None,
         }
@@ -3737,7 +3748,8 @@ impl Renderer3D {
                 view_formats: if samples == 1 { shown_view_formats(fmt, views) } else { &[] },
             })
         };
-        let color_fmt = if self.hdr { crate::atmo::HDR_FMT } else { COLOR_FMT };
+        let use_post_display = self.hdr || self.viewer_postfx;
+        let color_fmt = if use_post_display { crate::atmo::HDR_FMT } else { COLOR_FMT };
         let msaa = mk(MSAA, color_fmt, wgpu::TextureUsages::RENDER_ATTACHMENT)
             .create_view(&Default::default());
         let depth_tex = mk(
@@ -3766,7 +3778,7 @@ impl Renderer3D {
                 | wgpu::TextureUsages::COPY_SRC,
         );
         let resolve_view = resolve.create_view(&Default::default());
-        let display = self.hdr.then(|| {
+        let display = use_post_display.then(|| {
             let t = mk(
                 1,
                 crate::atmo::DISPLAY_FMT,
@@ -3778,7 +3790,7 @@ impl Renderer3D {
             (t, v)
         });
         let frame = display.as_ref().map(|d| &d.1).unwrap_or(&resolve_view);
-        let out_fmt = if self.hdr { crate::atmo::DISPLAY_FMT } else { color_fmt };
+        let out_fmt = if use_post_display { crate::atmo::DISPLAY_FMT } else { color_fmt };
         let accum = self.accumulate.then(|| {
             if self.accum.as_ref().is_some_and(|a| a.out_fmt != out_fmt) {
                 self.accum = None;
@@ -3851,7 +3863,14 @@ impl Renderer3D {
                 look.sky_hor[2],
                 look.exposure,
             ],
-            mode: [look.mode, look.rma_order | if look.skin_detail { 0 } else { 256 }, look.finish, look.slot],
+            mode: [
+                look.mode,
+                look.rma_order
+                    | if look.skin_detail { 0 } else { 256 }
+                    | if self.viewer_postfx { 512 } else { 0 },
+                look.finish,
+                look.slot,
+            ],
             paint1,
             paint2: [
                 look.pearl[0],
@@ -5153,6 +5172,9 @@ impl Renderer3D {
                 bytemuck::bytes_of(&s.u.post2).hash(&mut h);
                 s.u.flags[0].hash(&mut h);
             }
+            if self.viewer_postfx {
+                look.bloom.to_bits().hash(&mut h);
+            }
             if let Some(g) = &self.ground {
                 bytemuck::bytes_of(&[g.centre.x, g.centre.y, g.centre.z, g.half[0], g.half[1], g.height]).hash(&mut h);
             }
@@ -5345,7 +5367,23 @@ impl Renderer3D {
             }
         };
         gmark(&self.gpu_timer, &mut enc, 0);
-        self.atmo.update(queue, sky.as_ref(), cam.proj(aspect) * cam.view(), cam.eye(), size, dt);
+        let viewer_tonemap = !matches!(look.mode, 1 | 2 | 3 | 6);
+        let viewer_bloom = look.bloom.clamp(0.0, 2.0);
+        let viewer_post = self.viewer_postfx.then_some([
+            viewer_bloom,
+            1.45,
+            if viewer_tonemap { 1.0 } else { 0.0 },
+            0.0,
+        ]);
+        self.atmo.update_with_viewer_post(
+            queue,
+            sky.as_ref(),
+            cam.proj(aspect) * cam.view(),
+            cam.eye(),
+            size,
+            dt,
+            viewer_post,
+        );
         if let Some(sky) = &sky {
             self.atmo.compute(&mut enc, sky);
         }
@@ -5685,8 +5723,21 @@ impl Renderer3D {
             }
         }
         gmark(&self.gpu_timer, &mut enc, 3);
-        if let (Some(_), Some(d)) = (&sky, &t.display) {
-            self.atmo.post(device, &mut enc, &t.resolve_view, &d.1, size);
+        if self.hdr {
+            if let (Some(_), Some(d)) = (&sky, &t.display) {
+                self.atmo.post(device, &mut enc, &t.resolve_view, &d.1, size);
+            }
+        } else if self.viewer_postfx {
+            if let Some(d) = &t.display {
+                self.atmo.post_viewer(
+                    device,
+                    &mut enc,
+                    &t.resolve_view,
+                    &d.1,
+                    size,
+                    viewer_tonemap && viewer_bloom > 1e-4,
+                );
+            }
         }
         if let (Some(a), Some(at)) = (&self.accum, &t.accum) {
             a.run(&mut enc, at, self.accum_n);

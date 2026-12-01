@@ -6631,11 +6631,26 @@ impl ModelView {
         };
         let turned = base.with_turn(self.look.sun_turn);
         let target_amb = if turned.key_is_moon {
-            0.14
+            // Night scenes already carry higher viewer ambient (~1.5-2.0) and
+            // exposure (~2.5-4.0), so keep sky-dome IBL scale moody rather than
+            // blowing out chrome/glass reflections at midnight.
+            0.028
         } else {
             (0.22 + 0.45 * turned.key_dir.y.max(0.0).sqrt()).clamp(0.16, 0.68)
         };
         Some(turned.for_viewer(target_amb))
+    }
+
+    /// Apply one of the built-in Studio / retail timecycle lighting presets.
+    pub fn apply_lighting_preset(&mut self, preset: &LightingPreset) {
+        self.weather = preset.weather.to_string();
+        self.tod = preset.tod;
+        self.game_sky = preset.game_sky;
+        self.look.wet = preset.wet;
+        self.look.bloom = preset.bloom;
+        self.daylight_applied = false;
+        self.apply_light();
+        self.look.turn_sun(preset.sun_turn);
     }
 
     fn side_ui(&mut self, ui: &mut egui::Ui, rs: &egui_wgpu::RenderState) {
@@ -6799,6 +6814,20 @@ impl ModelView {
         });
         ui.separator();
         ui.heading("Light");
+        ui.horizontal_wrapped(|ui| {
+            for preset in LIGHTING_PRESETS {
+                let active = self.weather == preset.weather
+                    && self.game_sky == preset.game_sky
+                    && (self.tod - preset.tod).abs() < 0.25;
+                if ui
+                    .selectable_label(active, preset.label)
+                    .on_hover_text(preset.tip)
+                    .clicked()
+                {
+                    self.apply_lighting_preset(preset);
+                }
+            }
+        });
         let mut relight = ui
             .add(egui::Slider::new(&mut self.tod, 0.0..=24.0).text("time of day (h)"))
             .changed();
@@ -6838,6 +6867,8 @@ impl ModelView {
         );
         ui.add(egui::Slider::new(&mut self.look.ambient, 0.0..=2.0).text("sky / ambient"));
         ui.add(egui::Slider::new(&mut self.look.emissive, 0.0..=12.0).text("emissive"));
+        ui.add(egui::Slider::new(&mut self.look.bloom, 0.0..=1.5).text("bloom"))
+            .on_hover_text("HDR emissive glare & highlight bloom (ACES 1.3 RGC) on vehicle lamps, sirens, neons and interior lights.");
         ui.add(egui::Slider::new(&mut self.look.wet, 0.0..=1.0).text("wet"));
         ui.separator();
         if self.is_vehicle() {
@@ -12354,6 +12385,83 @@ fn srgb32(c: [f32; 3]) -> egui::Color32 {
     )
 }
 
+/// One-click Model Viewer lighting presets pairing Studio default or retail
+/// timecycle weather/hour/sky/IBL + ACES 1.3 bloom settings.
+#[derive(Clone, Copy, Debug)]
+pub struct LightingPreset {
+    pub label: &'static str,
+    pub tip: &'static str,
+    pub weather: &'static str,
+    pub tod: f32,
+    pub game_sky: bool,
+    pub wet: f32,
+    pub bloom: f32,
+    pub sun_turn: f32,
+}
+
+pub const LIGHTING_PRESETS: &[LightingPreset] = &[
+    LightingPreset {
+        label: "Studio",
+        tip: "Clean neutral viewer lighting with subtle ACES 1.3 emissive bloom",
+        weather: "",
+        tod: 12.0,
+        game_sky: false,
+        wet: 0.0,
+        bloom: 0.35,
+        sun_turn: 0.0,
+    },
+    LightingPreset {
+        label: "Noon",
+        tip: "Retail Sunny timecycle at 12:30 with physical sky dome & 6-face IBL",
+        weather: "sunny",
+        tod: 12.5,
+        game_sky: true,
+        wet: 0.0,
+        bloom: 0.35,
+        sun_turn: 0.0,
+    },
+    LightingPreset {
+        label: "Golden Hour",
+        tip: "Retail Sunny timecycle at 18:15 with warm low sunset & long shadows",
+        weather: "sunny",
+        tod: 18.2,
+        game_sky: true,
+        wet: 0.0,
+        bloom: 0.45,
+        sun_turn: 25.0,
+    },
+    LightingPreset {
+        label: "Night",
+        tip: "Retail Clear night at 22:30 with heightened bloom for headlights, sirens & neons",
+        weather: "clear",
+        tod: 22.5,
+        game_sky: true,
+        wet: 0.15,
+        bloom: 0.65,
+        sun_turn: 0.0,
+    },
+    LightingPreset {
+        label: "Storm",
+        tip: "Retail Thunderstorm at 15:00 with overcast sky IBL & wet surface sheen",
+        weather: "thunderstorm",
+        tod: 15.0,
+        game_sky: true,
+        wet: 0.65,
+        bloom: 0.45,
+        sun_turn: 0.0,
+    },
+    LightingPreset {
+        label: "Foggy Dawn",
+        tip: "Retail Fog timecycle at 06:30 with atmospheric morning sky & soft glow",
+        weather: "fog",
+        tod: 6.5,
+        game_sky: true,
+        wet: 0.20,
+        bloom: 0.45,
+        sun_turn: -20.0,
+    },
+];
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -13283,5 +13391,39 @@ mod vehicle_lamp_tests {
         assert!(lights[2].pos_range[2] > 2.5, "brake_z={}", lights[2].pos_range[2]);
         // Siren light carries dominant blue channel on roof.
         assert!(lights[4].col_fe[2] > lights[4].col_fe[0] * 10.0);
+    }
+
+    #[test]
+    fn lighting_presets_reference_valid_retail_weathers_and_apply_cleanly() {
+        use super::{ModelView, LIGHTING_PRESETS};
+        assert_eq!(LIGHTING_PRESETS.len(), 6);
+        for p in LIGHTING_PRESETS {
+            assert!((0.0..=24.0).contains(&p.tod), "tod out of range for {}", p.label);
+            assert!((0.0..=1.5).contains(&p.bloom), "bloom out of range for {}", p.label);
+            assert!((0.0..=1.0).contains(&p.wet), "wet out of range for {}", p.label);
+            if !p.weather.is_empty() {
+                assert!(
+                    sixng_core::daylight::WEATHERS.iter().any(|w| w.0 == p.weather),
+                    "preset {} references unknown retail weather '{}'",
+                    p.label,
+                    p.weather
+                );
+                assert!(p.game_sky, "retail timecycle preset {} should enable game_sky", p.label);
+            }
+        }
+        let mut mv = ModelView::new("", "");
+        let night = LIGHTING_PRESETS.iter().find(|p| p.label == "Night").unwrap();
+        mv.apply_lighting_preset(night);
+        assert_eq!(mv.weather, "clear");
+        assert!(mv.game_sky);
+        assert!((mv.tod - 22.5).abs() < 1e-4);
+        assert!((mv.look.bloom - 0.65).abs() < 1e-4);
+        assert!((mv.look.wet - 0.15).abs() < 1e-4);
+
+        let studio = LIGHTING_PRESETS.iter().find(|p| p.label == "Studio").unwrap();
+        mv.apply_lighting_preset(studio);
+        assert!(mv.weather.is_empty());
+        assert!(!mv.game_sky);
+        assert!((mv.look.bloom - 0.35).abs() < 1e-4);
     }
 }

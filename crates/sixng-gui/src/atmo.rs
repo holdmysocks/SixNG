@@ -617,8 +617,10 @@ pub struct Atmosphere {
     cs_hist: wgpu::ComputePipeline,
     cs_expo: wgpu::ComputePipeline,
     fs_down: wgpu::RenderPipeline,
+    fs_down_viewer: wgpu::RenderPipeline,
     fs_up: wgpu::RenderPipeline,
     fs_tonemap: wgpu::RenderPipeline,
+    fs_tonemap_viewer: wgpu::RenderPipeline,
     black: wgpu::TextureView,
     post: Option<Post>,
     medium_key: Option<[f32; 23]>,
@@ -867,8 +869,10 @@ impl Atmosphere {
             })
         };
         let fs_down = rp("fs_down", HDR_FMT);
+        let fs_down_viewer = rp("fs_down_viewer", HDR_FMT);
         let fs_up = rp("fs_up", HDR_FMT);
         let fs_tonemap = rp("fs_tonemap", DISPLAY_FMT);
+        let fs_tonemap_viewer = rp("fs_tonemap_viewer", DISPLAY_FMT);
         // the water maps, zeroed (not loaded) until `set_water_maps`
         let water_tex = [0, 1].map(|_| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -962,8 +966,10 @@ impl Atmosphere {
             cs_hist,
             cs_expo,
             fs_down,
+            fs_down_viewer,
             fs_up,
             fs_tonemap,
+            fs_tonemap_viewer,
             black,
             post: None,
             medium_key: None,
@@ -1000,9 +1006,29 @@ impl Atmosphere {
     }
 
     /// Write the frame's scene values; `None` keeps the model viewer's own light.
+    #[allow(dead_code)]
     pub fn update(&mut self, queue: &wgpu::Queue, sky: Option<&Sky>, view_proj: Mat4, cam: Vec3, size: [u32; 2], dt: f32) {
+        self.update_with_viewer_post(queue, sky, view_proj, cam, size, dt, None);
+    }
+
+    /// Write the frame's scene values, optionally populating `SceneU.post` with
+    /// Model Viewer HDR post-process settings `[bloom_intensity, bloom_threshold, tonemap_on, 0.0]`.
+    pub fn update_with_viewer_post(
+        &mut self,
+        queue: &wgpu::Queue,
+        sky: Option<&Sky>,
+        view_proj: Mat4,
+        cam: Vec3,
+        size: [u32; 2],
+        dt: f32,
+        viewer_post: Option<[f32; 4]>,
+    ) {
         let Some(sky) = sky else {
-            queue.write_buffer(&self.binds.scene_ub, 0, bytemuck::bytes_of(&SceneU::default()));
+            let mut u = SceneU::default();
+            if let Some(vp) = viewer_post {
+                u.post = vp;
+            }
+            queue.write_buffer(&self.binds.scene_ub, 0, bytemuck::bytes_of(&u));
             return;
         };
         let mut u = sky.u;
@@ -1012,6 +1038,9 @@ impl Atmosphere {
         u.radii[3] = ap_depth(u.radii[0], u.radii[2]);
         u.expo2[3] = dt.clamp(0.0, 0.25);
         u.post2[0] = if self.reset > 0 { 1.0 } else { 0.0 };
+        if let Some(vp) = viewer_post {
+            u.post = vp;
+        }
         let mode = if sky.u.flags[0] == 0 { 1 } else { sky.u.flags[0] };
         u.flags = [mode, self.frame, size[0], size[1]];
         u.inv_vp = view_proj.inverse().to_cols_array_2d();
@@ -1145,6 +1174,55 @@ impl Atmosphere {
         if self.reset > 0 {
             self.reset -= 1;
         }
+    }
+
+    /// Model Viewer HDR post-process: optional 6-level soft-knee thresholded
+    /// bloom for emissives/highlights + ACES 1.3 Reference Gamut Compression
+    /// into `out` (sRGB display target). Skips Map 3D auto-exposure histogram
+    /// so Model Viewer exposure stays deterministic.
+    pub fn post_viewer(
+        &mut self,
+        device: &wgpu::Device,
+        enc: &mut wgpu::CommandEncoder,
+        hdr: &wgpu::TextureView,
+        out: &wgpu::TextureView,
+        size: [u32; 2],
+        run_bloom: bool,
+    ) {
+        self.ensure_post(device, hdr, size);
+        let post = self.post.as_ref().unwrap();
+        let pass = |enc: &mut wgpu::CommandEncoder, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, target: &wgpu::TextureView| {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer post"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, &self.g0_all, &[]);
+            rp.set_bind_group(1, bg, &[]);
+            rp.draw(0..3, 0..1);
+        };
+        if run_bloom {
+            pass(enc, &self.fs_down_viewer, &post.bg_down[0], &post.down[0]);
+            for i in 1..BLOOM_LEVELS {
+                pass(enc, &self.fs_down, &post.bg_down[i], &post.down[i]);
+            }
+            for i in (0..BLOOM_LEVELS - 1).rev() {
+                pass(enc, &self.fs_up, &post.bg_up[i], &post.up[i]);
+            }
+        }
+        pass(enc, &self.fs_tonemap_viewer, &post.bg_tonemap, out);
     }
 }
 

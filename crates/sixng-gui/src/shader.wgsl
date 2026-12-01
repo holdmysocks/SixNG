@@ -113,6 +113,7 @@ struct Light {
 
 fn hdr() -> bool { return S.flags.x == 1u; }
 fn viewer_sky() -> bool { return S.flags.x == 2u; }
+fn viewer_postfx() -> bool { return !hdr() && (F.mode.y & 512u) != 0u; }
 fn viewer_sky_scale() -> f32 {
     let up = sky_ambient(vec3(0.0, 1.0, 0.0));
     let lum = max(dot(up, vec3(0.2126, 0.7152, 0.0722)), 1.0e-5);
@@ -3190,7 +3191,8 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let fog = 1.0 - exp(-dist * F.misc2.x);
         col = mix(col, neutral(sky(-v), 0.5) * 0.9, fog);
         if (mode != 1u && mode != 3u && mode != 6u) {
-            col = aces(col * F.sky_hor.w);
+            let out_c = col * F.sky_hor.w;
+            col = select(aces(out_c), safe_hdr(out_c), viewer_postfx());
         }
     }
     if (M.flags.z != 2u && cls != 5u && cls != 6u && cls != 8u) { alpha = 1.0; }
@@ -3294,9 +3296,11 @@ fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
             let k = smoothstep(-0.01, 0.015, d.y);
             c = mix(c, upper * (sc * 0.42), k);
         }
-        return vec4(aces(c * F.sky_hor.w), 1.0);
+        let out_c = c * F.sky_hor.w;
+        return vec4(select(aces(out_c), safe_hdr(out_c), viewer_postfx()), 1.0);
     }
-    return vec4(aces((sky(d) + floor_lit) * F.sky_hor.w), 1.0);
+    let out_c = (sky(d) + floor_lit) * F.sky_hor.w;
+    return vec4(select(aces(out_c), safe_hdr(out_c), viewer_postfx()), 1.0);
 }
 
 // ground shadow: real cast sun shadow (RT or shadow map) plus a subtle
@@ -3516,7 +3520,8 @@ fn fs_cell(i: COut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         let fog = 1.0 - exp(-dist * F.misc2.x);
         col = mix(col, neutral(sky(-v), 0.5) * 0.9, fog);
         if (mode != 1u) {
-            col = aces(col * F.sky_hor.w);
+            let out_c = col * F.sky_hor.w;
+            col = select(aces(out_c), safe_hdr(out_c), viewer_postfx());
         }
     }
     if (amode != 2u && cls != 5u && cls != 6u && cls != 8u) { alpha = 1.0; }
@@ -3590,7 +3595,8 @@ fn fs_glow(i: GlowOut) -> @location(0) vec4<f32> {
     // keeps the lamp's colour instead of clipping to white
     let c = select(l * F.sky_hor.w, map_finish_added(l, i.world), hdr());
     let m = max(max(c.r, c.g), max(c.b, 1e-6));
-    let k = GLOW_PEAK * (1.0 - exp(-m / GLOW_PEAK)) / m;
+    let peak = select(GLOW_PEAK, 2.4, viewer_postfx());
+    let k = peak * (1.0 - exp(-m / peak)) / m;
     return vec4(c * k, 0.0);
 }
 
