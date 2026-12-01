@@ -1565,6 +1565,12 @@ enum Cmd {
         /// Rigify, Mixamo, Unity Humanoid, and Unreal).
         #[arg(long, default_value = "native")]
         rig: String,
+        /// Also export worn garments' retail `phVerletCloth` soft-body meshes
+        /// (pin weights, stretch/shear/bend Verlet constraints, aligned to active
+        /// body-shape & pose) plus bone-attached `char_bipedbounds_*` & body
+        /// collision capsules as `<out>.cloth.glb`.
+        #[arg(long)]
+        cloth: bool,
     },
     /// The outfits of a character model, from the game's outfit list and the
     /// model's wardrobe resource (needs the `texture-users` index): per
@@ -2271,7 +2277,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, rig } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, rig, cloth } => {
             let rig_mode = sixng_core::outfit::RigMode::parse(rig)?;
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
@@ -2593,7 +2599,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 if li == 0 {
                     first_glb = target_path.clone();
                 }
-                let r = sixng_core::outfit::export_outfit_lod_with_rig(
+                let cloth_path = (*cloth && !*anim_only && li == 0).then(|| target_path.with_extension("cloth.glb"));
+                let r = sixng_core::outfit::export_outfit_lod_full(
                     &a,
                     Some(&ix),
                     &sel,
@@ -2608,6 +2615,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     &parsed_expr,
                     &under_paints,
                     rig_mode,
+                    cloth_path.as_deref().map(|p| (ws.work.as_path(), p)),
                 )?;
                 results.push(r);
             }
@@ -3273,8 +3281,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let t = Instant::now();
             let only: Vec<u64> = only.iter().filter_map(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()).collect();
             let (n, errors) = sixng_core::cloth::export_cloth(&a, &ix.entries, &only, po, pr)?;
-            out.print(&json!({"ok": true, "archive": a.id, "cloth": n, "errors": errors,
-                "seconds": t.elapsed().as_secs_f64(), "index": po.join("cloth").join(a.id.trim_end_matches(".rpf")).join("index.jsonl")}));
+            let dir = po.join("cloth").join(a.id.trim_end_matches(".rpf"));
+            let gc = dir.join("garment_cloth.json");
+            let mut rep = json!({"ok": true, "archive": a.id, "cloth": n, "errors": errors,
+                "seconds": t.elapsed().as_secs_f64(), "index": dir.join("index.jsonl")});
+            if gc.exists() {
+                rep["garment_cloth"] = json!(gc);
+            }
+            out.print(&rep);
         }
         Cmd::Text { archive, only, label, find, limit, plain, out: po } => {
             let a = ws.resolve(archive)?;

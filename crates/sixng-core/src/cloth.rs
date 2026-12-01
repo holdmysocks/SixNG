@@ -864,8 +864,966 @@ pub fn export_cloth(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry], on
             });
             let _ = crate::atomic::write(dir.join("biped_bounds.json"), serde_json::to_vec_pretty(&payload)?);
         }
+        if let Ok(cl) = build_cloth_links(a, all) {
+            if !cl.by_garment.is_empty() {
+                let _ = crate::atomic::write(dir.join("garment_cloth.json"), serde_json::to_vec_pretty(&cl)?);
+            }
+        }
     }
     Ok((ok, errors.load(Ordering::Relaxed)))
+}
+
+/// Child file-id dependencies stored for one parent asset GUID in a `packs.rpf`
+/// `0x5000_0060` SwissTable asset-dependency resource (`@113b56010` for
+/// characters/garments/hair, `@11cafc010` for environment props).
+///
+/// Each payload at `p & 0x0fff_ffff` starts with a packed 32-bit header `w0`:
+/// - `n_cloth = w0 & 7` (bits `0..3`): `phVerletCloth` `rpf9toc::COL_FILE_ID`s.
+/// - `n_other = w0 >> 3` (bits `3..32`): secondary `COL_FILE_ID`s (strand grooms
+///   on hair/fur/hats/hoodies, or `TYPE_VOLUMES` box-volume sets).
+/// Followed immediately by `n_cloth + n_other` contiguous little-endian `u64`s.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetDeps {
+    pub cloth_ids: Vec<u64>,
+    pub aux_ids: Vec<u64>,
+}
+
+/// Parse one `0x5000_0060` SwissTable asset-dependency resource (`sys` + `gfx`).
+pub fn parse_dependency_table(b: &[u8]) -> HashMap<u64, AssetDeps> {
+    let u64at = |o: usize| b.get(o..o + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap()));
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    let groups = u32at(0x10).unwrap_or(0) as usize;
+    if groups == 0 || groups > 4096 || u64at(0x18) != Some(0x5000_0060) {
+        return HashMap::new();
+    }
+    let mut out = HashMap::new();
+    for g in 0..groups {
+        for s in 0..16 {
+            let o = 0x60 + g * 528 + 16 + s * 32;
+            let (Some(guid), Some(p)) = (u64at(o), u64at(o + 24)) else {
+                return out;
+            };
+            if guid == 0 || p >> 28 != 5 {
+                continue;
+            }
+            let q = (p & 0x0fff_ffff) as usize;
+            let Some(w0) = u32at(q) else { continue };
+            let n_cloth = (w0 & 7) as usize;
+            let n_other = (w0 >> 3) as usize;
+            let total = n_cloth + n_other;
+            if total == 0 || total > 256 || q + 4 + total * 8 > b.len() {
+                continue;
+            }
+            let mut cloth_ids = Vec::with_capacity(n_cloth);
+            let mut aux_ids = Vec::with_capacity(n_other);
+            let mut valid = true;
+            for i in 0..total {
+                let id = u64at(q + 4 + 8 * i).unwrap_or(0);
+                if id == 0 {
+                    valid = false;
+                    break;
+                }
+                if i < n_cloth {
+                    cloth_ids.push(id);
+                } else {
+                    aux_ids.push(id);
+                }
+            }
+            if valid {
+                out.insert(guid, AssetDeps { cloth_ids, aux_ids });
+            }
+        }
+    }
+    out
+}
+
+/// Scan `archive` for `0x5000_0060` SwissTable asset-dependency tables and merge
+/// their `asset_id -> (cloth_ids, aux_ids)` mappings.
+pub fn asset_dependency_table(archive: &std::path::Path, all: &[crate::scan::Entry]) -> HashMap<u64, AssetDeps> {
+    use rayon::prelude::*;
+    let cands: Vec<&crate::scan::Entry> = all
+        .iter()
+        .filter(|e| e.name.is_none() && e.kind == crate::classify::Kind::RageObj && e.usize >= 0x8000)
+        .collect();
+    let found: Vec<HashMap<u64, AssetDeps>> = cands
+        .par_iter()
+        .filter_map(|e| {
+            let s = Resource::load_sys(archive, e).ok()?;
+            if s.sys.len() < 0x70 || s.u64(0x18) != 0x5000_0060 || crate::groom::is_groom(&s.sys) {
+                return None;
+            }
+            let ng = s.u32(0x10);
+            if ng == 0 || ng > 4096 || (ng & (ng - 1)) != 0 {
+                return None;
+            }
+            let r = Resource::load(archive, e).ok()?;
+            let mut b = r.sys.clone();
+            b.extend_from_slice(&r.gfx);
+            let m = parse_dependency_table(&b);
+            (!m.is_empty()).then_some(m)
+        })
+        .collect();
+    let mut out = HashMap::new();
+    for m in found {
+        out.extend(m);
+    }
+    out
+}
+
+const CLOTH_LINKS_VERSION: u32 = 1;
+
+/// Paired `phVerletCloth` and `char_bipedbounds_*` links for one garment drawable.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct GarmentClothEntry {
+    pub garment_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub garment_id: Option<String>,
+    /// `packs.rpf` offsets of character `phVerletCloth` resources bound to this garment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloth_offs: Vec<u64>,
+    /// `packs.rpf` offsets of `TYPE_VOLUMES` box-volume resources bound to this garment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_offs: Vec<u64>,
+    /// Matching `char_bipedbounds_<sex>_<garment>` fragment entry id (`layer_36` collision capsules).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub biped_bounds_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub biped_bounds_name: Option<String>,
+}
+
+/// Archive-wide garment-to-cloth and garment-to-collision-capsule pairing catalog
+/// (cached at `<work>/index/cloth_links.json`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ClothLinks {
+    pub version: u32,
+    pub archive: String,
+    pub linked_garments_with_cloth: usize,
+    pub unique_soft_cloth: usize,
+    pub linked_env_assets: usize,
+    pub unique_env_cloth: usize,
+    pub unique_volumes: usize,
+    pub total_biped_bounds: usize,
+    pub exact_biped_bounds: usize,
+    /// Lowercase garment drawable name -> paired cloth & collision-capsule metadata.
+    pub by_garment: BTreeMap<String, GarmentClothEntry>,
+}
+
+/// Build the garment-to-cloth and `char_bipedbounds_*` pairing table for `a`.
+///
+/// Uses the `0x5000_0060` SwissTable asset-dependency maps paired with
+/// `rpf9toc::file_ids` when the archive cipher is available; always populates
+/// `char_bipedbounds_*` pairings even without TOC decryption.
+pub fn build_cloth_links(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry]) -> Result<ClothLinks> {
+    use rayon::prelude::*;
+    let mut links = ClothLinks { version: CLOTH_LINKS_VERSION, archive: a.id.clone(), ..Default::default() };
+
+    // 1. Pair `char_bipedbounds_<sex>_<garment>` fragments to garment drawables.
+    let bb = garment_biped_bounds(all);
+    links.total_biped_bounds = bb.len();
+    for l in bb {
+        if l.garment_id.is_some() {
+            links.exact_biped_bounds += 1;
+        }
+        let key = l.garment_name.to_ascii_lowercase();
+        let e = links.by_garment.entry(key).or_insert_with(|| GarmentClothEntry {
+            garment_name: l.garment_name.clone(),
+            garment_id: l.garment_id.clone(),
+            ..Default::default()
+        });
+        if e.garment_id.is_none() {
+            e.garment_id = l.garment_id;
+        }
+        e.biped_bounds_id = Some(l.bounds_id);
+        e.biped_bounds_name = Some(l.bounds_name);
+    }
+
+    // 2. Pair `phVerletCloth` and `TYPE_VOLUMES` via `0x5000_0060` dependency tables + RPF9 TOC `COL_FILE_ID`.
+    let dep_table = asset_dependency_table(&a.path, all);
+    if dep_table.is_empty() {
+        return Ok(links);
+    }
+    let game_root = crate::export::game_root(a);
+    let Ok(mut cipher) = crate::gamecipher::open(&game_root) else {
+        return Ok(links);
+    };
+    let Ok(mut f) = std::fs::File::open(&a.path) else {
+        return Ok(links);
+    };
+    let Ok(file_ids) = crate::rpf9toc::file_ids(cipher.as_mut(), &mut f) else {
+        return Ok(links);
+    };
+
+    let by_off: HashMap<u64, &crate::scan::Entry> = all.iter().map(|e| (e.off, e)).collect();
+    // Collect every unique offset referenced by any cloth-bearing record (`!deps.cloth_ids.is_empty()`).
+    let mut ref_offs: BTreeSet<u64> = BTreeSet::new();
+    for deps in dep_table.values() {
+        if deps.cloth_ids.is_empty() {
+            continue;
+        }
+        for &fid in deps.cloth_ids.iter().chain(&deps.aux_ids) {
+            if let Some(offs) = file_ids.get(&fid) {
+                ref_offs.extend(offs.iter().copied());
+            }
+        }
+    }
+
+    // Classify only the referenced unnamed RageObj offsets in parallel (`1` = soft cloth, `2` = env cloth, `3` = volumes).
+    let ref_vec: Vec<u64> = ref_offs.into_iter().collect();
+    let kind_by_off: HashMap<u64, u8> = ref_vec
+        .par_iter()
+        .filter_map(|&off| {
+            let e = by_off.get(&off)?;
+            if e.kind != crate::classify::Kind::RageObj {
+                return None;
+            }
+            let r = Resource::load_sys(&a.path, e).ok()?;
+            if is_cloth(&r.sys) {
+                let k = if r.u32(0x1C) == SOFT_TAG { 1u8 } else { 2u8 };
+                Some((off, k))
+            } else if is_volumes(&r.sys) {
+                Some((off, 3u8))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Map `meta7a::asset_id(drawable_name)` -> `(name, entry_id)` (preferring LOD 0 / largest entry).
+    let mut dr_by_aid: HashMap<u64, (String, String, u64)> = HashMap::new();
+    for e in all.iter().filter(|e| e.rtype.as_deref() == Some("dr")) {
+        let Some(name) = e.name.as_deref() else { continue };
+        let aid = crate::meta7a::asset_id(name);
+        let replace = dr_by_aid.get(&aid).is_none_or(|prev| e.usize > prev.2);
+        if replace {
+            dr_by_aid.insert(aid, (name.to_string(), e.id.clone(), e.usize));
+        }
+    }
+
+    let mut unique_soft: BTreeSet<u64> = BTreeSet::new();
+    let mut unique_env: BTreeSet<u64> = BTreeSet::new();
+    let mut unique_vol: BTreeSet<u64> = BTreeSet::new();
+    let mut env_assets = 0usize;
+
+    for (&guid, deps) in &dep_table {
+        if deps.cloth_ids.is_empty() {
+            continue;
+        }
+        let mut soft_offs = Vec::new();
+        let mut env_offs = Vec::new();
+        let mut vol_offs = Vec::new();
+        for &fid in deps.cloth_ids.iter().chain(&deps.aux_ids) {
+            let Some(offs) = file_ids.get(&fid) else { continue };
+            for &off in offs {
+                match kind_by_off.get(&off).copied() {
+                    Some(1) => {
+                        if !soft_offs.contains(&off) {
+                            soft_offs.push(off);
+                            unique_soft.insert(off);
+                        }
+                    }
+                    Some(2) => {
+                        if !env_offs.contains(&off) {
+                            env_offs.push(off);
+                            unique_env.insert(off);
+                        }
+                    }
+                    Some(3) => {
+                        if !vol_offs.contains(&off) {
+                            vol_offs.push(off);
+                            unique_vol.insert(off);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !env_offs.is_empty() {
+            env_assets += 1;
+        }
+        if !soft_offs.is_empty() {
+            if let Some((dr_name, dr_id, _)) = dr_by_aid.get(&guid) {
+                let key = dr_name.to_ascii_lowercase();
+                let entry = links.by_garment.entry(key).or_insert_with(|| GarmentClothEntry {
+                    garment_name: dr_name.clone(),
+                    garment_id: Some(dr_id.clone()),
+                    ..Default::default()
+                });
+                if entry.garment_id.is_none() {
+                    entry.garment_id = Some(dr_id.clone());
+                }
+                for o in soft_offs {
+                    if !entry.cloth_offs.contains(&o) {
+                        entry.cloth_offs.push(o);
+                    }
+                }
+                for o in vol_offs {
+                    if !entry.volume_offs.contains(&o) {
+                        entry.volume_offs.push(o);
+                    }
+                }
+            }
+        }
+    }
+
+    links.linked_garments_with_cloth = links.by_garment.values().filter(|g| !g.cloth_offs.is_empty()).count();
+    links.unique_soft_cloth = unique_soft.len();
+    links.linked_env_assets = env_assets;
+    links.unique_env_cloth = unique_env.len();
+    links.unique_volumes = unique_vol.len();
+    Ok(links)
+}
+
+/// Load `<work>/index/cloth_links.json` if current, otherwise build and cache it.
+pub fn load_or_build_cloth_links(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry], work: &std::path::Path) -> Result<ClothLinks> {
+    let cache = work.join("index").join("cloth_links.json");
+    if let Ok(raw) = std::fs::read(&cache) {
+        if let Ok(cl) = serde_json::from_slice::<ClothLinks>(&raw) {
+            if cl.version == CLOTH_LINKS_VERSION && cl.archive == a.id {
+                return Ok(cl);
+            }
+        }
+    }
+    let cl = build_cloth_links(a, all)?;
+    let _ = crate::atomic::write(&cache, serde_json::to_vec(&cl)?);
+    Ok(cl)
+}
+
+/// Skin `set.particles` from neutral bind space into the character's active
+/// body-shaped / posed space (`joints` in RAGE Z-up) using `garment_bindings`
+/// (`GM_*`, preferred when present in `joints`) with fallback to `body_bindings`
+/// (`BM_*`/`MH_*`/`RB_*`). Returns transformed `[x, y, z]` particle positions.
+pub fn skin_cloth_particles(set: &Set, joints: &[crate::gltf::Joint]) -> Vec<[f32; 3]> {
+    use glam::{Mat4, Vec3, Vec4};
+    if joints.is_empty() {
+        return set.particles.iter().map(|p| [p[0], p[1], p[2]]).collect();
+    }
+    let mut skin_by_hash: HashMap<u32, Mat4> = HashMap::with_capacity(joints.len());
+    let mut any_delta = false;
+    for j in joints {
+        let b = Mat4::from_cols_array(&j.bind);
+        let p = j.pose.map(|m| Mat4::from_cols_array(&m)).unwrap_or(b);
+        let s = if j.pose.is_some() && b.determinant().abs() > 1e-12 {
+            let m = p * b.inverse();
+            if m.is_finite() { m } else { Mat4::IDENTITY }
+        } else {
+            Mat4::IDENTITY
+        };
+        if !s.abs_diff_eq(Mat4::IDENTITY, 1e-5) {
+            any_delta = true;
+        }
+        skin_by_hash.insert(crate::meta7a::joaat(&j.name), s);
+    }
+    if !any_delta {
+        return set.particles.iter().map(|p| [p[0], p[1], p[2]]).collect();
+    }
+    let eval_binding = |bind: &ParticleSkin| -> Option<Mat4> {
+        let mut cols = [Vec4::ZERO; 4];
+        let mut w_sum = 0.0f32;
+        for (&bh, &w) in bind.bones.iter().zip(&bind.weights) {
+            if w == 0 || bh == 0 {
+                continue;
+            }
+            let Some(&sm) = skin_by_hash.get(&bh) else { continue };
+            let wf = w as f32;
+            w_sum += wf;
+            cols[0] += sm.x_axis * wf;
+            cols[1] += sm.y_axis * wf;
+            cols[2] += sm.z_axis * wf;
+            cols[3] += sm.w_axis * wf;
+        }
+        if w_sum <= 0.0 {
+            return None;
+        }
+        let inv = 1.0 / w_sum;
+        Some(Mat4::from_cols(cols[0] * inv, cols[1] * inv, cols[2] * inv, cols[3] * inv))
+    };
+
+    set.particles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let pos = Vec3::new(p[0], p[1], p[2]);
+            let m = set
+                .garment_bindings
+                .get(i)
+                .and_then(eval_binding)
+                .or_else(|| set.body_bindings.get(i).and_then(eval_binding))
+                .unwrap_or(Mat4::IDENTITY);
+            m.transform_point3(pos).to_array()
+        })
+        .collect()
+}
+
+/// One bone-attached cloth/hair collision primitive extracted from
+/// `defaultfemale_fr1_000_bounds` / `defaultmale_mr1_000_bounds` or a worn
+/// garment's `char_bipedbounds_<sex>_<garment>` fragment, placed in RAGE Z-up space.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OutfitCollider {
+    pub source: String,
+    pub bone: String,
+    /// `"sphere"`, `"tapered_capsule"`, or `"box"`.
+    pub kind: &'static str,
+    /// Column-major 4×4 transform in RAGE Z-up model space.
+    pub world_rage: [f32; 16],
+    pub r_pos: f32,
+    pub r_neg: f32,
+    pub length: f32,
+    pub bbox: [[f32; 3]; 2],
+}
+
+/// Collect all bone-attached collision spheres, tapered capsules, and boxes for
+/// `part_names` (body rig bound + every worn garment's `char_bipedbounds_*`),
+/// placed on the character's active `joints` (`pose.unwrap_or(bind)` in RAGE Z-up).
+pub fn collect_outfit_colliders(
+    a: &crate::game::ArchiveInfo,
+    all: &[crate::scan::Entry],
+    part_names: &[String],
+    joints: &[crate::gltf::Joint],
+) -> Vec<OutfitCollider> {
+    use glam::Mat4;
+    let joint_by_hash: HashMap<u32, (&str, Mat4)> = joints
+        .iter()
+        .map(|j| {
+            let m = Mat4::from_cols_array(&j.pose.unwrap_or(j.bind));
+            (crate::meta7a::joaat(&j.name), (j.name.as_str(), m))
+        })
+        .collect();
+
+    let lower: Vec<String> = part_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let has = |k: &str| lower.iter().any(|n| n.contains(k));
+    let mut sources: Vec<String> = Vec::new();
+    let sex = if has("_fr1_") {
+        sources.push("defaultfemale_fr1_000_bounds".into());
+        Some("female")
+    } else if has("_mr1_") {
+        sources.push("defaultmale_mr1_000_bounds".into());
+        Some("male")
+    } else {
+        None
+    };
+    if let Some(sex) = sex {
+        for n in &lower {
+            let cand = format!("char_bipedbounds_{sex}_{n}");
+            if !sources.contains(&cand) {
+                sources.push(cand);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for src in &sources {
+        let Some(e) = all.iter().find(|e| e.rtype.as_deref() == Some("ft") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(src))) else {
+            continue;
+        };
+        let Ok(r) = Resource::load(&a.path, e) else { continue };
+        for p in crate::fragphys::body_pieces(&r) {
+            let Some(&(bname, bm)) = joint_by_hash.get(&p.bone_hash) else { continue };
+            let world = bm * Mat4::from_cols_array(&p.local);
+            let kind = match p.kind {
+                0 => "sphere",
+                2 => "tapered_capsule",
+                3 => "box",
+                _ => continue,
+            };
+            out.push(OutfitCollider {
+                source: src.clone(),
+                bone: bname.to_string(),
+                kind,
+                world_rage: world.to_cols_array(),
+                r_pos: p.r_pos,
+                r_neg: p.r_neg,
+                length: p.length,
+                bbox: p.bbox,
+            });
+        }
+    }
+    out
+}
+
+fn tessellate_collider(c: &OutfitCollider, pos_out: &mut Vec<[f32; 3]>, nrm_out: &mut Vec<[f32; 3]>, idx_out: &mut Vec<u32>) {
+    use glam::{Mat3, Mat4, Vec3};
+    let m = Mat4::from_cols_array(&c.world_rage);
+    let m3 = Mat3::from_mat4(m);
+    let nmat = if m3.determinant().abs() > 1e-10 { m3.inverse().transpose() } else { m3 };
+    let push_v = |p: Vec3, n: Vec3, pos_out: &mut Vec<[f32; 3]>, nrm_out: &mut Vec<[f32; 3]>| -> u32 {
+        let idx = pos_out.len() as u32;
+        pos_out.push(m.transform_point3(p).to_array());
+        let nw = nmat * n;
+        nrm_out.push(if nw.length_squared() > 1e-12 { nw.normalize().to_array() } else { [0.0, 0.0, 1.0] });
+        idx
+    };
+
+    if c.kind == "box" {
+        let [lo, hi] = c.bbox;
+        let faces: [([Vec3; 4], Vec3); 6] = [
+            ([Vec3::new(lo[0], lo[1], hi[2]), Vec3::new(hi[0], lo[1], hi[2]), Vec3::new(hi[0], hi[1], hi[2]), Vec3::new(lo[0], hi[1], hi[2])], Vec3::Z),
+            ([Vec3::new(lo[0], hi[1], lo[2]), Vec3::new(hi[0], hi[1], lo[2]), Vec3::new(hi[0], lo[1], lo[2]), Vec3::new(lo[0], lo[1], lo[2])], -Vec3::Z),
+            ([Vec3::new(hi[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2]), Vec3::new(hi[0], lo[1], hi[2])], Vec3::X),
+            ([Vec3::new(lo[0], hi[1], lo[2]), Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(lo[0], lo[1], hi[2]), Vec3::new(lo[0], hi[1], hi[2])], -Vec3::X),
+            ([Vec3::new(lo[0], hi[1], hi[2]), Vec3::new(hi[0], hi[1], hi[2]), Vec3::new(hi[0], hi[1], lo[2]), Vec3::new(lo[0], hi[1], lo[2])], Vec3::Y),
+            ([Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], lo[1], lo[2]), Vec3::new(hi[0], lo[1], hi[2]), Vec3::new(lo[0], lo[1], hi[2])], -Vec3::Y),
+        ];
+        for (q, n) in faces {
+            let b = pos_out.len() as u32;
+            for v in q {
+                push_v(v, n, pos_out, nrm_out);
+            }
+            idx_out.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        return;
+    }
+
+    // Sphere (`kind == "sphere"`, `length == 0`) or tapered capsule along local Y (`+length/2` r_pos, `-length/2` r_neg).
+    let segs: usize = 12;
+    let rings_cap: usize = 4;
+    let half = 0.5 * c.length;
+    let r_pos = c.r_pos.max(0.002);
+    let r_neg = c.r_neg.max(0.002);
+
+    // Build latitude rings from south pole (-Y) to north pole (+Y).
+    let mut ring_starts: Vec<u32> = Vec::new();
+    // Bottom hemisphere (-pi/2 .. 0) centered at -half with radius r_neg
+    for ri in 0..=rings_cap {
+        let phi = -std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (ri as f32 / rings_cap as f32);
+        let (sp, cp) = phi.sin_cos();
+        ring_starts.push(pos_out.len() as u32);
+        for si in 0..segs {
+            let th = std::f32::consts::TAU * (si as f32 / segs as f32);
+            let (st, ct) = th.sin_cos();
+            let n = Vec3::new(cp * ct, sp, cp * st);
+            let p = Vec3::new(r_neg * cp * ct, -half + r_neg * sp, r_neg * cp * st);
+            push_v(p, n, pos_out, nrm_out);
+        }
+    }
+    // Top hemisphere (0 .. +pi/2) centered at +half with radius r_pos
+    for ri in 0..=rings_cap {
+        let phi = std::f32::consts::FRAC_PI_2 * (ri as f32 / rings_cap as f32);
+        let (sp, cp) = phi.sin_cos();
+        ring_starts.push(pos_out.len() as u32);
+        for si in 0..segs {
+            let th = std::f32::consts::TAU * (si as f32 / segs as f32);
+            let (st, ct) = th.sin_cos();
+            let n = Vec3::new(cp * ct, sp, cp * st);
+            let p = Vec3::new(r_pos * cp * ct, half + r_pos * sp, r_pos * cp * st);
+            push_v(p, n, pos_out, nrm_out);
+        }
+    }
+    for r in 0..ring_starts.len() - 1 {
+        let a0 = ring_starts[r];
+        let b0 = ring_starts[r + 1];
+        for s in 0..segs as u32 {
+            let sn = (s + 1) % segs as u32;
+            idx_out.extend_from_slice(&[a0 + s, b0 + s, b0 + sn, a0 + s, b0 + sn, a0 + sn]);
+        }
+    }
+}
+
+/// Compute smooth area-weighted vertex normals in RAGE space for a triangle mesh.
+fn compute_smooth_normals(pos: &[[f32; 3]], tris: &[u32]) -> Vec<[f32; 3]> {
+    use glam::Vec3;
+    let mut acc = vec![Vec3::ZERO; pos.len()];
+    for t in tris.chunks_exact(3) {
+        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if a >= pos.len() || b >= pos.len() || c >= pos.len() {
+            continue;
+        }
+        let pa = Vec3::from_array(pos[a]);
+        let pb = Vec3::from_array(pos[b]);
+        let pc = Vec3::from_array(pos[c]);
+        let n = (pb - pa).cross(pc - pa);
+        acc[a] += n;
+        acc[b] += n;
+        acc[c] += n;
+    }
+    acc.into_iter()
+        .map(|v| if v.length_squared() > 1e-12 { v.normalize().to_array() } else { [0.0, 0.0, 1.0] })
+        .collect()
+}
+
+/// Map normalized pin weight (`0.0` = pinned -> red, `0.5` = yellow, `1.0` = free -> green) to linear RGBA8.
+fn pin_heatmap_rgba(w: f32) -> [u8; 4] {
+    let t = w.clamp(0.0, 1.0);
+    let (r, g, b) = if t < 0.5 {
+        let u = t * 2.0;
+        (1.0, u, 0.08)
+    } else {
+        let u = (t - 0.5) * 2.0;
+        (1.0 - u, 1.0, 0.15 * u)
+    };
+    [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8, 255]
+}
+
+/// One worn garment cloth piece ready for [`build_outfit_cloth_glb`].
+pub struct OutfitClothPiece {
+    pub garment: String,
+    pub source_id: String,
+    pub positions_rage: Vec<[f32; 3]>,
+    pub pin_weights: Vec<f32>,
+    pub inv_mass: Vec<f32>,
+    pub voronoi_areas: Vec<f32>,
+    pub tris: Vec<u32>,
+    pub edges: Vec<u32>,
+    pub extras: serde_json::Value,
+}
+
+/// Build a glTF 2.0 `.glb` containing all worn garments' body-shape-aligned
+/// `phVerletCloth` surfaces (with pin-weight heatmap `COLOR_0` + `_PIN_WEIGHT` /
+/// `_INV_MASS` / `_VORONOI_AREA` custom attributes), non-padding Verlet constraint
+/// edges (`mode 1`), and bone-attached `char_bipedbounds_*` + body collision
+/// capsules/boxes.
+pub fn build_outfit_cloth_glb(name: &str, pieces: &[OutfitClothPiece], colliders: &[OutfitCollider], extras: serde_json::Value) -> Vec<u8> {
+    use serde_json::json;
+    let yup = |p: [f32; 3]| [p[0], p[2], -p[1]];
+    #[derive(Default)]
+    struct GlbBuf {
+        bin: Vec<u8>,
+        views: Vec<serde_json::Value>,
+        accessors: Vec<serde_json::Value>,
+    }
+    impl GlbBuf {
+        fn push(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+            while self.bin.len() % 4 != 0 {
+                self.bin.push(0);
+            }
+            let off = self.bin.len();
+            self.bin.extend_from_slice(bytes);
+            let mut v = json!({"buffer": 0, "byteOffset": off, "byteLength": bytes.len()});
+            if let Some(t) = target {
+                v["target"] = json!(t);
+            }
+            let vi = self.views.len();
+            self.views.push(v);
+            vi
+        }
+        fn add_vec3(&mut self, pts: &[[f32; 3]], minmax: bool) -> usize {
+            let mut raw = Vec::with_capacity(pts.len() * 12);
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for p in pts {
+                for c in 0..3 {
+                    raw.extend_from_slice(&p[c].to_le_bytes());
+                    if minmax {
+                        lo[c] = lo[c].min(p[c]);
+                        hi[c] = hi[c].max(p[c]);
+                    }
+                }
+            }
+            let vi = self.push(&raw, Some(34962));
+            let mut a = json!({"bufferView": vi, "componentType": 5126, "count": pts.len(), "type": "VEC3"});
+            if minmax && !pts.is_empty() {
+                a["min"] = json!(lo);
+                a["max"] = json!(hi);
+            }
+            let ai = self.accessors.len();
+            self.accessors.push(a);
+            ai
+        }
+        fn add_scalar(&mut self, vals: &[f32]) -> usize {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let vi = self.push(&raw, Some(34962));
+            let ai = self.accessors.len();
+            self.accessors.push(json!({"bufferView": vi, "componentType": 5126, "count": vals.len(), "type": "SCALAR"}));
+            ai
+        }
+        fn add_rgba8(&mut self, cols: &[[u8; 4]]) -> usize {
+            let mut raw = Vec::with_capacity(cols.len() * 4);
+            for c in cols {
+                raw.extend_from_slice(c);
+            }
+            let vi = self.push(&raw, Some(34962));
+            let ai = self.accessors.len();
+            self.accessors.push(json!({"bufferView": vi, "componentType": 5121, "normalized": true, "count": cols.len(), "type": "VEC4"}));
+            ai
+        }
+        fn add_indices(&mut self, idx: &[u32]) -> usize {
+            let mut raw = Vec::with_capacity(idx.len() * 4);
+            for &i in idx {
+                raw.extend_from_slice(&i.to_le_bytes());
+            }
+            let vi = self.push(&raw, Some(34963));
+            let ai = self.accessors.len();
+            self.accessors.push(json!({"bufferView": vi, "componentType": 5125, "count": idx.len(), "type": "SCALAR"}));
+            ai
+        }
+    }
+    let mut gbuf = GlbBuf::default();
+
+    let materials = vec![
+        json!({"name": "cloth_pin_heatmap", "doubleSided": true, "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.85}}),
+        json!({"name": "cloth_constraints", "pbrMetallicRoughness": {"baseColorFactor": [0.95, 0.85, 0.25, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.9}}),
+        json!({"name": "cloth_colliders", "doubleSided": true, "alphaMode": "BLEND", "pbrMetallicRoughness": {"baseColorFactor": [0.15, 0.65, 1.0, 0.32], "metallicFactor": 0.0, "roughnessFactor": 0.6}}),
+    ];
+
+    let mut meshes: Vec<serde_json::Value> = Vec::new();
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    let mut root_children: Vec<usize> = Vec::new();
+
+    for piece in pieces {
+        if piece.positions_rage.is_empty() {
+            continue;
+        }
+        let pos_y: Vec<[f32; 3]> = piece.positions_rage.iter().map(|&p| yup(p)).collect();
+        let pos_acc = gbuf.add_vec3(&pos_y, true);
+        let pin_acc = (piece.pin_weights.len() == pos_y.len()).then(|| gbuf.add_scalar(&piece.pin_weights));
+        let inv_acc = (piece.inv_mass.len() == pos_y.len()).then(|| gbuf.add_scalar(&piece.inv_mass));
+        let area_acc = (piece.voronoi_areas.len() == pos_y.len()).then(|| gbuf.add_scalar(&piece.voronoi_areas));
+        let col_acc = if piece.pin_weights.len() == pos_y.len() {
+            let cols: Vec<[u8; 4]> = piece.pin_weights.iter().map(|&w| pin_heatmap_rgba(w)).collect();
+            Some(gbuf.add_rgba8(&cols))
+        } else {
+            None
+        };
+
+        let mut piece_children = Vec::new();
+        if !piece.tris.is_empty() {
+            let nrms_rage = compute_smooth_normals(&piece.positions_rage, &piece.tris);
+            let nrms_y: Vec<[f32; 3]> = nrms_rage.into_iter().map(yup).collect();
+            let nrm_acc = gbuf.add_vec3(&nrms_y, false);
+            let ti = gbuf.add_indices(&piece.tris);
+            let mut attrs = json!({"POSITION": pos_acc, "NORMAL": nrm_acc});
+            if let Some(a) = col_acc {
+                attrs["COLOR_0"] = json!(a);
+            }
+            if let Some(a) = pin_acc {
+                attrs["_PIN_WEIGHT"] = json!(a);
+            }
+            if let Some(a) = inv_acc {
+                attrs["_INV_MASS"] = json!(a);
+            }
+            if let Some(a) = area_acc {
+                attrs["_VORONOI_AREA"] = json!(a);
+            }
+            let mi = meshes.len();
+            meshes.push(json!({
+                "name": format!("{}_surface", piece.garment),
+                "primitives": [{"attributes": attrs, "indices": ti, "mode": 4, "material": 0}],
+                "extras": piece.extras,
+            }));
+            let ni = nodes.len();
+            nodes.push(json!({"name": format!("{}_surface", piece.garment), "mesh": mi, "extras": piece.extras}));
+            piece_children.push(ni);
+        }
+        if !piece.edges.is_empty() {
+            let ei = gbuf.add_indices(&piece.edges);
+            let mut attrs = json!({"POSITION": pos_acc});
+            if let Some(a) = pin_acc {
+                attrs["_PIN_WEIGHT"] = json!(a);
+            }
+            let mi = meshes.len();
+            meshes.push(json!({
+                "name": format!("{}_constraints", piece.garment),
+                "primitives": [{"attributes": attrs, "indices": ei, "mode": 1, "material": 1}],
+                "extras": piece.extras,
+            }));
+            let ni = nodes.len();
+            nodes.push(json!({"name": format!("{}_constraints", piece.garment), "mesh": mi}));
+            piece_children.push(ni);
+        }
+        if !piece_children.is_empty() {
+            let ni = nodes.len();
+            nodes.push(json!({"name": format!("cloth_{}", piece.garment), "children": piece_children, "extras": piece.extras}));
+            root_children.push(ni);
+        }
+    }
+
+    // Group colliders by source bound (`defaultfemale_fr1_000_bounds`, `char_bipedbounds_*`) so each is a clean node.
+    let mut by_src: BTreeMap<&str, Vec<&OutfitCollider>> = BTreeMap::new();
+    for c in colliders {
+        by_src.entry(c.source.as_str()).or_default().push(c);
+    }
+    let mut col_children = Vec::new();
+    for (src, items) in by_src {
+        let mut pos_r = Vec::new();
+        let mut nrm_r = Vec::new();
+        let mut idx = Vec::new();
+        for c in &items {
+            tessellate_collider(c, &mut pos_r, &mut nrm_r, &mut idx);
+        }
+        if pos_r.is_empty() || idx.is_empty() {
+            continue;
+        }
+        let pos_y: Vec<[f32; 3]> = pos_r.into_iter().map(yup).collect();
+        let nrm_y: Vec<[f32; 3]> = nrm_r.into_iter().map(yup).collect();
+        let pa = gbuf.add_vec3(&pos_y, true);
+        let na = gbuf.add_vec3(&nrm_y, false);
+        let ia = gbuf.add_indices(&idx);
+        let src_extras = json!({"source": src, "collider_count": items.len(), "colliders": items});
+        let mi = meshes.len();
+        meshes.push(json!({
+            "name": format!("colliders_{src}"),
+            "primitives": [{"attributes": {"POSITION": pa, "NORMAL": na}, "indices": ia, "mode": 4, "material": 2}],
+            "extras": src_extras,
+        }));
+        let ni = nodes.len();
+        nodes.push(json!({"name": format!("colliders_{src}"), "mesh": mi, "extras": src_extras}));
+        col_children.push(ni);
+    }
+    if !col_children.is_empty() {
+        let ni = nodes.len();
+        nodes.push(json!({"name": "cloth_colliders", "children": col_children}));
+        root_children.push(ni);
+    }
+
+    let root = nodes.len();
+    nodes.push(json!({"name": format!("{name}_cloth"), "children": root_children}));
+
+    let doc = json!({
+        "asset": {"version": "2.0", "generator": "sixng-extractor (cloth)"},
+        "scene": 0,
+        "scenes": [{"name": format!("{name}_cloth"), "nodes": [root], "extras": extras}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
+        "accessors": gbuf.accessors,
+        "bufferViews": gbuf.views,
+        "buffers": [{"byteLength": gbuf.bin.len()}],
+    });
+    // Pack standard glTF 2.0 binary container (GLB header + JSON chunk + BIN chunk).
+    let mut jbytes = serde_json::to_vec(&doc).unwrap_or_default();
+    while jbytes.len() % 4 != 0 {
+        jbytes.push(b' ');
+    }
+    while gbuf.bin.len() % 4 != 0 {
+        gbuf.bin.push(0);
+    }
+    let total_len = 12 + 8 + jbytes.len() + if gbuf.bin.is_empty() { 0 } else { 8 + gbuf.bin.len() };
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
+    out.extend_from_slice(&jbytes);
+    if !gbuf.bin.is_empty() {
+        out.extend_from_slice(&(gbuf.bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
+        out.extend_from_slice(&gbuf.bin);
+    }
+    out
+}
+
+/// Export worn garments' `phVerletCloth` meshes (body-shape/skeleton aligned,
+/// pin-weight heatmap & custom attributes, stretch/shear/bend edges) plus
+/// bone-attached `char_bipedbounds_*` & body collision capsules to `cloth_out`
+/// (`<model>.cloth.glb`), returning a JSON summary report.
+pub fn export_outfit_cloth(
+    a: &crate::game::ArchiveInfo,
+    all: &[crate::scan::Entry],
+    work: &std::path::Path,
+    character: &str,
+    part_names: &[String],
+    joints: &[crate::gltf::Joint],
+    cloth_out: &std::path::Path,
+) -> Result<serde_json::Value> {
+    let links = load_or_build_cloth_links(a, all, work)?;
+    let by_off: HashMap<u64, &crate::scan::Entry> = all.iter().map(|e| (e.off, e)).collect();
+    let mut bone_names: HashMap<u32, String> = joints.iter().map(|j| (crate::meta7a::joaat(&j.name), j.name.clone())).collect();
+
+    let mut pieces: Vec<OutfitClothPiece> = Vec::new();
+    let mut piece_reports: Vec<serde_json::Value> = Vec::new();
+    let mut seen_cloth: BTreeSet<u64> = BTreeSet::new();
+    let mut garments_with_biped_bounds: Vec<String> = Vec::new();
+
+    for pname in part_names {
+        let key = pname.to_ascii_lowercase();
+        let Some(entry) = links.by_garment.get(&key) else { continue };
+        if let Some(bb) = &entry.biped_bounds_name {
+            if !garments_with_biped_bounds.contains(bb) {
+                garments_with_biped_bounds.push(bb.clone());
+            }
+        }
+        for &off in &entry.cloth_offs {
+            if !seen_cloth.insert(off) {
+                continue;
+            }
+            let Some(e) = by_off.get(&off) else { continue };
+            let Ok(r) = Resource::load_sys(&a.path, e) else { continue };
+            let Ok(c) = parse(&r, &bone_names) else { continue };
+            let Some(s0) = c.sets.first() else { continue };
+            for h in Set::unique_bones(&s0.garment_bindings).into_iter().chain(Set::unique_bones(&s0.body_bindings)) {
+                bone_names.entry(h).or_insert_with(|| crate::names::lookup(h, crate::names::Ctx::Field).unwrap_or_else(|| format!("{h:08x}")));
+            }
+            let pos = skin_cloth_particles(s0, joints);
+            let pin_weights: Vec<f32> = if let Some(ch) = s0.channel(CHANNEL_DEFAULT) {
+                ch.values.iter().map(|&v| v as f32 / 255.0).collect()
+            } else {
+                s0.particles.iter().map(|p| if p[3] > 0.0 { 1.0 } else { 0.0 }).collect()
+            };
+            let inv_mass: Vec<f32> = s0.particles.iter().map(|p| p[3]).collect();
+            let tris = s0.triangles(0);
+            let mut edges = Vec::new();
+            for ed in s0.edges.iter().filter(|ed| !ed.is_padding()) {
+                edges.push(ed.a as u32);
+                edges.push(ed.b as u32);
+            }
+            let gm_bones = resolve_bone_list(&Set::unique_bones(&s0.garment_bindings), &bone_names);
+            let bm_bones = resolve_bone_list(&Set::unique_bones(&s0.body_bindings), &bone_names);
+            let ch_meta: Vec<serde_json::Value> = s0
+                .channels
+                .iter()
+                .map(|ch| {
+                    let (lo, hi) = ch.values.iter().fold((255u8, 0u8), |(a, b), &v| (a.min(v), b.max(v)));
+                    serde_json::json!({"hash": format!("{:08x}", ch.hash), "name": ch.name, "range": [lo, hi]})
+                })
+                .collect();
+            let rep = serde_json::json!({
+                "garment": pname,
+                "source": e.id,
+                "guid": (s0.guid != 0).then(|| format!("{:016x}", s0.guid)),
+                "particles": s0.particles.len(),
+                "quads": s0.quads.len(),
+                "edges": s0.real_edge_count(),
+                "edge_counts": {"stretch": s0.n_stretch, "shear": s0.n_shear, "bend": s0.n_bend},
+                "total_mass_kg": s0.total_mass_kg,
+                "areal_density_gsm": s0.areal_density_gsm(),
+                "weight_channels": ch_meta,
+                "garment_bones": gm_bones,
+                "body_bones": bm_bones,
+            });
+            piece_reports.push(rep.clone());
+            pieces.push(OutfitClothPiece {
+                garment: pname.clone(),
+                source_id: e.id.clone(),
+                positions_rage: pos,
+                pin_weights,
+                inv_mass,
+                voronoi_areas: s0.voronoi_areas.clone(),
+                tris,
+                edges,
+                extras: rep,
+            });
+        }
+    }
+
+    let colliders = collect_outfit_colliders(a, all, part_names, joints);
+    if pieces.is_empty() && colliders.is_empty() {
+        return Ok(serde_json::json!({
+            "file": null,
+            "pieces": [],
+            "colliders": 0,
+            "biped_bounds": garments_with_biped_bounds,
+            "note": "no worn garments carry phVerletCloth or char_bipedbounds colliders",
+        }));
+    }
+
+    let scene_extras = serde_json::json!({
+        "character": character,
+        "pieces": piece_reports,
+        "collider_count": colliders.len(),
+        "biped_bounds": garments_with_biped_bounds,
+        "coordinate_system": "RAGE Z-up metres converted to glTF Y-up (x, z, -y)",
+    });
+    let glb = build_outfit_cloth_glb(character, &pieces, &colliders, scene_extras);
+    crate::atomic::write(cloth_out, &glb)?;
+    Ok(serde_json::json!({
+        "file": cloth_out,
+        "bytes": glb.len(),
+        "pieces": piece_reports,
+        "colliders": colliders.len(),
+        "biped_bounds": garments_with_biped_bounds,
+    }))
 }
 
 #[cfg(test)]
@@ -1062,5 +2020,104 @@ mod tests {
         assert_eq!(parse_biped_bounds_name("char_bipedbounds_female_apron_000"), Some(("female", "apron_000")));
         assert_eq!(parse_biped_bounds_name("char_bipedbounds_male_coat_001"), Some(("male", "coat_001")));
         assert_eq!(parse_biped_bounds_name("apron_000"), None);
+    }
+
+    #[test]
+    fn decodes_asset_dependency_table_bitfield() {
+        // Synthetic 1-group (0x60 + 528 B) SwissTable + payload buffer at 0x300.
+        let mut b = vec![0u8; 0x500];
+        put_u32(&mut b, 0x10, 1); // 1 group
+        put_u64(&mut b, 0x18, 0x5000_0060);
+
+        // Slot 0: pure cloth (n_cloth=2, n_other=0 -> w0 = 2)
+        let s0 = 0x60 + 16;
+        let q0 = 0x300;
+        put_u64(&mut b, s0, 0x1111_2222_3333_4444);
+        put_u64(&mut b, s0 + 24, ptr(q0));
+        put_u32(&mut b, q0, 2);
+        put_u64(&mut b, q0 + 4, 0xaaaa_0001);
+        put_u64(&mut b, q0 + 12, 0xaaaa_0002);
+
+        // Slot 1: mixed cloth + secondary (n_cloth=1, n_other=2 -> w0 = (2<<3)|1 = 17)
+        let s1 = 0x60 + 16 + 32;
+        let q1 = 0x340;
+        put_u64(&mut b, s1, 0x5555_6666_7777_8888);
+        put_u64(&mut b, s1 + 24, ptr(q1));
+        put_u32(&mut b, q1, (2 << 3) | 1);
+        put_u64(&mut b, q1 + 4, 0xbbbb_0001);
+        put_u64(&mut b, q1 + 12, 0xcccc_0001);
+        put_u64(&mut b, q1 + 20, 0xcccc_0002);
+
+        // Slot 2: pure hair/groom (n_cloth=0, n_other=3 -> w0 = 24)
+        let s2 = 0x60 + 16 + 64;
+        let q2 = 0x380;
+        put_u64(&mut b, s2, 0x9999_aaaa_bbbb_cccc);
+        put_u64(&mut b, s2 + 24, ptr(q2));
+        put_u32(&mut b, q2, 3 << 3);
+        put_u64(&mut b, q2 + 4, 0xdddd_0001);
+        put_u64(&mut b, q2 + 12, 0xdddd_0002);
+        put_u64(&mut b, q2 + 20, 0xdddd_0003);
+
+        let m = parse_dependency_table(&b);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[&0x1111_2222_3333_4444], AssetDeps { cloth_ids: vec![0xaaaa_0001, 0xaaaa_0002], aux_ids: vec![] });
+        assert_eq!(m[&0x5555_6666_7777_8888], AssetDeps { cloth_ids: vec![0xbbbb_0001], aux_ids: vec![0xcccc_0001, 0xcccc_0002] });
+        assert_eq!(m[&0x9999_aaaa_bbbb_cccc], AssetDeps { cloth_ids: vec![], aux_ids: vec![0xdddd_0001, 0xdddd_0002, 0xdddd_0003] });
+    }
+
+    #[test]
+    fn skins_cloth_particles_and_builds_outfit_cloth_glb() {
+        let r = synthetic_cloth_resource();
+        let names = HashMap::from([
+            (crate::meta7a::joaat("GM_Test_Pelvis"), "GM_Test_Pelvis".into()),
+            (crate::meta7a::joaat("BM_Pelvis"), "BM_Pelvis".into()),
+        ]);
+        let c = parse(&r, &names).unwrap();
+        let s = &c.sets[0];
+
+        // Body-shaped GM_Test_Pelvis translates +0.2 m on Z and scales 1.5x uniformly.
+        let bind = glam::Mat4::IDENTITY.to_cols_array();
+        let pose = (glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.2)) * glam::Mat4::from_scale(glam::Vec3::splat(1.5))).to_cols_array();
+        let joints = vec![crate::gltf::Joint { name: "GM_Test_Pelvis".into(), parent: None, bind, pose: Some(pose) }];
+        let skinned = skin_cloth_particles(s, &joints);
+        assert_eq!(skinned.len(), 4);
+        assert!((skinned[0][2] - 0.2).abs() < 1e-5);
+        assert!((skinned[2][0] - 0.15).abs() < 1e-5);
+        assert!((skinned[2][1] - 0.15).abs() < 1e-5);
+        assert!((skinned[2][2] - 0.2).abs() < 1e-5);
+
+        // Build outfit cloth GLB with both cloth piece and sphere + tapered capsule + box colliders.
+        let piece = OutfitClothPiece {
+            garment: "apron_test".into(),
+            source_id: "packs.rpf@1000".into(),
+            positions_rage: skinned,
+            pin_weights: vec![0.0, 0.25, 0.75, 1.0],
+            inv_mass: vec![1600.0; 4],
+            voronoi_areas: vec![0.0025; 4],
+            tris: s.triangles(0),
+            edges: s.edges.iter().filter(|e| !e.is_padding()).flat_map(|e| [e.a as u32, e.b as u32]).collect(),
+            extras: serde_json::json!({"garment": "apron_test"}),
+        };
+        let colliders = vec![
+            OutfitCollider { source: "defaultfemale_fr1_000_bounds".into(), bone: "SKEL_Pelvis".into(), kind: "tapered_capsule", world_rage: bind, r_pos: 0.12, r_neg: 0.10, length: 0.25, bbox: [[-0.12, -0.25, -0.12], [0.12, 0.25, 0.12]] },
+            OutfitCollider { source: "char_bipedbounds_female_apron_test".into(), bone: "SKEL_Spine1".into(), kind: "box", world_rage: bind, r_pos: 0.0, r_neg: 0.0, length: 0.0, bbox: [[-0.1, -0.1, -0.1], [0.1, 0.1, 0.1]] },
+        ];
+        let glb = build_outfit_cloth_glb("test_ped", &[piece], &colliders, serde_json::json!({"ok": true}));
+        assert_eq!(&glb[0..4], b"glTF");
+        let jl = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + jl]).unwrap();
+        let meshes = doc["meshes"].as_array().unwrap();
+        // surface + constraints + 2 collider groups = 4 meshes
+        assert_eq!(meshes.len(), 4);
+        let surf_attrs = &meshes[0]["primitives"][0]["attributes"];
+        assert!(surf_attrs["POSITION"].is_u64());
+        assert!(surf_attrs["NORMAL"].is_u64());
+        assert!(surf_attrs["COLOR_0"].is_u64());
+        assert!(surf_attrs["_PIN_WEIGHT"].is_u64());
+        assert!(surf_attrs["_INV_MASS"].is_u64());
+        assert!(surf_attrs["_VORONOI_AREA"].is_u64());
+        assert_eq!(meshes[1]["primitives"][0]["mode"], 1);
+        assert_eq!(meshes[2]["primitives"][0]["material"], 2);
+        assert_eq!(meshes[3]["primitives"][0]["material"], 2);
     }
 }

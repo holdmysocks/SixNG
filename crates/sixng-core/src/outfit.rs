@@ -1985,6 +1985,32 @@ pub fn export_outfit_lod_with_rig(
     under: &[crate::hairtone::UnderPaint],
     rig: RigMode,
 ) -> Result<serde_json::Value> {
+    export_outfit_lod_full(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, under, rig, None)
+}
+
+/// Full outfit exporter: like [`export_outfit_lod_with_rig`], optionally also
+/// exporting worn garments' `phVerletCloth` soft-body meshes (pin weights,
+/// stretch/shear/bend Verlet constraints, aligned to active `GM_*`/`BM_*` body
+/// shape and `--pose`) plus bone-attached `char_bipedbounds_*` & body collision
+/// capsules when `cloth_out = Some((work_dir, cloth_glb_path))`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_outfit_lod_full(
+    a: &ArchiveInfo,
+    ix: Option<&ArchiveIndex>,
+    parts: &[&Entry],
+    lod: usize,
+    name: &str,
+    out: &Path,
+    o: &ExportOptions,
+    clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)],
+    anim_only: bool,
+    in_place: bool,
+    pose: Option<&crate::pedpose::PedPose>,
+    expr: &[(String, f32)],
+    under: &[crate::hairtone::UnderPaint],
+    rig: RigMode,
+    cloth_out: Option<(&Path, &Path)>,
+) -> Result<serde_json::Value> {
     if parts.is_empty() {
         bail!("no parts selected");
     }
@@ -2129,6 +2155,17 @@ pub fn export_outfit_lod_with_rig(
     let attached = attach_accessories(&mut joints, &groups);
     // the head's jaw shape keys on the teeth, tongue and inner mouth
     let jaw_keys = crate::jawkeys::follow_jaw(&mut groups, &joints);
+    // Snapshot full GM_*/BM_* skeleton before optional `--rig simple` so companion
+    // `--cloth` export preserves exact garment-morph and body-shape alignment.
+    let cloth_joints_snap = if cloth_out.is_some() && !anim_only {
+        let mut cj: Vec<Joint> = joints.iter().map(|j| Joint { name: j.name.clone(), parent: j.parent, bind: j.bind, pose: j.pose }).collect();
+        if let Some(p) = pose.filter(|p| !p.is_zero()) {
+            p.apply_to_joints(&mut cj);
+        }
+        Some(cj)
+    } else {
+        None
+    };
     // Optional `--rig simple`: bake active body-shape / BM_* / GM_* deformation
     // into rest-pose geometry & morph targets, orthonormalize kept SKEL_* bind
     // transforms, and merge all helper weights onto nearest SKEL_* ancestor.
@@ -2307,6 +2344,14 @@ pub fn export_outfit_lod_with_rig(
     if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
         rep["obj"] = serde_json::json!(op);
         rep["mtl"] = serde_json::json!(mp);
+    }
+    if let (Some((work_dir, cloth_path)), Some(ix), Some(cj)) = (cloth_out, ix, cloth_joints_snap.as_ref()) {
+        let part_names: Vec<String> = parts.iter().filter_map(|e| e.name.clone()).collect();
+        match crate::cloth::export_outfit_cloth(main, &ix.entries, work_dir, name, &part_names, cj, cloth_path) {
+            Ok(cr) => rep["cloth"] = cr,
+            Err(e) => warnings.push(format!("--cloth export failed: {e}")),
+        }
+        rep["warnings"] = serde_json::json!(warnings);
     }
     Ok(rep)
 }
