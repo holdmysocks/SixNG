@@ -109,6 +109,7 @@ pub mod timecycle;
 pub mod daylight;
 pub mod water;
 pub mod world;
+pub mod world_env;
 
 pub const INDEX_VERSION: &str = "8";
 

@@ -1064,6 +1064,25 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World environment, atmosphere, rendering, transit, and ground-cover
+    /// configs from `common.rpf`: volumetric fog profiles & placed fog volumes
+    /// (`FogVolumeProfileList` + `CScatteringTransmittance__FogVolumeListData`),
+    /// regional volumetric clouds (`CustomClouds`), `visualsettings.dat`
+    /// rendering/GI/water/rain/lighting parameters, rail/train consists
+    /// (`CTrainConfigs`), procedural ground-cover tags (`CProceduralInfo`),
+    /// biome region tint grid (`RegionTintMap`), scenic view volumes
+    /// (`CScenicViewManager`), parking splines (`CParkingSplines`), sprinklers
+    /// (`Sprinklers__RootData`), and optical diffraction/glint profiles. With -o
+    /// writes `<out>/world_env/{summary.json,fog.json,clouds.json,visualsettings.json,
+    /// trains.json,procedural.json,region_tint.json,scenic_views.json,
+    /// parking_splines.json,sprinklers.json,optical_profiles.json,world_env.geojson}`.
+    WorldEnv {
+        /// Archive (default common).
+        #[arg(default_value = "common")]
+        archive: String,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// Water system export: the water fog atlas (scattering and extinction,
     /// textures.rpf), the water height map and the shoreline wave grid
     /// (levels.rpf), each placed on its 32 x 66 grid of 512 m cells; the
@@ -4237,6 +4256,19 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let sum = sixng_core::scenarios::summarize(&a.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::WorldEnv { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::world_env::decode_archive(&a.path, &entries)?;
+            if let Some(po) = po {
+                let r = sixng_core::world_env::export_dataset(&a.id, &ds, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::world_env::summarize(&a.id, &ds);
                 out.print(&json!({"ok": true, "result": sum}));
             }
         }
