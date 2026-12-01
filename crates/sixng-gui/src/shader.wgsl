@@ -2679,25 +2679,40 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         emissive = emissive + mix(vec3(0.5, 0.015, 0.0), vec3(1.5, 0.32, 0.03), heat) * heat * heat * F.misc.y;
         albedo = albedo * (1.0 - 0.6 * heat);
     }
-    // wet look: darker albedo, glossy up-facing surfaces
-    let wet = F.misc.x * smoothstep(0.3, 0.8, n.y);
-    albedo = albedo * (1.0 - 0.45 * F.misc.x);
-    rough = mix(rough, 0.06, wet);
+    // Retail wetness (standard_pxm:PS_DeferredTextured): upward-facing rain slope
+    // saturate(1.53846 * (n.y - 0.35)), dielectric porosity darkening (porous rough
+    // surfaces darken while smooth metals & clearcoats stay vivid), water-film
+    // roughness drop, and upward-facing puddle normal flattening.
+    let wet_amt = clamp(F.misc.x, 0.0, 1.0);
+    let wet_slope = clamp(1.53846 * (n.y - 0.35), 0.0, 1.0);
+    let wet = wet_amt * wet_slope;
+    let wet_porosity = (1.0 - metal) * smoothstep(0.15, 0.65, rough);
+    let puddle_w = clamp((wet_amt - 0.5) * 2.0, 0.0, 1.0) * smoothstep(0.82, 0.96, n.y) * (1.0 - metal);
+    if (wet_amt > 0.0) {
+        albedo = albedo * mix(1.0, 0.48, wet_amt * (0.25 + 0.75 * wet_porosity));
+        rough = mix(rough, 0.05, max(wet, puddle_w));
+        if (puddle_w > 0.0) {
+            n = safe_norm(mix(n, vec3(0.0, 1.0, 0.0), puddle_w * 0.85), n);
+        }
+    }
 
     let v = safe_norm(F.cam_pos.xyz - i.world, vec3(0.0, 1.0, 0.0));
     let l = safe_norm(F.sun_dir.xyz, vec3(0.0, 1.0, 0.0));
     let h = safe_norm(v + l, n);
     let ndl = max(dot(n, l), 0.0);
     let ndv = max(dot(n, v), 0.001);
-    // Geometric specular anti-aliasing (Tokuyoshi & Kaplanyan): widens GGX roughness
-    // across high-curvature / sub-pixel distant geometry in Map 3D so distant glass
-    // and metallic roofs don't fire single-pixel specular fireflies as the camera moves.
+    // Geometric specular anti-aliasing (Tokuyoshi & Kaplanyan, verified in retail
+    // PS_DeferredTextured): widens GGX roughness across high-curvature / sub-pixel
+    // normal variance so distant glass, metals, and micro-detail don't sparkle.
     let n_dx = dpdx(n);
     let n_dy = dpdy(n);
     var rough_spec = rough;
     if (hdr()) {
         let spec_var = min(0.5 * (dot(n_dx, n_dx) + dot(n_dy, n_dy)), 0.18);
         rough_spec = sqrt(clamp(rough * rough + spec_var, 0.0025, 1.0));
+    } else {
+        let spec_var = min(0.15915494 * (dot(n_dx, n_dx) + dot(n_dy, n_dy)), 0.18);
+        rough_spec = clamp(rough + sqrt(spec_var), 0.04, 1.0);
     }
     // Metal flakes in the base coat: each flake (a cell of a grid in space,
     // its size from the coat record) tilts the base coat's highlight by the
@@ -2742,6 +2757,10 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     if (M.pbr2.z > 0.0 && (M.flags.w & 32u) == 0u) {
         f0 = mix(vec3(M.pbr2.z), albedo, metal);
     }
+    // Wet water-puddle air-water interface F0 = 0.02 (IOR 1.333) on flat upward dielectrics
+    if (puddle_w > 0.0) {
+        f0 = mix(f0, vec3(0.02), puddle_w);
+    }
     // map architectural glazing: low-E coated skyscraper glass reflects ~10% even head-on
     if (hdr() && F.misc3.z > 0.5 && (cls == 5u || cls == 6u)) {
         f0 = vec3(0.10);
@@ -2783,20 +2802,29 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // for them, and skip directional shadow lookup when N.L == 0 (unless skin
     // translucency needs the back-lit sun term).
     let skip_std_lit = cls == 11u || cls == 12u || (hdr() && cls == 8u && F.mode.x == 0u);
-    let is_foliage = hdr() && cls == 3u && albedo.g > albedo.r * 0.98 && albedo.g > albedo.b * 1.12;
+    let is_foliage = cls == 3u && albedo.g > albedo.r * 0.92 && albedo.g > albedo.b * 1.10;
+    let leaf_trans = select(0.0, 0.45, is_foliage);
     let back_ndl = select(0.0, max(dot(-n, l), 0.0), is_foliage);
     var sun_lit = vec3(0.0);
-    if (!skip_std_lit && (ndl > 0.0 || sss_t > 0.0 || back_ndl > 0.0)) {
-        sun_lit = sun_e_n(i.world, n, max(ndl, back_ndl * 0.5), i.clip.xy);
+    if (!skip_std_lit && (ndl > 0.0 || sss_t > 0.0 || back_ndl > 0.0 || leaf_trans > 0.0)) {
+        sun_lit = sun_e_n(i.world, n, max(ndl, max(back_ndl * 0.5, leaf_trans * 0.25)), i.clip.xy);
     }
     var loc_lit = vec3(0.0);
     if (!skip_std_lit) {
         loc_lit = local_e(i.world, n);
     }
-    var direct = (kd * albedo / 3.14159 + spec) * sun_lit * ndl + kd * albedo / 3.14159 * loc_lit;
-    if (back_ndl > 0.0) {
-        // backlit foliage translucency: sun passing through sunlit canopies
-        direct = direct + (kd * albedo / 3.14159) * sun_lit * (back_ndl * 0.28);
+    // Retail TL_PS_PBR_MATERIAL_TRANSLUCENCY (ID 5): front-diffuse energy conservation
+    // (1 - 0.6 * t) plus Henyey-Greenstein backlit forward-scattering phase lobe.
+    let kd_front = kd * (1.0 - 0.6 * leaf_trans);
+    var direct = (kd_front * albedo / 3.14159 + spec) * sun_lit * ndl + kd_front * albedo / 3.14159 * loc_lit;
+    if (leaf_trans > 0.0) {
+        let g_aniso = 0.55;
+        let g = 0.9 * g_aniso;
+        let g2 = g * g;
+        let hg_denom = pow(max(1.0 + g2 + 1.8 * g_aniso * dot(v, l), 0.01), 1.5);
+        let hg_phase = 2.0 + (1.0 - g2) / hg_denom;
+        let trans_lobe = (1.0 / 3.14159265) * leaf_trans * (1.0 - 0.82838 * g_aniso) * hg_phase;
+        direct = direct + (kd * albedo) * sun_lit * (trans_lobe * (0.25 + 0.75 * back_ndl));
     }
     // ped skin translucency, as the game's skin lighting adds it per light
     // (here the sun) to the diffuse light, with no N.L: 0.17182 T (2 + 0.75 /
