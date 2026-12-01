@@ -379,7 +379,7 @@ fn prim(g: &Groom, name: String, k: usize, points: &[[f32; 3]], uv: &[[f32; 2]],
     let mut extras = extras;
     extras["points_per_strand"] = json!(kk);
     extras["strands"] = json!(n);
-    StrandPrim { name, k: kk, positions: pos, uv: uvs, colour: col, attrs: vec![("_WIDTH".into(), width), ("_CLUMP".into(), cl), ("_VARIANT".into(), var)], extras }
+    StrandPrim { name, k: kk, positions: pos, uv: uvs, colour: col, attrs: vec![("_WIDTH".into(), width), ("_CLUMP".into(), cl), ("_VARIANT".into(), var)], transform: None, extras }
 }
 
 /// `extras` with `head_mesh`, `head_uv_set` and `head_uv_error` when the
@@ -746,6 +746,125 @@ pub fn glb_joints(b: &[u8]) -> Vec<(String, [f32; 16])> {
             Some((name, m))
         })
         .collect()
+}
+
+/// Skinning matrix (`world_posed * inverseBindMatrix`, column-major glTF Y-up)
+/// for every joint of a model GLB's first skin. For body-shaped or posed models,
+/// bones whose node hierarchy moves or scales them away from neutral bind pose
+/// (such as `BM_Head` under a character's game body-shape preset) carry their
+/// exact bind-to-posed transform here.
+pub fn glb_joint_skins(b: &[u8]) -> std::collections::HashMap<String, [f32; 16]> {
+    use glam::{Mat4, Quat, Vec3};
+    let Some((doc, bin)) = glb_parts(b) else { return Default::default() };
+    let Some(nodes) = doc["nodes"].as_array() else { return Default::default() };
+    let skin = &doc["skins"][0];
+    let Some(joints) = skin["joints"].as_array() else { return Default::default() };
+    let ibm = glb_floats(&doc, bin, &skin["inverseBindMatrices"]).unwrap_or_default();
+
+    let n = nodes.len();
+    let mut parent = vec![None::<usize>; n];
+    for (pi, node) in nodes.iter().enumerate() {
+        for c in node["children"].as_array().into_iter().flatten() {
+            if let Some(ci) = c.as_u64().map(|x| x as usize).filter(|&ci| ci < n) {
+                parent[ci] = Some(pi);
+            }
+        }
+    }
+    let locals: Vec<Mat4> = nodes
+        .iter()
+        .map(|node| {
+            if let Some(arr) = node["matrix"].as_array().filter(|a| a.len() == 16) {
+                let mut m = [0.0f32; 16];
+                for (dst, v) in m.iter_mut().zip(arr) {
+                    *dst = v.as_f64().unwrap_or(0.0) as f32;
+                }
+                return Mat4::from_cols_array(&m);
+            }
+            let t = node["translation"]
+                .as_array()
+                .filter(|a| a.len() == 3)
+                .map(|a| Vec3::new(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32))
+                .unwrap_or(Vec3::ZERO);
+            let r = node["rotation"]
+                .as_array()
+                .filter(|a| a.len() == 4)
+                .map(|a| Quat::from_xyzw(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32, a[3].as_f64().unwrap_or(1.0) as f32).normalize())
+                .unwrap_or(Quat::IDENTITY);
+            let s = node["scale"]
+                .as_array()
+                .filter(|a| a.len() == 3)
+                .map(|a| Vec3::new(a[0].as_f64().unwrap_or(1.0) as f32, a[1].as_f64().unwrap_or(1.0) as f32, a[2].as_f64().unwrap_or(1.0) as f32))
+                .unwrap_or(Vec3::ONE);
+            Mat4::from_scale_rotation_translation(s, r, t)
+        })
+        .collect();
+
+    let mut worlds: Vec<Option<Mat4>> = vec![None; n];
+    let mut visiting = vec![false; n];
+    fn world_of(i: usize, parent: &[Option<usize>], locals: &[Mat4], worlds: &mut [Option<Mat4>], visiting: &mut [bool]) -> Mat4 {
+        if let Some(w) = worlds[i] {
+            return w;
+        }
+        if visiting[i] {
+            return locals[i];
+        }
+        visiting[i] = true;
+        let w = match parent[i] {
+            Some(p) => world_of(p, parent, locals, worlds, visiting) * locals[i],
+            None => locals[i],
+        };
+        visiting[i] = false;
+        worlds[i] = Some(w);
+        w
+    }
+
+    let mut out = std::collections::HashMap::with_capacity(joints.len());
+    for (i, j) in joints.iter().enumerate() {
+        let Some(ni) = j.as_u64().map(|x| x as usize).filter(|&ni| ni < n) else { continue };
+        let Some(name) = nodes[ni]["name"].as_str() else { continue };
+        let ibm_m = ibm
+            .get(i * 16..i * 16 + 16)
+            .and_then(|s| <[f32; 16]>::try_from(s).ok())
+            .map(|a| Mat4::from_cols_array(&a))
+            .unwrap_or(Mat4::IDENTITY);
+        let skin_m = world_of(ni, &parent, &locals, &mut worlds, &mut visiting) * ibm_m;
+        if skin_m.is_finite() {
+            out.insert(name.to_string(), skin_m.to_cols_array());
+        }
+    }
+    out
+}
+
+/// Select the attachment bone skinning matrix (column-major glTF Y-up) for a
+/// strand piece given its `slot`, groom `bones`, and the model's joint skin
+/// matrices (`glb_joint_skins`). Applies `BM_Head` (or a `*_head` bone) for
+/// head/facial hair, or the sole bone of a single-bone groom; skips multi-bone
+/// full-body/limb grooms (e.g. `body hair`, `leghairfull`) that cannot be
+/// represented by one rigid bone transform. Returns `None` when no matching
+/// bone is posed away from its neutral bind pose (within `1e-4`).
+pub fn piece_skin_transform(
+    slot: &str,
+    bones: &[String],
+    skins: &std::collections::HashMap<String, [f32; 16]>,
+) -> Option<[f32; 16]> {
+    let slot_lc = slot.to_ascii_lowercase();
+    let is_head_slot = matches!(slot_lc.as_str(), "hair" | "brows" | "lashes" | "beard");
+    let has_head_bone = bones.iter().any(|b| b.to_ascii_lowercase().ends_with("_head"));
+    let chosen = if (is_head_slot || has_head_bone) && skins.contains_key("BM_Head") {
+        Some("BM_Head")
+    } else if is_head_slot || has_head_bone {
+        bones
+            .iter()
+            .find(|b| b.to_ascii_lowercase().ends_with("_head") && skins.contains_key(b.as_str()))
+            .map(String::as_str)
+    } else if bones.len() == 1 {
+        bones.first().filter(|b| skins.contains_key(b.as_str())).map(String::as_str)
+    } else {
+        None
+    }?;
+    let m = *skins.get(chosen)?;
+    let mat = glam::Mat4::from_cols_array(&m);
+    (mat.is_finite() && !mat.abs_diff_eq(glam::Mat4::IDENTITY, 1e-4)).then_some(m)
 }
 
 /// One bone-attached body/garment/animal collision piece (`fragphys::body_pieces`)
@@ -1122,5 +1241,46 @@ mod tests {
         let (p2, _) = piece_with_skin(&g, "fur", &Options { guides: false, settle: false, ..Default::default() }, None, Some(&skin), None, None, None, json!({}));
         let c2 = p2[0].colour[0];
         assert!((c2[0] - 0.2).abs() < 1e-5 && (c2[1] - 0.4).abs() < 1e-5 && (c2[2] - 0.6).abs() < 1e-5, "{c2:?}");
+    }
+
+    #[test]
+    fn glb_joint_skins_and_piece_skin_transform_match_body_shape() {
+        use crate::gltf::{mesh_glb_with, GlbOptions, Joint};
+        use glam::{Mat4, Quat, Vec3};
+        // RAGE Z-up skeleton: SKEL_Spine3 -> SKEL_Head (z = 1.55) -> BM_Head (z = 1.55, posed scale 1.08)
+        let spine_bind = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.20)).to_cols_array();
+        let head_bind = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.55)).to_cols_array();
+        let bm_head_pose = Mat4::from_scale_rotation_translation(
+            Vec3::splat(1.08),
+            Quat::IDENTITY,
+            Vec3::new(0.0, 0.0, 1.55),
+        )
+        .to_cols_array();
+        let joints = vec![
+            Joint { name: "SKEL_Spine3".into(), parent: None, bind: spine_bind, pose: None },
+            Joint { name: "SKEL_Head".into(), parent: Some(0), bind: head_bind, pose: None },
+            Joint { name: "BM_Head".into(), parent: Some(1), bind: head_bind, pose: Some(bm_head_pose) },
+        ];
+        let glb = mesh_glb_with("char", &[], &[], &joints, json!({}), &GlbOptions { trs_joints: true, ..Default::default() });
+        let skins = glb_joint_skins(&glb);
+        assert!(skins.contains_key("BM_Head") && skins.contains_key("SKEL_Head") && skins.contains_key("SKEL_Spine3"));
+
+        // BM_Head skinning matrix in glTF Y-up: scale 1.08 about y = 1.55 -> translation y = 1.55 * (1 - 1.08) = -0.124
+        let bm = Mat4::from_cols_array(skins.get("BM_Head").unwrap());
+        let (sc, _, tr) = bm.to_scale_rotation_translation();
+        assert!((sc.x - 1.08).abs() < 1e-4 && (sc.y - 1.08).abs() < 1e-4 && (sc.z - 1.08).abs() < 1e-4, "{sc:?}");
+        assert!(tr.x.abs() < 1e-4 && (tr.y + 0.124).abs() < 1e-4 && tr.z.abs() < 1e-4, "{tr:?}");
+
+        // Head-slot piece with only EarRig/SKEL_Head still selects BM_Head's body-shape skin matrix
+        let got = piece_skin_transform("hair", &["SKEL_Head".into()], &skins).expect("BM_Head skin");
+        assert!(Mat4::from_cols_array(&got).abs_diff_eq(bm, 1e-5));
+        let got_ear = piece_skin_transform("brows", &["EarRig_L_Top".into()], &skins).expect("head slot -> BM_Head");
+        assert!(Mat4::from_cols_array(&got_ear).abs_diff_eq(bm, 1e-5));
+        // Non-head body hair on neutral SKEL_Spine3 gets None (no head scale applied)
+        assert!(piece_skin_transform("body hair", &["SKEL_Spine3".into()], &skins).is_none());
+        // Multi-bone full-body / limb hair never scales the whole body by a single limb bone
+        let mut limb_skins = skins.clone();
+        limb_skins.insert("BM_L_Forearm".into(), bm.to_cols_array());
+        assert!(piece_skin_transform("body hair", &["BM_L_Forearm".into(), "SKEL_Spine3".into()], &limb_skins).is_none());
     }
 }

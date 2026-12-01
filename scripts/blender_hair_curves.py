@@ -31,7 +31,7 @@ import struct
 import sys
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import barycentric_transform, intersect_point_tri_2d
 
@@ -98,10 +98,62 @@ def hair_material(coloured):
     return m
 
 
+# Change of basis from glTF Y-up (x, y, z) to Blender Z-up (x, -z, y)
+_YUP_TO_ZUP = Matrix((
+    (1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, -1.0, 0.0),
+    (0.0, 1.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),
+))
+_ZUP_TO_YUP = _YUP_TO_ZUP.inverted()
+
+
+def _node_local_matrix(node):
+    if "matrix" in node and len(node["matrix"]) == 16:
+        m = node["matrix"]
+        # glTF stores column-major matrices; mathutils.Matrix takes rows
+        return Matrix((
+            (m[0], m[4], m[8], m[12]),
+            (m[1], m[5], m[9], m[13]),
+            (m[2], m[6], m[10], m[14]),
+            (m[3], m[7], m[11], m[15]),
+        ))
+    t = node.get("translation", (0.0, 0.0, 0.0))
+    r = node.get("rotation", (0.0, 0.0, 0.0, 1.0))  # glTF xyzw -> Blender wxyz
+    s = node.get("scale", (1.0, 1.0, 1.0))
+    return Matrix.LocRotScale(Vector(t), Quaternion((r[3], r[0], r[1], r[2])), Vector(s))
+
+
+def _mesh_world_matrices(doc):
+    """Per mesh index, its glTF node's world matrix converted to Blender Z-up."""
+    nodes = doc.get("nodes", [])
+    parents = {}
+    for pi, node in enumerate(nodes):
+        for ci in node.get("children", ()):
+            parents[ci] = pi
+    cache = {}
+
+    def world_gltf(i):
+        if i in cache:
+            return cache[i]
+        m = _node_local_matrix(nodes[i])
+        if i in parents:
+            m = world_gltf(parents[i]) @ m
+        cache[i] = m
+        return m
+
+    out = {}
+    for i, node in enumerate(nodes):
+        if "mesh" in node and node["mesh"] not in out:
+            out[node["mesh"]] = _YUP_TO_ZUP @ world_gltf(i) @ _ZUP_TO_YUP
+    return out
+
+
 def build(path):
     doc, buf = read_glb(path)
+    node_mats = _mesh_world_matrices(doc)
     made = []
-    for mesh in doc["meshes"]:
+    for mi, mesh in enumerate(doc["meshes"]):
         ex = mesh.get("extras", {})
         k = ex.get("points_per_strand")
         prim = mesh["primitives"][0]
@@ -141,6 +193,8 @@ def build(path):
             col, _ = accessor(doc, buf, attrs["COLOR_0"])
             add_attr(cv, "colour", "FLOAT_COLOR", "POINT", col)
         ob = bpy.data.objects.new(mesh["name"], cv)
+        if mi in node_mats:
+            ob.matrix_world = node_mats[mi]
         for key in ("slot", "placeholder", "groom", "grown", "share", "colour_set"):
             if key in ex:
                 ob[key] = ex[key] if not isinstance(ex[key], (list, dict)) else json.dumps(ex[key])
@@ -158,72 +212,109 @@ def head_mesh():
     return best
 
 
-def surface_uvs(ob, head):
-    """The head mesh's UV under each strand root (nearest point on it)."""
-    me = head.data
+def _evaluated_head(head):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    ev = head.evaluated_get(depsgraph)
+    me = ev.to_mesh()
     me.calc_loop_triangles()
-    mw = head.matrix_world
-    tris = me.loop_triangles
-    bvh = BVHTree.FromPolygons([mw @ v.co for v in me.vertices], [t.vertices[:] for t in tris])
-    uvl = me.uv_layers[0].data
-    cv = ob.data
-    pos = cv.attributes["position"].data
-    out = []
-    for c in cv.curves:
-        loc, _, idx, _ = bvh.find_nearest(ob.matrix_world @ pos[c.first_point_index].vector)
-        if idx is None:
-            out += (0.0, 0.0)
-            continue
-        t = tris[idx]
-        vs = [mw @ me.vertices[v].co for v in t.vertices]
-        us = [Vector((uvl[lp].uv.x, uvl[lp].uv.y, 0.0)) for lp in t.loops]
-        uv = barycentric_transform(loc, *vs, *us)
-        out += (uv.x, uv.y)
-    return out
+    return ev, me, ev.matrix_world.copy()
+
+
+def surface_uvs(ob, head):
+    """The head mesh's UV under each strand root (nearest point on the evaluated head)."""
+    ev, me, mw = _evaluated_head(head)
+    try:
+        tris = me.loop_triangles
+        bvh = BVHTree.FromPolygons([mw @ v.co for v in me.vertices], [t.vertices[:] for t in tris])
+        uvl = me.uv_layers[0].data
+        cv = ob.data
+        pos = cv.attributes["position"].data
+        out = []
+        for c in cv.curves:
+            loc, _, idx, _ = bvh.find_nearest(ob.matrix_world @ pos[c.first_point_index].vector)
+            if idx is None:
+                out += (0.0, 0.0)
+                continue
+            t = tris[idx]
+            vs = [mw @ me.vertices[v].co for v in t.vertices]
+            us = [Vector((uvl[lp].uv.x, uvl[lp].uv.y, 0.0)) for lp in t.loops]
+            uv = barycentric_transform(loc, *vs, *us)
+            out += (uv.x, uv.y)
+        return out
+    finally:
+        ev.to_mesh_clear()
 
 
 def uv_misplacement(ob, head, layer, uv, samples=100):
-    """Median distance (metres) from sample strand roots to the head point
-    their UV names in `layer`; large where the UV set overlaps itself."""
-    me = head.data
-    me.calc_loop_triangles()
-    uvl = me.uv_layers[layer].data
-    mw = head.matrix_world
-    tris = []
-    for t in me.loop_triangles:
-        q = [uvl[lp].uv.copy() for lp in t.loops]
-        tris.append((q, t.vertices, min(u.x for u in q), max(u.x for u in q), min(u.y for u in q), max(u.y for u in q)))
-    cv = ob.data
-    pos = cv.attributes["position"].data
-    d = []
-    for i in range(0, len(cv.curves), max(1, len(cv.curves) // samples)):
-        u = Vector((uv[2 * i], uv[2 * i + 1]))
-        root = ob.matrix_world @ pos[cv.curves[i].first_point_index].vector
-        for q, vs, x0, x1, y0, y1 in tris:
-            if x0 <= u.x <= x1 and y0 <= u.y <= y1 and intersect_point_tri_2d(u, q[0], q[1], q[2]):
-                at = barycentric_transform(u.to_3d(), *[w.to_3d() for w in q], *[mw @ me.vertices[v].co for v in vs])
-                d.append((at - root).length)
-                break
-        else:
-            d.append(float("inf"))
-    d.sort()
-    return d[len(d) // 2] if d else float("inf")
+    """Median distance (metres) from sample strand roots to the evaluated head
+    point their UV names in `layer`; large where the UV set overlaps itself."""
+    ev, me, mw = _evaluated_head(head)
+    try:
+        uvl = me.uv_layers[layer].data
+        tris = []
+        for t in me.loop_triangles:
+            q = [uvl[lp].uv.copy() for lp in t.loops]
+            tris.append((q, t.vertices, min(u.x for u in q), max(u.x for u in q), min(u.y for u in q), max(u.y for u in q)))
+        cv = ob.data
+        pos = cv.attributes["position"].data
+        d = []
+        for i in range(0, len(cv.curves), max(1, len(cv.curves) // samples)):
+            u = Vector((uv[2 * i], uv[2 * i + 1]))
+            root = ob.matrix_world @ pos[cv.curves[i].first_point_index].vector
+            for q, vs, x0, x1, y0, y1 in tris:
+                if x0 <= u.x <= x1 and y0 <= u.y <= y1 and intersect_point_tri_2d(u, q[0], q[1], q[2]):
+                    at = barycentric_transform(u.to_3d(), *[w.to_3d() for w in q], *[mw @ me.vertices[v].co for v in vs])
+                    d.append((at - root).length)
+                    break
+            else:
+                d.append(float("inf"))
+        d.sort()
+        return d[len(d) // 2] if d else float("inf")
+    finally:
+        ev.to_mesh_clear()
+
+
+def _pick_bone(ex, arm):
+    """Choose the armature bone a hair piece rides on. Prefer `BM_Head` for head
+    and facial hair so body-shape head scale/translation follows the head mesh;
+    return `None` for multi-bone non-head grooms (e.g. full-body or leg hair)
+    so a single limb bone's body-shape scale is not applied to the whole body."""
+    bones = arm.data.bones
+    named = [b for b in ex.get("bones", []) if b in bones]
+    slot = (ex.get("slot") or "").lower()
+    is_head_slot = slot in ("hair", "brows", "lashes", "beard")
+    has_head_bone = any(b.lower().endswith("_head") for b in named)
+    if (is_head_slot or has_head_bone) and "BM_Head" in bones:
+        return "BM_Head"
+    if is_head_slot or has_head_bone:
+        return next((b for b in named if b.lower().endswith("_head")), None)
+    return named[0] if len(named) == 1 else None
 
 
 def attach(made):
     arm = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
-    for ob, ex in made:
-        head = bpy.data.objects.get(ex.get("head_mesh", "")) or head_mesh()
-        world = ob.matrix_world.copy()
-        if arm is not None:
-            # the groom's head bone where it names one, else its first bone the armature has
-            named = [b for b in ex.get("bones", []) if b in arm.data.bones]
-            bone = next((b for b in named if b.lower().endswith("_head")), named[0] if named else None)
+    if arm is not None:
+        for ob, ex in made:
+            bone = _pick_bone(ex, arm)
             ob.parent = arm
             if bone:
                 ob.parent_type = "BONE"
                 ob.parent_bone = bone
-            ob.matrix_world = world
+                # Compute parent inverse from the bone's REST matrix (not its current
+                # posed matrix) so Pose Mode transforms — including game preset
+                # body-shape head scaling on BM_Head, --pose, and animation clips —
+                # scale and translate the rest-space hair curves in lockstep with
+                # the skinned head mesh.
+                b = arm.data.bones[bone]
+                rest_parent = b.matrix_local @ Matrix.Translation((0.0, b.length, 0.0))
+                ob.matrix_parent_inverse = rest_parent.inverted()
+                ob.matrix_basis = Matrix.Identity(4)
+            else:
+                ob.matrix_parent_inverse = Matrix.Identity(4)
+                ob.matrix_basis = Matrix.Identity(4)
+        bpy.context.view_layer.update()
+    for ob, ex in made:
+        head = bpy.data.objects.get(ex.get("head_mesh", "")) or head_mesh()
         if head is not None and head.data.uv_layers:
             ob.data.surface = head
             layers = head.data.uv_layers
@@ -268,8 +359,9 @@ def main(argv):
     bpy.context.scene.collection.children.link(guides)
     for ob, ex in made:
         (guides if ex.get("guides") else coll).objects.link(ob)
-        ob.hide_render = ob.hide_viewport = bool(ex.get("guides"))
     attach(made)
+    for ob, ex in made:
+        ob.hide_render = ob.hide_viewport = bool(ex.get("guides"))
     strands = sum(len(ob.data.curves) for ob, ex in made if not ex.get("guides"))
     print(f"hair curves: {len(made)} objects, {strands} strands")
     if save:

@@ -2619,6 +2619,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     // the head as written, to find which of its UV sets the root UVs are in
                     let model = std::fs::read(&first_glb).ok();
                     let head = model.as_deref().and_then(sixng_core::hairexport::head_from_glb);
+                    // body-shape / pose skinning transforms of the model's bones, placed on each hair node
+                    let joint_skins = model.as_deref().map(sixng_core::hairexport::glb_joint_skins).unwrap_or_default();
                     // animal fur blends strand colour tables with the animal's baked skin colours
                     let skin_tint = if animal { model.as_deref().and_then(sixng_core::hairexport::SkinTint::from_glb) } else { None };
                     // a hat of the outfit: the scalp hair is pressed under it, as in the viewer
@@ -2661,7 +2663,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             if let (Some(n), Some(_)) = (pset, params) {
                                 ex["param_set"] = json!(format!("{n:08x}"));
                             }
-                            let (p, mut sum) = sixng_core::hairexport::piece_with_skin(
+                            let (mut p, mut sum) = sixng_core::hairexport::piece_with_skin(
                                 &g,
                                 &name,
                                 &o,
@@ -2672,6 +2674,11 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 hat.as_ref().filter(|_| slot == "hair"),
                                 ex,
                             );
+                            if let Some(xform) = sixng_core::hairexport::piece_skin_transform(slot, &bones, &joint_skins) {
+                                for sp in &mut p {
+                                    sp.transform = Some(xform);
+                                }
+                            }
                             sum["head_uv_set"] = json!(uv_set);
                             sum["colour_set"] = json!(colour.as_ref().map(|c| format!("{:08x}", c.1)));
                             sum["slot"] = json!(slot);

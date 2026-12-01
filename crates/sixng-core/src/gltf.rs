@@ -1219,6 +1219,9 @@ pub fn lines_glb(name: &str, positions: &[[f32; 3]], width: &[f32], uv: &[[f32; 
 /// points each, strand-major (RAGE space). `uv` (TEXCOORD_0), `colour`
 /// (COLOR_0, linear RGBA) and every `attrs` entry (custom attributes,
 /// names starting with `_`) hold one value per point when not empty.
+/// When `transform` is `Some`, it is a column-major glTF Y-up 4×4 matrix
+/// placed on the piece's glTF node (e.g. the attachment bone's body-shape
+/// skinning transform) while `positions` stay in neutral bind space.
 pub struct StrandPrim {
     pub name: String,
     pub k: usize,
@@ -1226,6 +1229,7 @@ pub struct StrandPrim {
     pub uv: Vec<[f32; 2]>,
     pub colour: Vec<[f32; 4]>,
     pub attrs: Vec<(String, Vec<f32>)>,
+    pub transform: Option<[f32; 16]>,
     pub extras: Value,
 }
 
@@ -1258,7 +1262,33 @@ pub fn strands_glb(name: &str, prims: &[StrandPrim], extras: Value) -> Vec<u8> {
         }
         let li = b.indices(&seg);
         meshes.push(json!({"name": p.name, "primitives": [{"attributes": attrs, "indices": li, "mode": 1}], "extras": p.extras}));
-        nodes.push(json!({"name": p.name, "mesh": meshes.len() - 1, "extras": p.extras}));
+        let mut node = json!({"name": p.name, "mesh": meshes.len() - 1, "extras": p.extras});
+        if let Some(m) = p.transform {
+            let mat = glam::Mat4::from_cols_array(&m);
+            let (sc, rot, tr) = mat.to_scale_rotation_translation();
+            let valid_trs = sc.is_finite()
+                && rot.is_finite()
+                && tr.is_finite()
+                && sc.x > 1e-6
+                && sc.y > 1e-6
+                && sc.z > 1e-6
+                && glam::Mat4::from_scale_rotation_translation(sc, rot, tr).abs_diff_eq(mat, 1e-4);
+            if valid_trs {
+                if tr.length_squared() > 1e-12 {
+                    node["translation"] = json!(tr.to_array());
+                }
+                let q = rot.normalize();
+                if (q.w.abs() - 1.0).abs() > 1e-6 || q.xyz().length_squared() > 1e-12 {
+                    node["rotation"] = json!([q.x, q.y, q.z, q.w]);
+                }
+                if (sc - glam::Vec3::ONE).length_squared() > 1e-10 {
+                    node["scale"] = json!(sc.to_array());
+                }
+            } else {
+                node["matrix"] = json!(m);
+            }
+        }
+        nodes.push(node);
     }
     let n = nodes.len();
     nodes.push(json!({"name": name, "children": (0..n).collect::<Vec<_>>()}));
@@ -1404,5 +1434,47 @@ mod tests {
         assert_eq!(ws.len(), 2);
         assert!(ws[0].abs() < 1e-6);
         assert!((ws[1] - 0.65).abs() < 1e-5);
+    }
+
+    #[test]
+    fn strands_glb_emits_node_transform_when_set() {
+        let m = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::splat(1.08),
+            glam::Quat::IDENTITY,
+            glam::Vec3::new(0.0, -0.0444, -0.0012),
+        )
+        .to_cols_array();
+        let prims = vec![
+            StrandPrim {
+                name: "hair_shaped".into(),
+                k: 2,
+                positions: vec![[0.0, 0.0, 1.6], [0.0, 0.0, 1.7]],
+                uv: vec![[0.5, 0.5]; 2],
+                colour: vec![],
+                attrs: vec![],
+                transform: Some(m),
+                extras: json!({"slot": "hair"}),
+            },
+            StrandPrim {
+                name: "hair_neutral".into(),
+                k: 2,
+                positions: vec![[0.0, 0.0, 1.6], [0.0, 0.0, 1.7]],
+                uv: vec![[0.5, 0.5]; 2],
+                colour: vec![],
+                attrs: vec![],
+                transform: None,
+                extras: json!({"slot": "hair"}),
+            },
+        ];
+        let glb = strands_glb("test_hair", &prims, json!({}));
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let n0 = &doc["nodes"][0];
+        let sc: Vec<f64> = n0["scale"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let tr: Vec<f64> = n0["translation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert!((sc[0] - 1.08).abs() < 1e-5 && (sc[1] - 1.08).abs() < 1e-5 && (sc[2] - 1.08).abs() < 1e-5, "{sc:?}");
+        assert!(tr[0].abs() < 1e-5 && (tr[1] + 0.0444).abs() < 1e-5 && (tr[2] + 0.0012).abs() < 1e-5, "{tr:?}");
+        let n1 = &doc["nodes"][1];
+        assert!(n1.get("scale").is_none() && n1.get("translation").is_none() && n1.get("matrix").is_none());
     }
 }
