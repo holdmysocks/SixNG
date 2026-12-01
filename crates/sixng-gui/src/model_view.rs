@@ -6079,7 +6079,14 @@ impl ModelView {
                 };
             }
         });
-        ui.label(egui::RichText::new(&self.status).small());
+        if self.status.starts_with("error:") {
+            ui.colored_label(
+                egui::Color32::from_rgb(245, 130, 110),
+                egui::RichText::new(&self.status).small(),
+            );
+        } else {
+            ui.label(egui::RichText::new(&self.status).small());
+        }
         ui.separator();
 
         if self.show_picker {
@@ -6532,6 +6539,91 @@ impl ModelView {
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
+        // Never leave the 3D viewport silently blank when loading, failed, or empty.
+        if self.gpu.is_none() && rect.width() > 140.0 && rect.height() > 80.0 {
+            let (title, detail, accent) = if self.loading {
+                let q = self.query.trim();
+                (
+                    "Loading model…".to_string(),
+                    if q.is_empty() {
+                        String::new()
+                    } else {
+                        q.to_string()
+                    },
+                    egui::Color32::from_gray(230),
+                )
+            } else if self.status.starts_with("error:") {
+                (
+                    "Could not load model".to_string(),
+                    format!(
+                        "{}\n\nCheck Settings → Game folder / Work folder and ensure the archives are indexed.",
+                        self.status
+                    ),
+                    egui::Color32::from_rgb(245, 130, 110),
+                )
+            } else if self.loaded.is_none() {
+                (
+                    "No model loaded".to_string(),
+                    "Pick a model from the list on the left, or drop a .glb file here.".to_string(),
+                    egui::Color32::from_gray(215),
+                )
+            } else {
+                (String::new(), String::new(), egui::Color32::TRANSPARENT)
+            };
+            if !title.is_empty() {
+                let max_w = (rect.width() - 48.0).clamp(160.0, 560.0);
+                let title_galley = ui.painter().layout(
+                    title,
+                    egui::FontId::proportional(16.0),
+                    accent,
+                    max_w,
+                );
+                let detail_galley = if detail.is_empty() {
+                    None
+                } else {
+                    Some(ui.painter().layout(
+                        detail,
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::from_gray(210),
+                        max_w,
+                    ))
+                };
+                let pad = egui::vec2(18.0, 14.0);
+                let gap = if detail_galley.is_some() { 6.0 } else { 0.0 };
+                let box_w = title_galley
+                    .size()
+                    .x
+                    .max(detail_galley.as_ref().map_or(0.0, |g| g.size().x))
+                    + pad.x * 2.0;
+                let box_h = title_galley.size().y
+                    + gap
+                    + detail_galley.as_ref().map_or(0.0, |g| g.size().y)
+                    + pad.y * 2.0;
+                let card = egui::Rect::from_center_size(rect.center(), egui::vec2(box_w, box_h));
+                ui.painter()
+                    .rect_filled(card, 8.0, egui::Color32::from_black_alpha(175));
+                ui.painter().rect_stroke(
+                    card,
+                    8.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(40)),
+                    egui::StrokeKind::Inside,
+                );
+                let mut y = card.min.y + pad.y;
+                ui.painter().galley(
+                    egui::pos2(card.center().x - title_galley.size().x * 0.5, y),
+                    title_galley.clone(),
+                    accent,
+                );
+                if let Some(dg) = detail_galley {
+                    y += title_galley.size().y + gap;
+                    ui.painter().galley(
+                        egui::pos2(card.center().x - dg.size().x * 0.5, y),
+                        dg,
+                        egui::Color32::from_gray(210),
+                    );
+                }
+            }
+        }
         // joint labels
         if self.show_skeleton && self.joint_labels {
             if let Some(l) = &self.loaded {

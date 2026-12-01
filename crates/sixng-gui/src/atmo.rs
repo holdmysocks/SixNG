@@ -1081,6 +1081,13 @@ impl Atmosphere {
         p.dispatch_workgroups(1, 1, 1);
     }
 
+    /// Drop cached post-process bind groups so the next `post` / `post_viewer`
+    /// call rebinds against a newly recreated HDR resolve target (for example,
+    /// when `Renderer3D::ensure_target` recreates targets at the same size).
+    pub fn invalidate_post(&mut self) {
+        self.post = None;
+    }
+
     fn ensure_post(&mut self, device: &wgpu::Device, hdr: &wgpu::TextureView, size: [u32; 2]) {
         if self.post.as_ref().map(|p| p.size == size).unwrap_or(false) {
             return;

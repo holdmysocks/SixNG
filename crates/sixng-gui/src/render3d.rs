@@ -563,6 +563,14 @@ impl Camera {
         }
     }
     pub fn frame_bbox(&mut self, lo: Vec3, hi: Vec3) {
+        if !lo.is_finite() || !hi.is_finite() || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            self.target = Vec3::ZERO;
+            self.dist = 4.0;
+            self.near = 0.01;
+            self.far = 1000.0;
+            self.eye = self.eye();
+            return;
+        }
         self.target = (lo + hi) * 0.5;
         let r = ((hi - lo).length() * 0.5).max(0.1);
         self.dist = r / (self.fov * 0.5).tan() * 1.1;
@@ -1475,16 +1483,36 @@ pub fn tex_upload(device: &wgpu::Device, queue: &wgpu::Queue, img: &glb::Image, 
     Tex::own(tex_rgba(device, queue, img))
 }
 
+/// Whether `HDR_FMT` (`Rgba16Float`) format features support 4x MSAA
+/// rendering + resolve + linear filtering for the Model Viewer HDR post-process path.
+pub(crate) fn hdr_msaa_features_ok(features: wgpu::TextureFormatFeatures) -> bool {
+    let usages = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    let flags = wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+        | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE
+        | wgpu::TextureFormatFeatureFlags::FILTERABLE;
+    features.allowed_usages.contains(usages) && features.flags.contains(flags)
+}
+
+fn hdr_msaa_supported(adapter: &wgpu::Adapter) -> bool {
+    hdr_msaa_features_ok(adapter.get_texture_format_features(crate::atmo::HDR_FMT))
+}
+
 impl Renderer3D {
     pub fn new(rs: &egui_wgpu::RenderState) -> Self {
         Self::new_with(rs, false, false, false)
     }
 
     /// The model viewer's renderer: HDR linear target with soft-knee emissive
-    /// bloom + ACES 1.3 RGC post-process, and the sun shadow map on
-    /// (SIXNG_SHADOWS=0 turns shadows off; SIXNG_BLOOM=0 disables bloom).
+    /// bloom + ACES 1.3 RGC post-process (falling back cleanly to sRGB
+    /// `COLOR_FMT` if the adapter does not advertise `Rgba16Float` 4x MSAA),
+    /// and the sun shadow map on (SIXNG_SHADOWS=0 turns shadows off;
+    /// SIXNG_BLOOM=0 disables bloom).
     pub fn new_viewer(rs: &egui_wgpu::RenderState) -> Self {
-        Self::new_with(rs, false, true, true)
+        let postfx = hdr_msaa_supported(&rs.adapter);
+        if !postfx {
+            eprintln!("[viewer] Rgba16Float 4x MSAA unsupported on this adapter; falling back to sRGB target");
+        }
+        Self::new_with(rs, false, true, postfx)
     }
 
     /// The 3D map's renderer: HDR frame with the game's sky, light and
@@ -3816,7 +3844,11 @@ impl Renderer3D {
         }
         // Release the old MSAA / HDR / depth targets before allocating the new
         // ones so fullscreen / ultrawide resizes do not momentarily double VRAM.
+        // Drop cached post-process bind groups too: if targets are recreated at
+        // the same size (e.g. toggling accumulate or FG 2x), `atmo.post` must
+        // rebind to the new `resolve_view` instead of sampling the old dropped one.
         let prev_egui_id = self.target.take().map(|t| t.egui_id);
+        self.atmo.invalidate_post();
         self.accum_n = 0;
         self.frame_gen_state.reset();
         let device = &rs.device;
@@ -6365,5 +6397,48 @@ mod cull_tests {
         aniso.shader_hash = "7d49797c".into();
         let au = super::build_mat_uniform(&aniso, [1.0; 4]);
         assert!((au.pbr4[0] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hdr_msaa_capability_gate_requires_attachment_msaa4_resolve_and_filtering() {
+        use eframe::egui_wgpu::wgpu::{TextureFormatFeatureFlags as F, TextureFormatFeatures, TextureUsages as U};
+        let full_u = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
+        let full_f = F::MULTISAMPLE_X4 | F::MULTISAMPLE_RESOLVE | F::FILTERABLE;
+        assert!(super::hdr_msaa_features_ok(TextureFormatFeatures {
+            allowed_usages: full_u,
+            flags: full_f,
+        }));
+        assert!(!super::hdr_msaa_features_ok(TextureFormatFeatures {
+            allowed_usages: U::TEXTURE_BINDING,
+            flags: full_f,
+        }));
+        assert!(!super::hdr_msaa_features_ok(TextureFormatFeatures {
+            allowed_usages: full_u,
+            flags: F::MULTISAMPLE_RESOLVE | F::FILTERABLE,
+        }));
+        assert!(!super::hdr_msaa_features_ok(TextureFormatFeatures {
+            allowed_usages: full_u,
+            flags: F::MULTISAMPLE_X4 | F::FILTERABLE,
+        }));
+        assert!(!super::hdr_msaa_features_ok(TextureFormatFeatures {
+            allowed_usages: full_u,
+            flags: F::MULTISAMPLE_X4 | F::MULTISAMPLE_RESOLVE,
+        }));
+    }
+
+    #[test]
+    fn camera_frame_bbox_guards_non_finite_and_inverted_bounds() {
+        let mut cam = super::Camera::default();
+        cam.frame_bbox(glam::Vec3::splat(f32::NAN), glam::Vec3::ONE);
+        assert!(cam.target.is_finite() && cam.dist.is_finite() && cam.eye.is_finite());
+        assert_eq!(cam.target, glam::Vec3::ZERO);
+
+        cam.frame_bbox(glam::Vec3::splat(2.0), glam::Vec3::splat(-1.0));
+        assert_eq!(cam.target, glam::Vec3::ZERO);
+        assert!((cam.dist - 4.0).abs() < 1e-5);
+
+        cam.frame_bbox(glam::Vec3::new(-1.0, 0.0, -2.0), glam::Vec3::new(1.0, 2.0, 2.0));
+        assert_eq!(cam.target, glam::Vec3::new(0.0, 1.0, 0.0));
+        assert!(cam.dist > 1.0 && cam.dist.is_finite());
     }
 }

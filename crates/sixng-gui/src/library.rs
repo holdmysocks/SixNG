@@ -237,6 +237,14 @@ fn text_clipped(ui: &egui::Ui, pos: egui::Pos2, text: &str, font: egui::FontId, 
     ui.painter().galley(pos, galley, color);
 }
 
+fn item_preview_placeholder(pending: bool) -> &'static str {
+    if pending {
+        "Rendering preview…"
+    } else {
+        "No preview — click Open in 3D viewer"
+    }
+}
+
 fn cat_label(c: Cat) -> &'static str {
     CATS.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or("?")
 }
@@ -705,6 +713,14 @@ impl Library {
                 }
                 None => {
                     ui.painter().rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+                    let msg = item_preview_placeholder(self.thumbs.is_pending(id));
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        msg,
+                        egui::FontId::proportional(13.0),
+                        ui.visuals().weak_text_color(),
+                    );
                 }
             }
             ui.vertical(|ui| {
@@ -1035,5 +1051,11 @@ mod query_tests {
             false,
         );
         assert!(!def_args.iter().any(|x| x == "--no-lights" || x == "--no-textures" || x == "--portals" || x == "--collision" || x == "--probes"));
+    }
+
+    #[test]
+    fn item_preview_placeholder_explains_pending_and_missing_states() {
+        assert!(item_preview_placeholder(true).contains("Rendering"));
+        assert!(item_preview_placeholder(false).contains("Open in 3D viewer"));
     }
 }
