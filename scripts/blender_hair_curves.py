@@ -1,39 +1,48 @@
 """Make Blender hair curves of strand GLBs written by `sixng outfit --hair`
 (or `sixng grooms --full`, one file per groom).
 
-    blender --python scripts/blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--save <file.blend>]
+    blender --python scripts/blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--save <file.blend>] [--no-surface-deform]
 
 Each strand piece of the GLB becomes one hair curves object with these
 attributes:
 
 - `radius` (point): half the strand's width,
 - `root_uv` (curve): the root UV the groom stores, a coordinate in one of
-  the head mesh's UV sets (the GLB names it per piece: `head_uv_set`),
+  the surface mesh's UV sets (the GLB names it per piece: `head_uv_set`),
 - `surface_uv_coordinate` (curve, with --model): the same root UV, with
   that UV set as the object's surface UV map, for Blender's hair tools
   (pieces whose set was not found, or where it overlaps itself under the
-  roots, get the head's first UV map under each root instead),
+  roots, get the surface's first UV map under each root instead),
 - `clump` (curve, int): the strand's clump (1-based; 0 = not in a clump),
 - `variant` (curve, int): the strand's colour variant (0-3),
 - `colour` (point, when the GLB has COLOR_0): the strand's colour, linear
   RGB; such pieces get a hair material that uses it.
 
 Guide strands (`<piece>_guides`) come in hidden, in a collection of their
-own, for restyling. With --model the model GLB is imported first. Each hair
-object is then parented to the armature bone the groom names, and to the
-head mesh as its surface (so Blender's hair tools and the "Deform Curves on
-Surface" node can use it). Run it from Blender's Scripting tab as well:
-set ARGS below.
+own, for restyling. With --model the model GLB is imported first. Human head
+pieces (`hair`, `brows`, `lashes`, `beard`) are parented to the head bone
+(`BM_Head` / `SKEL_Head`) with its rest-pose inverse so body-shape scaling,
+poses, and animation clips move them in lockstep with the head mesh. Multi-bone
+animal fur (`fur body`, `fur head`) and human body hair are bound to their
+nearest skin mesh via `rest_position` and Blender's "Deform Curves on Surface"
+Geometry Nodes modifier so posing or animating any bone deforms the fur cleanly
+(pass `--no-surface-deform` to keep static attachment). Run it from Blender's
+Scripting tab as well: set ARGS below.
 """
 
 import json
 import struct
 import sys
 
-import bpy
-from mathutils import Matrix, Quaternion, Vector
-from mathutils.bvhtree import BVHTree
-from mathutils.geometry import barycentric_transform, intersect_point_tri_2d
+try:
+    import bpy
+    from mathutils import Matrix, Quaternion, Vector
+    from mathutils.bvhtree import BVHTree
+    from mathutils.geometry import barycentric_transform, intersect_point_tri_2d
+except ImportError:  # allow pure-Python unit tests outside Blender
+    bpy = None
+    Matrix = Quaternion = Vector = BVHTree = None
+    barycentric_transform = intersect_point_tri_2d = None
 
 # when run from the Scripting tab: ["<hair.glb>", "--model", "<model.glb>"]
 ARGS = []
@@ -99,13 +108,16 @@ def hair_material(coloured):
 
 
 # Change of basis from glTF Y-up (x, y, z) to Blender Z-up (x, -z, y)
-_YUP_TO_ZUP = Matrix((
-    (1.0, 0.0, 0.0, 0.0),
-    (0.0, 0.0, -1.0, 0.0),
-    (0.0, 1.0, 0.0, 0.0),
-    (0.0, 0.0, 0.0, 1.0),
-))
-_ZUP_TO_YUP = _YUP_TO_ZUP.inverted()
+if Matrix is not None:
+    _YUP_TO_ZUP = Matrix((
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, 0.0, -1.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0, 1.0),
+    ))
+    _ZUP_TO_YUP = _YUP_TO_ZUP.inverted()
+else:
+    _YUP_TO_ZUP = _ZUP_TO_YUP = None
 
 
 def _node_local_matrix(node):
@@ -203,13 +215,165 @@ def build(path):
     return made
 
 
+_NON_SKIN_TOKENS = (
+    "eyes", "_eye_", "eye_0", "eyecap", "teeth", "tongue",
+    "feather", "_fur_", "icosphere", "hair", "brows", "lashes", "beard",
+)
+_HEAD_SLOTS = ("hair", "brows", "lashes", "beard")
+_BODY_HAIR_TOKENS = ("body hair", "bodyhair", "leghair", "armhair", "chesthair", "genitalhair")
+_BODY_BONE_PREFIXES = (
+    "skel_spine", "skel_pelvis", "skel_l_thigh", "skel_r_thigh",
+    "skel_l_calf", "skel_r_calf", "skel_l_upperarm", "skel_r_upperarm",
+    "skel_l_forearm", "skel_r_forearm", "skel_l_clavicle", "skel_r_clavicle",
+    "skel_tail", "facial_c_snout", "mh_l_bum", "mh_r_butt",
+)
+
+
+def is_skin_mesh_name(name):
+    """True when a Blender mesh object name looks like a body/head skin surface
+    rather than eyes, teeth, tongue, feather cards, fur placeholders, or probes."""
+    low = (name or "").lower()
+    if low in ("icosphere", "sphere", "cube", "plane"):
+        return False
+    return not any(tok in low for tok in _NON_SKIN_TOKENS)
+
+
+def is_surface_deform_piece(ex, named_bones, arm_bones):
+    """True when a hair/fur piece spans multiple deforming bones (animal fur or
+    human body/limb hair) and should deform via Blender's `Deform Curves on
+    Surface` modifier on its skin mesh rather than a single rigid bone."""
+    slot = (ex.get("slot") or "").lower()
+    if slot in _HEAD_SLOTS:
+        return False
+    if slot.startswith("fur"):
+        return len(named_bones) > 1 or bool(arm_bones)
+    if any(tok in slot for tok in _BODY_HAIR_TOKENS):
+        return True
+    if len(named_bones) <= 1:
+        return False
+    # Standalone groom export (`sixng grooms --full`, no slot): detect multi-bone
+    # animal fur or body hair when the armature has no human `BM_Head` or the
+    # groom spans spine/limb/tail/snout bones.
+    has_bm_head = "BM_Head" in arm_bones
+    if not has_bm_head:
+        return True
+    return any(b.lower().startswith(_BODY_BONE_PREFIXES) for b in named_bones)
+
+
+def pick_bone_name(ex, arm_bones):
+    """Choose the armature bone a rigid hair piece rides on. Prefer `BM_Head`
+    for head and facial hair so body-shape head scale/translation follows the
+    head mesh; return `None` for multi-bone non-head grooms."""
+    named = [b for b in ex.get("bones", []) if b in arm_bones]
+    slot = (ex.get("slot") or "").lower()
+    is_head_slot = slot in _HEAD_SLOTS
+    has_head_bone = any(b.lower().endswith("_head") for b in named)
+    if is_surface_deform_piece(ex, named, arm_bones):
+        return None
+    if (is_head_slot or has_head_bone) and "BM_Head" in arm_bones:
+        return "BM_Head"
+    if is_head_slot or has_head_bone:
+        return next((b for b in named if b.lower().endswith("_head")), "SKEL_Head" if "SKEL_Head" in arm_bones else None)
+    return named[0] if len(named) == 1 else None
+
+
 def head_mesh():
     best = None
     for ob in bpy.data.objects:
-        if ob.type == "MESH" and ("_head_" in ob.name or ob.name.startswith("head_")) and "eyes" not in ob.name:
+        low = ob.name.lower()
+        if ob.type == "MESH" and ("_head_" in low or low.startswith("head_")) and is_skin_mesh_name(ob.name):
             if best is None or len(ob.data.vertices) > len(best.data.vertices):
                 best = ob
     return best
+
+
+def _skin_mesh_candidates(arm):
+    """Candidate skin meshes with UV layers (preferring meshes rigged to `arm`)."""
+    all_skin = [
+        o for o in bpy.data.objects
+        if o.type == "MESH" and o.data.uv_layers and len(o.data.vertices) >= 32 and is_skin_mesh_name(o.name)
+    ]
+    if arm is not None:
+        rigged = [o for o in all_skin if o.parent == arm or any(m.type == "ARMATURE" and m.object == arm for m in o.modifiers)]
+        if rigged:
+            return rigged
+    return all_skin
+
+
+def _rest_mesh_bvh(mesh_ob):
+    me = mesh_ob.data
+    me.calc_loop_triangles()
+    return BVHTree.FromPolygons([v.co.copy() for v in me.vertices], [t.vertices[:] for t in me.loop_triangles])
+
+
+def _pick_surface_mesh(ob, ex, skin_bvhs):
+    """Choose the skin mesh a hair or fur piece grows on. Head pieces use
+    `head_mesh`; animal body fur, birds without a separate head mesh, and human
+    body hair pick the nearest skin mesh by sampled rest-pose root distance."""
+    slot = (ex.get("slot") or "").lower()
+    named = ex.get("head_mesh", "")
+    if named:
+        cand = bpy.data.objects.get(named)
+        if cand is not None and cand.type == "MESH" and cand.data.uv_layers and is_skin_mesh_name(cand.name):
+            return cand
+    if slot in _HEAD_SLOTS or slot == "fur head":
+        hm = head_mesh()
+        if hm is not None and hm.data.uv_layers:
+            return hm
+    if not skin_bvhs:
+        return head_mesh()
+    if len(skin_bvhs) == 1:
+        return skin_bvhs[0][0]
+    cv = ob.data
+    pos = cv.attributes["position"].data
+    nc = len(cv.curves)
+    if nc == 0:
+        return skin_bvhs[0][0]
+    step = max(1, nc // 32)
+    roots = [pos[cv.curves[i].first_point_index].vector.copy() for i in range(0, nc, step)]
+    best_ob = skin_bvhs[0][0]
+    best_med = float("inf")
+    for cand, bvh in skin_bvhs:
+        ds = []
+        for r in roots:
+            _, _, _, d = bvh.find_nearest(r)
+            if d is not None:
+                ds.append(d)
+        if not ds:
+            continue
+        ds.sort()
+        med = ds[len(ds) // 2]
+        if med < best_med:
+            best_med = med
+            best_ob = cand
+    return best_ob
+
+
+def _ensure_rest_position(mesh_ob):
+    """Ensure `mesh_ob` carries the `rest_position` point attribute required by
+    Blender's `Deform Curves on Surface` Geometry Nodes modifier."""
+    me = mesh_ob.data
+    if me.attributes.get("rest_position") is None:
+        rp = me.attributes.new("rest_position", "FLOAT_VECTOR", "POINT")
+        rp.data.foreach_set("vector", [c for v in me.vertices for c in v.co])
+
+
+def _deform_on_surface_node_group():
+    name = "Deform Curves on Surface"
+    ng = bpy.data.node_groups.get(name)
+    if ng is None:
+        ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+        ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        gin = ng.nodes.new("NodeGroupInput")
+        gout = ng.nodes.new("NodeGroupOutput")
+        deform = ng.nodes.new("GeometryNodeDeformCurvesOnSurface")
+        gin.location = (-200, 0)
+        deform.location = (0, 0)
+        gout.location = (200, 0)
+        ng.links.new(gin.outputs[0], deform.inputs[0])
+        ng.links.new(deform.outputs[0], gout.inputs[0])
+    return ng
 
 
 def _evaluated_head(head):
@@ -220,8 +384,30 @@ def _evaluated_head(head):
     return ev, me, ev.matrix_world.copy()
 
 
-def surface_uvs(ob, head):
-    """The head mesh's UV under each strand root (nearest point on the evaluated head)."""
+def surface_uvs(ob, head, rest_space=False):
+    """The surface mesh's UV under each strand root. Uses rest-space coordinates
+    when `rest_space=True` (matching `rest_position` for `Deform Curves on Surface`),
+    or evaluated world-space coordinates otherwise."""
+    if rest_space:
+        me = head.data
+        me.calc_loop_triangles()
+        tris = me.loop_triangles
+        bvh = BVHTree.FromPolygons([v.co.copy() for v in me.vertices], [t.vertices[:] for t in tris])
+        uvl = me.uv_layers[0].data
+        cv = ob.data
+        pos = cv.attributes["position"].data
+        out = []
+        for c in cv.curves:
+            loc, _, idx, _ = bvh.find_nearest(pos[c.first_point_index].vector)
+            if idx is None:
+                out += (0.0, 0.0)
+                continue
+            t = tris[idx]
+            vs = [me.vertices[v].co for v in t.vertices]
+            us = [Vector((uvl[lp].uv.x, uvl[lp].uv.y, 0.0)) for lp in t.loops]
+            uv = barycentric_transform(loc, *vs, *us)
+            out += (uv.x, uv.y)
+        return out
     ev, me, mw = _evaluated_head(head)
     try:
         tris = me.loop_triangles
@@ -245,9 +431,32 @@ def surface_uvs(ob, head):
         ev.to_mesh_clear()
 
 
-def uv_misplacement(ob, head, layer, uv, samples=100):
-    """Median distance (metres) from sample strand roots to the evaluated head
-    point their UV names in `layer`; large where the UV set overlaps itself."""
+def uv_misplacement(ob, head, layer, uv, samples=100, rest_space=False):
+    """Median distance (metres) from sample strand roots to the surface point
+    their UV names in `layer`; large where the UV set overlaps itself."""
+    if rest_space:
+        me = head.data
+        me.calc_loop_triangles()
+        uvl = me.uv_layers[layer].data
+        tris = []
+        for t in me.loop_triangles:
+            q = [uvl[lp].uv.copy() for lp in t.loops]
+            tris.append((q, t.vertices, min(u.x for u in q), max(u.x for u in q), min(u.y for u in q), max(u.y for u in q)))
+        cv = ob.data
+        pos = cv.attributes["position"].data
+        d = []
+        for i in range(0, len(cv.curves), max(1, len(cv.curves) // samples)):
+            u = Vector((uv[2 * i], uv[2 * i + 1]))
+            root = pos[cv.curves[i].first_point_index].vector
+            for q, vs, x0, x1, y0, y1 in tris:
+                if x0 <= u.x <= x1 and y0 <= u.y <= y1 and intersect_point_tri_2d(u, q[0], q[1], q[2]):
+                    at = barycentric_transform(u.to_3d(), *[w.to_3d() for w in q], *[me.vertices[v].co for v in vs])
+                    d.append((at - root).length)
+                    break
+            else:
+                d.append(float("inf"))
+        d.sort()
+        return d[len(d) // 2] if d else float("inf")
     ev, me, mw = _evaluated_head(head)
     try:
         uvl = me.uv_layers[layer].data
@@ -275,27 +484,33 @@ def uv_misplacement(ob, head, layer, uv, samples=100):
 
 
 def _pick_bone(ex, arm):
-    """Choose the armature bone a hair piece rides on. Prefer `BM_Head` for head
-    and facial hair so body-shape head scale/translation follows the head mesh;
-    return `None` for multi-bone non-head grooms (e.g. full-body or leg hair)
-    so a single limb bone's body-shape scale is not applied to the whole body."""
-    bones = arm.data.bones
-    named = [b for b in ex.get("bones", []) if b in bones]
-    slot = (ex.get("slot") or "").lower()
-    is_head_slot = slot in ("hair", "brows", "lashes", "beard")
-    has_head_bone = any(b.lower().endswith("_head") for b in named)
-    if (is_head_slot or has_head_bone) and "BM_Head" in bones:
-        return "BM_Head"
-    if is_head_slot or has_head_bone:
-        return next((b for b in named if b.lower().endswith("_head")), "SKEL_Head" if "SKEL_Head" in bones else None)
-    return named[0] if len(named) == 1 else None
+    return pick_bone_name(ex, set(arm.data.bones.keys()))
 
 
-def attach(made):
+def attach(made, surface_deform=True):
     arm = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+    arm_bones = set(arm.data.bones.keys()) if arm is not None else set()
+    skin_bvhs = [(o, _rest_mesh_bvh(o)) for o in _skin_mesh_candidates(arm)]
+
+    piece_meta = []
+    for ob, ex in made:
+        named = [b for b in ex.get("bones", []) if b in arm_bones]
+        surf = _pick_surface_mesh(ob, ex, skin_bvhs)
+        deform = bool(surface_deform and arm is not None and surf is not None and is_surface_deform_piece(ex, named, arm_bones))
+        piece_meta.append((ob, ex, surf, deform))
+
     if arm is not None:
-        for ob, ex in made:
-            bone = _pick_bone(ex, arm)
+        for ob, ex, surf, deform in piece_meta:
+            if deform and surf is not None:
+                # Multi-bone animal fur & body hair: parent to the rigged skin
+                # mesh in rest space and let `Deform Curves on Surface` follow
+                # every spine/limb/jaw/body-shape deformation smoothly.
+                ob.parent = surf
+                ob.parent_type = "OBJECT"
+                ob.matrix_parent_inverse = Matrix.Identity(4)
+                ob.matrix_basis = Matrix.Identity(4)
+                continue
+            bone = pick_bone_name(ex, arm_bones)
             ob.parent = arm
             if bone:
                 ob.parent_type = "BONE"
@@ -313,21 +528,22 @@ def attach(made):
                 ob.matrix_parent_inverse = Matrix.Identity(4)
                 ob.matrix_basis = Matrix.Identity(4)
         bpy.context.view_layer.update()
-    for ob, ex in made:
-        head = bpy.data.objects.get(ex.get("head_mesh", "")) or head_mesh()
-        if head is not None and head.data.uv_layers:
-            ob.data.surface = head
-            layers = head.data.uv_layers
+
+    deform_ng = None
+    for ob, ex, surf, deform in piece_meta:
+        if surf is not None and surf.data.uv_layers:
+            ob.data.surface = surf
+            layers = surf.data.uv_layers
             n = ex.get("head_uv_set")
             uv = None
             if n is not None and n < len(layers) and "root_uv" in ob.data.attributes:
-                # the game's own root UVs, in the head UV set they belong to
+                # the game's own root UVs, in the surface UV set they belong to
                 # (glTF TEXCOORD_n comes in as the n-th UV map), unless that
                 # set overlaps itself where the strands grow (some lashes):
-                # then a UV does not name one place on the head
+                # then a UV does not name one place on the surface
                 uv = [0.0] * (2 * len(ob.data.curves))
                 ob.data.attributes["root_uv"].data.foreach_get("vector", uv)
-                if uv_misplacement(ob, head, layers[n].name, uv) > 0.005:
+                if uv_misplacement(ob, surf, layers[n].name, uv, rest_space=deform) > 0.005:
                     print(f"{ob.name}: its UV set overlaps itself under the roots; using the first UV map")
                     uv = None
             if uv is not None:
@@ -335,19 +551,27 @@ def attach(made):
                 add_attr(ob.data, "surface_uv_coordinate", "FLOAT2", "CURVE", uv)
             else:
                 ob.data.surface_uv_map = layers[0].name
-                add_attr(ob.data, "surface_uv_coordinate", "FLOAT2", "CURVE", surface_uvs(ob, head))
+                add_attr(ob.data, "surface_uv_coordinate", "FLOAT2", "CURVE", surface_uvs(ob, surf, rest_space=deform))
+            if deform:
+                _ensure_rest_position(surf)
+                if deform_ng is None:
+                    deform_ng = _deform_on_surface_node_group()
+                mod = ob.modifiers.get("Deform Curves on Surface") or ob.modifiers.new("Deform Curves on Surface", "NODES")
+                mod.node_group = deform_ng
 
 
 def main(argv):
     if not argv:
-        raise SystemExit("usage: blender --python blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--save <file.blend>]")
-    model, save, hair = None, None, []
+        raise SystemExit("usage: blender --python blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--save <file.blend>] [--no-surface-deform]")
+    model, save, hair, surface_deform = None, None, [], True
     it = iter(argv)
     for a in it:
         if a == "--model":
             model = next(it)
         elif a == "--save":
             save = next(it)
+        elif a == "--no-surface-deform":
+            surface_deform = False
         else:
             hair.append(a)
     if model:
@@ -359,7 +583,7 @@ def main(argv):
     bpy.context.scene.collection.children.link(guides)
     for ob, ex in made:
         (guides if ex.get("guides") else coll).objects.link(ob)
-    attach(made)
+    attach(made, surface_deform=surface_deform)
     for ob, ex in made:
         ob.hide_render = ob.hide_viewport = bool(ex.get("guides"))
     strands = sum(len(ob.data.curves) for ob, ex in made if not ex.get("guides"))

@@ -188,7 +188,7 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
     ("3f0e68ce", "ped_standard_lod_head", "opaque", "ped head / skin, low LOD (PBR model 29)"),
     ("210fbc6a", "ped_standard_skin", "opaque", "ped body skin (PBR model 29)"),
     ("8d69edab", "ped_standard_lod_skin", "opaque", "ped body skin, low LOD (PBR model 29)"),
-    ("295b85a9", "ped_standard_animal", "opaque", "animal body / coat surface"),
+    ("295b85a9", "ped_standard_animal", "opaque", "animal body / coat / bird feather surface (animalsheencolor/animalsheenblend + anisotex, PBR model 19)"),
     ("d5ed50f4", "ped_standard_muv", "opaque", "ped clothing multi-UV layered fabric"),
     ("ea8d09d0", "ped_standard_lod_muv", "opaque", "ped clothing multi-UV layered fabric, low LOD"),
     ("39ddb9ca", "ped_standard_muv_secmo", "opaque", "ped clothing multi-UV layered fabric with secondary motion"),
@@ -562,6 +562,7 @@ pub fn pbr_shading_model(shader_name: &str) -> Option<(u8, &'static str)> {
         "standard_clearcoat_glints" | "standard_clearcoat_glints_dirt" => Some((17, "CLEARCOAT_GLINTS")),
         "standard_clearcoat_diffraction" => Some((14, "CLEARCOAT_DIFFRACTION")),
         "ped_standard_sheen_iridescence" => Some((20, "SHEEN_IRIDESCENCE")),
+        "ped_standard_animal" => Some((19, "SHEEN_ANISOTROPY_SSS")),
         "standard_vehicle_2lyr_licenseplate" => Some((9, "RETROREFLECTION")),
         "standard_vehicle_2lyr_emissive_brakedisc_inst" => None,
         n if n.contains("clearcoat") && n.contains("anisotropy") => Some((13, "CLEARCOAT_ANISOTROPY")),
@@ -641,7 +642,9 @@ pub fn apply_pbr_extensions(shader: &crate::drawable::Shader, class: &Value, ent
         g["extensions"]["KHR_materials_clearcoat"] = cc;
     }
 
-    // 3. KHR_materials_sheen for cloth / fabric / sheen shaders (`clothsheenblend`, `clothsheencolor`, `sheenfallbackroughness`).
+    // 3. KHR_materials_sheen for cloth / fabric / sheen shaders (`clothsheenblend`,
+    // `clothsheencolor`, `sheenfallbackroughness`) and `ped_standard_animal` bird
+    // feathers / coats (`animalsheenblend` 236d4ff4, `animalsheencolor` 0046746c).
     if sname.contains("fabric") || sname.contains("cloth") || sname.contains("sheen") {
         let blend = const_f("803a49c2").unwrap_or(0.5).clamp(0.0, 1.0);
         if blend > 0.01 {
@@ -652,13 +655,27 @@ pub fn apply_pbr_extensions(shader: &crate::drawable::Shader, class: &Value, ent
                 "sheenRoughnessFactor": rough,
             });
         }
+    } else if sname == "ped_standard_animal" {
+        let blend = const_f("236d4ff4").unwrap_or(0.0).clamp(0.0, 1.0);
+        if blend > 0.01 {
+            let col = const_rgb("0046746c").unwrap_or([1.0, 1.0, 1.0]);
+            if col.iter().any(|&c| c > 1e-4) {
+                g["extensions"]["KHR_materials_sheen"] = json!({
+                    "sheenColorFactor": [(col[0] * blend).min(1.0), (col[1] * blend).min(1.0), (col[2] * blend).min(1.0)],
+                    "sheenRoughnessFactor": 0.45,
+                });
+            }
+        }
     }
 
-    // 4. KHR_materials_iridescence for thin-film iridescence shaders (`thinfilmior`, `thinfilmmaxthickness`, `iridescencetex`).
+    // 4. KHR_materials_iridescence for thin-film iridescence shaders (`thinfilmior`,
+    // `thinfilmmaxthickness`, `thinfilmthicknessexponent`, `iridescencetex`).
+    // Cap at 2000 nm so retail bird plumage (e.g. peafowl 1.29–1.60 um, ibis 1.50 um)
+    // preserves its exact stored maximum film thickness.
     if sname.contains("iridescence") {
         let ior = const_f("e2990fcc").unwrap_or(1.3).clamp(1.0, 3.0);
         let raw_t = const_f("9e64d03b").unwrap_or(0.6);
-        let max_nm = if raw_t <= 10.0 { raw_t * 1000.0 } else { raw_t }.clamp(100.0, 1200.0);
+        let max_nm = if raw_t <= 10.0 { raw_t * 1000.0 } else { raw_t }.clamp(100.0, 2000.0);
         let mut ir = json!({
             "iridescenceFactor": 1.0,
             "iridescenceIor": (ior * 1000.0).round() / 1000.0,
@@ -668,11 +685,31 @@ pub fn apply_pbr_extensions(shader: &crate::drawable::Shader, class: &Value, ent
             ir["iridescenceThicknessTexture"] = json!({"uri": uri});
         }
         g["extensions"]["KHR_materials_iridescence"] = ir;
+        if let Some(exp) = const_f("44ca7f19").filter(|&e| e > 0.0 && (e - 1.0).abs() > 1e-3) {
+            g["extras"]["iridescence_exponent"] = json!((exp * 1000.0).round() / 1000.0);
+        }
     }
 
     // 5. KHR_materials_transmission for frosted/blurred glass (`standard_blur_transmission`).
     if shader.name_hash == "8f4813d5" || sname == "standard_blur_transmission" {
         g["extensions"]["KHR_materials_transmission"] = json!({"transmissionFactor": 0.85});
+    }
+
+    // 6. KHR_materials_anisotropy for anisotropic surfaces and `ped_standard_animal`
+    // bird feathers carrying `anisotex` (25598509) or non-zero Barron/Schlick
+    // anisotropy curve slope (`ba8a371c`).
+    if sname.contains("anisotropy") || sname == "ped_standard_animal" {
+        let slope = const_f("ba8a371c").unwrap_or(0.0).abs().clamp(0.0, 1.0);
+        let aniso_uri = slot_png("25598509");
+        let active = sname.contains("anisotropy") || slope > 0.01 || aniso_uri.is_some();
+        if active {
+            let strength = if slope > 0.01 { slope } else { 0.5 };
+            let mut an = json!({"anisotropyStrength": (strength * 1000.0).round() / 1000.0});
+            if let Some(uri) = aniso_uri {
+                an["anisotropyTexture"] = json!({"uri": uri});
+            }
+            g["extensions"]["KHR_materials_anisotropy"] = an;
+        }
     }
 }
 
@@ -2023,5 +2060,38 @@ mod paint_tests {
         assert!(slot_role_in("ea9cce3a", "739e3d0d").unwrap().contains("POM raymarch height channel"));
         assert!(slot_role_in("fa9cc069", "f151c063").unwrap().contains("wiper-arc"));
         assert_eq!(classify("255417c3", &[0, 0, 0, 0, 8, 0, 0, 0])["shading_model"], json!({"id": 5, "name": "TRANSLUCENCY"}));
+        // 9. Bird feather & animal plumage shaders (`ped_standard_animal` ID 19, `ped_standard_cutout`, peafowl iridescence)
+        assert_eq!(classify("295b85a9", &opaque)["shading_model"], json!({"id": 19, "name": "SHEEN_ANISOTROPY_SSS"}));
+        let cut_bird = classify("a9dfb1e7", &[0, 0, 0, 0, 8, 0, 0, 0]);
+        assert_eq!(cut_bird["shader"], "ped_standard_cutout");
+        assert_eq!(cut_bird["alpha_mode"], "MASK");
+        // Bird feather on `ped_standard_animal`: emits sheen from animalsheenblend/animalsheencolor + anisotropy
+        let sh_eagle = mk_sh("295b85a9", vec![
+            k("236d4ff4", [0.45, 0.0, 0.0, 0.0]),
+            k("0046746c", [0.0627, 0.3216, 0.9333, 0.0]),
+            k("ba8a371c", [-0.66, 0.0, 0.0, 0.0]),
+        ]);
+        let mut g = json!({});
+        let an_entries = vec![json!({"param_hash": "25598509", "status": "ok", "png": "textures/aniso.png"})];
+        apply_pbr_extensions(&sh_eagle, &classify("295b85a9", &opaque), &an_entries, &mut g);
+        assert!((g["extensions"]["KHR_materials_sheen"]["sheenColorFactor"][2].as_f64().unwrap() - 0.42).abs() < 0.01);
+        assert!((g["extensions"]["KHR_materials_anisotropy"]["anisotropyStrength"].as_f64().unwrap() - 0.66).abs() < 1e-3);
+        assert_eq!(g["extensions"]["KHR_materials_anisotropy"]["anisotropyTexture"]["uri"], "textures/aniso.png");
+        // Mammal coat on `ped_standard_animal` with animalsheenblend == 0 emits no sheen
+        let sh_bear = mk_sh("295b85a9", vec![k("236d4ff4", [0.0, 0.0, 0.0, 0.0])]);
+        let mut g = json!({});
+        apply_pbr_extensions(&sh_bear, &classify("295b85a9", &opaque), &[], &mut g);
+        assert!(g["extensions"].get("KHR_materials_sheen").is_none());
+        // Indian Peafowl tail feather (`ped_standard_sheen_iridescence`): 1.60 um = 1600 nm + exponent 0.25
+        let sh_peafowl = mk_sh("07a9e517", vec![
+            k("e2990fcc", [1.22, 0.0, 0.0, 0.0]),
+            k("9e64d03b", [1.60, 0.0, 0.0, 0.0]),
+            k("44ca7f19", [0.25, 0.0, 0.0, 0.0]),
+            k("803a49c2", [0.0, 0.0, 0.0, 0.0]),
+        ]);
+        let mut g = json!({});
+        apply_pbr_extensions(&sh_peafowl, &classify("07a9e517", &[0, 0, 0, 0, 8, 0, 0, 0]), &[], &mut g);
+        assert_eq!(g["extensions"]["KHR_materials_iridescence"]["iridescenceThicknessMaximum"], 1600.0);
+        assert!((g["extras"]["iridescence_exponent"].as_f64().unwrap() - 0.25).abs() < 1e-4);
     }
 }

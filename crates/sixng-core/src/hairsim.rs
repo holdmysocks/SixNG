@@ -189,6 +189,12 @@ pub struct HairSimConfig {
     pub turbulence: f32,
     /// Gravity multiplier (default 1.0).
     pub gravity_scale: f32,
+    /// Rotating-frame turntable angular velocity around RAGE +Z (rad/s).
+    /// Produces physical centrifugal flare, Coriolis coupling, Euler spin-up/down
+    /// whip, and rotational relative air drag when spinning the character/animal.
+    pub turntable_yaw_rate: f32,
+    /// Pivot point (RAGE Z-up metres) for [`Self::turntable_yaw_rate`].
+    pub turntable_pivot: [f32; 3],
 }
 
 impl Default for HairSimConfig {
@@ -200,6 +206,8 @@ impl Default for HairSimConfig {
             wind_yaw_deg: 0.0,
             turbulence: 1.0,
             gravity_scale: 1.0,
+            turntable_yaw_rate: 0.0,
+            turntable_pivot: [0.0; 3],
         }
     }
 }
@@ -447,11 +455,16 @@ pub struct HairSim {
     /// Per-guide bind-pose unit tangents (`strands * k`, RAGE Z-up), for
     /// parallel-transporting coat curl/clump offsets along bent strands.
     rest_tangents: Vec<[f32; 3]>,
+    /// Per-guide curvature-derived stiffness multiplier (`1.0` for straight/wavy
+    /// hair, up to `2.5` for tightly coiled or braided guides) so curls/braids
+    /// retain their silhouette under gravity and wind.
+    coil_stiffness: Vec<f32>,
     /// Accumulated simulation clock (seconds) for smooth wind gusts.
     pub time: f32,
     /// Auto-sleep flag when still and windless so frame accumulation settles.
     pub sleeping: bool,
     prev_root_anchor: Option<Vec3>,
+    prev_yaw_rate: f32,
     last_skin_hash: u64,
     last_cfg_hash: u64,
 }
@@ -512,6 +525,10 @@ fn hash_cfg(cfg: &HairSimConfig) -> u64 {
         cfg.wind_yaw_deg,
         cfg.turbulence,
         cfg.gravity_scale,
+        cfg.turntable_yaw_rate,
+        cfg.turntable_pivot[0],
+        cfg.turntable_pivot[1],
+        cfg.turntable_pivot[2],
         cfg.setup.linear_density.mul,
         cfg.setup.max_softness_compliance.mul,
         cfg.setup.max_softness_compliance.add,
@@ -593,8 +610,14 @@ impl HairSim {
         };
         let targets = rest_pts.clone();
         let mut rest_tangents = vec![[0.0, 0.0, -1.0]; n];
+        let mut coil_stiffness = vec![1.0f32; groom.strands];
+        let twist_boost = if groom.twist.iter().any(|t| t[0] > 32 || t[1] > 32) { 0.35 } else { 0.0 };
+        let curl_boost = if groom.curl.iter().any(|c| c.curl_freq.max(c.noise_freq) > 2.0 && c.curl.max(c.noise) > 0.004) { 0.25 } else { 0.0 };
         for s in 0..groom.strands {
             let at = s * k;
+            let mut turn_sum = 0.0f32;
+            let mut turn_cnt = 0u32;
+            let mut prev_seg = Vec3::ZERO;
             for j in 0..k {
                 let a = Vec3::from(x[at + j.saturating_sub(1)]);
                 let b = Vec3::from(x[at + (j + 1).min(k - 1)]);
@@ -602,7 +625,20 @@ impl HairSim {
                 if t.length_squared() > 0.5 {
                     rest_tangents[at + j] = t.to_array();
                 }
+                if j > 0 {
+                    let seg = (Vec3::from(rest_pts[at + j]) - Vec3::from(rest_pts[at + j - 1])).normalize_or_zero();
+                    if prev_seg.length_squared() > 0.5 && seg.length_squared() > 0.5 {
+                        turn_sum += prev_seg.dot(seg).clamp(-1.0, 1.0).acos();
+                        turn_cnt += 1;
+                    }
+                    prev_seg = seg;
+                }
             }
+            let mean_turn = if turn_cnt > 0 { turn_sum / turn_cnt as f32 } else { 0.0 };
+            // Straight/wavy guides (<= ~10 deg/segment) stay at 1.0; tightly coiled/braided
+            // guides gain smooth bend-compliance stiffening up to 2.5x.
+            let geom_boost = ((mean_turn - 0.18).max(0.0) * 2.2).min(1.25);
+            coil_stiffness[s] = (1.0 + geom_boost + twist_boost + curl_boost).clamp(1.0, 2.5);
         }
         Some(Self {
             strands: groom.strands,
@@ -620,9 +656,11 @@ impl HairSim {
             targets,
             guide_rot: vec![Mat3::IDENTITY; groom.strands],
             rest_tangents,
+            coil_stiffness,
             time: 0.0,
             sleeping: false,
             prev_root_anchor: None,
+            prev_yaw_rate: 0.0,
             last_skin_hash: 0,
             last_cfg_hash: 0,
         })
@@ -653,6 +691,7 @@ impl HairSim {
         self.x.copy_from_slice(&self.targets);
         self.v.fill([0.0; 3]);
         self.prev_root_anchor = self.targets.first().copied().map(Vec3::from);
+        self.prev_yaw_rate = 0.0;
         self.sleeping = false;
     }
 
@@ -701,15 +740,20 @@ impl HairSim {
         let dt_total = frame_dt.clamp(1.0 / 240.0, 1.0 / 20.0);
         let skin_h = hash_slice_mats(skin_rage);
         let cfg_h = hash_cfg(cfg);
+        let yaw_rate = cfg.turntable_yaw_rate;
+        let yaw_accel = ((yaw_rate - self.prev_yaw_rate) / dt_total).clamp(-40.0, 40.0);
         let moving_inputs = skin_h != self.last_skin_hash
             || cfg_h != self.last_cfg_hash
-            || cfg.wind_speed.abs() > 1e-4;
+            || cfg.wind_speed.abs() > 1e-4
+            || yaw_rate.abs() > 1e-4
+            || yaw_accel.abs() > 1e-3;
         if self.sleeping && !moving_inputs {
             return false;
         }
         self.sleeping = false;
         self.last_skin_hash = skin_h;
         self.last_cfg_hash = cfg_h;
+        self.prev_yaw_rate = yaw_rate;
 
         self.update_targets(skin_rage);
 
@@ -764,7 +808,7 @@ impl HairSim {
         let mut max_moved = 0.0f32;
         for _ in 0..substeps {
             self.time += dt;
-            let moved = self.step_sub(dt, live_colliders, crown_xform.as_ref(), cfg);
+            let moved = self.step_sub(dt, live_colliders, crown_xform.as_ref(), cfg, yaw_accel);
             max_moved = max_moved.max(moved);
         }
 
@@ -781,6 +825,7 @@ impl HairSim {
         colliders: Option<&Colliders>,
         crown: Option<&(Crown, Mat4, Mat4)>,
         cfg: &HairSimConfig,
+        yaw_accel: f32,
     ) -> f32 {
         let k = self.k;
         let sim = &self.sim;
@@ -788,6 +833,9 @@ impl HairSim {
         let g_vec = cfg.gravity_vec();
         let wind = cfg.wind_vec();
         let wind_on = wind.length_squared() > 1e-6;
+        let omega = cfg.turntable_yaw_rate;
+        let rot_on = omega.abs() > 1e-4 || yaw_accel.abs() > 1e-3;
+        let pivot = Vec3::from(cfg.turntable_pivot);
         let turb = (setup.air_turbulence.mul + setup.air_turbulence.add).max(0.0) * cfg.turbulence;
 
         // Retail HairContextSetupDatabase parameters
@@ -819,6 +867,7 @@ impl HairSim {
         let targets = &self.targets;
         let w_arr = &self.w;
         let rest_depth = &self.rest_depth;
+        let coil_stiff = &self.coil_stiffness;
 
         let max_moved = self
             .x
@@ -828,6 +877,7 @@ impl HairSim {
             .map(|(s, (xs, vs))| {
                 let at = s * k;
                 let b = &targets[at..at + k];
+                let coil = coil_stiff.get(s).copied().unwrap_or(1.0);
                 let mut start = [[0.0f32; 3]; 64];
                 let use_stack = k <= 64;
                 let start_heap = if use_stack { Vec::new() } else { xs.to_vec() };
@@ -848,15 +898,30 @@ impl HairSim {
 
                 let total = sim.rest[at].max(1.0e-6);
 
-                // 1. External forces (gravity + aerodynamic wind) + softness pull + collider push-out
+                // 1. External forces (gravity + aerodynamic wind + turntable inertia) + softness pull + collider push-out
                 for j in 1..k {
                     let aj = w_arr[at + j].max(0.0);
                     let frac = j as f32 / (k - 1).max(1) as f32;
                     let mut vel = Vec3::from(vs[j]);
                     let mut acc = g_vec;
+                    let p_cur = Vec3::from(start_sl[j]);
+                    let mut v_air = Vec3::ZERO;
                     if wind_on {
-                        let p_cur = Vec3::from(start_sl[j]);
-                        let v_air = wind_gust(wind, p_cur, sim_time, turb);
+                        v_air += wind_gust(wind, p_cur, sim_time, turb);
+                    }
+                    if rot_on {
+                        // Rotating-frame inertial accelerations about RAGE +Z:
+                        // centrifugal (omega^2 * r_xy), Coriolis (-2 * omega x v),
+                        // Euler (-alpha x r), plus relative airflow (-omega x r).
+                        let r = p_cur - pivot;
+                        let r_xy = Vec3::new(r.x, r.y, 0.0);
+                        let a_cent = r_xy * (omega * omega);
+                        let a_cor = Vec3::new(2.0 * omega * vel.y, -2.0 * omega * vel.x, 0.0);
+                        let a_euler = Vec3::new(yaw_accel * r.y, -yaw_accel * r.x, 0.0);
+                        acc += (a_cent + a_cor + a_euler).clamp_length_max(60.0);
+                        v_air += Vec3::new(omega * r.y, -omega * r.x, 0.0);
+                    }
+                    if wind_on || rot_on {
                         let v_rel = v_air - vel;
                         let rel_spd = v_rel.length();
                         // Root-to-tip wind exposure ramps up away from the scalp
@@ -867,9 +932,9 @@ impl HairSim {
                     vel = (vel + acc * dt) * damp;
                     vel = vel.clamp_length_max(v_clamp);
 
-                    let mut p = Vec3::from(start_sl[j]) + vel * dt;
+                    let mut p = p_cur + vel * dt;
                     let bj = Vec3::from(b[j]);
-                    let c_base = sim.c[at + j] * soft_mul + soft_add * frac * 0.25;
+                    let c_base = (sim.c[at + j] * soft_mul + soft_add * frac * 0.25) / (1.0 + 0.22 * (coil - 1.0));
                     let dist = p.distance(bj);
                     let radius = if sim.leash.is_empty() {
                         4.0 * aj * c_base
@@ -943,7 +1008,7 @@ impl HairSim {
                             rest_seg
                         };
                         let d_col = colliders.map_or(0.0, |c| c.damp(xs[j]));
-                        let cb_base = sim.bend[at + j].max(0.0) * bend_mul + bend_add * 0.1;
+                        let cb_base = (sim.bend[at + j].max(0.0) * bend_mul + bend_add * 0.1) / coil;
                         let cb = (cb_base + 0.3937 * (127.0 * d_col.powi(8)).floor())
                             .max(0.001 * (1.0 / (360.0 * dt)).min(1.0));
                         let aj = w_arr[at + j].max(0.0);
@@ -956,7 +1021,7 @@ impl HairSim {
                     }
                 }
 
-                // 3. Hat crown containment + final collider safety push-out
+                // 3. Hat crown containment + final collider & garment surface clearance
                 if let Some(&(cr, hm, hm_inv)) = crown {
                     for p in xs.iter_mut().skip(1) {
                         let local = hm_inv.transform_point3(Vec3::from(*p)).to_array();
@@ -971,6 +1036,14 @@ impl HairSim {
                         if Vec3::from(pushed).distance_squared(Vec3::from(xs[j])) > 1.0e-10 {
                             hit_sl[j] = true;
                             xs[j] = pushed;
+                        }
+                    }
+                    if let Some(sf) = col.surface.as_ref() {
+                        for j in 1..k {
+                            if let Some(lifted) = sf.lift(xs[j]) {
+                                hit_sl[j] = true;
+                                xs[j] = lifted;
+                            }
                         }
                     }
                 }
@@ -1277,6 +1350,7 @@ mod tests {
             wind_yaw_deg: 90.0,
             turbulence: 0.5,
             gravity_scale: 1.0,
+            ..Default::default()
         };
         for _ in 0..90 {
             windy.step(1.0 / 60.0, &skins, None, &cfg_wind);
@@ -1443,5 +1517,71 @@ mod tests {
         // Point at (0.16, 0, 0) is outside base (r=0.1 -> d=+0.06) and inside shifted/scaled (center x=0.05, r=0.12 -> d=-0.01)
         assert!(base.dist([0.16, 0.0, 0.0]) > 0.05);
         assert!(mod_col.dist([0.16, 0.0, 0.0]) < 0.0);
+    }
+
+    #[test]
+    fn turntable_rotation_flares_strands_outward_and_trails_opposite_spin() {
+        // Vertical hanging strand offset at x = 0.15 m from the Z rotation axis
+        let mut g = test_groom(6, 20.0);
+        for j in 0..6 {
+            g.points[j] = [0.15, 0.0, 1.5 - j as f32 * 0.03];
+        }
+        let mut sim = HairSim::new(&g, g.points.clone(), g.points.clone(), vec![([0; 4], [1.0, 0.0, 0.0, 0.0])], None, None, false).unwrap();
+        let spin_cfg = HairSimConfig {
+            turntable_yaw_rate: 6.0, // +Z CCW spin -> centrifugal pushes +X, Euler/Coriolis/air trail -Y
+            turntable_pivot: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        // Spin-up whip: immediately trails opposite +Z spin (-Y)
+        for _ in 0..4 {
+            assert!(sim.step(1.0 / 60.0, &[Mat4::IDENTITY], None, &spin_cfg));
+        }
+        assert!(sim.x[5][1] < -0.005, "expected spin-up tangential trail (-Y), got tip={:?}", sim.x[5]);
+        // Settled steady spin: flares outward (+X) under centrifugal force and trails (-Y) in relative airflow
+        for _ in 0..180 {
+            assert!(sim.step(1.0 / 60.0, &[Mat4::IDENTITY], None, &spin_cfg));
+        }
+        let tip = sim.x[5];
+        assert!(tip[0] > 0.17, "expected steady outward centrifugal flare (+X), got tip={tip:?}");
+        assert!(tip[1] < -0.0005, "expected steady tangential air-drag trail (-Y), got tip={tip:?}");
+    }
+
+    #[test]
+    fn live_surface_collider_keeps_simulated_strands_outside_garment_surface() {
+        use crate::groom::Surface;
+        // Horizontal strand that would droop below z = 0.99 into a horizontal shoulder plane at z = 0.995
+        let g = test_groom(5, 40.0);
+        let mut pts = Vec::new();
+        let mut nrms = Vec::new();
+        for ix in -4..=8 {
+            for iy in -3..=3 {
+                pts.push([ix as f32 * 0.02, iy as f32 * 0.02, 0.995]);
+                nrms.push([0.0, 0.0, 1.0]);
+            }
+        }
+        let col = Colliders::shapes(vec![]).with_surface(Surface::new(&[(pts, nrms)]));
+        let mut sim = HairSim::new(&g, g.points.clone(), g.points.clone(), vec![([0; 4], [1.0, 0.0, 0.0, 0.0])], None, None, false).unwrap();
+        let cfg = HairSimConfig::default();
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &[Mat4::IDENTITY], Some(&col), &cfg);
+        }
+        for j in 1..5 {
+            assert!(sim.x[j][2] >= 0.995, "point {j} penetrated shoulder surface: {:?}", sim.x[j]);
+        }
+    }
+
+    #[test]
+    fn coiled_guides_preserve_shape_more_stiffly_than_straight_guides() {
+        let straight = test_groom(8, 25.0);
+        let mut coiled = test_groom(8, 25.0);
+        // Tight helical/braided guide (~45 deg turn per segment)
+        for j in 0..8 {
+            let ang = j as f32 * 0.9;
+            coiled.points[j] = [0.015 * ang.cos(), 0.015 * ang.sin(), 1.0 - j as f32 * 0.022];
+        }
+        let s_straight = HairSim::new(&straight, straight.points.clone(), straight.points.clone(), vec![([0; 4], [1.0, 0.0, 0.0, 0.0])], None, None, false).unwrap();
+        let s_coiled = HairSim::new(&coiled, coiled.points.clone(), coiled.points.clone(), vec![([0; 4], [1.0, 0.0, 0.0, 0.0])], None, None, false).unwrap();
+        assert!((s_straight.coil_stiffness[0] - 1.0).abs() < 1e-6);
+        assert!(s_coiled.coil_stiffness[0] > 1.5, "expected coil stiffness boost, got {}", s_coiled.coil_stiffness[0]);
     }
 }
