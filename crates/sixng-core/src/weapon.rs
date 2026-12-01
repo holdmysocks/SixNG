@@ -604,44 +604,115 @@ pub fn weapon_options_for(entries: &[Entry], name: &str, catalog: Option<&Weapon
     opts
 }
 
+/// Retail `WAP_*` fallback mount-bone aliases when a weapon part's `AAP_*`
+/// bone name or boneless slot name differs from the host part's `WAP_*` bone
+/// (e.g. `w_at_pi_suppressor_*` carries `AAP_Suppressor` while barrels expose
+/// `WAP_Muzzle`; boneless `w_at_optic_holo_*` / `w_at_optic_scope_*` mount on
+/// `WAP_Rail_Optics`; `w_at_rail_bottom_01` mounts on `WAP_Rail_Front_Bot` and
+/// exposes `WAP_Rail_Adaptor_Bot_01` for `w_at_angledgrip_*`).
+fn alias_mounts(aap_suffix: Option<&str>, slot: &str) -> &'static [&'static str] {
+    let key = aap_suffix.unwrap_or(slot);
+    if key.contains("suppressor") || key.contains("muzzle") || key.contains("choke")
+        || slot.contains("suppressor") || slot.contains("muzzle") || slot.contains("choke")
+    {
+        &["wap_muzzle", "wap_suppressor"]
+    } else if key.contains("rail_bottom") || slot.contains("rail_bottom") {
+        &["wap_rail_front_bot", "wap_rail_bot", "wap_rail_bottom", "wap_frontgrip"]
+    } else if key.contains("rail_side") || slot.contains("rail_side") {
+        &["wap_rail_front_side_1", "wap_rail_front_side_2", "wap_rail_side", "wap_rail_side_1"]
+    } else if key.contains("optic") || slot.contains("optic") || slot == "ironsights" {
+        &["wap_rail_optics", "wap_rail_optics_2", "wap_optic", "wap_optics", "wap_sight", "wap_sight_r", "wap_ironsight_r", "wap_rail_front_top"]
+    } else if key.contains("angledgrip") || key.contains("vertgrip") || key.contains("frontgrip") || key.contains("foregrip")
+        || slot.contains("angledgrip") || slot.contains("vertgrip") || slot.contains("frontgrip") || slot.contains("foregrip")
+    {
+        &["wap_rail_adaptor_bot_01", "wap_frontgrip", "wap_rail_front_bot", "wap_rail_bot", "wap_foregrip"]
+    } else if key.contains("flashlight") || slot.contains("flashlight") {
+        &["wap_flashlight", "wap_rail_adaptor_side_01", "wap_rail_front_side_1", "wap_rail_front_bot", "wap_rail_bot", "wap_underbarrel"]
+    } else if slot == "ar_mag" || slot == "mag" {
+        &["wap_mag"]
+    } else if slot == "follower" || slot.ends_with("_follower") {
+        &["wap_follower", "wpn_loc_follower_01"]
+    } else if slot == "ammo" || slot.starts_with("ammo_") {
+        &["wap_ammo", "wpn_loc_follower_01", "wap_mag"]
+    } else {
+        &[]
+    }
+}
+
+fn is_mount_point(bone_lower: &str) -> bool {
+    bone_lower.starts_with("wap_") || bone_lower == "wpn_loc_follower_01"
+}
+
 /// Places parts on a weapon. `base` and each part give their bones as
 /// (name, bone-to-model matrix) in the model's own space; a part also gives
 /// its slot. Returns each part's model-to-weapon matrix, or None where no
 /// attach point takes it (an accessory for a mount this build lacks).
 ///
 /// A part goes on the bone `WAP_<x>` of the base or of a part placed
-/// earlier, where `<x>` is its root `AAP_<x>` bone's name, else its slot.
-/// Its own attach bone (identity when it has none) is put on that bone.
+/// earlier, where `<x>` is its root `AAP_<x>` bone's name, else its slot,
+/// falling back to verified retail attachment-bone aliases (`WAP_Muzzle`,
+/// `WAP_Rail_Optics`, `WAP_Rail_Front_Bot` -> `WAP_Rail_Adaptor_Bot_01`,
+/// `Wpn_LOC_Follower_01`, etc.) after exact matches and adaptor rails resolve.
 pub fn place(base: &[(String, Mat)], parts: &[(String, Vec<(String, Mat)>)]) -> Vec<Option<Mat>> {
     let lower = |s: &str| s.to_ascii_lowercase();
     // attach points in weapon space, by lower-case name
-    let mut points: BTreeMap<String, Mat> = base.iter().filter(|b| lower(&b.0).starts_with("wap_")).map(|b| (lower(&b.0), b.1)).collect();
+    let mut points: BTreeMap<String, Mat> = base
+        .iter()
+        .filter(|b| is_mount_point(&lower(&b.0)))
+        .map(|b| (lower(&b.0), b.1))
+        .collect();
     let mut out: Vec<Option<Mat>> = vec![None; parts.len()];
-    loop {
-        let mut progress = false;
-        for (i, (slot, bones)) in parts.iter().enumerate() {
-            if out[i].is_some() {
-                continue;
+
+    let try_pass = |phase: u8, points: &mut BTreeMap<String, Mat>, out: &mut [Option<Mat>]| {
+        loop {
+            let mut progress = false;
+            for (i, (slot, bones)) in parts.iter().enumerate() {
+                if out[i].is_some() {
+                    continue;
+                }
+                let has_wap_children = bones.iter().any(|b| is_mount_point(&lower(&b.0)));
+                if phase == 1 && !has_wap_children {
+                    continue;
+                }
+                let aap = bones.iter().find(|b| lower(&b.0).starts_with("aap_"));
+                let aap_low = aap.map(|a| lower(&a.0));
+                let aap_suf = aap_low.as_deref().and_then(|s| s.strip_prefix("aap_"));
+                let slot_low = lower(slot);
+
+                let mut wanted: Vec<String> = Vec::new();
+                if let Some(suf) = aap_suf {
+                    wanted.push(format!("wap_{suf}"));
+                }
+                wanted.push(format!("wap_{slot_low}"));
+                if phase >= 1 {
+                    for &alias in alias_mounts(aap_suf, &slot_low) {
+                        if !wanted.iter().any(|w| w == alias) {
+                            wanted.push(alias.to_string());
+                        }
+                    }
+                }
+                let Some(at) = wanted.iter().find_map(|w| points.get(w)) else { continue };
+                let own = aap.map(|a| inverse_rigid(&a.1)).unwrap_or(IDENTITY);
+                let t = mul(at, &own);
+                for b in bones.iter().filter(|b| is_mount_point(&lower(&b.0))) {
+                    points.entry(lower(&b.0)).or_insert_with(|| mul(&t, &b.1));
+                }
+                out[i] = Some(t);
+                progress = true;
             }
-            let aap = bones.iter().find(|b| lower(&b.0).starts_with("aap_"));
-            let mut wanted: Vec<String> = Vec::new();
-            if let Some(a) = aap {
-                wanted.push(format!("wap_{}", &lower(&a.0)[4..]));
+            if !progress {
+                break;
             }
-            wanted.push(format!("wap_{}", lower(slot)));
-            let Some(at) = wanted.iter().find_map(|w| points.get(w)) else { continue };
-            let own = aap.map(|a| inverse_rigid(&a.1)).unwrap_or(IDENTITY);
-            let t = mul(at, &own);
-            for b in bones.iter().filter(|b| lower(&b.0).starts_with("wap_")) {
-                points.entry(lower(&b.0)).or_insert_with(|| mul(&t, &b.1));
-            }
-            out[i] = Some(t);
-            progress = true;
         }
-        if !progress {
-            return out;
-        }
-    }
+    };
+
+    // Phase 0: exact `WAP_*` matches (receiver -> barrel/handguard/dustcover/mag).
+    try_pass(0, &mut points, &mut out);
+    // Phase 1: alias mounts that export child `WAP_*` bones (e.g. bottom/side rail adaptors).
+    try_pass(1, &mut points, &mut out);
+    // Phase 2: remaining leaf attachments (suppressors, boneless optics, foregrips, flashlights, followers).
+    try_pass(2, &mut points, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -688,6 +759,44 @@ mod tests {
         assert_eq!(pos(&t[0]), Some([0.5, 0.0, 0.1]));
         assert_eq!(pos(&t[3]), Some([-0.05, 0.0, 0.08]));
         assert_eq!(t[4], None);
+    }
+
+    #[test]
+    fn retail_attachment_aliases_mount_suppressors_optics_rails_grips_and_followers() {
+        let base = vec![("WAP_Receiver".to_string(), at(0.0, 0.0, 0.0))];
+        let parts = vec![
+            // Boneless angledgrip listed BEFORE rail_bottom: must wait for rail_bottom's WAP_Rail_Adaptor_Bot_01!
+            ("angledgrip".to_string(), vec![]),
+            ("optic_holo".to_string(), vec![]),
+            ("pi_suppressor".to_string(), vec![("AAP_Suppressor".to_string(), IDENTITY)]),
+            ("rail_bottom".to_string(), vec![("AAP_Rail_Bottom_01".to_string(), IDENTITY), ("WAP_Rail_Adaptor_Bot_01".to_string(), at(0.0, 0.0, -0.02))]),
+            ("follower".to_string(), vec![]),
+            ("barrel".to_string(), vec![("AAP_Barrel".to_string(), IDENTITY), ("WAP_Muzzle".to_string(), at(0.5, 0.0, 0.0))]),
+            ("dustcover".to_string(), vec![("AAP_DustCover".to_string(), IDENTITY), ("WAP_Rail_Optics".to_string(), at(0.05, 0.0, 0.08))]),
+            ("handguard".to_string(), vec![("AAP_Handguard".to_string(), IDENTITY), ("WAP_Rail_Front_Bot".to_string(), at(0.25, 0.0, -0.03)), ("WAP_FrontGrip".to_string(), at(0.20, 0.0, -0.03))]),
+            ("mag".to_string(), vec![("AAP_Mag".to_string(), IDENTITY), ("Wpn_LOC_Follower_01".to_string(), at(0.0, 0.0, -0.10))]),
+            ("receiver".to_string(), vec![
+                ("AAP_Receiver".to_string(), IDENTITY),
+                ("WAP_Barrel".to_string(), at(0.1, 0.0, 0.0)),
+                ("WAP_Dustcover".to_string(), at(0.0, 0.0, 0.02)),
+                ("WAP_Handguard".to_string(), at(0.1, 0.0, 0.0)),
+                ("WAP_Mag".to_string(), at(0.04, 0.0, -0.05)),
+            ]),
+        ];
+        let t = place(&base, &parts);
+        let pos = |m: &Option<Mat>| m.map(|m| [m[12], m[13], m[14]]);
+        // angledgrip mounted on rail_bottom's WAP_Rail_Adaptor_Bot_01 (0.1+0.25, 0, -0.03-0.02) = (0.35, 0, -0.05)
+        let ag = pos(&t[0]).unwrap();
+        assert!((ag[0] - 0.35).abs() < 1e-5 && (ag[2] - -0.05).abs() < 1e-5, "angledgrip={ag:?}");
+        // optic_holo mounted on dustcover's WAP_Rail_Optics (0.05, 0, 0.10)
+        let op = pos(&t[1]).unwrap();
+        assert!((op[0] - 0.05).abs() < 1e-5 && (op[2] - 0.10).abs() < 1e-5, "optic={op:?}");
+        // suppressor mounted on barrel's WAP_Muzzle (0.6, 0, 0)
+        let su = pos(&t[2]).unwrap();
+        assert!((su[0] - 0.6).abs() < 1e-5, "suppressor={su:?}");
+        // follower mounted on mag's Wpn_LOC_Follower_01 (0.04, 0, -0.15)
+        let fl = pos(&t[4]).unwrap();
+        assert!((fl[0] - 0.04).abs() < 1e-5 && (fl[2] - -0.15).abs() < 1e-5, "follower={fl:?}");
     }
 
     #[test]

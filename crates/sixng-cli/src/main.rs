@@ -823,6 +823,56 @@ enum Cmd {
         #[arg(long)]
         window_tint: Option<String>,
     },
+    /// Assemble and export a complete modular weapon as ONE GLB (and optional
+    /// OBJ+MTL): base weapon skeleton with all fitted parts (receiver, barrel,
+    /// stock, magazine, grips, sights, optics, suppressors, flashlights),
+    /// retail `8d690ccf` presets, and baked `matlib` finishes. With `--list`,
+    /// prints all weapons (if no name is given) or one weapon's parts,
+    /// finishes, and retail presets.
+    Weapon {
+        /// Weapon model name (e.g. `w_ar_adb_01`, `w_pi_duke_01`), hash, or
+        /// unique substring. Omit with `--list` to list all weapons.
+        name: Option<String>,
+        /// Output `.glb` (or `.obj`) path (textures go beside it).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Print all weapons (without a name) or this weapon's parts,
+        /// attachments, finishes, and retail `8d690ccf` presets, then stop.
+        #[arg(long)]
+        list: bool,
+        /// Retail `8d690ccf` preset build (0-based index from `--list`, 8-hex
+        /// hash, or unique prefix).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Parts or attachments to fit or swap in (part name, stem, hex hash,
+        /// or unique substring, e.g. `barrel_02,w_at_optic_holo_01,w_at_supp_01`).
+        /// A part in an already-occupied slot replaces that slot's part.
+        #[arg(long, value_delimiter = ',')]
+        with: Vec<String>,
+        /// Parts or slot names to omit (comma separated, e.g. `stock,sight_r`).
+        #[arg(long, value_delimiter = ',')]
+        without: Vec<String>,
+        /// Per-slot layered-material finish overrides (`<slot>=<preset_hex>`,
+        /// repeatable or comma separated; slot may be a slot hex, part type
+        /// name like `frame`/`receiver`/`barrel`, or `all`).
+        #[arg(long, value_delimiter = ',')]
+        finish: Vec<String>,
+        /// Archive with the weapon models (default: `data`).
+        #[arg(long, default_value = "data")]
+        archive: String,
+        /// Texture output: png, dds, or both.
+        #[arg(long, default_value = "png")]
+        tex: String,
+        /// LOD level(s) to export: 0 (highest detail / `_hi`, default), 1
+        /// (`_mid` LOD 0), 2 (`_mid` LOD 1), 3 (base), a comma-separated list,
+        /// or "all".
+        #[arg(long)]
+        lod: Option<String>,
+        /// Also write Wavefront `.obj` + `.mtl` beside the exported `.glb` (or
+        /// pass `-o <file.obj>` to write OBJ + MTL only).
+        #[arg(long)]
+        obj: bool,
+    },
     /// Retail license plate designs (95 plates) and window tints (5 tints):
     /// writes <out>/vehicles/plates.json, and with --plate or --all composites
     /// plate albedo & embossed normal PNGs.
@@ -4047,6 +4097,92 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 if livery.is_some() {
                     r["livery"]["left_out"] = json!(left);
                 }
+                results.push(r);
+            }
+            if results.len() == 1 {
+                let mut r = results.pop().unwrap();
+                r["seconds"] = t.elapsed().as_secs_f64().into();
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                out.print(&json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()}));
+            }
+        }
+        Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj } => {
+            let t = Instant::now();
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let wcat = sixng_core::weapon::WeaponCatalog::load_or_build(&ws);
+            if *list {
+                match name.as_deref() {
+                    None => {
+                        let rep = sixng_core::weaponexport::list_weapons(&ix, wcat.as_ref());
+                        out.print(&json!({"ok": true, "archive": a.id, "result": rep, "seconds": t.elapsed().as_secs_f64()}));
+                    }
+                    Some(q) => {
+                        let presets = sixng_core::matlib::Index::load_or_build(&ws).ok();
+                        let rep = sixng_core::weaponexport::list_weapon(&ix, q, wcat.as_ref(), presets.as_ref())?;
+                        out.print(&json!({"ok": true, "archive": a.id, "result": rep, "seconds": t.elapsed().as_secs_f64()}));
+                    }
+                }
+                return Ok(());
+            }
+            let Some(query) = name.as_deref() else {
+                bail!("give a weapon model name (e.g. `w_ar_adb_01`) or pass `--list`");
+            };
+            let Some(glb) = glb else {
+                bail!("give the output file with -o <file.glb>");
+            };
+            let finish_pairs: Vec<(String, String)> = finish
+                .iter()
+                .map(|s| sixng_core::weaponexport::parse_finish_override(s))
+                .collect::<Result<Vec<_>>>()?;
+            let dir = glb
+                .parent()
+                .map(|p| p.to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let oa = OutArgs {
+                out: dir,
+                tex: tex.clone(),
+                raw: false,
+                force: true,
+                no_embedded_textures: false,
+                dry_run: false,
+                body_shape: None,
+                head_skin: 0,
+                animal_coat: 0,
+                paint: None,
+                lod: lod.clone(),
+                obj: *obj,
+            };
+            let presets = sixng_core::matlib::Index::load_or_build(&ws).ok();
+            let eo = oa.opts();
+            let lod_sel = eo.lod.clone();
+            let target_lods = match &lod_sel {
+                export::LodSelection::All => lod_sel.resolve_levels(4),
+                _ => lod_sel.resolve_levels(1),
+            };
+            let multi_lod = target_lods.len() > 1;
+            let mut results = Vec::with_capacity(target_lods.len());
+            for &lod_level in &target_lods {
+                let target_path = export::LodSelection::glb_path_for_lod(glb, lod_level, multi_lod);
+                let wopts = sixng_core::weaponexport::WeaponExportOptions {
+                    preset: preset.as_deref(),
+                    with,
+                    without,
+                    finishes: &finish_pairs,
+                    lod: lod_level,
+                };
+                let r = sixng_core::weaponexport::export_weapon(
+                    &a,
+                    &ix,
+                    query,
+                    &target_path,
+                    wcat.as_ref(),
+                    presets.as_ref(),
+                    &wopts,
+                    &eo,
+                )?;
                 results.push(r);
             }
             if results.len() == 1 {

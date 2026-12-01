@@ -97,6 +97,7 @@ pub mod vehcolour;
 pub mod vehlights;
 pub mod vehplates;
 pub mod weapon;
+pub mod weaponexport;
 pub mod rpf9;
 pub mod recordings;
 pub mod rpf9toc;

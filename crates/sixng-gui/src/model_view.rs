@@ -2945,6 +2945,85 @@ impl ModelView {
         Some(build_vehicle_export_args(&model, archive, out_root, &choice, data.as_deref(), livery_file.as_deref(), lod, obj))
     }
 
+    /// Build a `sixng weapon` export command for the modular weapon currently
+    /// shown in Model Viewer, preserving active attachment selections and
+    /// layered-material finish overrides.
+    pub(crate) fn weapon_export(&self, id: &str, name: &str, out_root: &str, lod: Option<usize>, obj: bool) -> Option<(String, Vec<String>)> {
+        if !sixng_core::weapon::is_weapon(name) {
+            return None;
+        }
+        let stem = sixng_core::weaponexport::strip_lod_stem(name);
+        let archive = id.split('@').next().unwrap_or("data").strip_suffix(".rpf").unwrap_or("data");
+        let mut with: Vec<String> = Vec::new();
+        let mut without: Vec<String> = Vec::new();
+        let mut finishes: Vec<(String, String)> = Vec::new();
+        if let Some(l) = self.loaded.as_ref().filter(|l| {
+            let cur = l.source.split_whitespace().nth(1).unwrap_or("");
+            sixng_core::weaponexport::strip_lod_stem(cur) == stem
+        }) {
+            let sel: std::collections::HashSet<u64> = l.selected.iter().copied().collect();
+            let active_groups: std::collections::HashSet<&str> = l
+                .parts
+                .iter()
+                .filter(|p| sel.contains(&p.off))
+                .map(|p| p.group.as_str())
+                .collect();
+            for p in &l.parts {
+                let pstem = sixng_core::weaponexport::strip_lod_stem(&p.name);
+                if sel.contains(&p.off) {
+                    if !p.default {
+                        with.push(pstem);
+                    }
+                } else if p.default && !active_groups.contains(p.group.as_str()) {
+                    without.push(pstem);
+                }
+            }
+            for f in l.info["weapon_finishes"].as_array().into_iter().flatten() {
+                if let (Some(slot), Some(pr)) = (f["slot"].as_str(), f["selected"].as_str()) {
+                    if !slot.is_empty() && !pr.is_empty() {
+                        finishes.push((slot.to_string(), pr.to_string()));
+                    }
+                }
+            }
+        }
+        let file = match lod {
+            Some(n) if n > 0 => format!("{stem}_lod{n}.glb"),
+            _ => format!("{stem}.glb"),
+        };
+        let out = Path::new(out_root).join("weapons").join(&file);
+        let mut args: Vec<String> = vec![
+            "weapon".into(),
+            stem.clone(),
+            "--archive".into(),
+            archive.into(),
+            "-o".into(),
+            out.display().to_string(),
+            "--tex".into(),
+            "both".into(),
+        ];
+        if !with.is_empty() {
+            args.extend(["--with".into(), with.join(",")]);
+        }
+        if !without.is_empty() {
+            args.extend(["--without".into(), without.join(",")]);
+        }
+        if !finishes.is_empty() {
+            let joined = finishes
+                .iter()
+                .map(|(s, p)| format!("{s}={p}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            args.extend(["--finish".into(), joined]);
+        }
+        if let Some(n) = lod {
+            args.extend(["--lod".into(), n.to_string()]);
+        }
+        if obj {
+            args.push("--obj".into());
+        }
+        Some((stem, args))
+    }
+
     /// Extra `sixng extract` flags preserving active Model Viewer choices
     /// (animal coat variation `--coat`, standalone ped head skin `--head-skin`)
     /// when exporting a matching model from Library or Model Viewer.
@@ -2993,6 +3072,11 @@ impl ModelView {
         let name_tok = l.source.split_whitespace().nth(1).unwrap_or(first_tok);
         if self.is_vehicle() {
             if let Some(res) = self.vehicle_export(first_tok, name_tok, out_root, Some(active_lod), obj) {
+                return Some(res);
+            }
+        }
+        if sixng_core::weapon::is_weapon(name_tok) {
+            if let Some(res) = self.weapon_export(first_tok, name_tok, out_root, Some(active_lod), obj) {
                 return Some(res);
             }
         }
