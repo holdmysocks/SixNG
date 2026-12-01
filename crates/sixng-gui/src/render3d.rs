@@ -217,6 +217,10 @@ pub struct Look {
     /// The primer set a part takes first when its `primerSets` mask allows
     /// several (0 to 2): the game takes it from a per-vehicle random order.
     pub primer_set: u8,
+    /// Visual vehicle glass wiper-arc dirt / mud / splatter level (`f151c063`, 0..1).
+    pub glass_dirt: f32,
+    /// Visual vehicle glass micro-scratch & dust haze level (`815bad47` / `84d22f74`, 0..1).
+    pub glass_scratch: f32,
     pub slot: u32,
     pub paint: [f32; 3],
     pub paint2nd: [f32; 3],
@@ -266,6 +270,8 @@ impl Default for Look {
             wear_levels: false,
             primer_amount: 0.0,
             primer_set: 0,
+            glass_dirt: 0.0,
+            glass_scratch: 0.0,
             slot: 0,
             paint: [0.55, 0.02, 0.02],
             paint2nd: [0.6, 0.6, 0.62],
@@ -3373,7 +3379,11 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         // bit 14: `t_primer` (binding 7) holds fake-interior 2x2 mid-plane curtain atlas
         | (((is_interior && mt.primer_mask.is_some()) as u32) << 14)
         // bit 15: `t_dust` (binding 8) holds stitched 6x1 fake-interior lit-room mask cubemap strip
-        | (((is_interior && mt.dust_mask.is_some()) as u32) << 15);
+        | (((is_interior && mt.dust_mask.is_some()) as u32) << 15)
+        // bit 16: `t_primer` (binding 7) holds vehicle glass wiper-arc dirt/mud map (`f151c063`)
+        | (((mt.glass.is_some() && mt.primer_mask.is_some()) as u32) << 16)
+        // bit 17: `t_dust` (binding 8) holds vehicle glass micro-scratch/haze map (`815bad47` / `84d22f74`)
+        | (((mt.glass.is_some() && mt.dust_mask.is_some()) as u32) << 17);
     let alpha = match mt.alpha_mode.as_str() {
         "MASK" => 1,
         "BLEND" => 2,
@@ -3903,7 +3913,9 @@ impl Renderer3D {
                 look.mode,
                 look.rma_order
                     | if look.skin_detail { 0 } else { 256 }
-                    | if self.viewer_postfx { 512 } else { 0 },
+                    | if self.viewer_postfx { 512 } else { 0 }
+                    | (((look.glass_dirt.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 16)
+                    | (((look.glass_scratch.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 24),
                 look.finish,
                 look.slot,
             ],
@@ -6182,16 +6194,22 @@ mod cull_tests {
         let std_u = check("");
         assert_eq!((std_u.pbr0, std_u.pbr1, std_u.pbr2), ([0.0; 4], [0.0; 4], [0.0; 4]));
 
-        // standard_vehicle_glass with layer-2 defroster (`1ab4ab97` in wear_mask) sets has bit 9
-        // without enabling vehicle-part wear bits (0x8000 / 0x10).
+        // standard_vehicle_glass with layer-2 defroster (`1ab4ab97` in wear_mask),
+        // wiper-arc dirt (`f151c063` in primer_mask), and micro-scratch/haze (`815bad47` in dust_mask)
+        // sets has bits 9, 16, and 17 without enabling vehicle-part wear bits (0x8000 / 0x10).
         let mut win = super::default_material();
         win.shader_hash = "fa9cc069".into();
         win.glass = Some(crate::glb::vehicle_glass_transmission(true, None));
         win.wear_mask = Some(7);
+        win.primer_mask = Some(8);
+        win.dust_mask = Some(9);
         let win_u = super::build_mat_uniform(&win, [1.0; 4]);
         assert_ne!(win_u.flags[0] & 512, 0);
+        assert_ne!(win_u.flags[0] & 65536, 0);
+        assert_ne!(win_u.flags[0] & 131072, 0);
         assert_eq!(win_u.flags[3] & (0x8000 | 0x10), 0);
-        assert_eq!(super::mat_sources(&win)[5], Some(7));
+        let srcs = super::mat_sources(&win);
+        assert_eq!((srcs[5], srcs[6], srcs[7]), (Some(7), Some(8), Some(9)));
     }
 
     #[test]

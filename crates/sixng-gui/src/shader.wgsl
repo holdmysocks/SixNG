@@ -2143,6 +2143,44 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let g2 = textureSampleGrad(t_wear, samp, uv_surf, uv0_dx, uv0_dy);
         base = mix(base, M.base * g2, i.tint.a);
     }
+    // Retail vehicle glass visual wear (`f151c063` wiper-arc mud/splatter in `t_primer` bit 16,
+    // `815bad47` / `84d22f74` micro-scratches & dust haze in `t_dust` bit 17; driven by
+    // `F.mode.y` bits 16..23 and 24..31). Visual wear only — zero mesh deformation.
+    var vglass_rough_add = 0.0;
+    if (M.glass[3].w > 0.5 && (has & (65536u | 131072u)) != 0u) {
+        let glass_dirt = f32((F.mode.y >> 16u) & 255u) / 255.0;
+        let glass_scratch = f32((F.mode.y >> 24u) & 255u) / 255.0;
+        if ((has & 65536u) != 0u && glass_dirt > 0.001) {
+            // Front windshield occupies the upper-left quadrant of `TEXCOORD_3`
+            // (`u3 < 0.50, v3 < 0.30`) and maps onto the top twin-wiper-arc half of
+            // `f151c063` (`V = 0..0.48`); side & rear glass map to the bottom road-spray half.
+            let ws_win = i.uv23.z < 0.50 && i.uv23.w < 0.30;
+            let dirt_uv = select(
+                vec2(fract(i.uv23.z * 2.0), 0.50 + fract(i.uv23.w * 2.0) * 0.48),
+                clamp(vec2(i.uv23.z * 2.0, i.uv23.w * 1.92), vec2(0.0), vec2(1.0, 0.48)),
+                ws_win,
+            );
+            let gd = textureSampleGrad(t_primer, samp, dirt_uv, uv3_dx * 2.0, uv3_dy * 2.0).rgb;
+            let mud_w = clamp((gd.r * 1.55 + gd.b * 0.65 + gd.g * 0.35) * glass_dirt, 0.0, 1.0);
+            let mud_col = mix(vec3(0.24, 0.19, 0.13), vec3(0.14, 0.10, 0.06), clamp(gd.b * 1.3, 0.0, 1.0));
+            base = vec4(
+                mix(base.rgb, mud_col, clamp(mud_w * 0.92, 0.0, 0.95)),
+                mix(base.a, 0.96, mud_w * 0.88),
+            );
+            vglass_rough_add = max(vglass_rough_add, mud_w * 0.78);
+        }
+        if ((has & 131072u) != 0u && glass_scratch > 0.001) {
+            let gs = textureSampleGrad(t_dust, samp, i.uv23.zw * 6.0, uv3_dx * 6.0, uv3_dy * 6.0).rgb;
+            let scr_k = clamp((gs.r * 0.90 + gs.b * 0.60) * glass_scratch, 0.0, 1.0);
+            let haze_k = clamp(gs.g * 0.50 * glass_scratch, 0.0, 0.55);
+            let frosted = clamp(scr_k * 0.70 + haze_k * 0.55, 0.0, 0.85);
+            base = vec4(
+                mix(base.rgb, vec3(0.58, 0.56, 0.52), frosted * 0.65),
+                mix(base.a, 0.88, frosted * 0.62),
+            );
+            vglass_rough_add = max(vglass_rough_add, frosted * 0.55);
+        }
+    }
     if (!is_ml4 && M.flags.z == 1u) {
         // gently lower the alpha cutoff at coarser mip levels in the 3D map so distant
         // tree canopies and foliage keep their coverage instead of thinning into sticks;
@@ -2925,6 +2963,9 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // normal variance so distant glass, metals, and micro-detail don't sparkle.
     let n_dx = dpdx(n);
     let n_dy = dpdy(n);
+    if (vglass_rough_add > 0.0) {
+        rough = clamp(rough + vglass_rough_add, 0.04, 1.0);
+    }
     var rough_spec = rough;
     if (hdr()) {
         let spec_var = min(0.5 * (dot(n_dx, n_dx) + dot(n_dy, n_dy)), 0.18);

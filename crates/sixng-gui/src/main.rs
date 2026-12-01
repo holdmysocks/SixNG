@@ -2147,6 +2147,12 @@ impl App {
         if let Some(v) = c.f("primer-set") {
             m.look.primer_set = v.clamp(0.0, 2.0) as u8;
         }
+        if let Some(v) = c.f("glass-dirt") {
+            m.look.glass_dirt = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = c.f("glass-scratch") {
+            m.look.glass_scratch = v.clamp(0.0, 1.0);
+        }
         if let Some(v) = c.get("fit-parts") {
             m.fit_parts_once = Some(v.to_string());
         }

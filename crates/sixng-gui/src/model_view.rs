@@ -6892,6 +6892,12 @@ impl ModelView {
                     .on_hover_text("Shows the second layer of the vehicle's surfaces (rust under paint, grey under bare metal), which the game's files give for every surface. Where it shows is taken from the blue channel of the parts' detail texture; how much the game shows is not known, so the amount is yours to set.");
             }
         }
+        if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| m.glass.is_some() && (m.primer_mask.is_some() || m.dust_mask.is_some()))) {
+            ui.add(egui::Slider::new(&mut self.look.glass_dirt, 0.0..=1.0).text("glass dirt (wiper arc)"))
+                .on_hover_text("Retail windshield wiper-arc mud/dirt/splatter map (f151c063): heavy road mud cleared inside the twin wiper sweep fans, residual wiper streaks, and outer mud ridges.");
+            ui.add(egui::Slider::new(&mut self.look.glass_scratch, 0.0..=1.0).text("glass scratches / haze"))
+                .on_hover_text("Retail vehicle glass micro-scratch and dust haze map (815bad47 / 84d22f74): coarse and fine hairline scratches plus uniform dust haze.");
+        }
         if caps.paint {
             ui.heading("Car paint");
             ui.horizontal(|ui| {

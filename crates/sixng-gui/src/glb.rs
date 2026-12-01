@@ -1883,6 +1883,11 @@ fn load_materials_and_images(
             tex_list.iter().find(|t| t["param_hash"] == "640111c6" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
+        } else if veh_win && !opts.base_only {
+            // `standard_vehicle_glass` (`fa9cc069`): windshield wiper-arc dirt/mud/splatter map (`f151c063`)
+            tex_list.iter().find(|t| t["param_hash"] == "f151c063" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
+                .and_then(|t| entry_path(t))
+                .and_then(|p| add_img(p, false, false, &mut images))
         } else if is_interior {
             // `standard_*interior*`: 2D 2x2 mid-plane curtain/blind atlas (`6994ef3f`)
             tex_list.iter().find(|t| t["param_hash"] == "6994ef3f" && !is_tiny_entry(t))
@@ -1900,6 +1905,13 @@ fn load_materials_and_images(
             tex_list.iter().find(|t| t["param_hash"] == "fb03ae36" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
+        } else if veh_win && !opts.base_only {
+            // `standard_vehicle_glass` (`fa9cc069`): glass micro-scratch & dust haze (`815bad47`),
+            // falling back to tiling road grime/splatter (`84d22f74`) on vehicles without `815bad47`
+            tex_list.iter().find(|t| t["param_hash"] == "815bad47" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
+                .or_else(|| tex_list.iter().find(|t| t["param_hash"] == "84d22f74" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
+                .and_then(|t| entry_path(t))
+                .and_then(|p| add_img(p, false, false, &mut images))
         } else if is_interior {
             // `standard_*interior*`: 6-face lit-room mask cubemap (`633aef4d`) stitched into a 6x1 strip
             tex_list.iter().find(|t| t["param_hash"] == "633aef4d" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")))
