@@ -1185,6 +1185,35 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World `WaterData` (`0xd61c731e`, 2,629 water quads / 1,003.7 km^2) from
+    /// levels.rpf plus structured ocean/shoreline wave simulation configs
+    /// (`OceanSimPresets`, `OceanWaveCalmingCurves`, `PatchConstants`,
+    /// `ShoreWavePlacementData` 434 patches / 7,839 control points,
+    /// `EnvironmentalWaterDisturbManager`) from common.rpf. With -o writes
+    /// `<out>/water_quads/{summary.json,water_quads.json,water_quads.geojson,ocean_sim.json,shore_waves.json,shore_waves.geojson}`
+    /// plus `water_quads.glb` when `--glb` or `--bbox` is set.
+    WaterQuads {
+        /// Archive holding `WaterData` PSOs (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Archive holding ocean/shore wave XML configs (default common).
+        #[arg(long, default_value = "common")]
+        common: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Include only ocean / sea-level water quads.
+        #[arg(long)]
+        sea_only: bool,
+        /// Include only inland / non-sea-level water quads.
+        #[arg(long)]
+        inland_only: bool,
+        /// Also write 3D world-space `water_quads.glb` (automatically enabled with `--bbox`).
+        #[arg(long)]
+        glb: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// World sector grids (the PSO files of levels.rpf with struct
     /// 9c834886). levels.rpf holds eight, in three cell sizes (1024, 512
     /// and 60 m, measured; cell = floor(world / size)). Each size has a
@@ -4596,6 +4625,48 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let o = sixng_core::water::Options { fog_px: *fog_px, height_px: *height_px, shore_px: *shore_px, height_tiles: *height_tiles, inland: *inland, pools: *pools, detail: *detail };
             let r = sixng_core::water::export(&ws, po.as_deref(), &o)?;
             out.print(&json!({"ok": true, "result": r}));
+        }
+        Cmd::WaterQuads { archive, common, bbox, sea_only, inland_only, glb, out: po } => {
+            let lv = ws.resolve(archive)?;
+            let lix = ws.load_index(&lv)?;
+            let lentries: Vec<&sixng_core::scan::Entry> = lix.entries.iter().collect();
+            let water_files = sixng_core::waterdata::scan_water_data(&lv, &lentries);
+            let sim = match ws.resolve(common) {
+                Ok(cm) => {
+                    let cix = ws.load_index(&cm)?;
+                    let centries: Vec<&sixng_core::scan::Entry> = cix.entries.iter().collect();
+                    sixng_core::waterdata::decode_sim_configs(&cm.path, &centries)?
+                }
+                Err(_) => sixng_core::waterdata::WaterSimConfigs::default(),
+            };
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s
+                        .split(',')
+                        .map(|x| x.trim().parse::<f32>())
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::waterdata::Filter {
+                bbox: bbox_arr,
+                sea_only: *sea_only,
+                inland_only: *inland_only,
+            };
+            let ds = sixng_core::waterdata::Dataset { water_files, sim };
+            if let Some(po) = po {
+                let write_glb = *glb || bbox_arr.is_some();
+                let r = sixng_core::waterdata::export_dataset(&lv.id, &ds, &filter, write_glb, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::waterdata::summarize(&lv.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
         }
         Cmd::SectorGrid { archive, entry, cell_m, out: po } => {
             use sixng_core::sectorgrid as sg;

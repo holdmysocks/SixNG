@@ -112,6 +112,7 @@ pub mod surface;
 pub mod timecycle;
 pub mod daylight;
 pub mod water;
+pub mod waterdata;
 pub mod world;
 pub mod world_env;
 
