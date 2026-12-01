@@ -6,6 +6,7 @@ pub mod fragphys;
 pub mod cutscene;
 pub mod cutscene_events;
 pub mod audio;
+pub mod audiodata;
 pub mod audiometa;
 pub mod radio;
 pub mod dialogue;

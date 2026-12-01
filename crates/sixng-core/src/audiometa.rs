@@ -174,6 +174,19 @@ pub struct Wave {
     pub bank: Option<String>,
 }
 
+/// Schema id of the modular synthesizer metadata files (`ModularSynth` / AMP).
+pub const SCHEMA_MODULAR_SYNTH: u32 = 20;
+/// Schema id of the audio curve metadata files (`Curves`: piecewise bezier/linear,
+/// distance attenuation, value tables).
+pub const SCHEMA_CURVES: u32 = 25;
+/// Schema id of the audio configuration metadata files (`AudioConfig`: bank list,
+/// DSP compressor/EQ/reverb presets, float constants, hash/weighted tables).
+pub const SCHEMA_AUDIO_CONFIG: u32 = 26;
+/// Schema id of the audio mixing category hierarchy files (`Categories`).
+pub const SCHEMA_CATEGORIES: u32 = 41;
+/// Schema id of the dynamic mixer metadata files (`DynamicMixer`: mix patches,
+/// mix scenes, and mix groups).
+pub const SCHEMA_DYNAMIC_MIXER: u32 = 61;
 /// Schema id of the music/radio metadata files (`Music`: stations, tracklists,
 /// tracks, song title keys and artist keys).
 pub const SCHEMA_MUSIC: u32 = 86;

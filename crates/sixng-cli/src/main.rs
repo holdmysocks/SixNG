@@ -696,6 +696,15 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Auxiliary `0x045a88ea` audio metadata schemas (`Curves` 25, `Categories` 41, `ModularSynth` 20, `DynamicMixer` 61, and `AudioConfig` 26) across `audio.rpf` and content pack archives: writes <out>/audio_systems/summary.json plus per-system JSON files.
+    AudioSystems {
+        /// Archive (default audio).
+        #[arg(default_value = "audio")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -3632,6 +3641,43 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 "summary": summary,
                 "summary_file": summary_file,
                 "jsonl_file": jsonl_file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::AudioSystems { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let dump = sixng_core::audiodata::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("audio_systems");
+            std::fs::create_dir_all(&dir)?;
+            let summary_file = dir.join("summary.json");
+            sixng_core::atomic::write(&summary_file, serde_json::to_vec_pretty(&dump.summary)?)?;
+            if !dump.curves.is_empty() {
+                sixng_core::atomic::write(dir.join("curves.json"), serde_json::to_vec(&dump.curves)?)?;
+            }
+            if !dump.categories.is_empty() {
+                sixng_core::atomic::write(dir.join("categories.json"), serde_json::to_vec_pretty(&dump.categories)?)?;
+            }
+            if !dump.synth_presets.is_empty() || !dump.synth_assets.is_empty() {
+                sixng_core::atomic::write(
+                    dir.join("modular_synth.json"),
+                    serde_json::to_vec(&json!({"presets": dump.synth_presets, "assets": dump.synth_assets}))?,
+                )?;
+            }
+            if !dump.mix_patches.is_empty() || !dump.mix_scenes.is_empty() || !dump.mix_groups.is_empty() {
+                sixng_core::atomic::write(
+                    dir.join("dynamic_mixer.json"),
+                    serde_json::to_vec(&json!({"patches": dump.mix_patches, "scenes": dump.mix_scenes, "groups": dump.mix_groups}))?,
+                )?;
+            }
+            if !dump.config_entries.is_empty() {
+                sixng_core::atomic::write(dir.join("audio_config.json"), serde_json::to_vec(&dump.config_entries)?)?;
+            }
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": dump.summary,
+                "summary_file": summary_file,
                 "seconds": t.elapsed().as_secs_f64(),
             }));
         }
