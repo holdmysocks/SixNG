@@ -506,9 +506,32 @@ fn bake_under(m: &mut glb::Model, layers: &[UnderPaint], game: &Path) -> usize {
     done
 }
 
+/// Extract linear RGBA8 pixels from a `glb::Image` for CPU PBR decoration baking:
+/// reads `mips[0]` when uncompressed, else decodes from its PNG path or 16-hex TTPF hash.
+fn extract_linear_image(im: &glb::Image, decal: &dyn Fn(u64) -> Option<Arc<sixng_core::peddeco::Image>>) -> Option<sixng_core::peddeco::Image> {
+    if im.bc.is_none() && !im.mips.is_empty() {
+        let (w, h, ref px) = im.mips[0];
+        if !px.is_empty() {
+            return Some(sixng_core::peddeco::Image { w, h, rgba: px.clone(), srgb: false });
+        }
+    }
+    let path_str = im.key.split('#').next().unwrap_or(&im.key);
+    let p = Path::new(path_str);
+    if let Ok(img) = image::open(p) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        return Some(sixng_core::peddeco::Image { w, h, rgba: rgba.into_raw(), srgb: false });
+    }
+    let stem = p.file_stem()?.to_str()?;
+    let hash = (stem.len() == 16).then(|| u64::from_str_radix(stem, 16).ok()).flatten()?;
+    let d = decal(hash)?;
+    Some(sixng_core::peddeco::Image { w: d.w, h: d.h, rgba: d.rgba.clone(), srgb: false })
+}
+
 /// Paints garment decoration prints (shirt logos, patches, patterns) onto a
-/// garment model's base colour texture after `colour_part` has baked its
-/// fabric/preset colour.
+/// garment model's base colour, normal (`SV_Target1`), and verified RG
+/// metallic/roughness (`SV_Target2`) textures after `colour_part` has baked its
+/// fabric/preset colour and metallic/roughness.
 fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> usize {
     use sixng_core::peddeco;
     if names.is_empty() {
@@ -523,6 +546,8 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
     if layers.is_empty() {
         return 0;
     }
+    let any_normal = layers.iter().any(|(l, _)| l.has_normal_target());
+    let any_spec = layers.iter().any(|(l, _)| l.has_spec_target());
     let garment_uv: Vec<Option<usize>> = found
         .iter()
         .flat_map(|d| peddeco::masked(&d.layers).into_iter().map(|(l, _)| (l.record_uv > 0).then_some(l.record_uv as usize)))
@@ -544,6 +569,7 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
         cache.lock().unwrap().insert(h, img.clone());
         img
     };
+    let tag: String = names.iter().map(|n| format!("#gdeco{n:08x}")).collect();
     let mut done = 0usize;
     let mut visited = std::collections::HashSet::new();
     for mi in 0..m.materials.len() {
@@ -554,9 +580,9 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
         if m.images.get(ii).is_none_or(|im| im.bc.is_some() || im.mips.is_empty()) {
             continue;
         }
-        let (w, h, srgb) = {
+        let (w, h, srgb, base_key) = {
             let im = &m.images[ii];
-            (im.mips[0].0, im.mips[0].1, im.srgb)
+            (im.mips[0].0, im.mips[0].1, im.srgb, im.key.clone())
         };
         let mats: Vec<usize> = (0..m.materials.len()).filter(|&k| m.materials[k].base == Some(ii)).collect();
         let mut part_maps: std::collections::HashMap<usize, peddeco::UvMap> = std::collections::HashMap::new();
@@ -604,13 +630,94 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
             })
             .collect();
         let caps: Vec<Option<&[u8]>> = vec![None; layers.len()];
-        let img = &mut m.images[ii];
-        let px = std::mem::take(&mut img.mips[0].2);
+        let mut nrm_synthesized = false;
+        let mut nrm_img = if any_normal {
+            m.materials[mi]
+                .normal
+                .and_then(|ni| m.images.get(ni))
+                .and_then(|im| extract_linear_image(im, &decal))
+                .or_else(|| {
+                    nrm_synthesized = true;
+                    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                    for px in rgba.chunks_exact_mut(4) {
+                        px.copy_from_slice(&[128, 128, 255, 255]);
+                    }
+                    Some(peddeco::Image { w, h, rgba, srgb: false })
+                })
+        } else {
+            None
+        };
+        let mut mr_synthesized = false;
+        let mut mr_img = if any_spec {
+            let existing = if m.materials[mi].verified_rg_pbr {
+                m.materials[mi].packed.and_then(|pi| m.images.get(pi)).and_then(|im| {
+                    if im.bc.is_none() && !im.mips.is_empty() && !im.mips[0].2.is_empty() {
+                        let (mw, mh, ref px) = im.mips[0];
+                        Some(peddeco::Image { w: mw, h: mh, rgba: crate::fabric::verified_rg_to_gltf_mr(px), srgb: false })
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            existing.or_else(|| {
+                mr_synthesized = true;
+                let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                for px in rgba.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[255, 217, 0, 255]);
+                }
+                Some(peddeco::Image { w, h, rgba, srgb: false })
+            })
+        } else {
+            None
+        };
+        let px = std::mem::take(&mut m.images[ii].mips[0].2);
         let mut buf = peddeco::Image { w, h, rgba: px, srgb };
-        let _ = peddeco::bake_mapped(&mut buf, &layers, &caps, &per_uv, &decal, None, peddeco::Space::Part);
-        img.mips = glb::mip_chain(w, h, buf.rgba);
-        for &n in names {
-            img.key += &format!("#gdeco{n:08x}");
+        let stats = peddeco::bake_pbr_mapped(
+            &mut buf,
+            peddeco::PbrTargets {
+                overlay: None,
+                normal: nrm_img.as_mut(),
+                spec: mr_img.as_mut().map(peddeco::SpecTarget::GltfMetallicRoughness),
+                spec2: None,
+            },
+            &layers,
+            &caps,
+            &per_uv,
+            &decal,
+            None,
+            peddeco::Space::Part,
+        );
+        m.images[ii].mips = glb::mip_chain(w, h, buf.rgba);
+        m.images[ii].key += &tag;
+        if stats.normal_layers > 0 {
+            if let Some(nrm) = nrm_img {
+                let changed = !nrm_synthesized || nrm.rgba.chunks_exact(4).any(|p| p[0] != 128 || p[1] != 128 || p[2] != 255);
+                if changed {
+                    m.images.push(glb::Image { key: format!("{base_key}{tag}#nrm"), mips: glb::mip_chain(nrm.w, nrm.h, nrm.rgba), srgb: false, bc: None });
+                    let ni = m.images.len() - 1;
+                    for &k in &mats {
+                        m.materials[k].normal = Some(ni);
+                    }
+                }
+            }
+        }
+        if stats.spec_layers > 0 {
+            if let Some(mut mr) = mr_img {
+                let changed = !mr_synthesized || mr.rgba.chunks_exact(4).any(|p| p[1] != 217 || p[2] != 0);
+                if changed {
+                    crate::fabric::gltf_mr_to_verified_rg(&mut mr.rgba);
+                    m.images.push(glb::Image { key: format!("{base_key}{tag}#mr"), mips: glb::mip_chain(mr.w, mr.h, mr.rgba), srgb: false, bc: None });
+                    let pi = m.images.len() - 1;
+                    for &k in &mats {
+                        m.materials[k].packed = Some(pi);
+                        m.materials[k].verified_rg_pbr = true;
+                        m.materials[k].occlusion_only = false;
+                        m.materials[k].mr = None;
+                    }
+                }
+            }
         }
         done += 1;
     }
@@ -8177,8 +8284,8 @@ fn sub_material_map(mat: &glb::Material, roots: &[&Path], w: u32, h: u32) -> Opt
 /// Raw RGBA `speculartex` (`c6f46e79`) of a garment material from cache, so
 /// `fabric::bake` in the viewer sees intact R (wear), G (curvature), and
 /// B (linear-light detail) channels rather than the greyscale `_shade.png`.
-fn speculartex_map(mat: &glb::Material, roots: &[&Path]) -> Option<(u32, u32, Vec<u8>)> {
-    let png = mat.slots.iter().find(|s| s.param_hash == sixng_core::fabric::SPECULAR_PARAM).and_then(|s| s.png.as_ref())?;
+fn slot_rgba_map(mat: &glb::Material, roots: &[&Path], param_hash: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let png = mat.slots.iter().find(|s| s.param_hash == param_hash).and_then(|s| s.png.as_ref())?;
     let img = roots.iter().find_map(|r| image::open(r.join(png)).ok())?.to_rgba8();
     let (w, h) = img.dimensions();
     Some((w, h, img.into_raw()))
@@ -8360,10 +8467,13 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                         glass.push(k);
                     }
                 }
-                let spec = speculartex_map(&mat, &[cache, shaped.as_path()]);
+                let spec = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR_PARAM);
                 let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
-                if let Some(main) = crate::fabric::bake(m, &mats, &by_vertex, &glass, &cutout, i, spec_arg, &fab, &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h), detail) {
-                    m.images[i].key = format!("{}#fabric2_{:08x}{}", m.images[i].key, f.preset.unwrap_or(0), if main.is_some() { "d" } else { "" });
+                let spec2 = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR2_PARAM);
+                let spec2_arg = spec2.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                let preset_id = f.preset.unwrap_or(0);
+                if let Some(main) = crate::fabric::bake(m, &mats, &by_vertex, &glass, &cutout, i, spec_arg, spec2_arg, &fab, preset_id, &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h), detail) {
+                    m.images[i].key = format!("{}#fabric2_{:08x}{}", m.images[i].key, preset_id, if main.is_some() { "d" } else { "" });
                     if let Some((tile, scale, rot)) = main.and_then(|s| fab.detail(s)) {
                         let (w, h, px) = tile.rgba();
                         m.images.push(glb::Image { key: format!("{}#tile", m.images[i].key), mips: glb::mip_chain(w, h, px), srgb: false, bc: None });
