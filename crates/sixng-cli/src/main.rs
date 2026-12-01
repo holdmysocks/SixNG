@@ -672,6 +672,15 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// RAGE `MoVE` v19 animation state-machine networks (`bin:45566f4d` in `anim.rpf` and `pack/story000/story000.rpf`): decodes multi-network containers, requests/flags/parameters, StateMachine & InlineStateMachine hierarchies, MotionTree transitions/conditions/signal blocks, blend/filter/IK/clip node graphs, and resolved static clip dictionary names into <out>/move_networks/summary.json and networks.jsonl.
+    MoveNetworks {
+        /// Archive (default anim).
+        #[arg(default_value = "anim")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -3525,6 +3534,70 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let mut buf = Vec::with_capacity(layouts.len() * 1024);
             for l in &layouts {
                 serde_json::to_writer(&mut buf, l)?;
+                buf.push(b'\n');
+            }
+            sixng_core::atomic::write(&jsonl_file, &buf)?;
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": summary,
+                "summary_file": summary_file,
+                "jsonl_file": jsonl_file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::MoveNetworks { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let (summary, entries) = sixng_core::movenet::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("move_networks");
+            std::fs::create_dir_all(&dir)?;
+            let rows: Vec<sixng_core::movenet::MoveIndexRow> = entries
+                .iter()
+                .map(|e| {
+                    let main = e.file.networks.first();
+                    let (mut sm, mut ism, mut mt, mut tr, mut cl, mut tot_nodes, mut reqs, mut flgs, mut pars) =
+                        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                    for net in &e.file.networks {
+                        reqs += net.requests.len();
+                        flgs += net.flags.len();
+                        pars += net.params.len();
+                        tot_nodes += net.nodes.len();
+                        for n in &net.nodes {
+                            match n.type_id {
+                                1 => sm += 1,
+                                3 => ism += 1,
+                                11 => cl += 1,
+                                22 => mt += 1,
+                                _ => {}
+                            }
+                            tr += n.transitions.len();
+                        }
+                    }
+                    sixng_core::movenet::MoveIndexRow {
+                        entry_id: e.entry_id.clone(),
+                        crc: main.map(|m| m.crc.clone()).unwrap_or_default(),
+                        byte_len: e.file.byte_len,
+                        network_count: e.file.network_count,
+                        root_type: main.map(|m| m.root_type).unwrap_or("Unknown"),
+                        requests: reqs,
+                        flags: flgs,
+                        params: pars,
+                        total_nodes: tot_nodes,
+                        state_machines: sm,
+                        inline_state_machines: ism,
+                        motion_trees: mt,
+                        transitions: tr,
+                        clips: cl,
+                    }
+                })
+                .collect();
+            let summary_file = dir.join("summary.json");
+            sixng_core::atomic::write(&summary_file, serde_json::to_vec_pretty(&json!({"summary": summary, "files": rows}))?)?;
+            let jsonl_file = dir.join("networks.jsonl");
+            let mut buf = Vec::with_capacity(entries.len() * 2048);
+            for e in &entries {
+                serde_json::to_writer(&mut buf, e)?;
                 buf.push(b'\n');
             }
             sixng_core::atomic::write(&jsonl_file, &buf)?;
