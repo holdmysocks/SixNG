@@ -377,6 +377,96 @@ pub fn is_weapon_optic_shader(hash: &str) -> bool {
     matches!(hash, "348b6795" | "706a491e" | "9a1c2a40")
 }
 
+/// Retail building fake-interior room-box cubemap parallax shaders
+/// (`standard_interior`, `standard_2lyr_interior`, `standard_2lyr_pxm_interior`,
+/// `standard_2lyr_curved_interior`).
+pub fn is_interior_parallax_shader(hash: &str) -> bool {
+    matches!(hash, "b77d4c90" | "281e9287" | "4dbcaecb" | "6d8b28b2")
+}
+
+/// Retail animated emissive shader mode (`standard_emissive_animated*`):
+/// `1` = scrolling/pulsing animated emissive (`standard_emissive_animated*`),
+/// `2` = RG UV-distortion map (`standard_emissive_animated_distortion`, `6f5ab90c`),
+/// `3` = 3-layer animated blend (`standard_emissive_animated_3lyr`, `e5b043d3` + `5737dcca`),
+/// `0` = not an animated emissive shader.
+pub fn animated_emissive_mode(hash: &str) -> u32 {
+    match hash {
+        "416806db" | "0caa248e" | "59c1d684" => 1,
+        "87939bcc" => 2,
+        "9a410d39" => 3,
+        _ => 0,
+    }
+}
+
+/// Retail single-layer / emissive / fabric / decal parallax-occlusion-mapping
+/// shaders (`standard_pxm*`, `standard_emissive_layer_pxm*`, `standard_fabric_pxm*`,
+/// `standard_pxm_decal*`) whose `speculartex2` (`739e3d0d`) blue channel stores
+/// the linear heightmap (`standard_pxm:PS_DeferredTextured`). Excludes multi-layer
+/// and fake-interior shaders which have dedicated pipelines.
+pub fn is_pxm_shader(hash: &str) -> bool {
+    if hash.is_empty() || is_interior_parallax_shader(hash) {
+        return false;
+    }
+    let name = sixng_core::names::shader(hash).unwrap_or_default();
+    let is_pxm = name.contains("_pxm")
+        || matches!(
+            hash,
+            "c6524e8b" | "3a09c775" | "b11b3809" | "8883d020" | "70746df0" | "ea9cce3a"
+        );
+    is_pxm
+        && !name.contains("2lyr")
+        && !name.contains("3lyr")
+        && !name.contains("4lyr")
+        && !name.contains("interior")
+}
+
+/// Stitch 6 square cubemap faces (`+X, -X, +Y, -Y, +Z, -Z`) side-by-side into a
+/// `(6 * s) x s` horizontal RGBA8 strip (each face reduced to `<= max_face`).
+/// Because retail cubemap face sizes are powers of two, standard 2x2 mip
+/// downsampling stays strictly inside each face slot down to `6 x 1`.
+fn stitch_cubemap_strip_rgba(
+    faces: &[(u32, u32, Vec<u8>)],
+    max_face: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if faces.len() != 6 {
+        return None;
+    }
+    let cap = max_face.clamp(16, 256);
+    let mut reduced = Vec::with_capacity(6);
+    let mut side = 0u32;
+    for (w, h, px) in faces {
+        if *w == 0 || *h == 0 || px.len() != (*w as usize) * (*h as usize) * 4 {
+            return None;
+        }
+        let r = reduce_to((*w, *h, px.clone()), cap);
+        if r.0 != r.1 {
+            return None;
+        }
+        if side == 0 {
+            side = r.0;
+        } else if r.0 != side {
+            return None;
+        }
+        reduced.push(r);
+    }
+    if side == 0 {
+        return None;
+    }
+    let strip_w = side * 6;
+    let mut out = vec![0u8; (strip_w as usize) * (side as usize) * 4];
+    for (f, (_, _, px)) in reduced.iter().enumerate() {
+        let x_off = f * (side as usize);
+        let row_bytes = (side as usize) * 4;
+        for y in 0..side as usize {
+            let src_start = y * row_bytes;
+            let dst_start = (y * (strip_w as usize) + x_off) * 4;
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&px[src_start..src_start + row_bytes]);
+        }
+    }
+    Some((strip_w, side, out))
+}
+
 /// Build the dual-source Beer-Lambert `Transmission` record for a retail weapon
 /// optic lens (`weapon_muv_alpha`, `standard_looking_glass_tube`) or etched
 /// scope reticle glass (`standard_alpha_looking_glass`).
@@ -1244,6 +1334,51 @@ fn load_materials_and_images(
 ) -> (Vec<Image>, Vec<Material>) {
     let mut images: Vec<Image> = Vec::new();
     let mut img_by_key: HashMap<String, usize> = HashMap::new();
+    let mut cube_by_key: HashMap<String, usize> = HashMap::new();
+    let mut add_cubemap_strip =
+        |entry: &Value, srgb: bool, images: &mut Vec<Image>| -> Option<usize> {
+            if opts.no_textures || opts.base_only {
+                return None;
+            }
+            let max_face = if opts.max_tex > 0 { opts.max_tex.min(256) } else { 256 };
+            let slice_paths: Vec<PathBuf> = entry["slices"]
+                .as_array()
+                .filter(|a| a.len() == 6)
+                .and_then(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().map(|s| out_root.join(s)))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .unwrap_or_default();
+            let key = if slice_paths.len() == 6 {
+                format!("cube6|{}|{}|{}", slice_paths[0].display(), srgb, max_face)
+            } else if let Some(p) = entry["png"].as_str() {
+                format!("cube1|{}|{}|{}", out_root.join(p).display(), srgb, max_face)
+            } else {
+                return None;
+            };
+            if let Some(&i) = cube_by_key.get(&key) {
+                return Some(i);
+            }
+            let faces: Vec<(u32, u32, Vec<u8>)> = if slice_paths.len() == 6 {
+                slice_paths.iter().map(|p| load_png(p)).collect::<Option<Vec<_>>>()?
+            } else {
+                let p = out_root.join(entry["png"].as_str()?);
+                let f0 = load_png(&p)?;
+                vec![f0.clone(), f0.clone(), f0.clone(), f0.clone(), f0.clone(), f0]
+            };
+            let (w, h, px) = stitch_cubemap_strip_rgba(&faces, max_face)?;
+            let mips = mip_chain(w, h, px);
+            images.push(Image {
+                key: key.clone(),
+                mips,
+                srgb,
+                bc: None,
+            });
+            let idx = images.len() - 1;
+            cube_by_key.insert(key, idx);
+            Some(idx)
+        };
     let mut add_img =
         |p: PathBuf, srgb: bool, allow_bc5: bool, images: &mut Vec<Image>| -> Option<usize> {
             // the size cap is part of the key: a sharper copy is a separate texture
@@ -1701,6 +1836,77 @@ fn load_materials_and_images(
             None
         };
         let emissive_scale = emissive_scale(&m);
+        let can_aux = !parts && !veh_win && !skin && multilayer.is_none() && !opts.base_only;
+        let is_interior = can_aux
+            && (is_interior_parallax_shader(shader_hash_str) || ex["interior_parallax"].is_object());
+        let anim_em_mode = if can_aux && !is_interior {
+            animated_emissive_mode(shader_hash_str)
+        } else {
+            0
+        };
+        let is_pxm = can_aux
+            && !is_interior
+            && anim_em_mode == 0
+            && (is_pxm_shader(shader_hash_str) || ex["parallax"].is_object());
+        let wear_mask = if parts && !opts.base_only {
+            tex_list.iter().find(|t| t["param_hash"] == "b9f4bdac" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
+                .and_then(|t| t["png"].as_str())
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
+        } else if veh_win && !opts.base_only {
+            // `standard_vehicle_glass` layer 2 (`1ab4ab97`, rear-window copper defroster grid)
+            tex_list.iter().find(|t| t["param_hash"] == "1ab4ab97" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 16))
+                .and_then(|t| t["png"].as_str())
+                .and_then(|p| add_img(out_root.join(p), true, false, &mut images))
+        } else if is_interior {
+            // `standard_*interior*`: 6-face room cubemap (`17d3b5c2`) stitched into a 6x1 strip
+            tex_list.iter().find(|t| t["param_hash"] == "17d3b5c2" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")))
+                .and_then(|t| add_cubemap_strip(t, true, &mut images))
+        } else if anim_em_mode == 2 {
+            // `standard_emissive_animated_distortion`: linear RG UV-distortion map (`6f5ab90c`)
+            tex_list.iter().find(|t| t["param_hash"] == "6f5ab90c" && !is_tiny_entry(t))
+                .and_then(|t| entry_path(t))
+                .and_then(|p| add_img(p, false, false, &mut images))
+        } else if anim_em_mode == 3 {
+            // `standard_emissive_animated_3lyr`: second animated emissive layer (`e5b043d3`)
+            tex_list.iter().find(|t| t["param_hash"] == "e5b043d3" && !is_tiny_entry(t))
+                .and_then(|t| entry_path(t))
+                .and_then(|p| add_img(p, true, false, &mut images))
+        } else if is_pxm {
+            // `standard_*pxm*`: linear heightmap in `speculartex2.b` (`739e3d0d`)
+            tex_list.iter().find(|t| t["param_hash"] == "739e3d0d" && !is_tiny_entry(t))
+                .and_then(|t| entry_path(t))
+                .and_then(|p| add_img(p, false, false, &mut images))
+        } else {
+            None
+        };
+        let primer_mask = if parts && !opts.base_only {
+            tex_list.iter().find(|t| t["param_hash"] == "640111c6" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
+                .and_then(|t| t["png"].as_str())
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
+        } else if is_interior {
+            // `standard_*interior*`: 2D 2x2 mid-plane curtain/blind atlas (`6994ef3f`)
+            tex_list.iter().find(|t| t["param_hash"] == "6994ef3f" && !is_tiny_entry(t))
+                .and_then(|t| entry_path(t))
+                .and_then(|p| add_img(p, true, false, &mut images))
+        } else if anim_em_mode == 3 {
+            // `standard_emissive_animated_3lyr`: third animated emissive layer (`5737dcca`)
+            tex_list.iter().find(|t| t["param_hash"] == "5737dcca" && !is_tiny_entry(t))
+                .and_then(|t| entry_path(t))
+                .and_then(|p| add_img(p, true, false, &mut images))
+        } else {
+            None
+        };
+        let dust_mask = if parts && !opts.base_only {
+            tex_list.iter().find(|t| t["param_hash"] == "fb03ae36" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
+                .and_then(|t| t["png"].as_str())
+                .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
+        } else if is_interior {
+            // `standard_*interior*`: 6-face lit-room mask cubemap (`633aef4d`) stitched into a 6x1 strip
+            tex_list.iter().find(|t| t["param_hash"] == "633aef4d" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")))
+                .and_then(|t| add_cubemap_strip(t, true, &mut images))
+        } else {
+            None
+        };
         materials.push(Material {
             name: m["name"].as_str().unwrap_or("").into(),
             class,
@@ -1723,28 +1929,9 @@ fn load_materials_and_images(
                 .and_then(|t| t["png"].as_str())
                 .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
             ramp: None,
-            wear_mask: if parts && !opts.base_only {
-                tex_list.iter().find(|t| t["param_hash"] == "b9f4bdac" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32))
-                    .and_then(|t| t["png"].as_str())
-                    .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
-            } else if veh_win && !opts.base_only {
-                // `standard_vehicle_glass` layer 2 (`1ab4ab97`, rear-window copper defroster grid)
-                tex_list.iter().find(|t| t["param_hash"] == "1ab4ab97" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 16))
-                    .and_then(|t| t["png"].as_str())
-                    .and_then(|p| add_img(out_root.join(p), true, false, &mut images))
-            } else {
-                None
-            },
-            primer_mask: (parts && !opts.base_only)
-                .then(|| tex_list.iter().find(|t| t["param_hash"] == "640111c6" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
-                .flatten()
-                .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
-            dust_mask: (parts && !opts.base_only)
-                .then(|| tex_list.iter().find(|t| t["param_hash"] == "fb03ae36" && t["status"].as_str().is_some_and(|s| s.starts_with("ok")) && t["width"].as_u64().is_some_and(|w| w >= 32)))
-                .flatten()
-                .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, false, &mut images)),
+            wear_mask,
+            primer_mask,
+            dust_mask,
             parts,
             occlusion_only,
             verified_rg_pbr,
@@ -2885,5 +3072,41 @@ mod slot_status_tests {
         assert_eq!(m.meshes[0].verts[1].weights, [40, 50, 60, 128]);
         assert_eq!(m.meshes[0].verts[2].weights, [70, 80, 90, 0]);
         assert_eq!(m.meshes[0].verts[0].zone[0], 255);
+    }
+
+    #[test]
+    fn wave3_shader_predicates_and_cubemap_strip_stitch() {
+        assert!(is_interior_parallax_shader("b77d4c90"));
+        assert!(is_interior_parallax_shader("281e9287"));
+        assert!(is_interior_parallax_shader("4dbcaecb"));
+        assert!(is_interior_parallax_shader("6d8b28b2"));
+        assert!(!is_interior_parallax_shader("c6524e8b"));
+
+        assert_eq!(animated_emissive_mode("416806db"), 1);
+        assert_eq!(animated_emissive_mode("87939bcc"), 2);
+        assert_eq!(animated_emissive_mode("9a410d39"), 3);
+        assert_eq!(animated_emissive_mode("b77d4c90"), 0);
+
+        assert!(is_pxm_shader("c6524e8b"));
+        assert!(is_pxm_shader("8883d020"));
+        assert!(!is_pxm_shader("4dbcaecb"));
+
+        // Stitch 6 distinct 16x16 faces into a 96x16 horizontal strip and verify each face slot.
+        let faces: Vec<(u32, u32, Vec<u8>)> = (0u8..6)
+            .map(|f| {
+                let mut px = vec![0u8; 16 * 16 * 4];
+                for chunk in px.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&[f * 40, 100, 200, 255]);
+                }
+                (16, 16, px)
+            })
+            .collect();
+        let (w, h, strip) = stitch_cubemap_strip_rgba(&faces, 256).unwrap();
+        assert_eq!((w, h), (96, 16));
+        for f in 0..6usize {
+            let off = (f * 16 + 8) * 4;
+            assert_eq!(&strip[off..off + 4], &[(f as u8) * 40, 100, 200, 255]);
+        }
+        assert!(stitch_cubemap_strip_rgba(&faces[..5], 256).is_none());
     }
 }

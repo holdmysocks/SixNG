@@ -76,10 +76,12 @@ struct MatU {
     glass: [[f32; 4]; 4],
     /// Retail PBR BRDF extension parameters (`pbr0`: Charlie sheen RGBA/rough,
     /// `pbr1`: [clearcoat, clearcoat_rough, irid_thickness_um, irid_ior],
-    /// `pbr2`: [retroreflection, diffraction, custom_f0, eye_cornea_flags]).
+    /// `pbr2`: [retroreflection, diffraction, custom_f0, eye_cornea_flags],
+    /// `pbr3`: [translucency, translucency_aniso, pom_height_scale, anim_emissive_mode]).
     pbr0: [f32; 4],
     pbr1: [f32; 4],
     pbr2: [f32; 4],
+    pbr3: [f32; 4],
 }
 
 #[repr(C)]
@@ -3277,25 +3279,28 @@ fn default_material() -> glb::Material {
     }
 }
 
-/// Derive retail deferred PBR BRDF parameters (`pbr0`, `pbr1`, `pbr2`) from the
+/// Derive retail deferred PBR BRDF parameters (`pbr0..pbr3`) from the
 /// material's shader hash via `sixng_core::material::classify()` (verified
 /// against `tiled_lighting_standard` `TL_PS_PBR_MATERIAL_*` models `0..29`).
-fn retail_pbr_params(shader_hash: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
+fn retail_pbr_params(shader_hash: &str) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     let mut pbr0 = [0.0f32; 4];
     let mut pbr1 = [0.0f32; 4];
     let mut pbr2 = [0.0f32; 4];
+    let mut pbr3 = [0.0f32; 4];
     if shader_hash.is_empty() {
-        return (pbr0, pbr1, pbr2);
+        return (pbr0, pbr1, pbr2, pbr3);
     }
     let cls = sixng_core::material::classify(shader_hash, &[]);
     let Some(id) = cls["shading_model"]["id"].as_u64() else {
-        return (pbr0, pbr1, pbr2);
+        return (pbr0, pbr1, pbr2, pbr3);
     };
     match id {
         // CLEARCOAT / CLEARCOAT_ANISOTROPY / CLEARCOAT_GLINTS
         1 | 13 | 17 => pbr1 = [1.0, 0.08, 0.0, 0.0],
         // IRIDESCENCE (Belcour-Barla thin-film interference)
         3 => pbr1 = [0.0, 0.0, 0.45, 1.38],
+        // TRANSLUCENCY (`trees_*`, `grass_*`, foliage: Henyey-Greenstein backlit SSS)
+        5 => pbr3 = [0.50, 0.55, 0.0, 0.0],
         // SHEEN / SHEEN_ANISOTROPY (Estevez-Kulla Charlie microfiber sheen)
         7 | 18 => pbr0 = [0.65, 0.65, 0.65, 0.55],
         // RETROREFLECTION (license plates, road signs, reflectors)
@@ -3309,6 +3314,11 @@ fn retail_pbr_params(shader_hash: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
         }
         // CLEARCOAT_IRIDESCENCE
         16 => pbr1 = [1.0, 0.08, 0.45, 1.38],
+        // SHEEN_ANISOTROPY_SSS (`ped_standard_animal`, velvet/cloth with backlit SSS)
+        19 => {
+            pbr0 = [0.65, 0.65, 0.65, 0.55];
+            pbr3 = [0.30, 0.35, 0.0, 0.0];
+        }
         // SHEEN_IRIDESCENCE
         20 => {
             pbr0 = [0.65, 0.65, 0.65, 0.55];
@@ -3318,12 +3328,19 @@ fn retail_pbr_params(shader_hash: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
         21 => pbr2 = [0.0, 0.0, 0.02504, 1.0],
         // EYE_RETROREFLECTION (animal tapetum lucidum eyeshine + cornea)
         22 => pbr2 = [0.65, 0.0, 0.02504, 1.0],
+        // TERRAIN_GLINTS_TRANSLUCENCY
+        27 => pbr3 = [0.35, 0.45, 0.0, 0.0],
         _ => {}
     }
-    (pbr0, pbr1, pbr2)
+    (pbr0, pbr1, pbr2, pbr3)
 }
 
 fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
+    let can_aux = !mt.parts && mt.glass.is_none() && mt.skin_spec.is_none() && mt.multilayer.is_none();
+    let is_interior = can_aux && glb::is_interior_parallax_shader(&mt.shader_hash) && mt.wear_mask.is_some();
+    let anim_mode = glb::animated_emissive_mode(&mt.shader_hash);
+    let is_anim_aux = can_aux && !is_interior && (anim_mode == 2 || anim_mode == 3) && mt.wear_mask.is_some();
+    let is_pxm = can_aux && !is_interior && anim_mode == 0 && glb::is_pxm_shader(&mt.shader_hash) && mt.wear_mask.is_some();
     // bits 6 and 7: the base colour is laid out in the fourth or the
     // second UV set
     let has = (mt.base.is_some() as u32)
@@ -3333,7 +3350,19 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         | (((mt.base_uv == 3) as u32) << 6)
         | (((mt.base_uv == 1) as u32) << 7)
         // bit 9: `t_wear` (binding 6) holds vehicle window layer-2 (`1ab4ab97`, rear defroster)
-        | (((mt.glass.is_some() && mt.wear_mask.is_some()) as u32) << 9);
+        | (((mt.glass.is_some() && mt.wear_mask.is_some()) as u32) << 9)
+        // bit 10: `t_wear` (binding 6) holds retail POM heightmap (`speculartex2.b`)
+        | ((is_pxm as u32) << 10)
+        // bit 11: `t_wear` (binding 6) holds animated emissive secondary/distortion map
+        | ((is_anim_aux as u32) << 11)
+        // bit 12: `t_primer` (binding 7) holds animated emissive 3rd layer (`5737dcca`)
+        | (((can_aux && !is_interior && anim_mode == 3 && mt.primer_mask.is_some()) as u32) << 12)
+        // bit 13: `t_wear` (binding 6) holds stitched 6x1 fake-interior room cubemap strip
+        | ((is_interior as u32) << 13)
+        // bit 14: `t_primer` (binding 7) holds fake-interior 2x2 mid-plane curtain atlas
+        | (((is_interior && mt.primer_mask.is_some()) as u32) << 14)
+        // bit 15: `t_dust` (binding 8) holds stitched 6x1 fake-interior lit-room mask cubemap strip
+        | (((is_interior && mt.dust_mask.is_some()) as u32) << 15);
     let alpha = match mt.alpha_mode.as_str() {
         "MASK" => 1,
         "BLEND" => 2,
@@ -3389,7 +3418,13 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         | if mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x8000 } else { 0 }
         // bit 4: the game's dust and scratch mask is bound (binding 8)
         | if mt.dust_mask.is_some() && mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x10 } else { 0 };
-    let (pbr0, pbr1, pbr2) = retail_pbr_params(&mt.shader_hash);
+    let (pbr0, pbr1, pbr2, mut pbr3) = retail_pbr_params(&mt.shader_hash);
+    if is_pxm {
+        pbr3[2] = 0.035;
+    }
+    if anim_mode > 0 {
+        pbr3[3] = anim_mode as f32;
+    }
     MatU {
         base,
         flags: [has, class_id(&mt.class), alpha, gap | mr],
@@ -3427,6 +3462,7 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         pbr0,
         pbr1,
         pbr2,
+        pbr3,
     }
 }
 
@@ -6105,5 +6141,63 @@ mod cull_tests {
         assert_ne!(win_u.flags[0] & 512, 0);
         assert_eq!(win_u.flags[3] & (0x8000 | 0x10), 0);
         assert_eq!(super::mat_sources(&win)[5], Some(7));
+    }
+
+    #[test]
+    fn build_mat_uniform_populates_wave3_pom_emissive_interior_and_translucency() {
+        assert_eq!(std::mem::size_of::<super::MatU>(), 208);
+        assert!(std::mem::size_of::<super::MatU>() as u64 <= super::MAT_STRIDE);
+
+        // 1. Distance-adaptive POM (`standard_emissive_layer_pxm`, `c6524e8b`) with speculartex2 in wear_mask
+        let mut pxm = super::default_material();
+        pxm.shader_hash = "c6524e8b".into();
+        pxm.wear_mask = Some(4);
+        let pxm_u = super::build_mat_uniform(&pxm, [1.0; 4]);
+        assert_ne!(pxm_u.flags[0] & 0x400, 0);
+        assert_eq!(pxm_u.flags[0] & (0x800 | 0x2000), 0);
+        assert!((pxm_u.pbr3[2] - 0.035).abs() < 1e-5);
+        assert_eq!(super::mat_sources(&pxm)[5], Some(4));
+
+        // 2. Animated emissives (modes 1, 2, 3)
+        let mut ea1 = super::default_material();
+        ea1.shader_hash = "416806db".into();
+        ea1.emissive = Some(2);
+        let ea1_u = super::build_mat_uniform(&ea1, [1.0; 4]);
+        assert_eq!(ea1_u.pbr3[3], 1.0);
+        assert_eq!(ea1_u.flags[0] & 0x800, 0);
+
+        let mut ea2 = super::default_material();
+        ea2.shader_hash = "87939bcc".into();
+        ea2.emissive = Some(2);
+        ea2.wear_mask = Some(5);
+        let ea2_u = super::build_mat_uniform(&ea2, [1.0; 4]);
+        assert_eq!(ea2_u.pbr3[3], 2.0);
+        assert_ne!(ea2_u.flags[0] & 0x800, 0);
+
+        let mut ea3 = super::default_material();
+        ea3.shader_hash = "9a410d39".into();
+        ea3.emissive = Some(2);
+        ea3.wear_mask = Some(5);
+        ea3.primer_mask = Some(6);
+        let ea3_u = super::build_mat_uniform(&ea3, [1.0; 4]);
+        assert_eq!(ea3_u.pbr3[3], 3.0);
+        assert_eq!(ea3_u.flags[0] & (0x800 | 0x1000), 0x800 | 0x1000);
+
+        // 3. Fake-interior building window parallax (`standard_2lyr_interior`, `281e9287`)
+        let mut int = super::default_material();
+        int.shader_hash = "281e9287".into();
+        int.wear_mask = Some(10);
+        int.primer_mask = Some(11);
+        int.dust_mask = Some(12);
+        let int_u = super::build_mat_uniform(&int, [1.0; 4]);
+        assert_eq!(int_u.flags[0] & (0x2000 | 0x4000 | 0x8000), 0x2000 | 0x4000 | 0x8000);
+        assert_eq!(int_u.flags[0] & 0x400, 0);
+        assert_eq!(super::mat_sources(&int)[5..8], [Some(10), Some(11), Some(12)]);
+
+        // 4. Explicit TL_PS_PBR_MATERIAL_TRANSLUCENCY (ID 5, `trees_standard_wind` = `255417c3`)
+        let mut tree = super::default_material();
+        tree.shader_hash = "255417c3".into();
+        let tree_u = super::build_mat_uniform(&tree, [1.0; 4]);
+        assert!(tree_u.pbr3[0] >= 0.45 && tree_u.pbr3[1] >= 0.5);
     }
 }

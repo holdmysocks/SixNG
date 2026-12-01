@@ -31,6 +31,7 @@ struct Mat {
     pbr0: vec4<f32>,      // Charlie sheen: rgb colour, w roughness (> 0 enables retail Charlie sheen BRDF)
     pbr1: vec4<f32>,      // x clearcoat factor, y clearcoat roughness, z thin-film thickness (um), w thin-film IOR
     pbr2: vec4<f32>,      // x retroreflection, y diffraction grating, z custom dielectric F0, w eye cornea refraction + tear-film
+    pbr3: vec4<f32>,      // x translucency (ID 5/19/27), y translucency HG anisotropy g, z POM height scale, w animated emissive mode (1..3)
 };
 
 // rows of the part ramp image: 256 each of the first layer's palette rows,
@@ -1940,6 +1941,109 @@ fn pick_uv3(sel: f32, u0: vec2<f32>, u1: vec2<f32>, u2: vec2<f32>) -> vec2<f32> 
     return u2;
 }
 
+// Map a 3D direction onto a 6x1 horizontal cubemap strip (+X, -X, +Y, -Y, +Z, -Z)
+// with per-face UV clamping so mip filtering never bleeds across face boundaries.
+fn cube_strip_uv(dir: vec3<f32>) -> vec2<f32> {
+    let ad = abs(dir);
+    var face = 0u;
+    var sc = 0.0;
+    var tc = 0.0;
+    var ma = 1.0;
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        ma = max(ad.x, 1.0e-4);
+        if (dir.x >= 0.0) { face = 0u; sc = -dir.z; tc = -dir.y; }
+        else              { face = 1u; sc =  dir.z; tc = -dir.y; }
+    } else if (ad.y >= ad.z) {
+        ma = max(ad.y, 1.0e-4);
+        if (dir.y >= 0.0) { face = 2u; sc = dir.x; tc =  dir.z; }
+        else              { face = 3u; sc = dir.x; tc = -dir.z; }
+    } else {
+        ma = max(ad.z, 1.0e-4);
+        if (dir.z >= 0.0) { face = 4u; sc =  dir.x; tc = -dir.y; }
+        else              { face = 5u; sc = -dir.x; tc = -dir.y; }
+    }
+    let u = clamp(0.5 * (sc / ma + 1.0), 0.008, 0.992);
+    let v = clamp(0.5 * (tc / ma + 1.0), 0.008, 0.992);
+    return vec2((f32(face) + u) / 6.0, v);
+}
+
+struct InteriorHit {
+    albedo: vec3<f32>,
+    emissive: vec3<f32>,
+};
+
+// Retail 6-face ray-OBB fake-interior building window parallax (`standard_*interior*`):
+// casts the tangent-space view ray into a unit room box with deterministic per-room
+// 90-degree horizontal rotation, optional mid-plane 2x2 curtain atlas (`t_primer`),
+// lit-room mask cubemap (`t_dust`), and quadratic depth falloff `mix(0.025, 1, (1-d)^2)`.
+fn eval_fake_interior(
+    uv0: vec2<f32>,
+    view_dir: vec3<f32>,
+    n: vec3<f32>,
+    tang: vec3<f32>,
+    bitang: vec3<f32>,
+    has: u32,
+    lod: f32,
+    emis_boost: f32,
+) -> InteriorHit {
+    let cell = fract(uv0);
+    let room_id = floor(uv0);
+    let h = fract(sin(dot(room_id, vec2(127.1, 311.7))) * 43758.5453);
+    let rot = u32(floor(h * 4.0)) & 3u;
+    let lit_prob = select(0.18, 1.0, fract(h * 17.31) > 0.35);
+
+    let rx = dot(-view_dir, tang);
+    let ry = dot(-view_dir, bitang);
+    let rz = min(-abs(dot(view_dir, n)), -0.05);
+    let p0 = vec3(cell.x * 2.0 - 1.0, cell.y * 2.0 - 1.0, 0.0);
+    let srx = select(rx, select(-1.0e-4, 1.0e-4, rx >= 0.0), abs(rx) < 1.0e-4);
+    let sry = select(ry, select(-1.0e-4, 1.0e-4, ry >= 0.0), abs(ry) < 1.0e-4);
+    let tx = select((select(-1.0, 1.0, rx >= 0.0) - p0.x) / srx, 1.0e6, abs(rx) < 1.0e-4);
+    let ty = select((select(-1.0, 1.0, ry >= 0.0) - p0.y) / sry, 1.0e6, abs(ry) < 1.0e-4);
+    let room_depth = 1.25;
+    let tz = -room_depth / rz;
+    let t_hit = max(min(tx, min(ty, tz)), 0.0);
+    let p_hit = p0 + vec3(rx, ry, rz) * t_hit;
+
+    let d0 = vec3(p_hit.x, -p_hit.y, p_hit.z + 0.5 * room_depth);
+    var d_rot = d0;
+    if (rot == 1u) { d_rot = vec3(d0.z, d0.y, -d0.x); }
+    else if (rot == 2u) { d_rot = vec3(-d0.x, d0.y, -d0.z); }
+    else if (rot == 3u) { d_rot = vec3(-d0.z, d0.y, d0.x); }
+
+    let cube_uv = cube_strip_uv(d_rot);
+    var room_col = textureSampleLevel(t_wear, samp, cube_uv, lod).rgb;
+    let depth = clamp(-p_hit.z / room_depth, 0.0, 1.0);
+    let falloff = mix(0.025, 1.0, (1.0 - depth) * (1.0 - depth));
+
+    var room_emis = vec3(0.0);
+    if ((has & 32768u) != 0u) {
+        let lit_mask = textureSampleLevel(t_dust, samp, cube_uv, lod).rgb;
+        room_emis = room_col * lit_mask * (lit_prob * falloff * emis_boost);
+    } else {
+        room_emis = room_col * (lit_prob * 0.35 * falloff * emis_boost);
+    }
+
+    if ((has & 16384u) != 0u) {
+        let t_curt = -0.18 / rz;
+        if (t_curt < t_hit) {
+            let pc = p0.xy + vec2(rx, ry) * t_curt;
+            if (abs(pc.x) <= 1.0 && abs(pc.y) <= 1.0) {
+                let c_uv = clamp(pc * 0.5 + 0.5, vec2(0.01), vec2(0.99));
+                let q = vec2(f32(rot & 1u), f32((rot >> 1u) & 1u));
+                let curt = textureSampleLevel(t_primer, samp, (q + c_uv) * 0.5, lod);
+                room_col = mix(room_col, curt.rgb, curt.a);
+                room_emis = room_emis * (1.0 - curt.a * 0.65);
+            }
+        }
+    }
+
+    var out: InteriorHit;
+    out.albedo = room_col * (0.25 + 0.75 * falloff);
+    out.emissive = room_emis;
+    return out;
+}
+
 fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let fp = footprint(i.world);
     let uv0_dx = dpdx(i.uv0);
@@ -1948,6 +2052,8 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let uv1_dy = dpdy(i.uv1);
     let uv2_dx = dpdx(i.uv23.xy);
     let uv2_dy = dpdy(i.uv23.xy);
+    let uv3_dx = dpdx(i.uv23.zw);
+    let uv3_dy = dpdy(i.uv23.zw);
     let uv0_grad = max(length(uv0_dx), length(uv0_dy));
     let has = M.flags.x;
     let cls = M.flags.y;
@@ -1955,6 +2061,64 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let is_ml2 = M.tile.w > 2.5 && M.tile.w < 3.5;
     let is_ml4 = M.tile.w > 3.5 && M.tile.w < 4.5;
     let col1 = select(vec4(0.0), i.lamp, i.extra.x < 0.5);
+
+    var n = safe_norm(i.nrm, vec3(0.0, 1.0, 0.0));
+    if (ff == (i.extra.w < 0.0)) { n = -n; }
+    let tl = length(i.tan.xyz);
+    var tang = vec3(1.0, 0.0, 0.0);
+    var bitang = vec3(0.0, 1.0, 0.0);
+    if (tl > 0.1) {
+        let ortho = i.tan.xyz - n * dot(n, i.tan.xyz);
+        if (dot(ortho, ortho) > 1e-8) {
+            tang = normalize(ortho);
+            bitang = cross(n, tang) * select(1.0, -1.0, i.tan.w < 0.0);
+        }
+    }
+
+    // Distance-adaptive retail POM (`standard_*pxm*`, `speculartex2.b` in `t_wear`):
+    // full depth inside 3 m, linear fade 3..18 m (`1/15`), adaptive step count
+    // `floor(15 - 14 * saturate(0.8 * dist_norm + 0.2 * |N.V|))`, IGN temporal
+    // jitter, and linear intersection refinement.
+    let cam_vec = F.cam_pos.xyz - i.world;
+    let cam_dist = length(cam_vec);
+    let view_dir = safe_norm(cam_vec, vec3(0.0, 1.0, 0.0));
+    var uv_surf = i.uv0;
+    if (!is_ml2 && !is_ml4 && (has & 1024u) != 0u && M.pbr3.z > 0.0 && tl > 0.1) {
+        let pom_dist_norm = clamp((cam_dist - 3.0) * 0.0666667, 0.0, 1.0);
+        let pom_fade = clamp(1.0 - pom_dist_norm, 0.0, 1.0);
+        if (pom_fade > 0.001) {
+            let v_ts = vec3(dot(view_dir, tang), dot(view_dir, bitang), clamp(abs(dot(view_dir, n)), 0.1, 1.0));
+            let n_steps = clamp(i32(floor(15.0 - 14.0 * clamp(0.8 * pom_dist_norm + 0.2 * v_ts.z, 0.0, 1.0))), 2, 15);
+            let step_d = 1.0 / f32(n_steps);
+            let max_off = (v_ts.xy / v_ts.z) * (M.pbr3.z * pom_fade);
+            let uv_step = max_off * step_d;
+            let j_off = 5.588238 * f32(u32(F.frame.x) & 63u);
+            let jitter = ign(i.clip.xy + vec2(j_off, j_off)) * step_d;
+            var cur_d = jitter;
+            var cur_uv = i.uv0 - max_off * jitter;
+            var prev_d = 0.0;
+            var prev_h = textureSampleGrad(t_wear, samp, i.uv0, uv0_dx, uv0_dy).b;
+            var hit_uv = cur_uv;
+            for (var s = 0; s < 15; s++) {
+                if (s >= n_steps) { break; }
+                let h_val = textureSampleGrad(t_wear, samp, cur_uv, uv0_dx, uv0_dy).b;
+                if (cur_d >= 1.0 - h_val) {
+                    let after_err = (1.0 - h_val) - cur_d;
+                    let before_err = (1.0 - prev_h) - prev_d;
+                    let w_lin = clamp(before_err / max(before_err - after_err, 1.0e-4), 0.0, 1.0);
+                    hit_uv = mix(cur_uv + uv_step, cur_uv, w_lin);
+                    break;
+                }
+                prev_d = cur_d;
+                prev_h = h_val;
+                cur_d += step_d;
+                cur_uv -= uv_step;
+                hit_uv = cur_uv;
+            }
+            uv_surf = hit_uv;
+        }
+    }
+
     var base = M.base;
     // clothing with a fabric detail tile: the base texture's alpha marks the
     // texels of the sub-material the tile belongs to
@@ -1962,7 +2126,10 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     if (!is_ml4 && (has & 1u) != 0u) {
         // an upper body with its decorations is laid out in its second UV
         // set (both arms apart; UV0 is mirrored); bit 6 picks the fourth
-        var bt = textureSample(t_base, samp, select(select(i.uv0, i.uv23.zw, (has & 64u) != 0u), i.uv1, (has & 128u) != 0u));
+        let base_uv = select(select(uv_surf, i.uv23.zw, (has & 64u) != 0u), i.uv1, (has & 128u) != 0u);
+        let base_dx = select(select(uv0_dx, uv3_dx, (has & 64u) != 0u), uv1_dx, (has & 128u) != 0u);
+        let base_dy = select(select(uv0_dy, uv3_dy, (has & 64u) != 0u), uv1_dy, (has & 128u) != 0u);
+        var bt = textureSampleGrad(t_base, samp, base_uv, base_dx, base_dy);
         // tint mask (animal coats): only the green channel (shading) is a picture
         if ((M.flags.w & 512u) != 0u) { bt = vec4(vec3(bt.g), 1.0); }
         if (M.tile.w > 0.5 && M.tile.w < 1.5) { weave_w = bt.a; bt.a = 1.0; }
@@ -1972,7 +2139,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // `i.tint.a` so skinned meshes work too) blends `diffusetex2` (`1ab4ab97`, bound in
     // `t_wear` — rear-window copper defroster grid on clear glass) over `diffusetex` (`c8e8c282`).
     if (M.glass[3].w > 0.5 && (has & 512u) != 0u) {
-        let g2 = textureSample(t_wear, samp, i.uv0);
+        let g2 = textureSampleGrad(t_wear, samp, uv_surf, uv0_dx, uv0_dy);
         base = mix(base, M.base * g2, i.tint.a);
     }
     if (!is_ml4 && M.flags.z == 1u) {
@@ -1988,18 +2155,6 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
             discard;
         }
     }
-    var n = safe_norm(i.nrm, vec3(0.0, 1.0, 0.0));
-    if (ff == (i.extra.w < 0.0)) { n = -n; }
-    let tl = length(i.tan.xyz);
-    var tang = vec3(1.0, 0.0, 0.0);
-    var bitang = vec3(0.0, 1.0, 0.0);
-    if (tl > 0.1) {
-        let ortho = i.tan.xyz - n * dot(n, i.tan.xyz);
-        if (dot(ortho, ortho) > 1e-8) {
-            tang = normalize(ortho);
-            bitang = cross(n, tang) * select(1.0, -1.0, i.tan.w < 0.0);
-        }
-    }
     // Ped eye cornea Snell refraction (`ped_standard_eye`, `eta = 1/1.33`,
     // iris parallax offset active where cornea dome mask `base.a > 0.05`).
     if (M.pbr2.w > 0.5 && !is_ml4 && (has & 1u) != 0u && base.a > 0.05) {
@@ -2010,7 +2165,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let cos_t = sqrt(max(1.0 - sin2_t, 0.05));
         let refract_xy = -(eta * v_ts.xy) / cos_t;
         let iris_h = clamp((base.a - 0.05) * 1.05263, 0.0, 1.0);
-        let iris_uv = i.uv0 + refract_xy * (0.045 * iris_h);
+        let iris_uv = uv_surf + refract_xy * (0.045 * iris_h);
         let bt_iris = textureSampleGrad(t_base, samp, iris_uv, uv0_dx, uv0_dy);
         base = vec4(mix(base.rgb, (M.base * bt_iris).rgb, clamp(base.a * 2.0, 0.0, 1.0)), 1.0);
     }
@@ -2024,9 +2179,9 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     sd.n = vec2(0.0);
     sd.c = 0.0;
     sd.mask = 0.0;
-    if (skin_det_on) { sd = skin_detail(i.uv0, det_gx, det_gy); }
+    if (skin_det_on) { sd = skin_detail(uv_surf, det_gx, det_gy); }
     if (!is_ml2 && !is_ml4 && (has & 2u) != 0u && tl > 0.1) {
-        var tn = textureSample(t_nrm, samp, i.uv0).xyz * 2.0 - 1.0;
+        var tn = textureSampleGrad(t_nrm, samp, uv_surf, uv0_dx, uv0_dy).xyz * 2.0 - 1.0;
         if (skin_det_on) { tn = vec3(tn.xy + M.tile.y * sd.mask * sd.n, tn.z); }
         tn.z = sqrt(max(1.0 - tn.x * tn.x - tn.y * tn.y, 0.0));
         n = normalize(tang * tn.x + bitang * tn.y + n * tn.z);
@@ -2047,7 +2202,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     var mat_blend = vec2(0.5);
     var sss_t = 0.0;
     if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 8192u) != 0u) {
-        let mm = textureSample(t_pk, samp, i.uv0);
+        let mm = textureSampleGrad(t_pk, samp, uv_surf, uv0_dx, uv0_dy);
         if ((M.flags.w & 1024u) != 0u) {
             // vehicle / weapon parts material map (`lyr0materialatex`): RG blends per-part
             // metallic/roughness bounds, B is occlusion on direct and ambient light
@@ -2063,14 +2218,14 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     } else if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 4u) != 0u) {
         // verified RG metallic/roughness map (`standard` `speculartex`, 2-layer `lyr0materialatex`):
         // R = metallic, G = roughness; B/A are unread by the game's world shaders
-        let p = textureSample(t_pk, samp, i.uv0);
+        let p = textureSampleGrad(t_pk, samp, uv_surf, uv0_dx, uv0_dy);
         metal = p.r;
         rough = clamp(p.g, 0.04, 1.0);
     } else if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 32u) != 0u) {
         // ped skin's spec map (`speculartex`): green is roughness, no metal,
         // as the game's studio skin program reads it (GGX alpha = roughness
         // squared). Red is the translucency (below), blue the occlusion.
-        let sp = textureSample(t_pk, samp, i.uv0);
+        let sp = textureSampleGrad(t_pk, samp, uv_surf, uv0_dx, uv0_dy);
         rough = clamp(sp.g, 0.04, 1.0);
         metal = 0.0;
         // translucency: saturate(R - bias), tile.z = 1 + bias
@@ -2079,7 +2234,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         // it, specular ambient x its fourth root (below), direct light not
         if ((M.flags.w & 128u) != 0u) { ao = mix(1.0, sp.b, clamp(M.tile.x, 0.0, 1.0)); }
     } else if (!is_ml4 && (has & 4u) != 0u && (F.mode.y & 255u) < 3u) {
-        let p = textureSample(t_pk, samp, i.uv0);
+        let p = textureSampleGrad(t_pk, samp, uv_surf, uv0_dx, uv0_dy);
         if ((F.mode.y & 255u) == 0u) { rough = p.r; metal = p.g; ao = p.b; }
         else if ((F.mode.y & 255u) == 1u) { ao = p.r; rough = p.g; metal = p.b; }
         else { metal = p.r; rough = p.g; ao = p.b; }
@@ -2674,7 +2829,34 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // a bulb's emissive layer, a neon tube), which lights by its emissive map
     if (!is_ml2 && !is_ml4 && (cls == 7u || ((M.flags.w & 4096u) != 0u && (has & 8u) != 0u))) {
         var e = albedo;
-        if ((has & 8u) != 0u) { e = textureSample(t_em, samp, i.uv0).rgb; }
+        if ((has & 8u) != 0u) {
+            var uv_em = uv_surf;
+            let t_now = F.misc.z;
+            if (M.pbr3.w > 1.5 && M.pbr3.w < 2.5 && (has & 2048u) != 0u) {
+                // `standard_emissive_animated_distortion`: linear RG UV distortion (`6f5ab90c`)
+                let d_uv = uv_surf + vec2(0.0, -t_now * 0.22);
+                let dist = textureSampleGrad(t_wear, samp, d_uv, uv0_dx, uv0_dy).rg * 2.0 - 1.0;
+                uv_em = uv_surf + dist * 0.045;
+                e = textureSampleGrad(t_em, samp, uv_em, uv0_dx, uv0_dy).rgb;
+            } else if (M.pbr3.w > 2.5) {
+                // `standard_emissive_animated_3lyr`: base `emissivetex` + scrolling layer 2 + layer 3
+                e = textureSampleGrad(t_em, samp, uv_surf, uv0_dx, uv0_dy).rgb;
+                if ((has & 2048u) != 0u) {
+                    let l2 = textureSampleGrad(t_wear, samp, uv_surf + vec2(t_now * 0.14, 0.0), uv0_dx, uv0_dy);
+                    e = mix(e, l2.rgb, l2.a);
+                }
+                if ((has & 4096u) != 0u) {
+                    let l3 = textureSampleGrad(t_primer, samp, uv_surf - vec2(0.0, t_now * 0.09), uv0_dx, uv0_dy);
+                    e = e + l3.rgb * l3.a;
+                }
+            } else if (M.pbr3.w > 0.5) {
+                // `standard_emissive_animated*`: live UV-scroll + subtle pulse
+                uv_em = uv_surf + vec2(t_now * 0.12, 0.0);
+                e = textureSampleGrad(t_em, samp, uv_em, uv0_dx, uv0_dy).rgb * (0.9 + 0.1 * sin(t_now * 3.14159));
+            } else {
+                e = textureSampleGrad(t_em, samp, uv_em, uv0_dx, uv0_dy).rgb;
+            }
+        }
         emissive = e * M.emis.yzw * F.misc.y * M.emis.x;
         // A coloured light (neon) far above white washes out to white in
         // the tone map; its brightest channel is capped at 1.2 after
@@ -2684,6 +2866,18 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let peak = max(emissive.r, max(emissive.g, emissive.b)) * F.sky_hor.w;
         let cap = mix(1.0e4, 1.2, smoothstep(0.05, 0.3, sat));
         if (peak > cap) { emissive = emissive * (cap / peak); }
+    }
+    // Fake-interior building window parallax (`standard_*interior*`, `has` bit 13):
+    // blends the 6-face ray-OBB room interior behind reflective architectural glazing.
+    if (!is_ml2 && !is_ml4 && (has & 8192u) != 0u && tl > 0.1) {
+        let int_lod = clamp(log2(max(uv0_grad * 128.0, 1.0)), 0.0, 3.0);
+        let hit = eval_fake_interior(i.uv0, view_dir, n, tang, bitang, has, int_lod, F.misc.y);
+        let win_ndv = max(abs(dot(view_dir, n)), 0.05);
+        let win_fres = 0.04 + 0.96 * pow(1.0 - win_ndv, 5.0);
+        let win_vis = (1.0 - win_fres) * 0.85;
+        albedo = mix(albedo, hit.albedo, win_vis);
+        emissive = emissive + hit.emissive * win_vis;
+        rough = min(rough, 0.08);
     }
     // vehicle lamps: a lamp's own emissive mesh (bit 11) is lit only while
     // its bone is; reflectors and lenses on a lit lamp bone glow in its colour
@@ -2827,8 +3021,8 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // translucency needs the back-lit sun term).
     let skip_std_lit = cls == 11u || cls == 12u || (hdr() && cls == 8u && F.mode.x == 0u);
     let is_foliage = cls == 3u && albedo.g > albedo.r * 0.92 && albedo.g > albedo.b * 1.10;
-    let leaf_trans = select(0.0, 0.45, is_foliage);
-    let back_ndl = select(0.0, max(dot(-n, l), 0.0), is_foliage);
+    let leaf_trans = max(M.pbr3.x, select(0.0, 0.45, is_foliage));
+    let back_ndl = select(0.0, max(dot(-n, l), 0.0), leaf_trans > 0.0);
     var sun_lit = vec3(0.0);
     if (!skip_std_lit && (ndl > 0.0 || sss_t > 0.0 || back_ndl > 0.0 || leaf_trans > 0.0)) {
         sun_lit = sun_e_n(i.world, n, max(ndl, max(back_ndl * 0.5, leaf_trans * 0.25)), i.clip.xy);
@@ -2842,7 +3036,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let kd_front = kd * (1.0 - 0.6 * leaf_trans);
     var direct = (kd_front * albedo / 3.14159 + spec) * sun_lit * ndl + kd_front * albedo / 3.14159 * loc_lit;
     if (leaf_trans > 0.0) {
-        let g_aniso = 0.55;
+        let g_aniso = select(0.55, M.pbr3.y, M.pbr3.y > 0.0);
         let g = 0.9 * g_aniso;
         let g2 = g * g;
         let hg_denom = pow(max(1.0 + g2 + 1.8 * g_aniso * dot(v, l), 0.01), 1.5);
