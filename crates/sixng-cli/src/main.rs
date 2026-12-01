@@ -822,6 +822,26 @@ enum Cmd {
         /// 3=Limo, 4=Pure Black, or label/hex id).
         #[arg(long)]
         window_tint: Option<String>,
+        /// Vehicle body paint finish preset: metallic, matte, chrome, gloss,
+        /// stored (default), chameleon (emits KHR_materials_iridescence), or satin.
+        #[arg(long)]
+        finish: Option<String>,
+        /// Secondary paint colour override (sRGB hex RRGGBB or AARRGGBB).
+        #[arg(long)]
+        paint2: Option<String>,
+        /// Pearlescent sheen tint colour (sRGB hex RRGGBB or AARRGGBB).
+        #[arg(long)]
+        pearl: Option<String>,
+        /// Pearlescent sheen amount (0.0 to 1.0).
+        #[arg(long)]
+        pearl_amount: Option<f32>,
+        /// Visual surface wear / weathering amount (0.0 to 1.0; visual PBR only).
+        #[arg(long)]
+        wear: Option<f32>,
+        /// Vehicle lamps to export lit with KHR_materials_emissive_strength
+        /// (comma-separated: head,high,day,fog,tail,brake,reverse,left,right,hazard,interior,nav,siren,all).
+        #[arg(long)]
+        lamps: Option<String>,
     },
     /// Retail license plate designs (95 plates) and window tints (5 tints):
     /// writes <out>/vehicles/plates.json, and with --plate or --all composites
@@ -3986,7 +4006,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -4059,6 +4079,22 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let resolved_tint = window_tint
                 .as_deref()
                 .and_then(|q| sixng_core::vehexport::resolve_window_tint(q, plate_cat.as_ref()));
+            let parsed_finish = match finish.as_deref() {
+                Some(s) => Some(
+                    sixng_core::vehexport::PaintFinish::parse(s).ok_or_else(|| {
+                        anyhow::anyhow!("unknown --finish '{s}' (expected metallic, matte, chrome, gloss, stored, chameleon, or satin)")
+                    })?,
+                ),
+                None => None,
+            };
+            let parsed_paint2 = match paint2.as_deref() {
+                Some(s) => Some(sixng_core::material::parse_paint(s).ok_or_else(|| anyhow::anyhow!("invalid --paint2 hex '{s}'"))?),
+                None => None,
+            };
+            let parsed_pearl = match pearl.as_deref() {
+                Some(s) => Some(sixng_core::material::parse_paint(s).ok_or_else(|| anyhow::anyhow!("invalid --pearl hex '{s}'"))?),
+                None => None,
+            };
             let multi_lod = target_lods.len() > 1;
             let mut results = Vec::with_capacity(target_lods.len());
             let overrides = sixng_core::vehexport::VehicleExportOverrides {
@@ -4068,6 +4104,12 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 plate_label: plate_label.as_deref(),
                 window_tint: resolved_tint.as_ref().map(|(_, rgba)| *rgba),
                 window_tint_label: resolved_tint.as_ref().map(|(lbl, _)| lbl.as_str()),
+                finish: parsed_finish,
+                paint2: parsed_paint2,
+                pearl: parsed_pearl,
+                pearl_amount: pearl_amount.map(|v| v.clamp(0.0, 1.0)),
+                wear: wear.map(|v| v.clamp(0.0, 1.0)),
+                lamps: lamps.as_deref(),
             };
             for &lod_level in &target_lods {
                 eo.lod = export::LodSelection::Only(vec![lod_level]);

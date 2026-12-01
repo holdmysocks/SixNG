@@ -87,21 +87,45 @@ pub struct Library {
     model_export_lod: ExportLod,
     /// Also write Wavefront `.obj` + `.mtl` alongside `.glb` on Library exports.
     export_obj: bool,
-    /// Include all optional MLO entity sets on assembled interior exports (`--all-entity-sets`).
-    interior_entity_sets: bool,
-    /// Place assembled interior exports in RAGE world space (`--world`).
-    interior_world: bool,
+    /// User-selectable options for assembled MLO interior exports (`sixng interior-export`).
+    interior_opts: InteriorExportOptions,
+}
+
+/// Full option set for GUI `sixng interior-export` (1:1 parity with CLI flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InteriorExportOptions {
+    pub all_entity_sets: bool,
+    pub world: bool,
+    pub portals: bool,
+    pub collision: bool,
+    pub probes: bool,
+    pub lights: bool,
+    pub textures: bool,
+}
+
+impl Default for InteriorExportOptions {
+    fn default() -> Self {
+        Self {
+            all_entity_sets: false,
+            world: false,
+            portals: false,
+            collision: false,
+            probes: false,
+            lights: true,
+            textures: true,
+        }
+    }
 }
 
 /// Build CLI args for `sixng interior-export` (assembled MLO interior GLB/OBJ
-/// with placed props, rooms, and optional entity sets / world transform).
+/// with placed props, rooms, optional entity sets, world transform, portals,
+/// collision, reflection probes, lights, and textures).
 pub(crate) fn build_interior_export_args(
     query: &str,
     archive: &str,
     out_root: &str,
     lod: Option<usize>,
-    all_entity_sets: bool,
-    world: bool,
+    opts: InteriorExportOptions,
     obj: bool,
 ) -> Vec<String> {
     let mut args = vec![
@@ -115,11 +139,26 @@ pub(crate) fn build_interior_export_args(
     if let Some(n) = lod {
         args.extend(["--lod".into(), n.to_string()]);
     }
-    if all_entity_sets {
+    if opts.all_entity_sets {
         args.push("--all-entity-sets".into());
     }
-    if world {
+    if opts.world {
         args.push("--world".into());
+    }
+    if opts.portals {
+        args.push("--portals".into());
+    }
+    if opts.collision {
+        args.push("--collision".into());
+    }
+    if opts.probes {
+        args.push("--probes".into());
+    }
+    if !opts.lights {
+        args.push("--no-lights".into());
+    }
+    if !opts.textures {
+        args.push("--no-textures".into());
     }
     if obj {
         args.push("--obj".into());
@@ -250,8 +289,7 @@ impl Library {
             character_export_lod: ExportLod::Level(0),
             model_export_lod: ExportLod::All,
             export_obj: false,
-            interior_entity_sets: false,
-            interior_world: false,
+            interior_opts: InteriorExportOptions::default(),
         }
     }
 
@@ -777,16 +815,25 @@ impl Library {
                                 arch,
                                 out_root,
                                 self.model_export_lod.as_option(),
-                                self.interior_entity_sets,
-                                self.interior_world,
+                                self.interior_opts,
                                 self.export_obj,
                             );
                             *act = Some(Action::Job(format!("export interior {name}"), args));
                         }
-                        ui.checkbox(&mut self.interior_entity_sets, "+ entity sets")
+                        ui.checkbox(&mut self.interior_opts.all_entity_sets, "+ entity sets")
                             .on_hover_text("Include all optional MLO entity sets under separate EntitySet_* nodes (--all-entity-sets)");
-                        ui.checkbox(&mut self.interior_world, "world space")
+                        ui.checkbox(&mut self.interior_opts.world, "world space")
                             .on_hover_text("Place the assembled interior at its world transform instead of local origin (--world)");
+                        ui.checkbox(&mut self.interior_opts.portals, "+ portals")
+                            .on_hover_text("Include translucent MLO portal quads under a Portals scene node (--portals)");
+                        ui.checkbox(&mut self.interior_opts.collision, "+ collision")
+                            .on_hover_text("Include linked interior physics collision mesh under a Collision scene node (--collision)");
+                        ui.checkbox(&mut self.interior_opts.probes, "+ probes")
+                            .on_hover_text("Include translucent room reflection-probe boxes under ReflectionProbes (--probes)");
+                        ui.checkbox(&mut self.interior_opts.lights, "lights")
+                            .on_hover_text("Include MLO punctual lights (KHR_lights_punctual); uncheck to pass --no-lights");
+                        ui.checkbox(&mut self.interior_opts.textures, "textures")
+                            .on_hover_text("Decode and write PNG textures; uncheck for fast geometry-only export (--no-textures)");
                     });
                 }
                 ui.horizontal(|ui| {
@@ -946,13 +993,21 @@ mod query_tests {
 
     #[test]
     fn build_interior_export_args_preserves_all_options() {
+        let opts = InteriorExportOptions {
+            all_entity_sets: true,
+            world: true,
+            portals: true,
+            collision: true,
+            probes: true,
+            lights: false,
+            textures: false,
+        };
         let args = build_interior_export_args(
             "int_delights_shell",
             "levels",
             "/tmp/out",
             Some(1),
-            true,
-            true,
+            opts,
             true,
         );
         assert_eq!(args[0], "interior-export");
@@ -963,6 +1018,22 @@ mod query_tests {
         assert_eq!(val("--lod"), Some("1"));
         assert!(args.iter().any(|x| x == "--all-entity-sets"));
         assert!(args.iter().any(|x| x == "--world"));
+        assert!(args.iter().any(|x| x == "--portals"));
+        assert!(args.iter().any(|x| x == "--collision"));
+        assert!(args.iter().any(|x| x == "--probes"));
+        assert!(args.iter().any(|x| x == "--no-lights"));
+        assert!(args.iter().any(|x| x == "--no-textures"));
         assert!(args.iter().any(|x| x == "--obj"));
+
+        // Default options omit negative flags (--no-lights / --no-textures) and opt-in layers.
+        let def_args = build_interior_export_args(
+            "int_delights_shell",
+            "levels",
+            "/tmp/out",
+            None,
+            InteriorExportOptions::default(),
+            false,
+        );
+        assert!(!def_args.iter().any(|x| x == "--no-lights" || x == "--no-textures" || x == "--portals" || x == "--collision" || x == "--probes"));
     }
 }

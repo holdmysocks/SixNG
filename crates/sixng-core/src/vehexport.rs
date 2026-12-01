@@ -46,9 +46,49 @@ fn wheel_material(name: &str) -> bool {
     name.len() >= 8 && name.get(name.len() - 8..).is_some_and(|h| crate::material::is_wheel_rim_shader(h) || crate::material::is_tyre_shader(h))
 }
 
+/// Vehicle body paint finish preset for glTF/OBJ export (mirrors Model Viewer's
+/// `FINISHES` selector).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintFinish {
+    Metallic,
+    Matte,
+    Chrome,
+    Gloss,
+    Stored,
+    Chameleon,
+    Satin,
+}
+
+impl PaintFinish {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "metallic" | "metal" => Some(Self::Metallic),
+            "1" | "matte" | "flat" => Some(Self::Matte),
+            "2" | "chrome" => Some(Self::Chrome),
+            "3" | "gloss" | "classic" => Some(Self::Gloss),
+            "4" | "stored" | "as stored" | "stock" | "default" => Some(Self::Stored),
+            "5" | "chameleon" | "iridescent" => Some(Self::Chameleon),
+            "6" | "satin" | "semigloss" | "semi-gloss" => Some(Self::Satin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Metallic => "metallic",
+            Self::Matte => "matte",
+            Self::Chrome => "chrome",
+            Self::Gloss => "gloss",
+            Self::Stored => "stored",
+            Self::Chameleon => "chameleon",
+            Self::Satin => "satin",
+        }
+    }
+}
+
 /// Optional per-export overrides on top of a vehicle configuration (e.g.
 /// viewer-selected wheel rim/tyre model names, composited license plate,
-/// or retail window tint).
+/// retail window tint, paint finish/secondary/pearl, visual wear, or lit lamps).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VehicleExportOverrides<'a> {
     pub rim: Option<&'a str>,
@@ -57,6 +97,12 @@ pub struct VehicleExportOverrides<'a> {
     pub plate_label: Option<&'a str>,
     pub window_tint: Option<[u8; 4]>,
     pub window_tint_label: Option<&'a str>,
+    pub finish: Option<PaintFinish>,
+    pub paint2: Option<[f32; 3]>,
+    pub pearl: Option<[f32; 3]>,
+    pub pearl_amount: Option<f32>,
+    pub wear: Option<f32>,
+    pub lamps: Option<&'a str>,
 }
 
 /// Retail GTA VI vehicle window tint presets (`ef71c095`) fallback table used
@@ -104,6 +150,312 @@ pub fn resolve_window_tint(
         .iter()
         .find(|(lbl, _)| lbl.to_ascii_lowercase().contains(&ql))
         .map(|(lbl, rgba)| ((*lbl).to_string(), *rgba))
+}
+
+fn is_vehicle_paint_material(m: &crate::gltf::Material) -> bool {
+    if wheel_material(&m.name) {
+        return false;
+    }
+    let suffix = m.name.len().checked_sub(8).and_then(|i| m.name.get(i..));
+    matches!(
+        suffix,
+        Some(
+            "4aa38282"
+                | "476ac73a"
+                | "4d2b05e7"
+                | "697bdce1"
+                | "3f30e16e"
+                | "e0166a30"
+                | "f25d4644"
+                | "87493dca"
+        )
+    ) || m.extras.get("class").and_then(|v| v.as_str()) == Some("car_paint")
+}
+
+fn is_vehicle_lamp_material(m: &crate::gltf::Material) -> bool {
+    let suffix = m.name.len().checked_sub(8).and_then(|i| m.name.get(i..));
+    matches!(
+        suffix,
+        Some("29648098" | "5a693bbe" | "17f62112" | "03b27476" | "4f1964cc" | "389206d1" | "31212453" | "c53bc240" | "0e371966")
+    ) || matches!(
+        m.extras.get("class").and_then(|v| v.as_str()),
+        Some("emissive")
+    )
+}
+
+/// Apply user-chosen paint finish (metallic/matte/chrome/gloss/chameleon/satin),
+/// secondary paint, pearlescent sheen, and visual wear to vehicle body paint
+/// materials in glTF (and OBJ+MTL). Purely visual — zero mesh deformation.
+fn apply_paint_finish_and_wear(
+    materials: &mut [crate::gltf::Material],
+    finish: Option<PaintFinish>,
+    paint2: Option<[f32; 3]>,
+    pearl: Option<[f32; 3]>,
+    pearl_amount: Option<f32>,
+    wear: Option<f32>,
+) -> usize {
+    let eff_finish = finish.filter(|f| *f != PaintFinish::Stored);
+    let eff_pearl = pearl_amount.unwrap_or(0.0).clamp(0.0, 1.0);
+    let eff_wear = wear.unwrap_or(0.0).clamp(0.0, 1.0);
+    if eff_finish.is_none() && paint2.is_none() && (pearl.is_none() || eff_pearl <= 1e-4) && eff_wear <= 1e-4 {
+        return 0;
+    }
+    let mut n = 0usize;
+    for m in materials.iter_mut() {
+        if !is_vehicle_paint_material(m) {
+            continue;
+        }
+        let is_secondary = m.extras.get("paint_slot").and_then(|v| v.as_u64()) == Some(2)
+            || m.name.to_ascii_lowercase().contains("paint2");
+        if let Some(pbr) = m.gltf.get_mut("pbrMetallicRoughness").and_then(|v| v.as_object_mut()) {
+            if is_secondary {
+                if let Some(c2) = paint2 {
+                    pbr.insert("baseColorFactor".into(), json!([c2[0], c2[1], c2[2], 1.0]));
+                }
+            }
+            if let (Some(pr), true) = (pearl, eff_pearl > 1e-4) {
+                if let Some(arr) = pbr.get("baseColorFactor").and_then(|v| v.as_array()) {
+                    if arr.len() >= 3 {
+                        let a = arr.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                        let k = eff_pearl * 0.16;
+                        let blend = |i: usize| {
+                            let base = arr[i].as_f64().unwrap_or(1.0) as f32;
+                            (base * (1.0 - k) + pr[i] * k).clamp(0.0, 1.0)
+                        };
+                        pbr.insert("baseColorFactor".into(), json!([blend(0), blend(1), blend(2), a]));
+                    }
+                }
+            }
+            let (mut metal, mut rough, mut cc): (Option<f32>, Option<f32>, Option<(f32, f32)>) = match eff_finish {
+                Some(PaintFinish::Metallic) => (Some(0.72), Some(0.22), Some((1.0, 0.06))),
+                Some(PaintFinish::Matte) => (Some(0.0), Some(0.72), Some((0.0, 0.5))),
+                Some(PaintFinish::Chrome) => (Some(1.0), Some(0.06), Some((0.0, 0.06))),
+                Some(PaintFinish::Gloss) => (Some(0.0), Some(0.14), Some((1.0, 0.05))),
+                Some(PaintFinish::Chameleon) => (Some(0.65), Some(0.18), Some((1.0, 0.06))),
+                Some(PaintFinish::Satin) => (Some(0.28), Some(0.34), Some((0.35, 0.26))),
+                Some(PaintFinish::Stored) | None => (None, None, None),
+            };
+            if eff_wear > 1e-4 {
+                let cur_r = rough.unwrap_or_else(|| {
+                    pbr.get("roughnessFactor").and_then(|v| v.as_f64()).unwrap_or(0.25) as f32
+                });
+                rough = Some((cur_r + (0.78 - cur_r).max(0.0) * (eff_wear * 0.55)).clamp(0.05, 0.95));
+                if let Some((cf, cr)) = cc {
+                    cc = Some(((cf * (1.0 - eff_wear * 0.65)).clamp(0.0, 1.0), (cr + eff_wear * 0.25).min(0.8)));
+                }
+                if let Some(mval) = metal {
+                    metal = Some((mval * (1.0 - eff_wear * 0.35)).clamp(0.0, 1.0));
+                }
+            }
+            if let Some(mv) = metal {
+                pbr.insert("metallicFactor".into(), json!(mv));
+            }
+            if let Some(rv) = rough {
+                pbr.insert("roughnessFactor".into(), json!(rv));
+            }
+            // Write KHR_materials_clearcoat / KHR_materials_iridescence / KHR_materials_specular
+            if eff_finish.is_some() || (pearl.is_some() && eff_pearl > 1e-4) || eff_wear > 1e-4 {
+                let exts = m
+                    .gltf
+                    .as_object_mut()
+                    .map(|o| o.entry("extensions").or_insert_with(|| json!({})));
+                if let Some(eo) = exts.and_then(|v| v.as_object_mut()) {
+                    if let Some((cf, cr)) = cc {
+                        if cf > 1e-4 {
+                            eo.insert(
+                                "KHR_materials_clearcoat".into(),
+                                json!({ "clearcoatFactor": cf, "clearcoatRoughnessFactor": cr }),
+                            );
+                        } else {
+                            eo.remove("KHR_materials_clearcoat");
+                        }
+                    } else if eff_wear > 1e-4 {
+                        if let Some(cc_obj) = eo.get_mut("KHR_materials_clearcoat").and_then(|v| v.as_object_mut()) {
+                            let cf = cc_obj.get("clearcoatFactor").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            cc_obj.insert("clearcoatFactor".into(), json!((cf * (1.0 - eff_wear * 0.65)).clamp(0.0, 1.0)));
+                        }
+                    }
+                    if eff_finish == Some(PaintFinish::Chameleon) {
+                        eo.insert(
+                            "KHR_materials_iridescence".into(),
+                            json!({
+                                "iridescenceFactor": (1.0 - eff_wear * 0.5).clamp(0.2, 1.0),
+                                "iridescenceIor": 1.35,
+                                "iridescenceThicknessMinimum": 220.0,
+                                "iridescenceThicknessMaximum": 620.0,
+                            }),
+                        );
+                    } else if eff_finish.is_some() {
+                        eo.remove("KHR_materials_iridescence");
+                    }
+                    if let (Some(pr), true) = (pearl, eff_pearl > 1e-4) {
+                        eo.insert(
+                            "KHR_materials_specular".into(),
+                            json!({
+                                "specularFactor": (0.5 + 0.5 * eff_pearl).clamp(0.0, 1.0),
+                                "specularColorFactor": [pr[0], pr[1], pr[2]],
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(ex) = m.extras.as_object_mut() {
+            if let Some(f) = eff_finish {
+                ex.insert("paint_finish".into(), json!(f.as_str()));
+            }
+            if let Some(c2) = paint2 {
+                ex.insert("paint_secondary".into(), json!(c2));
+            }
+            if let (Some(pr), true) = (pearl, eff_pearl > 1e-4) {
+                ex.insert("paint_pearl".into(), json!({ "rgb": pr, "amount": eff_pearl }));
+            }
+            if eff_wear > 1e-4 {
+                ex.insert("wear".into(), json!(eff_wear));
+            }
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Classify a vehicle lamp bone name into `(category, linear_rgb, emissive_strength)`.
+/// Mirrors Model Viewer's retail lamp classifier (excluding housings/mounts).
+fn classify_lamp_bone(name: &str) -> Option<(&'static str, [f32; 3], f32)> {
+    let b = name.to_ascii_lowercase();
+    if b.contains("case") || b.contains("housing") || b.contains("mount") || b.contains("base") || b.contains("bracket") {
+        return None;
+    }
+    if b.starts_with("headlight") || b.contains("lowbeam") {
+        return Some(("head", [1.0, 0.95, 0.85], 5.0));
+    }
+    if b.contains("highbeam") {
+        return Some(("high", [1.0, 0.97, 0.90], 6.5));
+    }
+    if b.contains("drl") || b.contains("daytime") || b.contains("runninglight") || b.starts_with("extralight") {
+        return Some(("day", [1.0, 0.98, 0.94], 3.5));
+    }
+    if b.contains("foglight") || b.contains("auxlight") {
+        return Some(("fog", [1.0, 0.92, 0.72], 4.5));
+    }
+    if b.starts_with("taillight") {
+        return Some(("tail", [1.0, 0.06, 0.03], 4.0));
+    }
+    if b.starts_with("brakelight") || b.starts_with("breaklight") || b.contains("highbrake") {
+        return Some(("brake", [1.0, 0.04, 0.02], 6.0));
+    }
+    if b.contains("reverselight") {
+        return Some(("reverse", [0.95, 0.97, 1.0], 4.0));
+    }
+    if b.contains("indicator") || b.contains("blinker") {
+        let is_r = b.ends_with("_r") || b.contains("_rf") || b.contains("_rr") || b.contains("_r_");
+        return Some((if is_r { "right" } else { "left" }, [1.0, 0.42, 0.02], 4.5));
+    }
+    if b.contains("dashglow") || b.contains("dials") || b.contains("interiorlight") || b.contains("bootlight") || b.contains("platelight") {
+        return Some(("interior", [0.92, 0.96, 1.0], 2.5));
+    }
+    if b.contains("navlight") || b.contains("taxilight") || b.contains("neon") {
+        let rgb = if b.contains("navlight") && (b.ends_with("_r") || b.contains("_r_")) {
+            [0.05, 1.0, 0.12]
+        } else if b.contains("navlight") && (b.ends_with("_l") || b.contains("_l_")) {
+            [1.0, 0.06, 0.04]
+        } else {
+            [1.0, 0.85, 0.35]
+        };
+        return Some(("nav", rgb, 4.0));
+    }
+    if let Some(rest) = b.strip_prefix("siren") {
+        let idx = rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(1);
+        let rgb = if idx % 2 == 1 { [1.0, 0.05, 0.03] } else { [0.05, 0.25, 1.0] };
+        return Some(("siren", rgb, 6.5));
+    }
+    None
+}
+
+/// Activate `emissiveFactor` + `KHR_materials_emissive_strength` on vehicle lamp
+/// materials matching `lamps_spec` (comma-separated categories: `head`, `high`,
+/// `day`, `fog`, `tail`, `brake`, `reverse`, `left`, `right`, `hazard`,
+/// `interior`, `nav`, `siren`, or `all`/`on`).
+fn apply_vehicle_lamps(
+    groups: &mut [NodeGroup],
+    materials: &mut Vec<crate::gltf::Material>,
+    joints: &[Joint],
+    lamps_spec: &str,
+) -> usize {
+    let tokens: HashSet<String> = lamps_spec
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.contains("none") || tokens.contains("off") {
+        return 0;
+    }
+    let all_on = tokens.contains("all") || tokens.contains("on");
+    let hazard = tokens.contains("hazard");
+    let cat_active = |cat: &str| -> bool {
+        if all_on {
+            return true;
+        }
+        if hazard && (cat == "left" || cat == "right") {
+            return true;
+        }
+        match cat {
+            "fog" => tokens.contains("fog") || tokens.contains("aux"),
+            "interior" => tokens.contains("interior") || tokens.contains("dash"),
+            "nav" => tokens.contains("nav") || tokens.contains("taxi") || tokens.contains("neon"),
+            other => tokens.contains(other),
+        }
+    };
+
+    let joint_lamp: Vec<Option<(&'static str, [f32; 3], f32)>> = joints
+        .iter()
+        .map(|j| classify_lamp_bone(&j.name).filter(|(c, _, _)| cat_active(c)))
+        .collect();
+
+    let mut cloned: HashMap<(usize, &'static str, u8), usize> = HashMap::new();
+    let mut lit_prims = 0usize;
+    for g in groups.iter_mut() {
+        for p in g.prims.iter_mut() {
+            let Some(mi) = p.material else { continue };
+            if !materials.get(mi).is_some_and(is_vehicle_lamp_material) {
+                continue;
+            }
+            // Pick the dominant skinned joint for this primitive.
+            let dom_joint = p.joints.as_ref().and_then(|js| {
+                let mut counts: HashMap<u16, usize> = HashMap::new();
+                for v in js.iter().step_by((js.len() / 64).max(1)) {
+                    *counts.entry(v[0]).or_default() += 1;
+                }
+                counts.into_iter().max_by_key(|&(_, c)| c).map(|(j, _)| j as usize)
+            });
+            let active = dom_joint.and_then(|j| joint_lamp.get(j).copied().flatten());
+            let Some((cat, rgb, strength)) = active else { continue };
+            let variant = if rgb[2] > rgb[0] { 1u8 } else { 0u8 };
+            let new_mi = *cloned.entry((mi, cat, variant)).or_insert_with(|| {
+                let mut mat = materials[mi].clone();
+                mat.name = format!("{}_lit_{cat}", mat.name);
+                if let Some(obj) = mat.gltf.as_object_mut() {
+                    obj.insert("emissiveFactor".into(), json!([rgb[0], rgb[1], rgb[2]]));
+                    let exts = obj.entry("extensions").or_insert_with(|| json!({}));
+                    if let Some(eo) = exts.as_object_mut() {
+                        eo.insert(
+                            "KHR_materials_emissive_strength".into(),
+                            json!({ "emissiveStrength": strength }),
+                        );
+                    }
+                }
+                if let Some(ex) = mat.extras.as_object_mut() {
+                    ex.insert("lamp_active".into(), json!({ "category": cat, "strength": strength }));
+                }
+                let idx = materials.len();
+                materials.push(mat);
+                idx
+            });
+            p.material = Some(new_mi);
+            lit_prims += 1;
+        }
+    }
+    lit_prims
 }
 
 fn is_license_plate_material(m: &crate::gltf::Material) -> bool {
@@ -952,10 +1304,31 @@ pub fn export_vehicle_with<'x>(
         Some(rgba) => apply_window_tint_materials(&mut materials, rgba, overrides.window_tint_label),
         None => 0,
     };
+    let finish_materials = apply_paint_finish_and_wear(
+        &mut materials,
+        overrides.finish,
+        overrides.paint2,
+        overrides.pearl,
+        overrides.pearl_amount,
+        overrides.wear,
+    );
+    let lamp_prims = match overrides.lamps {
+        Some(spec) => apply_vehicle_lamps(&mut groups, &mut materials, &joints, spec),
+        None => 0,
+    };
     let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
     let write_obj = out_is_obj || o.obj;
     let glb_len = if !out_is_obj {
-        let extras = json!({"vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"], "colour": cfg["colour"], "paint_coat": paint_coat, "coordinate_system": crate::export::COORDS});
+        let extras = json!({
+            "vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"],
+            "colour": cfg["colour"], "paint_coat": paint_coat,
+            "paint_finish": overrides.finish.map(PaintFinish::as_str),
+            "paint_secondary": overrides.paint2,
+            "paint_pearl": overrides.pearl.map(|rgb| json!({"rgb": rgb, "amount": overrides.pearl_amount.unwrap_or(0.0)})),
+            "wear": overrides.wear,
+            "lamps": overrides.lamps,
+            "coordinate_system": crate::export::COORDS,
+        });
         let glb = crate::gltf::mesh_glb_with(&model, &groups, &materials, &joints, extras, &crate::gltf::GlbOptions { animations: &[], trs_joints: true, skinned_meshes_at_root: true, ..Default::default() });
         crate::atomic::write(out, &glb)?;
         Some(glb.len())
@@ -973,7 +1346,12 @@ pub fn export_vehicle_with<'x>(
         "glb": (!out_is_obj).then_some(out), "bytes": glb_len.unwrap_or(0), "vehicle": model, "lod": requested_lod, "available_lods": base_stem.tier_count(), "configuration": config, "configurations": configs.len(),
         "pieces": reports, "joints": joints.len(), "stock_triangles_replaced": dropped,
         "part_colours": if look.is_some() { "the configuration's" } else { "as exported (the vehicle has no part colours per configuration)" },
-        "paint": paint, "paint_override": paint_override, "paint_coat": paint_coat, "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
+        "paint": paint, "paint_override": paint_override, "paint_coat": paint_coat,
+        "paint_finish": overrides.finish.map(|f| json!({"finish": f.as_str(), "materials": finish_materials})),
+        "paint_secondary": overrides.paint2,
+        "wear": overrides.wear,
+        "lamps": overrides.lamps.map(|s| json!({"spec": s, "primitives": lamp_prims})),
+        "wheels": wheel_report, "repeated_elements_skipped": repeated, "not_fitted": skipped, "left_out": unresolved, "warnings": warnings,
         "livery": if livery.is_empty() { Value::Null } else { json!({"stickers": stickers, "note": "each sticker is a mesh of its own, cut out of the faces under it and lifted off them (0.8 mm, 0.2 mm more per sticker), with the picture as a blended material"}) },
         "plate": overrides.plate.map(|p| json!({"label": overrides.plate_label, "text": p.text, "materials": plate_materials})),
         "window_tint": overrides.window_tint.map(|rgba| json!({"label": overrides.window_tint_label, "rgba": rgba, "materials": tint_materials})),
@@ -1214,5 +1592,107 @@ mod tests {
         assert_eq!(mats[0].extras["window_tint"]["label"], json!("Limo"));
         // Paint material untouched
         assert_eq!(mats[1].gltf["pbrMetallicRoughness"]["baseColorFactor"][0], json!(0.8));
+    }
+
+    #[test]
+    fn paint_finish_pearl_and_wear_apply_to_body_paint_only() {
+        assert_eq!(PaintFinish::parse("chameleon"), Some(PaintFinish::Chameleon));
+        assert_eq!(PaintFinish::parse("5"), Some(PaintFinish::Chameleon));
+        assert_eq!(PaintFinish::parse("satin"), Some(PaintFinish::Satin));
+        assert_eq!(PaintFinish::parse("matte"), Some(PaintFinish::Matte));
+        assert_eq!(PaintFinish::parse("as stored"), Some(PaintFinish::Stored));
+        assert_eq!(PaintFinish::parse("invalid"), None);
+
+        let mk = |name: &str| crate::gltf::Material {
+            name: name.into(),
+            gltf: json!({
+                "alphaMode": "OPAQUE",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.1, 0.1, 1.0], "metallicFactor": 0.2, "roughnessFactor": 0.2}
+            }),
+            extras: json!({"class": "car_paint"}),
+            base_color_uri: None,
+            normal_uri: None,
+        };
+        let mut mats = vec![mk("body_4aa38282"), mk("wheel_c5cdbdd2")];
+        let n = apply_paint_finish_and_wear(
+            &mut mats,
+            Some(PaintFinish::Chameleon),
+            Some([0.9, 0.5, 0.1]),
+            Some([0.1, 0.9, 0.8]),
+            Some(0.6),
+            Some(0.25),
+        );
+        // Only body paint modified; wheel rim excluded.
+        assert_eq!(n, 1);
+        assert!(mats[0].gltf["extensions"]["KHR_materials_iridescence"]["iridescenceFactor"].as_f64().unwrap() > 0.5);
+        assert!(mats[0].gltf["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"].as_f64().unwrap() > 0.5);
+        assert!(mats[0].gltf["extensions"]["KHR_materials_specular"]["specularFactor"].as_f64().unwrap() > 0.5);
+        assert_eq!(mats[0].extras["paint_finish"], json!("chameleon"));
+        assert!(mats[0].extras["wear"].as_f64().unwrap() > 0.2);
+        assert!(mats[1].gltf.get("extensions").is_none());
+
+        // Satin & Matte adjust roughness and remove iridescence/clearcoat appropriately.
+        apply_paint_finish_and_wear(&mut mats, Some(PaintFinish::Satin), None, None, None, None);
+        assert!((mats[0].gltf["pbrMetallicRoughness"]["roughnessFactor"].as_f64().unwrap() - 0.34).abs() < 1e-3);
+        assert!(mats[0].gltf["extensions"].get("KHR_materials_iridescence").is_none());
+        assert!((mats[0].gltf["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"].as_f64().unwrap() - 0.35).abs() < 1e-3);
+
+        apply_paint_finish_and_wear(&mut mats, Some(PaintFinish::Matte), None, None, None, None);
+        assert!(mats[0].gltf["pbrMetallicRoughness"]["roughnessFactor"].as_f64().unwrap() > 0.7);
+        assert!(mats[0].gltf["extensions"].get("KHR_materials_clearcoat").is_none());
+    }
+
+    #[test]
+    fn apply_vehicle_lamps_emits_active_bones_and_ignores_housings() {
+        let mk_joint = |name: &str| Joint { name: name.into(), parent: None, bind: IDENTITY, pose: None };
+        let joints = vec![
+            mk_joint("headlight_l"),
+            mk_joint("breaklight_r_glass"),
+            mk_joint("headlightcase_l"),
+            mk_joint("taillight_l"),
+            mk_joint("siren2"),
+        ];
+        let mk_prim = |j: u16| TriPrim {
+            name: format!("p{j}"),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: Some(0),
+            joints: Some(vec![[j, 0, 0, 0]; 3]),
+            weights: Some(vec![[255, 0, 0, 0]; 3]),
+            joints1: None,
+            weights1: None,
+            morphs: Vec::new(),
+        };
+        let mut groups = vec![NodeGroup {
+            name: "lamps".into(),
+            prims: vec![mk_prim(0), mk_prim(1), mk_prim(2), mk_prim(3), mk_prim(4)],
+        }];
+        let mut mats = vec![crate::gltf::Material {
+            name: "lamp_5a693bbe".into(),
+            gltf: json!({"pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}),
+            extras: json!({"class": "emissive"}),
+            base_color_uri: None,
+            normal_uri: None,
+        }];
+        // Activate head + brake + siren (taillight_l inactive, headlightcase_l housing ignored).
+        let lit = apply_vehicle_lamps(&mut groups, &mut mats, &joints, "head,brake,siren");
+        assert_eq!(lit, 3);
+        assert_ne!(groups[0].prims[0].material, Some(0)); // headlight_l lit
+        assert_ne!(groups[0].prims[1].material, Some(0)); // breaklight_r_glass lit
+        assert_eq!(groups[0].prims[2].material, Some(0)); // headlightcase_l untouched
+        assert_eq!(groups[0].prims[3].material, Some(0)); // taillight_l untouched
+        assert_ne!(groups[0].prims[4].material, Some(0)); // siren2 lit (blue)
+
+        let m_head = &mats[groups[0].prims[0].material.unwrap()];
+        assert!(m_head.gltf["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap() >= 4.0);
+        let m_siren = &mats[groups[0].prims[4].material.unwrap()];
+        assert!(m_siren.gltf["emissiveFactor"][2].as_f64().unwrap() > 0.9);
     }
 }

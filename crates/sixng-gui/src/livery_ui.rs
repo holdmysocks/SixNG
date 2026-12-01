@@ -71,6 +71,12 @@ pub struct VehicleExportChoice {
     pub without: Vec<u32>,
     pub wheels: bool,
     pub paint: Option<[f32; 3]>,
+    pub paint2: Option<[f32; 3]>,
+    pub pearl: Option<[f32; 3]>,
+    pub pearl_amount: Option<f32>,
+    pub finish: Option<String>,
+    pub wear: Option<f32>,
+    pub lamps: Option<String>,
     pub rim: Option<String>,
     pub tyre: Option<String>,
     pub plate: Option<String>,
@@ -80,7 +86,24 @@ pub struct VehicleExportChoice {
 
 impl Default for VehicleExportChoice {
     fn default() -> Self {
-        Self { config: 0, with: Vec::new(), without: Vec::new(), wheels: true, paint: None, rim: None, tyre: None, plate: None, plate_text: None, window_tint: None }
+        Self {
+            config: 0,
+            with: Vec::new(),
+            without: Vec::new(),
+            wheels: true,
+            paint: None,
+            paint2: None,
+            pearl: None,
+            pearl_amount: None,
+            finish: None,
+            wear: None,
+            lamps: None,
+            rim: None,
+            tyre: None,
+            plate: None,
+            plate_text: None,
+            window_tint: None,
+        }
     }
 }
 
@@ -162,6 +185,12 @@ fn export_glb(game: &str, work: &str, vehicle: &str, choice: &VehicleExportChoic
         plate_label: plate_label.as_deref(),
         window_tint: resolved_tint.as_ref().map(|(_, rgba)| *rgba),
         window_tint_label: resolved_tint.as_ref().map(|(lbl, _)| lbl.as_str()),
+        finish: choice.finish.as_deref().and_then(sixng_core::vehexport::PaintFinish::parse),
+        paint2: choice.paint2,
+        pearl: choice.pearl,
+        pearl_amount: choice.pearl_amount,
+        wear: choice.wear,
+        lamps: choice.lamps.as_deref(),
     };
     let r = sixng_core::vehexport::export_vehicle_with(&a, &ix, v, choice.config, &choice.with, &choice.without, choice.wheels, &decals, &overrides, glb, &o)?;
     let on = r["livery"]["stickers"].as_array().map_or(0, |s| s.iter().filter(|s| s["on"].as_array().is_some_and(|o| !o.is_empty())).count());

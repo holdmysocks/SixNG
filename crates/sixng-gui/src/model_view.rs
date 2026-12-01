@@ -2892,7 +2892,52 @@ impl ModelView {
         };
         let plate_text = (!self.plate_text.trim().is_empty()).then(|| self.plate_text.clone());
         let window_tint = (self.window_tint > 0).then_some(self.window_tint);
-        crate::livery_ui::VehicleExportChoice { config, with, without, wheels, paint, rim, tyre, plate, plate_text, window_tint }
+        let def_look = crate::render3d::Look::default();
+        let paint2 = ((0..3).any(|k| (self.look.paint2nd[k] - def_look.paint2nd[k]).abs() > 1e-3))
+            .then_some(self.look.paint2nd);
+        let (pearl, pearl_amount) = if self.look.pearl_amount > 1e-3 {
+            (Some(self.look.pearl), Some(self.look.pearl_amount.clamp(0.0, 1.0)))
+        } else {
+            (None, None)
+        };
+        let finish = if !self.finish_auto && self.look.finish != 4 {
+            FINISHES.get(self.look.finish as usize).map(|s| (*s).to_string())
+        } else {
+            None
+        };
+        let wear = if !(self.look.wear_levels && self.look.wear_from_config) && self.look.wear > 1e-3 {
+            Some(self.look.wear.clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let lamps = {
+            let mut s = self.lamps.to_cli_arg();
+            if self.siren > 0 {
+                s = Some(match s {
+                    Some(prev) => format!("{prev},siren"),
+                    None => "siren".to_string(),
+                });
+            }
+            s
+        };
+        crate::livery_ui::VehicleExportChoice {
+            config,
+            with,
+            without,
+            wheels,
+            paint,
+            paint2,
+            pearl,
+            pearl_amount,
+            finish,
+            wear,
+            lamps,
+            rim,
+            tyre,
+            plate,
+            plate_text,
+            window_tint,
+        }
     }
 
     /// True when `name` is a known assembled vehicle in the loaded `vehicles.json`
@@ -3074,8 +3119,7 @@ impl ModelView {
             archive,
             out_root,
             Some(active_lod),
-            false,
-            false,
+            crate::library::InteriorExportOptions::default(),
             obj,
         );
         Some((name_tok.to_string(), args))
@@ -3133,6 +3177,22 @@ fn build_vehicle_export_args(
     }
     if let Some(c) = choice.paint {
         args.extend(["--paint".into(), linear_to_srgb_hex(c)]);
+    }
+    if let Some(c2) = choice.paint2 {
+        args.extend(["--paint2".into(), linear_to_srgb_hex(c2)]);
+    }
+    if let (Some(pr), Some(pa)) = (choice.pearl, choice.pearl_amount.filter(|&a| a > 1e-3)) {
+        args.extend(["--pearl".into(), linear_to_srgb_hex(pr)]);
+        args.extend(["--pearl-amount".into(), format!("{pa:.3}")]);
+    }
+    if let Some(fin) = choice.finish.as_deref().filter(|s| !s.is_empty() && *s != "as stored" && *s != "stored") {
+        args.extend(["--finish".into(), fin.into()]);
+    }
+    if let Some(w) = choice.wear.filter(|&w| w > 1e-3) {
+        args.extend(["--wear".into(), format!("{w:.3}")]);
+    }
+    if let Some(ls) = choice.lamps.as_deref().filter(|s| !s.is_empty()) {
+        args.extend(["--lamps".into(), ls.into()]);
     }
     if let Some(r) = choice.rim.as_deref().filter(|s| !s.is_empty()) {
         args.extend(["--rim".into(), r.into()]);
@@ -11701,6 +11761,27 @@ impl Lamps {
             nav: has("nav") || has("taxi") || has("neon"),
         }
     }
+
+    /// Format active lamps as a comma-separated CLI `--lamps` argument, or `None` if all off.
+    pub fn to_cli_arg(&self) -> Option<String> {
+        let mut out = Vec::new();
+        if self.head { out.push("head"); }
+        if self.high { out.push("high"); }
+        if self.day { out.push("day"); }
+        if self.fog { out.push("fog"); }
+        if self.tail { out.push("tail"); }
+        if self.brake { out.push("brake"); }
+        if self.reverse { out.push("reverse"); }
+        if self.hazard {
+            out.push("hazard");
+        } else {
+            if self.left { out.push("left"); }
+            if self.right { out.push("right"); }
+        }
+        if self.interior { out.push("interior"); }
+        if self.nav { out.push("nav"); }
+        (!out.is_empty()).then(|| out.join(","))
+    }
 }
 
 /// What the viewer draws of a coat record (model.json
@@ -12416,6 +12497,12 @@ mod tests {
             without: vec![0x89ab_cdef],
             wheels: true,
             paint: Some(sixng_core::material::parse_paint("1040c0").unwrap()),
+            paint2: Some(sixng_core::material::parse_paint("e08010").unwrap()),
+            pearl: Some(sixng_core::material::parse_paint("20f0d0").unwrap()),
+            pearl_amount: Some(0.65),
+            finish: Some("chameleon".into()),
+            wear: Some(0.4),
+            lamps: Some("head,tail,brake".into()),
             rim: Some("rim_sport_001".into()),
             tyre: Some("tyre_car_002".into()),
             plate: Some("333e05a7".into()),
@@ -12440,6 +12527,12 @@ mod tests {
         assert_eq!(val("--with"), Some("deadbeef,01234567"));
         assert_eq!(val("--without"), Some("89abcdef"));
         assert_eq!(val("--paint"), Some("1040c0"));
+        assert_eq!(val("--paint2"), Some("e08010"));
+        assert_eq!(val("--pearl"), Some("20f0d0"));
+        assert_eq!(val("--pearl-amount"), Some("0.650"));
+        assert_eq!(val("--finish"), Some("chameleon"));
+        assert_eq!(val("--wear"), Some("0.400"));
+        assert_eq!(val("--lamps"), Some("head,tail,brake"));
         assert_eq!(val("--rim"), Some("rim_sport_001"));
         assert_eq!(val("--tyre"), Some("tyre_car_002"));
         assert_eq!(val("--plate"), Some("333e05a7"));
