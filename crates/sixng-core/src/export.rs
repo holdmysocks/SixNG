@@ -283,7 +283,18 @@ fn readable_materials(model: &str, shaders: &[crate::drawable::Shader], mats: &s
                 "parameters": values,
                 "parameters_not_read": unread,
             });
-            for k in ["emissive_source", "emissive_strength", "paint", "multilayer", "stitches", "texture_fallback"] {
+            for k in [
+                "emissive_source",
+                "emissive_strength",
+                "emissive_animated",
+                "interior_parallax",
+                "parallax",
+                "foliage_cutout",
+                "paint",
+                "multilayer",
+                "stitches",
+                "texture_fallback",
+            ] {
                 if !m[k].is_null() {
                     out[k] = m[k].clone();
                 }
@@ -597,6 +608,16 @@ const NOT_BODY_BONES: [&str; 22] = [
 ];
 /// `emissivetex`: the lit parts of a lamp or panel.
 const EMISSIVE_PARAM: &str = "8e0d63ee";
+/// `emissiveanimatedtexture`: the animated emissive layer of `standard_emissive_animated*`.
+const EMISSIVE_ANIMATED_PARAM: &str = "e5b043d3";
+/// `emissivedistortiontexture`: RG UV-distortion map of `standard_emissive_animated_distortion`.
+const EMISSIVE_DISTORTION_PARAM: &str = "6f5ab90c";
+/// Third RGBA emissive layer of `standard_emissive_animated_3lyr` (blended with `emissivetex`).
+const EMISSIVE_3LYR_PARAM: &str = "5737dcca";
+/// Building fake-interior TextureCube slots (`interiordiffusemap` & `interiordiffusemaskmap`).
+const INTERIOR_CUBEMAP_PARAMS: [&str; 2] = ["17d3b5c2", "633aef4d"];
+/// Building fake-interior mid-plane 2x2 quadrant curtain/blind atlas (`interiorlayerdiffusemap`).
+const INTERIOR_CURTAIN_ATLAS_PARAM: &str = "6994ef3f";
 /// `standard_vehicle_2lyr_emissive_brakedisc_inst`: the LED strip of a rim
 /// light ring. It has no `emissivetex`; the alpha of its `diffusetex` is 255
 /// on the LED packages and 0 on the board between them.
@@ -629,6 +650,10 @@ struct ShaderTextures {
     metallic_roughness: Option<String>,
     /// The `emissivetex` map, when the shader has one that decodes.
     emissive: Option<String>,
+    /// The `emissiveanimatedtexture` map (`e5b043d3`), used as fallback when `emissivetex` is absent.
+    emissive_animated: Option<String>,
+    /// The third emissive layer (`5737dcca`) of `standard_emissive_animated_3lyr`.
+    emissive_layer3: Option<String>,
     entries: Vec<serde_json::Value>,
     /// Flat base colour (0..1) when the base-colour texture is BCPack-only.
     base_factor: Option<[f32; 4]>,
@@ -1022,8 +1047,11 @@ fn link_textures(
                             e["mip_used"] = stt.mip.into();
                         }
                         e["mean_rgba"] = serde_json::json!(stt.mean_rgba.map(|x| x.round()));
-                        // a head preset's array texture (the wrinkle region masks): every slice, the PNG above being slice 0
-                        if tx.slices() > 1 && u32::from_str_radix(&t.param_hash, 16).ok().and_then(crate::headskin::extra_role).is_some() {
+                        // export all slices for head-preset wrinkle arrays and building fake-interior 6-face cubemaps
+                        if tx.slices() > 1
+                            && (INTERIOR_CUBEMAP_PARAMS.contains(&t.param_hash.as_str())
+                                || u32::from_str_radix(&t.param_hash, 16).ok().and_then(crate::headskin::extra_role).is_some())
+                        {
                             match crate::ttpf::write_png_slices(store, tx, &tdir) {
                                 Ok(ps) => e["slices"] = ps.iter().map(|p| rel(&o.out, p)).collect::<Vec<_>>().into(),
                                 Err(err) => e["slices_error"] = err.to_string().into(),
@@ -1044,8 +1072,14 @@ fn link_textures(
                         if stt.normal_like {
                             e["looks_like_normal_map"] = true.into();
                         }
-                        if t.param_hash == EMISSIVE_PARAM && st.emissive.is_none() && !stt.normal_like {
-                            st.emissive = Some(u.clone());
+                        if !stt.normal_like {
+                            if t.param_hash == EMISSIVE_PARAM && st.emissive.is_none() {
+                                st.emissive = Some(u.clone());
+                            } else if t.param_hash == EMISSIVE_ANIMATED_PARAM && st.emissive_animated.is_none() {
+                                st.emissive_animated = Some(u.clone());
+                            } else if t.param_hash == EMISSIVE_3LYR_PARAM && st.emissive_layer3.is_none() {
+                                st.emissive_layer3 = Some(u.clone());
+                            }
                         }
                         match role {
                             _ if stt.normal_like => {
@@ -1354,16 +1388,168 @@ fn lit_source(s: &crate::drawable::Shader, st: &ShaderTextures, c: &serde_json::
     }
 }
 
+/// Primary emissive texture URI for a material: prefers `emissivetex`
+/// (`8e0d63ee`), falling back to `emissiveanimatedtexture` (`e5b043d3`) and
+/// the 3rd animated emissive layer (`5737dcca`) when `emissivetex` is absent.
+fn effective_emissive(st: &ShaderTextures) -> Option<&str> {
+    st.emissive.as_deref().or(st.emissive_animated.as_deref()).or(st.emissive_layer3.as_deref())
+}
+
 /// `lit`: the material lights (`is_lit`). None for materials that do not.
 fn emissive_source(st: &ShaderTextures, lit: bool) -> Option<EmissiveSource> {
     if !lit {
         return None;
     }
-    Some(match (&st.emissive, st.entries.iter().any(|e| e["param_hash"] == EMISSIVE_PARAM)) {
+    let has_emissive_slot = st
+        .entries
+        .iter()
+        .any(|e| matches!(e["param_hash"].as_str(), Some(EMISSIVE_PARAM | EMISSIVE_ANIMATED_PARAM | EMISSIVE_3LYR_PARAM)));
+    Some(match (effective_emissive(st), has_emissive_slot) {
         (Some(_), _) => EmissiveSource::Map,
         (None, true) => EmissiveSource::Missing,
         (None, false) => EmissiveSource::ColourMap,
     })
+}
+
+/// Decoded `standard_emissive_animated*` metadata (animated UV-rotated map,
+/// distortion map, 3-layer Photoshop blend mode, day/night multiplier, gamma,
+/// and angular view falloff). `None` on non-animated materials.
+fn emissive_animated_json(s: &crate::drawable::Shader, st: &ShaderTextures) -> Option<serde_json::Value> {
+    let find_tex = |h: &str| st.entries.iter().find(|e| e["param_hash"] == h);
+    let anim = find_tex(EMISSIVE_ANIMATED_PARAM);
+    let dist = find_tex(EMISSIVE_DISTORTION_PARAM);
+    let lyr3 = find_tex(EMISSIVE_3LYR_PARAM);
+    if anim.is_none() && dist.is_none() && lyr3.is_none() {
+        return None;
+    }
+    let get = |h: &str| s.constants.iter().find(|c| c.hash == h).and_then(|c| c.components());
+    let tex_ref = |e: &serde_json::Value| serde_json::json!({"param_hash": e["param_hash"], "png": e["png"], "hash64": e["hash64"]});
+    let mut out = serde_json::Map::new();
+    if let Some(a) = anim {
+        out.insert("animated_map".into(), tex_ref(a));
+    }
+    if let Some(d) = dist {
+        out.insert("distortion_map".into(), tex_ref(d));
+    }
+    if let Some(l) = lyr3 {
+        out.insert("layer3_map".into(), tex_ref(l));
+        if let Some(v) = get("b62a61fc").and_then(|v| v.first().copied()) {
+            let mode_id = v.round() as i32;
+            let mode = match mode_id {
+                0 => "replace",
+                1 => "darken",
+                2 => "multiply",
+                3 => "screen",
+                4 => "overlay",
+                _ => "unknown",
+            };
+            out.insert("layer3_blend_mode".into(), serde_json::json!({"id": mode_id, "name": mode}));
+        }
+    }
+    if let Some(v) = get("605d899e").and_then(|v| v.first().copied()).filter(|&v| v >= 0.0) {
+        out.insert("night_multiplier".into(), serde_json::json!(v));
+    }
+    if let Some(v) = get("aee83fa0").filter(|v| v.len() >= 2) {
+        out.insert("uv_rotation".into(), serde_json::json!([v[0], v[1]]));
+    }
+    if let Some(v) = get("5fcb8723").filter(|v| v.len() >= 3) {
+        out.insert("gamma_rgb".into(), serde_json::json!([v[0], v[1], v[2]]));
+    }
+    if let Some(v) = get("7fbc292c").and_then(|v| v.first().copied()).filter(|&v| v > 0.0) {
+        out.insert("view_falloff_power".into(), serde_json::json!(v));
+    }
+    Some(serde_json::Value::Object(out))
+}
+
+/// Decoded `standard_*interior*` fake-interior room-box parallax metadata
+/// (room albedo cubemap, lit-room mask cubemap, and 2x2 mid-plane curtain atlas).
+fn interior_parallax_json(st: &ShaderTextures) -> Option<serde_json::Value> {
+    let find_tex = |h: &str| st.entries.iter().find(|e| e["param_hash"] == h);
+    let room = find_tex(INTERIOR_CUBEMAP_PARAMS[0])?;
+    let tex_ref = |e: &serde_json::Value| {
+        let mut r = serde_json::json!({"param_hash": e["param_hash"], "png": e["png"], "hash64": e["hash64"]});
+        if !e["slices"].is_null() {
+            r["slices"] = e["slices"].clone();
+        }
+        r
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("room_cubemap".into(), tex_ref(room));
+    if let Some(mask) = find_tex(INTERIOR_CUBEMAP_PARAMS[1]) {
+        out.insert("mask_cubemap".into(), tex_ref(mask));
+    }
+    if let Some(curtain) = find_tex(INTERIOR_CURTAIN_ATLAS_PARAM) {
+        out.insert("curtain_atlas_2x2".into(), tex_ref(curtain));
+    }
+    out.insert(
+        "mip_bias_sentinel".into(),
+        serde_json::json!("dir (-0.99, -0.99, -1.0) mip 0: 0.4335 -> 0, 0.20898 -> -1, 0.03 -> -2, <0.01 -> -3"),
+    );
+    Some(serde_json::Value::Object(out))
+}
+
+/// Decoded `standard_*pxm*` parallax occlusion mapping metadata (`speculartex2.b`
+/// height channel, distance-adaptive raymarch fading over `3..18 m`).
+fn parallax_json(s: &crate::drawable::Shader, st: &ShaderTextures) -> Option<serde_json::Value> {
+    let get = |h: &str| s.constants.iter().find(|c| c.hash == h).and_then(|c| c.components()).and_then(|v| v.first().copied());
+    let scale = get("38757622"); // heightscale
+    let bias = get("13ba4503"); // heightbias
+    let pxm_sb = get("81db4c55"); // parallaxscalebias
+    let is_pxm_shader = crate::names::shader(&s.name_hash).is_some_and(|n| n.contains("_pxm"));
+    if !is_pxm_shader && scale.is_none() && pxm_sb.is_none() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(m) = st.entries.iter().find(|e| e["param_hash"] == TINT_MASK) {
+        out.insert(
+            "height_map".into(),
+            serde_json::json!({"param_hash": TINT_MASK, "param_name": "speculartex2", "channel": "b", "png": m["png"], "hash64": m["hash64"]}),
+        );
+    }
+    if let Some(v) = scale {
+        out.insert("height_scale".into(), serde_json::json!(v));
+    }
+    if let Some(v) = bias {
+        out.insert("height_bias".into(), serde_json::json!(v));
+    }
+    if let Some(v) = pxm_sb {
+        out.insert("parallax_scale_bias".into(), serde_json::json!(v));
+    }
+    out.insert("fade_range_m".into(), serde_json::json!([3.0, 18.0]));
+    Some(serde_json::Value::Object(out))
+}
+
+/// Decoded `trees_standard_wind` view-angle foliage alpha-thinning and region
+/// tint parameters (`cutoff = min(alphamin, alphaoffset + (1 - |Ng·V|^alphapower))`).
+fn foliage_cutout_json(s: &crate::drawable::Shader) -> Option<serde_json::Value> {
+    let get = |h: &str| s.constants.iter().find(|c| c.hash == h).and_then(|c| c.components()).and_then(|v| v.first().copied());
+    let offset = get("99e1491e"); // alphaoffset
+    let power = get("115c0c4d"); // alphapower
+    let min_a = get("3d5582bc"); // alphamin
+    if offset.is_none() && power.is_none() && min_a.is_none() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(v) = offset {
+        out.insert("alpha_offset".into(), serde_json::json!(v));
+    }
+    if let Some(v) = power {
+        out.insert("alpha_power".into(), serde_json::json!(v));
+    }
+    if let Some(v) = min_a {
+        out.insert("alpha_min".into(), serde_json::json!(v));
+    }
+    if let Some(v) = get("295d6036") {
+        out.insert("region_tint_amount".into(), serde_json::json!(v));
+    }
+    if let Some(v) = get("408e3b3c") {
+        out.insert("region_tint_intensity".into(), serde_json::json!(v));
+    }
+    out.insert(
+        "formula".into(),
+        serde_json::json!("discard when alpha < min(alphamin, alphaoffset + (1 - |dot(Ng, V)|^alphapower))"),
+    );
+    Some(serde_json::Value::Object(out))
 }
 
 /// Whether a shader lights where the alpha of its colour map says: the LED
@@ -1897,6 +2083,18 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                     m["parameters_not_read"] = unread.into();
                     m["emissive_source"] = emissive_source_json(s, st, &c);
                     m["emissive_strength"] = emissive_strength_json(s, st, &c);
+                    if let Some(ea) = emissive_animated_json(s, st) {
+                        m["emissive_animated"] = ea;
+                    }
+                    if let Some(ip) = interior_parallax_json(st) {
+                        m["interior_parallax"] = ip;
+                    }
+                    if let Some(px) = parallax_json(s, st) {
+                        m["parallax"] = px;
+                    }
+                    if let Some(fc) = foliage_cutout_json(s) {
+                        m["foliage_cutout"] = fc;
+                    }
                     m["tint_weight"] = tint_weight_json(s, st);
                     if let Some(fb) = &st.fallback {
                         m["texture_fallback"] = fb.clone();
@@ -2381,7 +2579,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             // `emissivetex` did not decode does not light at all: its colour
             // map is not the light.
             match lit_source(s, st, &cls) {
-                Some(EmissiveSource::Map) => g["emissiveTexture"] = serde_json::json!({"uri": st.emissive.clone()}),
+                Some(EmissiveSource::Map) => g["emissiveTexture"] = serde_json::json!({"uri": effective_emissive(st)}),
                 Some(EmissiveSource::Missing) => {
                     if let Some(o) = g.as_object_mut() {
                         o.remove("emissiveFactor");
@@ -2441,6 +2639,18 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             }
             if let Some(l) = crate::material::stitches(&s.name_hash, material_uv2(&lod_groups, si)) {
                 x["stitches"] = l;
+            }
+            if let Some(ea) = emissive_animated_json(s, st) {
+                x["emissive_animated"] = ea;
+            }
+            if let Some(ip) = interior_parallax_json(st) {
+                x["interior_parallax"] = ip;
+            }
+            if let Some(px) = parallax_json(s, st) {
+                x["parallax"] = px;
+            }
+            if let Some(fc) = foliage_cutout_json(s) {
+                x["foliage_cutout"] = fc;
             }
             x
         },
@@ -5503,6 +5713,106 @@ mod dictionary_tests {
         assert_eq!(lit_source(&sh("b8916043"), &st(None, &[DIFFUSE_PARAM]), &lit), Some(EmissiveSource::Missing));
         assert!(!is_ped_glow_layer(&sh("db8b21bd")));
         assert_eq!(lit_source(&sh("db8b21bd"), &st(None, &[DIFFUSE_PARAM]), &lit), Some(EmissiveSource::ColourMap));
+    }
+
+    #[test]
+    fn animated_emissive_and_3lyr_bind_emissive_map() {
+        let slot = |h: &str| serde_json::json!({"param_hash": h, "png": format!("textures/ttpf/{h}.png"), "hash64": h});
+        // emissiveanimatedtexture only (224 retail materials): must bind as EmissiveSource::Map, not fall back to diffusetex
+        let anim_only = ShaderTextures {
+            base: Some("a.png".into()),
+            emissive_animated: Some("anim.png".into()),
+            entries: vec![slot(DIFFUSE_PARAM), slot(EMISSIVE_ANIMATED_PARAM)],
+            ..Default::default()
+        };
+        assert_eq!(emissive_source(&anim_only, true), Some(EmissiveSource::Map));
+        assert_eq!(effective_emissive(&anim_only), Some("anim.png"));
+
+        // both emissivetex and emissiveanimatedtexture: prefers emissivetex
+        let both = ShaderTextures {
+            base: Some("a.png".into()),
+            emissive: Some("static.png".into()),
+            emissive_animated: Some("anim.png".into()),
+            entries: vec![slot(DIFFUSE_PARAM), slot(EMISSIVE_PARAM), slot(EMISSIVE_ANIMATED_PARAM)],
+            ..Default::default()
+        };
+        assert_eq!(effective_emissive(&both), Some("static.png"));
+
+        // 5737dcca (3rd layer) fallback when emissivetex & emissiveanimatedtexture are absent
+        let lyr3_only = ShaderTextures {
+            base: Some("a.png".into()),
+            emissive_layer3: Some("lyr3.png".into()),
+            entries: vec![slot(DIFFUSE_PARAM), slot(EMISSIVE_3LYR_PARAM)],
+            ..Default::default()
+        };
+        assert_eq!(emissive_source(&lyr3_only, true), Some(EmissiveSource::Map));
+        assert_eq!(effective_emissive(&lyr3_only), Some("lyr3.png"));
+
+        // undecoded emissiveanimatedtexture reports Missing rather than lighting diffusetex
+        let missing_anim = ShaderTextures {
+            base: Some("a.png".into()),
+            entries: vec![slot(DIFFUSE_PARAM), slot(EMISSIVE_ANIMATED_PARAM)],
+            ..Default::default()
+        };
+        assert_eq!(emissive_source(&missing_anim, true), Some(EmissiveSource::Missing));
+    }
+
+    #[test]
+    fn wave2_shader_metadata_blocks_decode_correctly() {
+        let slot = |h: &str| serde_json::json!({"param_hash": h, "png": format!("textures/ttpf/{h}.png"), "hash64": h});
+        let s: crate::drawable::Shader = serde_json::from_value(serde_json::json!({
+            "index": 0, "record_off": 0, "name_hash": "416806db", "param_hashes": [], "textures": [], "flags": [],
+            "constants": [
+                {"hash": "605d899e", "desc": "", "offset": 28, "values": [180.0, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "aee83fa0", "desc": "", "offset": 52, "values": [0.0, 1.0, 0.0, 0.0], "buffer": 3, "count": 2},
+                {"hash": "b62a61fc", "desc": "", "offset": 72, "values": [4.0, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "5fcb8723", "desc": "", "offset": 80, "values": [1.0, 1.2, 0.8, 0.0], "buffer": 3, "count": 3},
+                {"hash": "7fbc292c", "desc": "", "offset": 72, "values": [2.5, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "38757622", "desc": "", "offset": 112, "values": [0.04, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "13ba4503", "desc": "", "offset": 116, "values": [0.5, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "99e1491e", "desc": "", "offset": 156, "values": [0.1, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "115c0c4d", "desc": "", "offset": 160, "values": [2.0, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "3d5582bc", "desc": "", "offset": 164, "values": [0.85, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "295d6036", "desc": "", "offset": 32, "values": [0.6, 0.0, 0.0, 0.0], "buffer": 3, "count": 1},
+                {"hash": "408e3b3c", "desc": "", "offset": 36, "values": [1.25, 0.0, 0.0, 0.0], "buffer": 3, "count": 1}
+            ]
+        }))
+        .unwrap();
+        let mut room = slot(INTERIOR_CUBEMAP_PARAMS[0]);
+        room["slices"] = serde_json::json!(["s0.png", "s1.png", "s2.png", "s3.png", "s4.png", "s5.png"]);
+        let st = ShaderTextures {
+            entries: vec![
+                slot(EMISSIVE_ANIMATED_PARAM),
+                slot(EMISSIVE_DISTORTION_PARAM),
+                slot(EMISSIVE_3LYR_PARAM),
+                slot(TINT_MASK),
+                room,
+                slot(INTERIOR_CUBEMAP_PARAMS[1]),
+                slot(INTERIOR_CURTAIN_ATLAS_PARAM),
+            ],
+            ..Default::default()
+        };
+
+        let ea = emissive_animated_json(&s, &st).unwrap();
+        assert_eq!(ea["layer3_blend_mode"]["name"], "overlay");
+        assert_eq!(ea["night_multiplier"], serde_json::json!(180.0f32));
+        assert_eq!(ea["view_falloff_power"], serde_json::json!(2.5f32));
+        assert!(!ea["distortion_map"].is_null());
+
+        let ip = interior_parallax_json(&st).unwrap();
+        assert_eq!(ip["room_cubemap"]["slices"].as_array().unwrap().len(), 6);
+        assert!(!ip["mask_cubemap"].is_null());
+        assert!(!ip["curtain_atlas_2x2"].is_null());
+
+        let px = parallax_json(&s, &st).unwrap();
+        assert_eq!(px["height_map"]["channel"], "b");
+        assert_eq!(px["height_scale"], serde_json::json!(0.04f32));
+        assert_eq!(px["fade_range_m"], serde_json::json!([3.0, 18.0]));
+
+        let fc = foliage_cutout_json(&s).unwrap();
+        assert_eq!(fc["alpha_power"], serde_json::json!(2.0f32));
+        assert_eq!(fc["alpha_min"], serde_json::json!(0.85f32));
+        assert_eq!(fc["region_tint_amount"], serde_json::json!(0.6f32));
     }
 
     #[test]
