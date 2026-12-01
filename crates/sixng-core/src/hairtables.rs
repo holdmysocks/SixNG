@@ -191,6 +191,23 @@ pub struct HairContextSetup {
     pub max_local_softness_compliance: AffineMod,
     pub style_scale: f32,
     pub flyaway_clump_bias: f32,
+    /// Clump profile `[radius_scale, curve_exponent]`: `[1.0, 1.0]` is identity
+    /// (`Default_NoChange`); Wet tightens tips (`[0.2, 0.5]` human, `[0.08, 0.06]` fur).
+    pub clump_profile_multiplier: [f32; 2],
+    pub clump_radius_length_multiplier: AffineMod,
+    pub clump_radius_width_multiplier: AffineMod,
+    pub clump_direction_randomness: AffineMod,
+    pub clump_curl_amplitude: AffineMod,
+    pub clump_curl_frequency: AffineMod,
+    pub clump_curl_frizz_start: AffineMod,
+    pub clump_frizz_amplitude: AffineMod,
+    pub clump_frizz_frequency: AffineMod,
+    pub flyaway_direction_randomness: AffineMod,
+    pub flyaway_curl_amplitude: AffineMod,
+    pub flyaway_curl_frequency: AffineMod,
+    pub flyaway_curl_frizz_start: AffineMod,
+    pub flyaway_frizz_amplitude: AffineMod,
+    pub flyaway_frizz_frequency: AffineMod,
 }
 
 impl Default for HairContextSetup {
@@ -209,6 +226,21 @@ impl Default for HairContextSetup {
             max_local_softness_compliance: AffineMod::default(),
             style_scale: 1.0,
             flyaway_clump_bias: 0.0,
+            clump_profile_multiplier: [1.0, 1.0],
+            clump_radius_length_multiplier: AffineMod::default(),
+            clump_radius_width_multiplier: AffineMod::default(),
+            clump_direction_randomness: AffineMod::default(),
+            clump_curl_amplitude: AffineMod::default(),
+            clump_curl_frequency: AffineMod::default(),
+            clump_curl_frizz_start: AffineMod::default(),
+            clump_frizz_amplitude: AffineMod::default(),
+            clump_frizz_frequency: AffineMod::default(),
+            flyaway_direction_randomness: AffineMod::default(),
+            flyaway_curl_amplitude: AffineMod::default(),
+            flyaway_curl_frequency: AffineMod::default(),
+            flyaway_curl_frizz_start: AffineMod::default(),
+            flyaway_frizz_amplitude: AffineMod::default(),
+            flyaway_frizz_frequency: AffineMod::default(),
         }
     }
 }
@@ -226,6 +258,13 @@ impl HairContextSetup {
                 })
                 .unwrap_or_default()
         };
+        let pair = |k: &str, def: [f32; 2]| {
+            v.get(k)
+                .and_then(|x| x.as_array())
+                .filter(|a| a.len() >= 2)
+                .map(|a| [a[0].as_f64().unwrap_or(def[0] as f64) as f32, a[1].as_f64().unwrap_or(def[1] as f64) as f32])
+                .unwrap_or(def)
+        };
         Self {
             linear_density: m("LinearDensity"),
             collision_friction: m("CollisionFriction"),
@@ -240,8 +279,72 @@ impl HairContextSetup {
             max_local_softness_compliance: m("MaxLocalSoftnessCompliance"),
             style_scale: v.get("StyleScale").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
             flyaway_clump_bias: v.get("FlyawayClumpBias").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            clump_profile_multiplier: pair("ClumpProfileMultiplier", [1.0, 1.0]),
+            clump_radius_length_multiplier: m("ClumpRadiusLengthMultiplier"),
+            clump_radius_width_multiplier: m("ClumpRadiusWidthMultiplier"),
+            clump_direction_randomness: m("ClumpDirectionRandomness"),
+            clump_curl_amplitude: m("ClumpCurlAmplitude"),
+            clump_curl_frequency: m("ClumpCurlFrequency"),
+            clump_curl_frizz_start: m("ClumpCurlFrizzStart"),
+            clump_frizz_amplitude: m("ClumpFrizzAmplitude"),
+            clump_frizz_frequency: m("ClumpFrizzFrequency"),
+            flyaway_direction_randomness: m("FlyawayDirectionRandomness"),
+            flyaway_curl_amplitude: m("FlyawayCurlAmplitude"),
+            flyaway_curl_frequency: m("FlyawayCurlFrequency"),
+            flyaway_curl_frizz_start: m("FlyawayCurlFrizzStart"),
+            flyaway_frizz_amplitude: m("FlyawayFrizzAmplitude"),
+            flyaway_frizz_frequency: m("FlyawayFrizzFrequency"),
         }
     }
+
+    /// True when any clumping, curl, frizz, direction-randomness, flyaway, or
+    /// style-scale modifier differs from the neutral `Dry` identity.
+    pub fn has_style_mods(&self) -> bool {
+        let non_id = |a: AffineMod| (a.mul - 1.0).abs() > 1e-4 || a.add.abs() > 1e-5;
+        (self.style_scale - 1.0).abs() > 1e-4
+            || self.flyaway_clump_bias.abs() > 1e-4
+            || (self.clump_profile_multiplier[0] - 1.0).abs() > 1e-4
+            || non_id(self.clump_radius_length_multiplier)
+            || non_id(self.clump_radius_width_multiplier)
+            || non_id(self.clump_direction_randomness)
+            || non_id(self.clump_curl_amplitude)
+            || non_id(self.clump_frizz_amplitude)
+            || non_id(self.flyaway_direction_randomness)
+            || non_id(self.flyaway_curl_amplitude)
+            || non_id(self.flyaway_frizz_amplitude)
+    }
+}
+
+/// Per-hair-asset collision bound adjustment from `rage__crsmHairBoundModifierDatabase`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HairBoundModifier {
+    pub scale_modifier: f32,
+    pub translation_offset: [f32; 3],
+}
+
+impl Default for HairBoundModifier {
+    fn default() -> Self {
+        Self { scale_modifier: 1.0, translation_offset: [0.0; 3] }
+    }
+}
+
+/// Resolve a `rage__crsmHairBoundModifierDatabase` record for a hair placeholder
+/// drawable name (case-insensitive / hash match).
+pub fn resolve_bound_modifier(tables: &Value, placeholder_name: &str) -> Option<HairBoundModifier> {
+    let mods = tables.get("bound_modifiers")?.as_object()?;
+    let lower = placeholder_name.to_ascii_lowercase();
+    let hex = hash_hex(&lower);
+    let entry = mods
+        .get(&lower)
+        .or_else(|| mods.values().find(|v| v.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str())))?;
+    let scale_modifier = entry.get("ScaleModifier").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    let translation_offset = entry
+        .get("TranslationOffset")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 3)
+        .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32])
+        .unwrap_or([0.0; 3]);
+    Some(HairBoundModifier { scale_modifier, translation_offset })
 }
 
 /// Resolve a groom's per-piece `HairContextSetup` from its `sys+0xC8` preset hash
@@ -585,5 +688,52 @@ mod tests {
         assert_eq!(name, "Fur_Whiskers_Main");
         assert_eq!(lod["TargetThickness"], json!(0.5));
         assert!(resolve_lod_preset(&tables, 0).is_none());
+    }
+
+    #[test]
+    fn parses_context_style_modifiers_and_bound_modifiers() {
+        let tables = json!({
+            "context_setups": {
+                "Default_NoChange": {
+                    "ClumpProfileMultiplier": [1.0, 1.0],
+                    "FlyawayClumpBias": 0.0,
+                    "StyleScale": 1.0
+                },
+                "Default_Messy_Standard": {
+                    "ClumpProfileMultiplier": [1.1, 0.5],
+                    "ClumpCurlAmplitude": [1.01, 0.014],
+                    "ClumpCurlFrequency": [1.0, 2.5],
+                    "ClumpCurlFrizzStart": [0.75, 0.0],
+                    "ClumpFrizzAmplitude": [1.01, 0.012],
+                    "ClumpFrizzFrequency": [1.025, 3.0],
+                    "ClumpDirectionRandomness": [1.0, 0.1],
+                    "FlyawayClumpBias": -0.1,
+                    "FlyawayCurlAmplitude": [1.01, 0.005],
+                    "FlyawayFrizzAmplitude": [1.01, 0.005],
+                    "FlyawayDirectionRandomness": [1.0, 0.03]
+                }
+            },
+            "bound_modifiers": {
+                "haircornrows_mr1_012_braided_l04_f01_non_n_full": {
+                    "hash": hash_hex("haircornrows_mr1_012_braided_l04_f01_non_n_full"),
+                    "ScaleModifier": 1.05,
+                    "TranslationOffset": [0.03, -0.02, 0.0]
+                }
+            }
+        });
+        let nc = HairContextSetup::from_json(&tables["context_setups"]["Default_NoChange"]);
+        assert!(!nc.has_style_mods());
+        let messy = HairContextSetup::from_json(&tables["context_setups"]["Default_Messy_Standard"]);
+        assert!(messy.has_style_mods());
+        assert!((messy.clump_profile_multiplier[0] - 1.1).abs() < 1e-5);
+        assert!((messy.clump_curl_amplitude.add - 0.014).abs() < 1e-5);
+        assert!((messy.clump_frizz_amplitude.add - 0.012).abs() < 1e-5);
+        assert!((messy.flyaway_clump_bias + 0.1).abs() < 1e-5);
+
+        let bm = resolve_bound_modifier(&tables, "HairCornrows_MR1_012_Braided_L04_F01_Non_N_Full").expect("bound modifier");
+        assert!((bm.scale_modifier - 1.05).abs() < 1e-5);
+        assert!((bm.translation_offset[0] - 0.03).abs() < 1e-5);
+        assert!((bm.translation_offset[1] + 0.02).abs() < 1e-5);
+        assert!(resolve_bound_modifier(&tables, "nonexistent_hair").is_none());
     }
 }

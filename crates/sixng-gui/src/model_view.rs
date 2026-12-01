@@ -1046,14 +1046,20 @@ struct LiveHairPiece {
 }
 
 impl LiveHairPiece {
-    fn apply_centrelines(&mut self) {
+    fn apply_centrelines(&mut self, wetness: f32) {
+        let wet = wetness.clamp(0.0, 1.0);
+        // Physical keratin water absorption (n_water 1.33 vs n_keratin 1.55)
+        // darkens multiple-scattered albedo and tightens water-film specular gloss.
+        let albedo_scale = 1.0 - 0.42 * wet;
         for (i, &(pos, tan, nrm)) in self.centrelines.iter().enumerate() {
             let v0 = i * 2;
             let v1 = v0 + 1;
             if v1 >= self.out_verts.len() {
                 break;
             }
-            let w0 = self.base_verts[v0].tan[3];
+            let b0 = &self.base_verts[v0];
+            let b1 = &self.base_verts[v1];
+            let w0 = b0.tan[3];
             if w0.abs() >= 1.5 {
                 // Shader-expanded closed ribbon: both edges share the centreline
                 // and `tan[3]` carries the signed half-width + target thickness index.
@@ -1062,12 +1068,12 @@ impl LiveHairPiece {
                 self.out_verts[v0].tan = [tan[0], tan[1], tan[2], w0];
                 self.out_verts[v1].pos = pos;
                 self.out_verts[v1].nrm = nrm;
-                self.out_verts[v1].tan = [tan[0], tan[1], tan[2], self.base_verts[v1].tan[3]];
+                self.out_verts[v1].tan = [tan[0], tan[1], tan[2], b1.tan[3]];
             } else {
                 // Pre-expanded fallback ribbon: preserve half-width perpendicular to tangent & root normal.
-                let b0 = Vec3::from(self.base_verts[v0].pos);
-                let b1 = Vec3::from(self.base_verts[v1].pos);
-                let rr = 0.5 * (b1 - b0).length();
+                let bp0 = Vec3::from(b0.pos);
+                let bp1 = Vec3::from(b1.pos);
+                let rr = 0.5 * (bp1 - bp0).length();
                 let side = Vec3::from(tan).cross(Vec3::from(nrm)).normalize_or_zero();
                 let p = Vec3::from(pos);
                 self.out_verts[v0].pos = (p - side * rr).to_array();
@@ -1075,7 +1081,38 @@ impl LiveHairPiece {
                 self.out_verts[v0].tan = [tan[0], tan[1], tan[2], w0];
                 self.out_verts[v1].pos = (p + side * rr).to_array();
                 self.out_verts[v1].nrm = nrm;
-                self.out_verts[v1].tan = [tan[0], tan[1], tan[2], self.base_verts[v1].tan[3]];
+                self.out_verts[v1].tan = [tan[0], tan[1], tan[2], b1.tan[3]];
+            }
+            for (vi, bv) in [(v0, b0), (v1, b1)] {
+                let dst = &mut self.out_verts[vi];
+                if wet > 1e-4 {
+                    dst.tint = [
+                        (bv.tint[0] as f32 * albedo_scale + 0.5).clamp(0.0, 255.0) as u8,
+                        (bv.tint[1] as f32 * albedo_scale + 0.5).clamp(0.0, 255.0) as u8,
+                        (bv.tint[2] as f32 * albedo_scale + 0.5).clamp(0.0, 255.0) as u8,
+                        bv.tint[3],
+                    ];
+                    if bv.uv1[1] > 500.0 {
+                        // Standard-BSDF strands: uv0.x = roughness, uv1.y = 1000 + FresnelScale.
+                        let r = bv.uv0[0];
+                        let fs = (bv.uv1[1] - 1000.0).clamp(0.0, 1.0);
+                        dst.uv0[0] = (r * (1.0 - 0.55 * wet)).max(0.16);
+                        dst.uv1[1] = 1000.0 + (fs + (1.0 - fs) * 0.7 * wet).clamp(0.0, 1.0);
+                    } else if bv.uv1[1] > 0.5 {
+                        // Hair-fibre strands: uv0.x = g0 (1 - roughness), uv1.y = 1 + FresnelScale.
+                        let g0 = bv.uv0[0];
+                        let fs = (bv.uv1[1] - 1.0).clamp(0.0, 1.0);
+                        dst.uv0[0] = (g0 + (0.84 - g0).max(0.0) * 0.65 * wet).clamp(0.0, 1.0);
+                        dst.uv1[1] = 1.0 + (fs + (1.0 - fs) * 0.7 * wet).clamp(0.0, 1.0);
+                    } else {
+                        dst.uv0 = bv.uv0;
+                        dst.uv1 = bv.uv1;
+                    }
+                } else {
+                    dst.tint = bv.tint;
+                    dst.uv0 = bv.uv0;
+                    dst.uv1 = bv.uv1;
+                }
             }
         }
     }
@@ -5873,7 +5910,13 @@ impl ModelView {
                 }
             }
             let skin_rage = sixng_core::hairsim::yup_skins_to_rage(&skin_for_hair);
-            let live_col = self.hair.bounds.as_ref().map(|b| b.evaluate(&skin_rage));
+            let bound_mod = self.hair.tables.as_deref().and_then(|t| {
+                self.loaded
+                    .as_ref()
+                    .and_then(|l| l.look.as_ref())
+                    .and_then(|lk| lk.hair.iter().find_map(|h| sixng_core::hairtables::resolve_bound_modifier(t, &h.placeholder)))
+            });
+            let live_col = self.hair.bounds.as_ref().map(|b| b.evaluate_with_modifier(&skin_rage, bound_mod));
             let col_ref = live_col.as_ref().or(self.hair.collide.as_deref());
             let base_cfg = sixng_core::hairsim::HairSimConfig {
                 context: self.hair.physics_context,
@@ -5913,8 +5956,13 @@ impl ModelView {
                         changed |= p.sim.step(step_dt, &skin_rage, col_ref, &cfg);
                     }
                     if changed {
-                        p.sim.deform_coat_centrelines(&p.deform, &mut p.centrelines);
-                        p.apply_centrelines();
+                        let wetness = match cfg.context {
+                            sixng_core::hairsim::HairContextKind::Wet => 1.0,
+                            sixng_core::hairsim::HairContextKind::UnderWater => 0.85,
+                            _ => 0.0,
+                        };
+                        p.sim.deform_coat_centrelines_styled(&p.deform, &cfg.setup, &mut p.centrelines);
+                        p.apply_centrelines(wetness);
                         ren.write_vertices(rs, g, 0, &p.out_verts);
                         p.dirty_gpu = true;
                     }

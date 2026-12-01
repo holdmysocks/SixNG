@@ -13,7 +13,7 @@
 
 use crate::groom::{Coat, Colliders, Crown, Cuboid, Groom, SimData, Taper};
 use crate::hairexport::BoneBoundPiece;
-use crate::hairtables::HairContextSetup;
+use crate::hairtables::{HairBoundModifier, HairContextSetup};
 use glam::{Mat3, Mat4, Vec3};
 use rayon::prelude::*;
 
@@ -110,12 +110,25 @@ impl HairContextKind {
                 s.air_turbulence = A { mul: 0.7, add: 0.0 };
                 s.max_softness_compliance = A { mul: 1.75, add: 0.0 };
                 s.max_local_softness_compliance = A { mul: 1.5, add: 0.0 };
+                s.clump_profile_multiplier = [0.2, 0.5];
+                s.flyaway_clump_bias = 0.75;
+                s.clump_curl_amplitude = A { mul: 0.5, add: 0.0 };
+                s.clump_curl_frequency = A { mul: 0.5, add: 0.0 };
+                s.clump_frizz_amplitude = A { mul: 0.5, add: 0.0 };
+                s.clump_frizz_frequency = A { mul: 0.5, add: 0.0 };
+                s.clump_direction_randomness = A { mul: 0.5, add: 0.0 };
+                s.flyaway_curl_amplitude = A { mul: 0.5, add: 0.0 };
+                s.flyaway_curl_frequency = A { mul: 0.5, add: 0.0 };
+                s.flyaway_frizz_amplitude = A { mul: 0.5, add: 0.0 };
+                s.flyaway_frizz_frequency = A { mul: 0.5, add: 0.0 };
+                s.flyaway_direction_randomness = A { mul: 0.5, add: 0.0 };
             }
             Self::Windy => {
                 s.simulation_thickness = A { mul: 1.0, add: 0.005 };
                 s.air_occlusion = A { mul: 0.5, add: 0.0 };
                 s.max_softness_compliance = A { mul: 2.0, add: 1.5 };
                 s.max_local_softness_compliance = A { mul: 2.0, add: 1.5 };
+                s.flyaway_clump_bias = -0.5;
             }
             Self::Messy => {
                 s.linear_density = A { mul: 0.85, add: 0.0 };
@@ -123,6 +136,20 @@ impl HairContextKind {
                 s.half_air_drag = A { mul: 1.25, add: 0.0 };
                 s.air_occlusion = A { mul: 0.5, add: 0.0 };
                 s.max_local_softness_compliance = A { mul: 0.85, add: 0.0 };
+                s.clump_profile_multiplier = [1.1, 0.5];
+                s.flyaway_clump_bias = -0.1;
+                s.clump_curl_amplitude = A { mul: 1.01, add: 0.014 };
+                s.clump_curl_frequency = A { mul: 1.0, add: 2.5 };
+                s.clump_curl_frizz_start = A { mul: 0.75, add: 0.0 };
+                s.clump_frizz_amplitude = A { mul: 1.01, add: 0.012 };
+                s.clump_frizz_frequency = A { mul: 1.025, add: 3.0 };
+                s.clump_direction_randomness = A { mul: 1.0, add: 0.1 };
+                s.flyaway_curl_amplitude = A { mul: 1.01, add: 0.005 };
+                s.flyaway_curl_frequency = A { mul: 1.01, add: 1.0 };
+                s.flyaway_curl_frizz_start = A { mul: 0.75, add: 0.0 };
+                s.flyaway_frizz_amplitude = A { mul: 1.01, add: 0.005 };
+                s.flyaway_frizz_frequency = A { mul: 1.01, add: 1.0 };
+                s.flyaway_direction_randomness = A { mul: 1.0, add: 0.03 };
             }
             Self::UnderWater => {
                 s.linear_density = A { mul: 2.0, add: 0.0 };
@@ -134,6 +161,10 @@ impl HairContextKind {
                 s.air_turbulence = A { mul: 0.1, add: 0.0 };
                 s.max_softness_compliance = A { mul: 6.0, add: 0.0 };
                 s.max_local_softness_compliance = A { mul: 1.5, add: 0.0 };
+                s.clump_profile_multiplier = [0.8, 0.5];
+                s.flyaway_clump_bias = -0.5;
+                s.clump_direction_randomness = A { mul: 1.1, add: 0.1 };
+                s.flyaway_direction_randomness = A { mul: 1.1, add: 0.1 };
             }
             Self::UpsideDown => {
                 s.simulation_thickness = A { mul: 1.0, add: 0.01 };
@@ -240,15 +271,37 @@ impl LiveBoundRig {
     /// Build a live RAGE-space [`Colliders`] snapshot for the current frame's
     /// RAGE Z-up skinning matrices (`skin_rage[j] = C^T * skin_yup[j] * C`).
     pub fn evaluate(&self, skin_rage: &[Mat4]) -> Colliders {
+        self.evaluate_with_modifier(skin_rage, None)
+    }
+
+    /// Like [`Self::evaluate`], applying an optional per-hair-asset
+    /// `rage__crsmHairBoundModifierDatabase` scale & translation adjustment.
+    pub fn evaluate_with_modifier(&self, skin_rage: &[Mat4], modifier: Option<HairBoundModifier>) -> Colliders {
+        let scale = modifier.map_or(1.0, |m| m.scale_modifier.clamp(0.5, 2.0));
+        let off = modifier.map_or([0.0; 3], |m| m.translation_offset);
         let mut tapers: Vec<Taper> = Vec::with_capacity(self.pieces.len());
         let mut boxes: Vec<Cuboid> = Vec::new();
         for p in &self.pieces {
             let m = skin_rage.get(p.joint).copied().unwrap_or(Mat4::IDENTITY);
             let (t, b) = p.evaluate(m);
-            if let Some(t) = t {
+            if let Some(mut t) = t {
+                if modifier.is_some() {
+                    let mid = [0, 1, 2].map(|c| 0.5 * (t.a[c] + t.b[c]) + off[c]);
+                    let half = [0, 1, 2].map(|c| 0.5 * (t.a[c] - t.b[c]) * scale);
+                    t.a = [0, 1, 2].map(|c| mid[c] + half[c]);
+                    t.b = [0, 1, 2].map(|c| mid[c] - half[c]);
+                    t.ra *= scale;
+                    t.rb *= scale;
+                }
                 tapers.push(t);
             }
-            if let Some(b) = b {
+            if let Some(mut b) = b {
+                if modifier.is_some() {
+                    for c in 0..3 {
+                        b.centre[c] += off[c];
+                        b.half[c] *= scale;
+                    }
+                }
                 boxes.push(b);
             }
         }
@@ -269,6 +322,14 @@ pub struct CoatDeformer {
     pub rest_offsets: Vec<[f32; 3]>,
     /// Bind-pose root normal per generated strand (RAGE Z-up).
     pub normals: Vec<[f32; 3]>,
+    /// Compact 1-based clump slot per generated strand (`0` = scattered/flyaway).
+    pub clump_slot: Vec<u32>,
+    /// Mean `rest_offsets` per unique clump slot (`num_clumps * k`, RAGE Z-up),
+    /// giving each clump's bind-pose centreline offset for live `ClumpProfileMultiplier`
+    /// tightening/loosening.
+    pub clump_axis: Vec<[f32; 3]>,
+    /// Total bind-pose arc length per generated strand (metres).
+    pub strand_len: Vec<f32>,
 }
 
 impl CoatDeformer {
@@ -278,7 +339,10 @@ impl CoatDeformer {
         let k = coat.k;
         let n = coat.guides.len();
         let mut rest_offsets = Vec::with_capacity(n * k);
+        let mut strand_len = Vec::with_capacity(n);
         for (s, &(gd, wt)) in coat.guides.iter().enumerate() {
+            let mut acc_len = 0.0f32;
+            let mut prev_cp = [0.0f32; 3];
             for j in 0..k {
                 let mut g = [0.0f32; 3];
                 for i in 0..3 {
@@ -290,7 +354,51 @@ impl CoatDeformer {
                     }
                 }
                 let cp = coat.points.get(s * k + j).copied().unwrap_or(g);
+                if j > 0 {
+                    let d = [cp[0] - prev_cp[0], cp[1] - prev_cp[1], cp[2] - prev_cp[2]];
+                    acc_len += (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                }
+                prev_cp = cp;
                 rest_offsets.push([cp[0] - g[0], cp[1] - g[1], cp[2] - g[2]]);
+            }
+            strand_len.push(acc_len);
+        }
+        // Remap clump IDs > 0 compactly and average rest_offsets per clump centreline.
+        let mut id_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut clump_slot = vec![0u32; n];
+        let mut clump_counts: Vec<u32> = Vec::new();
+        for (s, &cid) in coat.clumps.iter().enumerate().take(n) {
+            if cid == 0 {
+                continue;
+            }
+            let slot = *id_map.entry(cid).or_insert_with(|| {
+                clump_counts.push(0);
+                clump_counts.len() as u32
+            });
+            clump_slot[s] = slot;
+            clump_counts[(slot - 1) as usize] += 1;
+        }
+        let mut clump_axis = vec![[0.0f32; 3]; clump_counts.len() * k];
+        for (s, &slot) in clump_slot.iter().enumerate() {
+            if slot == 0 {
+                continue;
+            }
+            let ca = (slot - 1) as usize * k;
+            let sa = s * k;
+            for j in 0..k {
+                clump_axis[ca + j][0] += rest_offsets[sa + j][0];
+                clump_axis[ca + j][1] += rest_offsets[sa + j][1];
+                clump_axis[ca + j][2] += rest_offsets[sa + j][2];
+            }
+        }
+        for (c, &cnt) in clump_counts.iter().enumerate() {
+            if cnt > 0 {
+                let inv = 1.0 / cnt as f32;
+                for j in 0..k {
+                    for a in 0..3 {
+                        clump_axis[c * k + j][a] *= inv;
+                    }
+                }
             }
         }
         Self {
@@ -298,6 +406,9 @@ impl CoatDeformer {
             guides: coat.guides.clone(),
             rest_offsets,
             normals: coat.normals.clone(),
+            clump_slot,
+            clump_axis,
+            strand_len,
         }
     }
 }
@@ -406,6 +517,16 @@ fn hash_cfg(cfg: &HairSimConfig) -> u64 {
         cfg.setup.max_softness_compliance.add,
         cfg.setup.half_air_drag.mul,
         cfg.setup.ftl_damping.mul,
+        cfg.setup.style_scale,
+        cfg.setup.flyaway_clump_bias,
+        cfg.setup.clump_profile_multiplier[0],
+        cfg.setup.clump_profile_multiplier[1],
+        cfg.setup.clump_curl_amplitude.mul,
+        cfg.setup.clump_curl_amplitude.add,
+        cfg.setup.clump_frizz_amplitude.mul,
+        cfg.setup.clump_frizz_amplitude.add,
+        cfg.setup.flyaway_curl_amplitude.add,
+        cfg.setup.flyaway_frizz_amplitude.add,
     ] {
         mix(&mut h, f.to_bits() as u64);
     }
@@ -873,12 +994,28 @@ impl HairSim {
     }
 
     /// Evaluate deformed generated strand centreline positions (glTF Y-up) and
-    /// unit tangents (glTF Y-up) for a [`CoatDeformer`], invoking `write_point`
-    /// for each `(strand, point, pos_yup, tan_yup, nrm_yup)`.
+    /// unit tangents (glTF Y-up) for a [`CoatDeformer`] with neutral (`Dry`) styling.
     ///
     /// Parallelized over strands via `rayon` into caller-owned flat output slice
     /// `(pos, tan, nrm)` per point (`strands * k`).
     pub fn deform_coat_centrelines(&self, deform: &CoatDeformer, out: &mut [([f32; 3], [f32; 3], [f32; 3])]) {
+        self.deform_coat_centrelines_styled(deform, &HairContextSetup::default(), out);
+    }
+
+    /// Evaluate deformed generated strand centreline positions (glTF Y-up),
+    /// unit tangents, and root normals for a [`CoatDeformer`], applying the
+    /// live retail `rage__crsmHairContextSetupDatabase` clumping, curl, frizz,
+    /// direction-randomness, flyaway-bias, and style-scale modifiers in each
+    /// strand's transported tangent frame.
+    ///
+    /// When `setup` has no active style modifiers (`Dry` / `Default_NoChange`),
+    /// runs the exact zero-overhead bind-offset transport path.
+    pub fn deform_coat_centrelines_styled(
+        &self,
+        deform: &CoatDeformer,
+        setup: &HairContextSetup,
+        out: &mut [([f32; 3], [f32; 3], [f32; 3])],
+    ) {
         let k = self.k;
         if deform.k != k || out.len() != deform.guides.len() * k {
             return;
@@ -889,48 +1026,166 @@ impl HairSim {
         let guides = &deform.guides;
         let offs = &deform.rest_offsets;
         let nrms = &deform.normals;
+        let clump_slot = &deform.clump_slot;
+        let clump_axis = &deform.clump_axis;
+        let strand_len = &deform.strand_len;
+        let styled = setup.has_style_mods();
 
         // Precompute per-guide-point local frame rotations (from bind tangent ->
         // live simulated tangent, anchored to the root bone rotation) so curl
         // and clump offsets follow curved/windblown strands cleanly without tip flaring.
         let mut live_rots = vec![Mat3::IDENTITY; self.strands * k];
-        live_rots.par_chunks_mut(k).enumerate().for_each(|(g, dst)| {
-            let root_r = rots.get(g).copied().unwrap_or(Mat3::IDENTITY);
-            let at = g * k;
-            for j in 0..k {
-                let rt_world = (root_r * Vec3::from(rest_tans[at + j])).normalize_or_zero();
-                let a = Vec3::from(x[at + j.saturating_sub(1)]);
-                let b = Vec3::from(x[at + (j + 1).min(k - 1)]);
-                let lt = (b - a).normalize_or_zero();
-                let bend_q = if rt_world.length_squared() > 0.5 && lt.length_squared() > 0.5 {
-                    glam::Quat::from_rotation_arc(rt_world, lt)
-                } else {
-                    glam::Quat::IDENTITY
-                };
-                dst[j] = Mat3::from_quat(bend_q) * root_r;
-            }
-        });
+        let mut live_tans = vec![Vec3::Z; self.strands * k];
+        live_rots
+            .par_chunks_mut(k)
+            .zip(live_tans.par_chunks_mut(k))
+            .enumerate()
+            .for_each(|(g, (dst, td))| {
+                let root_r = rots.get(g).copied().unwrap_or(Mat3::IDENTITY);
+                let at = g * k;
+                for j in 0..k {
+                    let rt_world = (root_r * Vec3::from(rest_tans[at + j])).normalize_or_zero();
+                    let a = Vec3::from(x[at + j.saturating_sub(1)]);
+                    let b = Vec3::from(x[at + (j + 1).min(k - 1)]);
+                    let lt = (b - a).normalize_or_zero();
+                    td[j] = if lt.length_squared() > 0.5 { lt } else { rt_world };
+                    let bend_q = if rt_world.length_squared() > 0.5 && lt.length_squared() > 0.5 {
+                        glam::Quat::from_rotation_arc(rt_world, lt)
+                    } else {
+                        glam::Quat::IDENTITY
+                    };
+                    dst[j] = Mat3::from_quat(bend_q) * root_r;
+                }
+            });
+
+        // Pre-unpack context styling modifiers once outside the per-strand loop.
+        let style_scale = setup.style_scale.clamp(0.0, 2.0);
+        let bias = setup.flyaway_clump_bias.clamp(-1.0, 1.0);
+        let prof_scale = setup.clump_profile_multiplier[0].clamp(0.05, 2.5);
+        let prof_exp = setup.clump_profile_multiplier[1].clamp(0.05, 4.0);
+        let rad_w = setup.clump_radius_width_multiplier.apply(1.0).clamp(0.15, 2.5);
+        let rad_l = setup.clump_radius_length_multiplier.apply(1.0).clamp(0.25, 2.5);
+        let clump_existing_damp = (0.5 * (setup.clump_curl_amplitude.mul + setup.clump_frizz_amplitude.mul)).clamp(0.1, 2.0);
+        let fly_existing_damp = (0.5 * (setup.flyaway_curl_amplitude.mul + setup.flyaway_frizz_amplitude.mul)).clamp(0.1, 2.0);
+        let clump_add_style = crate::hairgen::Style {
+            bend: 0.0,
+            fade: setup.clump_curl_frizz_start.apply(0.04).clamp(0.005, 0.25),
+            noise: setup.clump_frizz_amplitude.add.clamp(0.0, 0.03),
+            curl: setup.clump_curl_amplitude.add.clamp(0.0, 0.03),
+            noise_freq: setup.clump_frizz_frequency.apply(0.0).max(0.0),
+            curl_freq: setup.clump_curl_frequency.apply(0.0).max(0.0),
+        };
+        let fly_add_style = crate::hairgen::Style {
+            bend: 0.0,
+            fade: setup.flyaway_curl_frizz_start.apply(0.04).clamp(0.005, 0.25),
+            noise: setup.flyaway_frizz_amplitude.add.clamp(0.0, 0.03),
+            curl: setup.flyaway_curl_amplitude.add.clamp(0.0, 0.03),
+            noise_freq: setup.flyaway_frizz_frequency.apply(0.0).max(0.0),
+            curl_freq: setup.flyaway_curl_frequency.apply(0.0).max(0.0),
+        };
+        let clump_dir_rand = setup.clump_direction_randomness.add.clamp(0.0, 0.5);
+        let fly_dir_rand = setup.flyaway_direction_randomness.add.clamp(0.0, 0.5);
+        let inv_km1 = 1.0 / (k - 1).max(1) as f32;
 
         out.par_chunks_mut(k).enumerate().for_each(|(s, dst)| {
             let (gd, wt) = guides[s];
             let g0 = (gd[0] as usize).min(self.strands.saturating_sub(1));
             let root_rot = rots.get(g0).copied().unwrap_or(Mat3::IDENTITY);
             let nrm_r = root_rot * Vec3::from(nrms[s]);
-            let nrm_y = rage_to_yup(nrm_r.normalize_or_zero().to_array());
+            let nrm_unit = nrm_r.normalize_or_zero();
+            let nrm_y = rage_to_yup(nrm_unit.to_array());
             let base = s * k;
-            for j in 0..k {
-                let mut p = Vec3::ZERO;
-                for i in 0..3 {
-                    let gi = gd[i] as usize * k + j;
-                    if let Some(&gp) = x.get(gi) {
-                        p += Vec3::from(gp) * wt[i];
+
+            if !styled {
+                for j in 0..k {
+                    let mut p = Vec3::ZERO;
+                    for i in 0..3 {
+                        let gi = gd[i] as usize * k + j;
+                        if let Some(&gp) = x.get(gi) {
+                            p += Vec3::from(gp) * wt[i];
+                        }
                     }
+                    let local_r = live_rots[g0 * k + j];
+                    p += local_r * Vec3::from(offs[base + j]);
+                    dst[j].0 = rage_to_yup(p.to_array());
+                    dst[j].2 = nrm_y;
                 }
-                let local_r = live_rots[g0 * k + j];
-                p += local_r * Vec3::from(offs[base + j]);
-                dst[j].0 = rage_to_yup(p.to_array());
-                dst[j].2 = nrm_y;
+            } else {
+                let slot = clump_slot.get(s).copied().unwrap_or(0);
+                let slen = strand_len.get(s).copied().unwrap_or(0.0);
+                let seed = crate::hairgen::pcg_bits((s as u32).wrapping_mul(747_796_405).wrapping_add(2_891_336_453));
+                let u_fly = (seed & 0xffff) as f32 * (1.0 / 65536.0);
+                let r_phase = ((seed >> 16) & 0xffff) as f32 * (1.0 / 65536.0);
+                let dir_tab = crate::hairgen::TABLE[(crate::hairgen::pcg_bits(seed ^ 0x9e37_79b9) & 63) as usize];
+                let promoted_flyaway = slot > 0 && bias < 0.0 && u_fly < -bias;
+                let wet_pulled_flyaway = slot == 0 && bias > 0.0 && u_fly < bias;
+                let is_clumped = slot > 0 && !promoted_flyaway;
+                let ca_base = if slot > 0 { (slot - 1) as usize * k } else { 0 };
+
+                for j in 0..k {
+                    let mut p = Vec3::ZERO;
+                    for i in 0..3 {
+                        let gi = gd[i] as usize * k + j;
+                        if let Some(&gp) = x.get(gi) {
+                            p += Vec3::from(gp) * wt[i];
+                        }
+                    }
+                    let local_r = live_rots[g0 * k + j];
+                    let raw_off = Vec3::from(offs[base + j]);
+                    if j == 0 {
+                        // Root stays strictly pinned to the scalp/skin.
+                        p += local_r * raw_off;
+                    } else {
+                        let t = j as f32 * inv_km1;
+                        let s_arc = t * slen;
+                        let mod_off = if is_clumped {
+                            let axis = Vec3::from(clump_axis[ca_base + j]);
+                            let rel = raw_off - axis;
+                            let prof = 1.0 + (prof_scale - 1.0) * t.powf(prof_exp);
+                            let rw = 1.0 + (rad_w - 1.0) * t;
+                            let target_scale = (prof * rw * clump_existing_damp * style_scale).clamp(0.05, 3.0);
+                            let eff_scale = 1.0 + (target_scale - 1.0) * t.sqrt();
+                            axis + rel * eff_scale
+                        } else if wet_pulled_flyaway {
+                            let pull = (1.0 - 0.55 * bias * t).clamp(0.2, 1.0);
+                            raw_off * (pull * fly_existing_damp * style_scale).clamp(0.1, 2.0)
+                        } else {
+                            let splay = if promoted_flyaway { 1.0 + 0.35 * (-bias) * t } else { 1.0 };
+                            raw_off * (splay * fly_existing_damp * style_scale).clamp(0.1, 2.5)
+                        };
+                        p += local_r * mod_off;
+
+                        // Additive retail curl, frizz, and direction-randomness in live tangent frame.
+                        let add_st = if is_clumped { &clump_add_style } else { &fly_add_style };
+                        let dir_r = if is_clumped { clump_dir_rand } else { fly_dir_rand };
+                        let extra_fly = if promoted_flyaway { 0.005 * (-bias) * t } else { 0.0 };
+                        if !add_st.is_flat() || dir_r > 1e-5 || extra_fly > 1e-5 {
+                            let tn = live_tans[g0 * k + j];
+                            let mut ax = nrm_unit - tn * nrm_unit.dot(tn);
+                            if ax.length_squared() < 1e-6 {
+                                let fallback = if tn.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                                ax = fallback - tn * fallback.dot(tn);
+                            }
+                            let x_ax = ax.normalize_or_zero();
+                            let y_ax = tn.cross(x_ax);
+                            let mut d2 = if !add_st.is_flat() {
+                                let o = crate::hairgen::style_offset(add_st, seed, r_phase, s_arc);
+                                [o[0] * rad_l, o[1] * rad_l]
+                            } else {
+                                [0.0, 0.0]
+                            };
+                            let drift = (dir_r * s_arc * 0.22 * t + extra_fly).min(0.025);
+                            d2[0] += dir_tab[0] * drift;
+                            d2[1] += dir_tab[1] * drift;
+                            let disp = (x_ax * d2[0] + y_ax * d2[1]).clamp_length_max(0.035);
+                            p += disp;
+                        }
+                    }
+                    dst[j].0 = rage_to_yup(p.to_array());
+                    dst[j].2 = nrm_y;
+                }
             }
+
             for j in 0..k {
                 let a = Vec3::from(dst[j.saturating_sub(1)].0);
                 let b = Vec3::from(dst[(j + 1).min(k - 1)].0);
@@ -1119,5 +1374,74 @@ mod tests {
         assert!((exact.setup.linear_density.mul - 1.22).abs() < 1e-5);
         let fallback = base.for_groom(Some(&tables), 0, false);
         assert!((fallback.setup.linear_density.mul - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wet_tightens_clumps_and_messy_adds_bounded_curl_frizz_with_pinned_roots() {
+        let g = test_groom(6, 20.0);
+        // Two clumped strands symmetrically spread +/-2 cm in Y around their shared clump centre.
+        let mut pts = Vec::with_capacity(12);
+        for side in [-1.0f32, 1.0] {
+            for j in 0..6 {
+                let p = g.points[j];
+                let spread = 0.02 * (j as f32 / 5.0);
+                pts.push([p[0], p[1] + side * spread, p[2]]);
+            }
+        }
+        let coat = Coat {
+            k: 6,
+            points: pts,
+            guides: vec![([0, 0, 0], [1.0, 0.0, 0.0]); 2],
+            normals: vec![[0.0, 0.0, 1.0]; 2],
+            variants: vec![0; 2],
+            clumps: vec![7, 7],
+            stored: 2,
+        };
+        let deform = CoatDeformer::from_coat(&coat, &g.points);
+        let sim = HairSim::new(&g, g.points.clone(), g.points.clone(), vec![([0; 4], [1.0, 0.0, 0.0, 0.0])], None, None, false).unwrap();
+
+        let mut dry = vec![([0.0; 3], [0.0; 3], [0.0; 3]); 12];
+        let mut wet = vec![([0.0; 3], [0.0; 3], [0.0; 3]); 12];
+        let mut messy = vec![([0.0; 3], [0.0; 3], [0.0; 3]); 12];
+        sim.deform_coat_centrelines_styled(&deform, &HairContextKind::Dry.default_setup(), &mut dry);
+        sim.deform_coat_centrelines_styled(&deform, &HairContextKind::Wet.default_setup(), &mut wet);
+        sim.deform_coat_centrelines_styled(&deform, &HairContextKind::Messy.default_setup(), &mut messy);
+
+        // Roots stay strictly pinned in all contexts.
+        assert_eq!(dry[0].0, wet[0].0);
+        assert_eq!(dry[6].0, wet[6].0);
+        assert_eq!(dry[0].0, messy[0].0);
+        assert_eq!(dry[6].0, messy[6].0);
+
+        // Wet pinches the two clumped tips strictly closer together than Dry.
+        let tip_sep = |v: &[([f32; 3], [f32; 3], [f32; 3])]| Vec3::from(v[5].0).distance(Vec3::from(v[11].0));
+        assert!(tip_sep(&wet) < tip_sep(&dry) * 0.4, "wet={} dry={}", tip_sep(&wet), tip_sep(&dry));
+
+        // Messy perturbs tip positions away from Dry while remaining bounded.
+        let messy_delta = Vec3::from(messy[5].0).distance(Vec3::from(dry[5].0));
+        assert!(messy_delta > 0.002 && messy_delta < 0.06, "messy_delta={messy_delta}");
+    }
+
+    #[test]
+    fn bound_modifier_scales_and_translates_live_colliders() {
+        let rig = LiveBoundRig {
+            pieces: vec![BoneBoundPiece {
+                joint: 0,
+                bind_world: Mat4::IDENTITY.to_cols_array(),
+                kind: 0,
+                length: 0.2,
+                r_pos: 0.1,
+                r_neg: 0.1,
+                bbox: [[0.0; 3]; 2],
+            }],
+        };
+        let base = rig.evaluate(&[Mat4::IDENTITY]);
+        let mod_col = rig.evaluate_with_modifier(
+            &[Mat4::IDENTITY],
+            Some(HairBoundModifier { scale_modifier: 1.2, translation_offset: [0.05, 0.0, 0.0] }),
+        );
+        // Point at (0.16, 0, 0) is outside base (r=0.1 -> d=+0.06) and inside shifted/scaled (center x=0.05, r=0.12 -> d=-0.01)
+        assert!(base.dist([0.16, 0.0, 0.0]) > 0.05);
+        assert!(mod_col.dist([0.16, 0.0, 0.0]) < 0.0);
     }
 }
