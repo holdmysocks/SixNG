@@ -714,6 +714,24 @@ enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// RAGE BMFont / SDF bitmap font metrics (`0x8731ec16` PSO and `0x7a` resources in `data.rpf`): decodes line height, baseline, atlas dimensions, Unicode glyph UV rects/bearings/advances (`0xd7e9c53b`), and kerning pairs (`0xac393bcc`), exporting `summary.json`, `fonts.jsonl`, and standard AngelCode BMFont `.fnt` files into <out>/font_metrics/.
+    FontMetrics {
+        /// Archive (default data).
+        #[arg(default_value = "data")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// RAGE `SPS1` compiled shader preset table (`common.rpf`): decodes all `.sps` material preset paths, base shader effect names, `joaat` hashes, and render draw buckets (`0..7`) into <out>/shader_presets/.
+    ShaderPresets {
+        /// Archive (default common).
+        #[arg(default_value = "common")]
+        archive: String,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Layered-material libraries (data.rpf PSO files with root struct 8419ab01): the base materials and layered presets behind the clothing and weapon shaders, which bind no colour texture. A wardrobe item's GarmentPreset and a weapon component record name a preset; a preset gives each of its 8 sub-materials a colour. Builds <work>/index/material_presets.json (per preset the four colour entries of each sub-material as rrggbbaa sRGB, entry 0 = base colour; weapon component and variant name hashes -> preset, from the weapon family files of packs.rpf when indexed), which `ped-variations` reads. With --preset, prints those presets in full (every parameter of the preset and of its base materials; parameter names are hashes). With -o, also writes each library as <out>/materials/<archive>/<offset>.json.
     Materials {
         /// Archive with the libraries (default data).
@@ -3888,6 +3906,63 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 "summary": summary,
                 "summary_file": summary_file,
                 "geojson_file": geojson_file,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::FontMetrics { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let (summary, fonts) = sixng_core::fontmetrics::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("font_metrics");
+            let fnt_dir = dir.join("fnt");
+            std::fs::create_dir_all(&fnt_dir)?;
+            let summary_file = dir.join("summary.json");
+            sixng_core::atomic::write(&summary_file, serde_json::to_vec_pretty(&summary)?)?;
+            if !fonts.is_empty() {
+                let mut buf = Vec::with_capacity(fonts.len() * 4096);
+                for f in &fonts {
+                    serde_json::to_writer(&mut buf, f)?;
+                    buf.push(b'\n');
+                    sixng_core::atomic::write(
+                        fnt_dir.join(format!("font_{}.fnt", f.offset)),
+                        sixng_core::fontmetrics::to_bmfont_fnt(f).into_bytes(),
+                    )?;
+                }
+                sixng_core::atomic::write(dir.join("fonts.jsonl"), &buf)?;
+            }
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "summary": summary,
+                "summary_file": summary_file,
+                "fnt_dir": fnt_dir,
+                "seconds": t.elapsed().as_secs_f64(),
+            }));
+        }
+        Cmd::ShaderPresets { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let t = Instant::now();
+            let dbs = sixng_core::sps::extract_from_archive(&ws.work, &a)?;
+            let dir = po.join("shader_presets");
+            std::fs::create_dir_all(&dir)?;
+            let total_presets: usize = dbs.iter().map(|d| d.preset_count).sum();
+            let out_file = dir.join("shader_presets.json");
+            sixng_core::atomic::write(&out_file, serde_json::to_vec_pretty(&dbs)?)?;
+            out.print(&json!({
+                "ok": true,
+                "archive": a.id,
+                "databases": dbs.len(),
+                "total_presets": total_presets,
+                "summary": dbs.iter().map(|d| json!({
+                    "offset": d.offset,
+                    "byte_len": d.byte_len,
+                    "preset_count": d.preset_count,
+                    "unique_shaders": d.unique_shaders,
+                    "bucket_counts": d.bucket_counts,
+                    "category_counts": d.category_counts,
+                    "top_shaders": d.top_shaders,
+                })).collect::<Vec<_>>(),
+                "file": out_file,
                 "seconds": t.elapsed().as_secs_f64(),
             }));
         }
