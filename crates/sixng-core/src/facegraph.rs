@@ -352,14 +352,13 @@ fn archive_tables(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<(Ids, S
         .clone()
 }
 
-/// The face networks stored under one file name (a head drawable's own
-/// name: `<head>` for LOD0, `<head>_lod1` for LOD1), with their constants.
-fn nets_named(a: &crate::game::ArchiveInfo, name: &str) -> Vec<std::sync::Arc<FaceNet>> {
+/// The face networks stored under one TOC 64-bit `asset_id`, with their constants.
+fn nets_by_aid(a: &crate::game::ArchiveInfo, aid: u64) -> Vec<std::sync::Arc<FaceNet>> {
     use std::sync::{Arc, Mutex, OnceLock};
     static NETS: OnceLock<Mutex<HashMap<u64, Option<Arc<FaceNet>>>>> = OnceLock::new();
     let Some(t) = archive_tables(a) else { return Vec::new() };
     let (ids, small) = (&t.0, &t.1);
-    let offs = ids.get(&crate::meta7a::asset_id(&name.to_ascii_lowercase())).cloned().unwrap_or_default();
+    let offs = ids.get(&aid).cloned().unwrap_or_default();
     let mut graphs = Vec::new();
     let mut consts: HashMap<u64, u64> = HashMap::new();
     for o in &offs {
@@ -388,12 +387,48 @@ fn nets_named(a: &crate::game::ArchiveInfo, name: &str) -> Vec<std::sync::Arc<Fa
     out
 }
 
+/// The face networks stored under one file name (a head drawable's own
+/// name: `<head>` for LOD0, `<head>_lod1` for LOD1), with their constants.
+fn nets_named(a: &crate::game::ArchiveInfo, name: &str) -> Vec<std::sync::Arc<FaceNet>> {
+    nets_by_aid(a, crate::meta7a::asset_id(&name.to_ascii_lowercase()))
+}
+
 /// The face networks of a head drawable (LOD0 and LOD1 graphs), smallest
 /// first. Empty when the head has none (or the table of contents cannot be
 /// read on this platform).
+///
+/// Direct-named hero/story heads store their networks under `<head_name>` /
+/// `<head_name>_lod1`. Generic-named NPC and class base heads (e.g.
+/// `head_fr1_cau_150_y_full`) carry a `051c6b17` head expression pipeline PSO
+/// under their own TOC `asset_id`, which maps either to a ped-prefixed bespoke
+/// network (`<ped_model>_<head_name>`) or to the shared 437-input female/male
+/// base network.
 pub fn nets_for_head(a: &crate::game::ArchiveInfo, head_name: &str) -> Vec<std::sync::Arc<FaceNet>> {
     let mut v = nets_named(a, head_name);
     v.extend(nets_named(a, &format!("{head_name}_lod1")));
+    if v.is_empty() {
+        if let Some(resolved) = resolve_head_pipeline(a, head_name) {
+            match resolved {
+                ResolvedHead::Bespoke { lod0_name, lod1_name, .. } => {
+                    if let Some(n0) = lod0_name {
+                        v.extend(nets_named(a, &n0));
+                    }
+                    if let Some(n1) = lod1_name {
+                        v.extend(nets_named(a, &n1));
+                    }
+                }
+                ResolvedHead::Base { female, .. } => {
+                    let (aid0, aid1) = if female {
+                        (BASE_FEMALE_AID_LOD0, BASE_FEMALE_AID_LOD1)
+                    } else {
+                        (BASE_MALE_AID_LOD0, BASE_MALE_AID_LOD1)
+                    };
+                    v.extend(nets_by_aid(a, aid0));
+                    v.extend(nets_by_aid(a, aid1));
+                }
+            }
+        }
+    }
     v.sort_by_key(|n| n.outputs);
     v.dedup_by_key(|n| n.graph);
     v
@@ -1762,6 +1797,63 @@ impl AnimalFaceSolver {
     }
 }
 
+/// Shared 437-input base human head `FaceNet` hashes (`FIELD_HEAD_NET` in
+/// `051c6b17` PSOs) and their corresponding TOC 64-bit `asset_id`s + formula
+/// scheme IDs (`157 -> 437`) for female (`head_f*`) and male (`head_m*`) base
+/// heads (`5,154` verts LOD0, `1,287` verts LOD1).
+const BASE_FEMALE_NET_LOD0: u32 = 0xb2dd_5c49;
+const BASE_FEMALE_NET_LOD1: u32 = 0x4e31_c9e5;
+const BASE_MALE_NET_LOD0: u32 = 0x264d_9057;
+const BASE_MALE_NET_LOD1: u32 = 0x1a55_6ee2;
+
+const BASE_FEMALE_AID_LOD0: u64 = 0xb2a7_a145_2715_bb91;
+const BASE_FEMALE_AID_LOD1: u64 = 0x839d_3f5c_e168_df4d;
+const BASE_MALE_AID_LOD0: u64 = 0x6937_777a_ae91_877d;
+const BASE_MALE_AID_LOD1: u64 = 0x40fe_3bd8_5d7d_8c5b;
+
+const BASE_FORMULA_LOD0: u32 = 0x52be_2943;
+const BASE_FORMULA_LOD1: u32 = 0xd6dc_cab4;
+
+/// One LOD entry of a `051c6b17` head expression pipeline PSO.
+#[derive(Clone, Copy, Debug, Default)]
+struct HeadPipelineLod {
+    net: u32,
+    pri: u32,
+    sec: u32,
+    mlp: u32,
+}
+
+/// LOD0 and optional LOD1 entries from a `051c6b17` head pipeline PSO indexed
+/// by the head drawable's TOC 64-bit `asset_id`.
+#[derive(Clone, Copy, Debug, Default)]
+struct HeadPipeline {
+    lod0: HeadPipelineLod,
+    lod1: Option<HeadPipelineLod>,
+}
+
+impl HeadPipeline {
+    fn for_lod(self, lod1: bool) -> HeadPipelineLod {
+        if lod1 { self.lod1.unwrap_or(self.lod0) } else { self.lod0 }
+    }
+}
+
+/// Result of resolving a generic-named head drawable's `051c6b17` pipeline PSO.
+enum ResolvedHead {
+    /// `FIELD_HEAD_NET` resolved to a ped-prefixed bespoke `<ped>_<head>`
+    /// network that exists in the archive TOC.
+    Bespoke {
+        pipe: HeadPipeline,
+        lod0_name: Option<String>,
+        lod1_name: Option<String>,
+    },
+    /// Head uses (or falls back to) the shared 437-input female/male base
+    /// `FaceNet` and matching `BASE_FORMULA_LOD0` / `BASE_FORMULA_LOD1` solver.
+    Base {
+        pipe: HeadPipeline,
+        female: bool,
+    },
+}
+
 struct SolverIndex {
     /// `joaat(<head_name>)` (or `<head_name>_lod1`) -> primary `5d3ccc68` `ComputeScheme.id`.
     head_to_scheme: HashMap<u32, u32>,
@@ -1769,6 +1861,10 @@ struct SolverIndex {
     head_to_secondary: HashMap<u32, u32>,
     /// `joaat(<head_name>)` -> neural graph-MLP `c88c1a0e` `ComputeScheme.id`.
     head_to_mlp: HashMap<u32, u32>,
+    /// Head drawable TOC 64-bit `asset_id` -> its `051c6b17` LOD0/LOD1 pipeline.
+    pso_by_aid: HashMap<u64, HeadPipeline>,
+    /// Candidate ped model prefixes extracted from archive entry names (e.g. `cs_mandy`).
+    packs_prefixes: Vec<String>,
     /// `ComputeScheme.id` hash -> `(scheme_off, formula_graph_off, consts_off)`.
     scheme_triples: HashMap<u32, (u64, u64, u64)>,
     /// `ComputeScheme.id` hash -> `(scheme_off, mlp_graph_off, consts_off)`.
@@ -1777,6 +1873,108 @@ struct SolverIndex {
     animal_asset_to_scheme: HashMap<u64, u32>,
     /// Animal `ComputeScheme.id` hash -> `(scheme_off, op5c_graph_off, inline_consts_off)`.
     animal_triples: HashMap<u32, (u64, u64, u64)>,
+}
+
+/// Infer gender (`Some(true)` = female, `Some(false)` = male) from a generic
+/// human ped head drawable name (`head_f*` / `*_head_f*` vs `head_m*` / `*_head_m*`).
+fn base_head_gender(head_lo: &str) -> Option<bool> {
+    let tail = head_lo
+        .strip_prefix("head_")
+        .or_else(|| head_lo.split_once("_head_").map(|(_, r)| r))?;
+    let tail = tail.strip_prefix("base_").unwrap_or(tail);
+    match tail.as_bytes().first().copied() {
+        Some(b'f') => Some(true),
+        Some(b'm') => Some(false),
+        _ => None,
+    }
+}
+
+/// Match a `051c6b17` `FIELD_HEAD_NET` `joaat` hash against `<prefix>_<head>`
+/// (and `<prefix>_<head>_lod1`, with or without a trailing `_full`).
+fn resolve_prefixed_head_net(
+    prefixes: &[String],
+    head_lo: &str,
+    target_hash: u32,
+    lod1: bool,
+) -> Option<String> {
+    if target_hash == 0 {
+        return None;
+    }
+    let stem = head_lo.strip_suffix("_full");
+    for p in prefixes {
+        let cand = if lod1 { format!("{p}_{head_lo}_lod1") } else { format!("{p}_{head_lo}") };
+        if crate::meta7a::joaat(&cand) == target_hash {
+            return Some(cand);
+        }
+        if let Some(s) = stem {
+            let cand2 = if lod1 { format!("{p}_{s}_lod1") } else { format!("{p}_{s}") };
+            if crate::meta7a::joaat(&cand2) == target_hash {
+                return Some(cand2);
+            }
+        }
+    }
+    None
+}
+
+/// Read recovered ped model names from `<work>/index/ped_model_names.json` when
+/// that cache file already exists on disk (never triggering a slow `data.rpf`
+/// scan). Cached by `(path, len, mtime)` so newly built caches are picked up.
+fn cached_model_name_prefixes() -> Vec<String> {
+    use std::sync::{Mutex, OnceLock};
+    #[derive(serde::Deserialize)]
+    struct CachedNames {
+        #[serde(default)]
+        names: HashMap<String, String>,
+    }
+    type Stamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<Option<(Stamp, Vec<String>)>>> = OnceLock::new();
+    let Some(work) = crate::names::work_dir() else { return Vec::new() };
+    let path = work.join("index").join("ped_model_names.json");
+    let Ok(meta) = std::fs::metadata(&path) else { return Vec::new() };
+    let stamp: Stamp = (path.clone(), meta.len(), meta.modified().ok());
+    let mut guard = match CACHE.get_or_init(Default::default).lock() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
+    if let Some((ref s, ref v)) = *guard {
+        if *s == stamp {
+            return v.clone();
+        }
+    }
+    let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
+    let Ok(parsed) = serde_json::from_slice::<CachedNames>(&bytes) else { return Vec::new() };
+    let mut out: Vec<String> = parsed.names.into_values().map(|s| s.to_ascii_lowercase()).collect();
+    out.sort_unstable();
+    out.dedup();
+    *guard = Some((stamp, out.clone()));
+    out
+}
+
+/// Collect candidate ped model prefixes from archive entry names (e.g.
+/// `cs_mandy` from `cs_mandy_*` drawables or `<prefix>_head_*` names).
+fn collect_packs_prefixes(entries: &[crate::scan::Entry]) -> Vec<String> {
+    let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in entries {
+        let Some(nm) = e.name.as_deref() else { continue };
+        let lo = nm.to_ascii_lowercase();
+        if let Some((prefix, _)) = lo.split_once("_head_") {
+            if !prefix.is_empty() {
+                set.insert(prefix.to_string());
+            }
+        }
+        if ["cs_", "csb_", "hc_", "ig_", "mp_", "player_", "sc_", "u_", "s_"]
+            .iter()
+            .any(|p| lo.starts_with(p))
+        {
+            let words: Vec<&str> = lo.split('_').collect();
+            for n in 2..=words.len().min(4) {
+                set.insert(words[..n].join("_"));
+            }
+        }
+    }
+    let mut v: Vec<String> = set.into_iter().collect();
+    v.sort_unstable();
+    v
 }
 
 fn pso_field_u32(p: &crate::pso::Pso, def: &crate::meta7a::StructDef, base: usize, hash: u32) -> Option<u32> {
@@ -1797,7 +1995,8 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
             let ix = ws.load_index(a).ok()?;
 
             // Reverse lookup: entry offset -> TOC 64-bit asset_id (used to map
-            // `ed4d1acbd96e7b60` animal pipeline PSOs to their animal model).
+            // `051c6b17` human head and `ed4d1acbd96e7b60` animal pipeline PSOs
+            // to their drawable asset).
             let mut off_to_asset: HashMap<u64, u64> = HashMap::new();
             for (&aid, offs) in ids {
                 for &o in offs {
@@ -1805,10 +2004,13 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                 }
             }
 
+            let packs_prefixes = collect_packs_prefixes(&ix.entries);
+
             // 1. Scan small PSOs for human head (`051c6b17`) and animal (`d96e7b60`) pipelines.
             let mut head_to_scheme: HashMap<u32, u32> = HashMap::new();
             let mut head_to_secondary: HashMap<u32, u32> = HashMap::new();
             let mut head_to_mlp: HashMap<u32, u32> = HashMap::new();
+            let mut pso_by_aid: HashMap<u64, HeadPipeline> = HashMap::new();
             let mut animal_asset_to_scheme: HashMap<u64, u32> = HashMap::new();
             for e in &ix.entries {
                 if e.kind != crate::classify::Kind::Pso || e.usize > 4096 {
@@ -1817,6 +2019,8 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                 let Ok(raw) = crate::scan::read_entry(&a.path, e) else { continue };
                 let Some(p) = crate::pso::parse(&raw) else { continue };
                 if let Some(def) = p.structs.get(&PSO_HEAD_PIPELINE) {
+                    let pso_aid = off_to_asset.get(&e.off).copied();
+                    let mut lods: Vec<HeadPipelineLod> = Vec::new();
                     for off in p.meta().objects(PSO_HEAD_PIPELINE) {
                         let net = pso_field_u32(&p, def, off, FIELD_HEAD_NET).unwrap_or(0);
                         if net == 0 {
@@ -1834,6 +2038,13 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                         if mlp != 0 {
                             head_to_mlp.entry(net).or_insert(mlp);
                         }
+                        lods.push(HeadPipelineLod { net, pri: scheme, sec, mlp });
+                    }
+                    if let (Some(aid), Some(&lod0)) = (pso_aid, lods.first()) {
+                        pso_by_aid.entry(aid).or_insert(HeadPipeline {
+                            lod0,
+                            lod1: lods.get(1).copied(),
+                        });
                     }
                 }
                 if let Some(def) = p.structs.get(&PSO_ANIMAL_PIPELINE) {
@@ -1911,6 +2122,8 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
                 head_to_scheme,
                 head_to_secondary,
                 head_to_mlp,
+                pso_by_aid,
+                packs_prefixes,
                 scheme_triples,
                 mlp_triples,
                 animal_asset_to_scheme,
@@ -1918,6 +2131,66 @@ fn solver_index(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<SolverInd
             }))
         })
         .clone()
+}
+
+/// Resolve a generic-named ped head drawable via its `051c6b17` PSO (stored
+/// under `asset_id(head_name)`), ensuring `nets_for_head` and `solver_for_head`
+/// always agree on bespoke vs shared-base networks.
+fn resolve_head_pipeline(a: &crate::game::ArchiveInfo, head_name: &str) -> Option<ResolvedHead> {
+    let idx = solver_index(a)?;
+    let t = archive_tables(a)?;
+    let ids = &t.0;
+    let lo = head_name.to_ascii_lowercase();
+    let pipe = idx
+        .pso_by_aid
+        .get(&crate::meta7a::asset_id(&lo))
+        .or_else(|| lo.strip_suffix("_full").and_then(|s| idx.pso_by_aid.get(&crate::meta7a::asset_id(s))))
+        .copied()?;
+
+    // Class base heads point directly at the shared 437-input female/male base nets.
+    if pipe.lod0.net == BASE_FEMALE_NET_LOD0
+        || pipe.lod1.is_some_and(|l| l.net == BASE_FEMALE_NET_LOD1)
+    {
+        return Some(ResolvedHead::Base { pipe, female: true });
+    }
+    if pipe.lod0.net == BASE_MALE_NET_LOD0
+        || pipe.lod1.is_some_and(|l| l.net == BASE_MALE_NET_LOD1)
+    {
+        return Some(ResolvedHead::Base { pipe, female: false });
+    }
+
+    // Try resolving bespoke `<ped_model>_<head_name>` networks from packs.rpf
+    // prefixes first, then cached `ped_model_names.json` if present.
+    let resolve_in = |prefixes: &[String]| -> (Option<String>, Option<String>) {
+        let n0 = resolve_prefixed_head_net(prefixes, &lo, pipe.lod0.net, false)
+            .filter(|n| ids.contains_key(&crate::meta7a::asset_id(n)));
+        let n1 = pipe.lod1.and_then(|l| {
+            resolve_prefixed_head_net(prefixes, &lo, l.net, true)
+                .filter(|n| ids.contains_key(&crate::meta7a::asset_id(n)))
+        });
+        (n0, n1)
+    };
+    let (mut lod0_name, mut lod1_name) = resolve_in(&idx.packs_prefixes);
+    if lod0_name.is_none() || (pipe.lod1.is_some() && lod1_name.is_none()) {
+        let model_prefixes = cached_model_name_prefixes();
+        if !model_prefixes.is_empty() {
+            let (m0, m1) = resolve_in(&model_prefixes);
+            if lod0_name.is_none() {
+                lod0_name = m0;
+            }
+            if lod1_name.is_none() {
+                lod1_name = m1;
+            }
+        }
+    }
+    if lod0_name.is_some() || lod1_name.is_some() {
+        return Some(ResolvedHead::Bespoke { pipe, lod0_name, lod1_name });
+    }
+
+    // Generic-named NPC head with a `051c6b17` PSO whose ped prefix is not yet
+    // in the name table: fall back to the shared 437-input female/male base net
+    // paired with its matching 437-output formula.
+    base_head_gender(&lo).map(|female| ResolvedHead::Base { pipe, female })
 }
 
 /// The facial expression bone solver for an animal model (`crm_*`, e.g.
@@ -1999,13 +2272,25 @@ fn load_formula_solver(a: &crate::game::ArchiveInfo, scheme_id: u32) -> Option<s
 pub fn solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
     let idx = solver_index(a)?;
     let lo = head_name.to_ascii_lowercase();
-    let scheme_id = if lod1 {
+    let direct = if lod1 {
         idx.head_to_scheme
             .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
             .or_else(|| idx.head_to_scheme.get(&crate::meta7a::joaat(&lo)))
-            .copied()?
+            .copied()
     } else {
-        *idx.head_to_scheme.get(&crate::meta7a::joaat(&lo))?
+        idx.head_to_scheme.get(&crate::meta7a::joaat(&lo)).copied()
+    };
+    let scheme_id = match direct {
+        Some(id) => id,
+        None => match resolve_head_pipeline(a, head_name)? {
+            ResolvedHead::Bespoke { pipe, .. } => {
+                let id = pipe.for_lod(lod1).pri;
+                (id != 0).then_some(id)?
+            }
+            ResolvedHead::Base { .. } => {
+                if lod1 { BASE_FORMULA_LOD1 } else { BASE_FORMULA_LOD0 }
+            }
+        },
     };
     load_formula_solver(a, scheme_id)
 }
@@ -2015,13 +2300,23 @@ pub fn solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool
 pub fn secondary_solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
     let idx = solver_index(a)?;
     let lo = head_name.to_ascii_lowercase();
-    let scheme_id = if lod1 {
+    let direct = if lod1 {
         idx.head_to_secondary
             .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
             .or_else(|| idx.head_to_secondary.get(&crate::meta7a::joaat(&lo)))
-            .copied()?
+            .copied()
     } else {
-        *idx.head_to_secondary.get(&crate::meta7a::joaat(&lo))?
+        idx.head_to_secondary.get(&crate::meta7a::joaat(&lo)).copied()
+    };
+    let scheme_id = match direct {
+        Some(id) => id,
+        None => {
+            let pipe = match resolve_head_pipeline(a, head_name)? {
+                ResolvedHead::Bespoke { pipe, .. } | ResolvedHead::Base { pipe, .. } => pipe,
+            };
+            let id = pipe.for_lod(lod1).sec;
+            (id != 0).then_some(id)?
+        }
     };
     load_formula_solver(a, scheme_id)
 }
@@ -2055,13 +2350,23 @@ pub fn mlp_by_scheme_id(a: &crate::game::ArchiveInfo, scheme_id: u32) -> Option<
 pub fn mlp_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<MlpSolver>> {
     let idx = solver_index(a)?;
     let lo = head_name.to_ascii_lowercase();
-    let scheme_id = if lod1 {
+    let direct = if lod1 {
         idx.head_to_mlp
             .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
             .or_else(|| idx.head_to_mlp.get(&crate::meta7a::joaat(&lo)))
-            .copied()?
+            .copied()
     } else {
-        *idx.head_to_mlp.get(&crate::meta7a::joaat(&lo))?
+        idx.head_to_mlp.get(&crate::meta7a::joaat(&lo)).copied()
+    };
+    let scheme_id = match direct {
+        Some(id) => id,
+        None => {
+            let pipe = match resolve_head_pipeline(a, head_name)? {
+                ResolvedHead::Bespoke { pipe, .. } | ResolvedHead::Base { pipe, .. } => pipe,
+            };
+            let id = pipe.for_lod(lod1).mlp;
+            (id != 0).then_some(id)?
+        }
     };
     mlp_by_scheme_id(a, scheme_id)
 }
@@ -2670,5 +2975,70 @@ mod tests {
             }
         }
         assert!(matched >= 80, "expected all 80 animal PSOs to match retail drawables, got {matched}");
+    }
+
+    #[test]
+    fn resolves_prefixed_npc_head_net_hashes_and_base_gender() {
+        let prefixes = vec!["cs_mandy".to_string(), "cs_other".to_string()];
+        let h_lod0 = crate::meta7a::joaat("cs_mandy_head_fr1_cau_150_y_full");
+        let h_lod1 = crate::meta7a::joaat("cs_mandy_head_fr1_cau_150_y_full_lod1");
+        let h_stem = crate::meta7a::joaat("cs_other_head_mr1_cau_028_m");
+        assert_eq!(
+            resolve_prefixed_head_net(&prefixes, "head_fr1_cau_150_y_full", h_lod0, false).as_deref(),
+            Some("cs_mandy_head_fr1_cau_150_y_full")
+        );
+        assert_eq!(
+            resolve_prefixed_head_net(&prefixes, "head_fr1_cau_150_y_full", h_lod1, true).as_deref(),
+            Some("cs_mandy_head_fr1_cau_150_y_full_lod1")
+        );
+        assert_eq!(
+            resolve_prefixed_head_net(&prefixes, "head_mr1_cau_028_m_full", h_stem, false).as_deref(),
+            Some("cs_other_head_mr1_cau_028_m")
+        );
+        assert_eq!(resolve_prefixed_head_net(&prefixes, "head_fr1_cau_150_y_full", 0, false), None);
+        assert_eq!(resolve_prefixed_head_net(&prefixes, "head_fr1_cau_150_y_full", 0xdead_beef, false), None);
+
+        assert_eq!(base_head_gender("head_fr1_cau_150_y_full"), Some(true));
+        assert_eq!(base_head_gender("head_fb1_base_000_m_full"), Some(true));
+        assert_eq!(base_head_gender("a_head_base_fr1_cau_000_m"), Some(true));
+        assert_eq!(base_head_gender("head_mr1_afr_017_m_full"), Some(false));
+        assert_eq!(base_head_gender("head_mk1_base_000_k_full"), Some(false));
+        assert_eq!(base_head_gender("crm_bear_head_00"), None);
+        assert_eq!(base_head_gender("hair_fr1_000_full"), None);
+    }
+
+    #[test]
+    #[ignore = "requires retail game archives via SIXNG_GAME and SIXNG_WORK env vars"]
+    fn retail_npc_and_base_head_shapekeys_and_solvers() {
+        let (Some(game), Some(work)) = (std::env::var_os("SIXNG_GAME"), std::env::var_os("SIXNG_WORK")) else { return };
+        crate::names::set_work_dir(std::path::Path::new(&work));
+        let ws = crate::export::Workspace::new(&game, &work);
+        let a = ws.resolve("packs").unwrap();
+
+        // Generic-named cutscene NPC head (cs_mandy) resolves bespoke 445-in LOD0 + LOD1 nets and matching solver.
+        let mandy_nets = nets_for_head(&a, "head_fr1_cau_150_y_full");
+        assert_eq!(mandy_nets.len(), 2, "expected LOD1 + LOD0 FaceNets for head_fr1_cau_150_y_full");
+        assert_eq!((mandy_nets[0].inputs, mandy_nets[0].vertices()), (445, 1287));
+        assert_eq!((mandy_nets[1].inputs, mandy_nets[1].vertices()), (445, 5154));
+        let mandy_s0 = solver_for_head(&a, "head_fr1_cau_150_y_full", false).expect("mandy LOD0 solver");
+        let mandy_s1 = solver_for_head(&a, "head_fr1_cau_150_y_full", true).expect("mandy LOD1 solver");
+        assert_eq!(mandy_s0.formula.outputs, mandy_nets[1].inputs);
+        assert_eq!(mandy_s1.formula.outputs, mandy_nets[0].inputs);
+
+        // Class base female & male heads resolve shared 437-in nets and matching 437-out solver + MLP.
+        for (nm, expected_mlp) in [("head_fr1_base_000_m_full", 0x017f_d0aa), ("head_mr1_base_000_m_full", 0x8169_507b)] {
+            let nets = nets_for_head(&a, nm);
+            assert_eq!(nets.len(), 2, "expected LOD1 + LOD0 base FaceNets for {nm}");
+            assert_eq!((nets[0].inputs, nets[0].vertices()), (437, 1287));
+            assert_eq!((nets[1].inputs, nets[1].vertices()), (437, 5154));
+            let s0 = solver_for_head(&a, nm, false).unwrap_or_else(|| panic!("LOD0 solver for {nm}"));
+            assert_eq!(s0.formula.outputs, 437);
+            let mlp = mlp_for_head(&a, nm, false).unwrap_or_else(|| panic!("LOD0 MLP for {nm}"));
+            assert_eq!(mlp.scheme.id, expected_mlp);
+        }
+
+        // Lightweight ambient crowd head without a 051c6b17 PSO stays empty.
+        assert!(nets_for_head(&a, "head_fr1_cau_000_m_full").is_empty());
+        assert!(solver_for_head(&a, "head_fr1_cau_000_m_full", false).is_none());
     }
 }
