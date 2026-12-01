@@ -776,6 +776,59 @@ pub struct SceneRootTransform {
     pub scale: [f32; 3],
 }
 
+/// Punctual light type for `KHR_lights_punctual` inside [`scene_glb_with_lights`].
+#[derive(Debug, Clone, Copy)]
+pub enum SceneLightKind {
+    Point,
+    Spot {
+        /// Inner cone half-angle in radians (`0 <= inner < outer <= pi/2`).
+        inner_cone_rad: f32,
+        /// Outer cone half-angle in radians.
+        outer_cone_rad: f32,
+    },
+}
+
+/// One placed punctual light (`KHR_lights_punctual`) inside an assembled glTF scene.
+#[derive(Debug, Clone)]
+pub struct SceneLight {
+    pub name: String,
+    /// Parent group node name (e.g. `"Lights"`).
+    pub group: String,
+    pub kind: SceneLightKind,
+    /// Linear RGB colour (`0..=1`).
+    pub color: [f32; 3],
+    /// Luminous intensity (candelas for point/spot).
+    pub intensity: f32,
+    /// Cut-off range in metres (`<= 0` omits `range`).
+    pub range: f32,
+    /// glTF Y-up translation.
+    pub translation: [f32; 3],
+    /// glTF Y-up unit quaternion `(x, y, z, w)` orienting local `-Z` along light direction.
+    pub rotation: [f32; 4],
+    pub extras: Value,
+}
+
+/// Compute a unit glTF quaternion `(x, y, z, w)` rotating local `-Z` (`[0, 0, -1]`)
+/// onto `dir_yup`, matching the `KHR_lights_punctual` spotlight convention.
+pub fn neg_z_to_dir_quat(dir_yup: [f32; 3]) -> [f32; 4] {
+    let len = (dir_yup[0] * dir_yup[0] + dir_yup[1] * dir_yup[1] + dir_yup[2] * dir_yup[2]).sqrt();
+    if !len.is_finite() || len < 1e-6 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let d = [dir_yup[0] / len, dir_yup[1] / len, dir_yup[2] / len];
+    // dot([0, 0, -1], d) = -d[2]
+    let dot = -d[2];
+    if dot > 0.99999 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    if dot < -0.99999 {
+        // 180 deg around +Y maps [0, 0, -1] -> [0, 0, +1].
+        return [0.0, 1.0, 0.0, 0.0];
+    }
+    // cross([0, 0, -1], d) = (d[1], -d[0], 0)
+    normalize_quat([d[1], -d[0], 0.0, 1.0 + dot])
+}
+
 fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
     let len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     if !len2.is_finite() || len2 < 1e-12 {
@@ -804,6 +857,19 @@ pub fn scene_glb(
     name: &str,
     assets: &[SceneAsset],
     instances: &[SceneInstance],
+    root_transform: Option<SceneRootTransform>,
+    extras: Value,
+) -> Vec<u8> {
+    scene_glb_with_lights(name, assets, instances, &[], root_transform, extras)
+}
+
+/// Build an assembled multi-instance glTF 2.0 GLB scene with optional
+/// `KHR_lights_punctual` light nodes.
+pub fn scene_glb_with_lights(
+    name: &str,
+    assets: &[SceneAsset],
+    instances: &[SceneInstance],
+    lights: &[SceneLight],
     root_transform: Option<SceneRootTransform>,
     extras: Value,
 ) -> Vec<u8> {
@@ -991,6 +1057,65 @@ pub fn scene_glb(
         group_children.entry(inst.group.clone()).or_default().push(idx);
     }
 
+    let mut light_defs: Vec<Value> = Vec::with_capacity(lights.len());
+    for light in lights {
+        let mut ld = json!({
+            "name": light.name,
+            "color": [
+                if light.color[0].is_finite() { light.color[0].clamp(0.0, 1.0) } else { 1.0 },
+                if light.color[1].is_finite() { light.color[1].clamp(0.0, 1.0) } else { 1.0 },
+                if light.color[2].is_finite() { light.color[2].clamp(0.0, 1.0) } else { 1.0 },
+            ],
+            "intensity": if light.intensity.is_finite() { light.intensity.max(0.0) } else { 1.0 },
+        });
+        if light.range.is_finite() && light.range > 0.0 {
+            ld["range"] = json!(light.range);
+        }
+        match light.kind {
+            SceneLightKind::Point => {
+                ld["type"] = json!("point");
+            }
+            SceneLightKind::Spot { inner_cone_rad, outer_cone_rad } => {
+                let max_outer = std::f32::consts::FRAC_PI_2 - 0.001;
+                let outer = if outer_cone_rad.is_finite() {
+                    outer_cone_rad.clamp(0.01, max_outer)
+                } else {
+                    std::f32::consts::FRAC_PI_4
+                };
+                let inner = if inner_cone_rad.is_finite() {
+                    inner_cone_rad.clamp(0.0, (outer - 0.001).max(0.0))
+                } else {
+                    0.0
+                };
+                ld["type"] = json!("spot");
+                ld["spot"] = json!({
+                    "innerConeAngle": inner,
+                    "outerConeAngle": outer,
+                });
+            }
+        }
+        let light_idx = light_defs.len();
+        light_defs.push(ld);
+
+        let mut nd = json!({
+            "name": light.name,
+            "translation": clean_vec3(light.translation, 0.0),
+            "rotation": normalize_quat(light.rotation),
+            "extensions": {
+                "KHR_lights_punctual": { "light": light_idx }
+            },
+        });
+        if !light.extras.is_null() {
+            nd["extras"] = light.extras.clone();
+        }
+        nodes.push(nd);
+        let idx = nodes.len() - 1;
+        if !group_children.contains_key(&light.group) {
+            group_order.push(light.group.clone());
+        }
+        group_children.entry(light.group.clone()).or_default().push(idx);
+    }
+
     let mut root_children: Vec<usize> = Vec::new();
     for gname in group_order {
         if let Some(ch) = group_children.remove(&gname) {
@@ -1021,7 +1146,15 @@ pub fn scene_glb(
         "bufferViews": b.views,
         "buffers": [{"byteLength": b.bin.len()}],
     });
-    let used = extensions_used(&doc["materials"]);
+    let mut used = extensions_used(&doc["materials"]);
+    if !light_defs.is_empty() {
+        doc["extensions"] = json!({
+            "KHR_lights_punctual": { "lights": light_defs }
+        });
+        used.push("KHR_lights_punctual".to_string());
+        used.sort();
+        used.dedup();
+    }
     if !used.is_empty() {
         doc["extensionsUsed"] = json!(used);
     }

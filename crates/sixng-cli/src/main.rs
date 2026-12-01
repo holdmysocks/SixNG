@@ -504,6 +504,21 @@ enum Cmd {
         /// Skip decoding/writing PNG textures (geometry-only fast export).
         #[arg(long)]
         no_textures: bool,
+        /// Omit MLO punctual lights (`KHR_lights_punctual`) from the GLB.
+        #[arg(long)]
+        no_lights: bool,
+        /// Include translucent MLO portal quads under a `Portals` scene node.
+        #[arg(long)]
+        portals: bool,
+        /// Include linked interior physics collision mesh under a `Collision` scene node.
+        #[arg(long)]
+        collision: bool,
+        /// Explicit bounds entry id (e.g. `levels.rpf@<hex>`) to embed as the `Collision` layer.
+        #[arg(long)]
+        collision_id: Option<String>,
+        /// Include translucent room reflection-probe boxes (`7bef699e`) under `ReflectionProbes`.
+        #[arg(long)]
+        probes: bool,
         /// Drawable LOD level to export (e.g. `0`, `1`; omit for highest-detail LOD).
         #[arg(long)]
         lod: Option<String>,
@@ -3187,6 +3202,11 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             instance,
             obj,
             no_textures,
+            no_lights,
+            portals,
+            collision,
+            collision_id,
+            probes,
             lod,
             out: po,
         } => {
@@ -3230,6 +3250,11 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     instance: *instance,
                     obj: *obj,
                     no_textures: *no_textures,
+                    include_lights: !*no_lights,
+                    include_portals: *portals,
+                    include_collision: *collision,
+                    collision_id: collision_id.clone(),
+                    include_probes: *probes,
                     lod: lod_sel,
                 };
                 let res = sixng_core::interior_export::export_interior(&ws, &a, &ix, q, &opts)?;
