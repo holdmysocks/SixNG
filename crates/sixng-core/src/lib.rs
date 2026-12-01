@@ -23,6 +23,7 @@ pub mod lights;
 pub mod partskin;
 pub mod pedtint;
 pub mod paths;
+pub mod popzones;
 pub mod probes;
 pub mod pavement;
 pub mod pedschedules;

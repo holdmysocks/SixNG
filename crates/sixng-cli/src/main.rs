@@ -1214,6 +1214,18 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World population schedules (`CPopScheduleList` `0x3ae4b192`), zone
+    /// model-set schedules (`0x84ad3cfd`), `CScenarioPointManifest`
+    /// (`0x54fa14df`), and `GameShapes` layer manifests (`0xb00ffafc` x 64)
+    /// from levels.rpf PSOs. With -o writes `<out>/popzones/
+    /// {summary.json,pop_schedules.json,zone_modelsets.json,scenario_manifest.json,gameshapes_manifests.json}`.
+    Popzones {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// World sector grids (the PSO files of levels.rpf with struct
     /// 9c834886). levels.rpf holds eight, in three cell sizes (1024, 512
     /// and 60 m, measured; cell = floor(world / size)). Each size has a
@@ -4665,6 +4677,19 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let sum = sixng_core::waterdata::summarize(&lv.id, &ds, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::Popzones { archive, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let ds = sixng_core::popzones::scan_archive(&a, &entries);
+            if let Some(po) = po {
+                let r = sixng_core::popzones::export_dataset(&a.id, &ds, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::popzones::summarize(&a.id, &ds);
                 out.print(&json!({"ok": true, "result": sum}));
             }
         }
