@@ -1226,6 +1226,48 @@ enum Cmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// World car parks & parked-vehicle generators (`CCarParkManager`
+    /// `0x447b8fe0` PSO in levels.rpf: 1,492 lots, 9,434 linear grid bay
+    /// strips + 187 curved arc strips / 40,429 bays, 1,632 entrances, 349
+    /// 2-hour density profiles). With -o writes `<out>/carparks/
+    /// {summary.json,carparks.json,density_profiles.json,carparks.geojson}`
+    /// plus `carparks.glb` when `--glb` or `--bbox` is set.
+    Carparks {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Only include car parks with at least this many total spaces.
+        #[arg(long)]
+        min_spaces: Option<usize>,
+        /// Also write 3D world-space `carparks.glb` (automatically enabled with `--bbox`).
+        #[arg(long)]
+        glb: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// World elevator / lift system (`0xa41c7ed3` PSO in levels.rpf: 20 car
+    /// configs, 473 shafts, 1,941 world-positioned floor stops). With -o writes
+    /// `<out>/elevators/{summary.json,elevators.json,elevators.geojson}` plus
+    /// `elevators.glb` when `--glb` or `--bbox` is set.
+    Elevators {
+        /// Archive (default levels).
+        #[arg(default_value = "levels")]
+        archive: String,
+        /// Optional world region "minx,miny,maxx,maxy" (RAGE metres).
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Only include shafts with at least this many floor stops.
+        #[arg(long)]
+        min_stops: Option<usize>,
+        /// Also write 3D world-space `elevators.glb` (automatically enabled with `--bbox`).
+        #[arg(long)]
+        glb: bool,
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
     /// World sector grids (the PSO files of levels.rpf with struct
     /// 9c834886). levels.rpf holds eight, in three cell sizes (1024, 512
     /// and 60 m, measured; cell = floor(world / size)). Each size has a
@@ -4690,6 +4732,64 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let sum = sixng_core::popzones::summarize(&a.id, &ds);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::Carparks { archive, bbox, min_spaces, glb, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let files = sixng_core::carparks::scan_archive(&a, &entries);
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s
+                        .split(',')
+                        .map(|x| x.trim().parse::<f32>())
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::carparks::Filter { bbox: bbox_arr, min_spaces: *min_spaces };
+            if let Some(po) = po {
+                let write_glb = *glb || bbox_arr.is_some();
+                let r = sixng_core::carparks::export_dataset(&a.id, &files, &filter, write_glb, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::carparks::summarize(&a.id, &files, &filter);
+                out.print(&json!({"ok": true, "result": sum}));
+            }
+        }
+        Cmd::Elevators { archive, bbox, min_stops, glb, out: po } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let entries: Vec<&sixng_core::scan::Entry> = ix.entries.iter().collect();
+            let files = sixng_core::elevators::scan_archive(&a, &entries);
+            let bbox_arr = match bbox {
+                Some(s) => {
+                    let v: Vec<f32> = s
+                        .split(',')
+                        .map(|x| x.trim().parse::<f32>())
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(|_| anyhow::anyhow!("--bbox expects minx,miny,maxx,maxy"))?;
+                    if v.len() != 4 {
+                        anyhow::bail!("--bbox expects 4 numbers: minx,miny,maxx,maxy");
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+            let filter = sixng_core::elevators::Filter { bbox: bbox_arr, min_stops: *min_stops };
+            if let Some(po) = po {
+                let write_glb = *glb || bbox_arr.is_some();
+                let r = sixng_core::elevators::export_dataset(&a.id, &files, &filter, write_glb, po)?;
+                out.print(&json!({"ok": true, "result": r}));
+            } else {
+                let sum = sixng_core::elevators::summarize(&a.id, &files, &filter);
                 out.print(&json!({"ok": true, "result": sum}));
             }
         }
