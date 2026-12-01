@@ -2507,71 +2507,118 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             let mut hair_report = serde_json::Value::Null;
             if *hair && !*anim_only {
-                // the strand pieces of the outfit, then the extra styles
+                // the strand pieces of the outfit (human hair or animal fur), then any extra styles
                 let slots: Vec<String> = if hair_slots.iter().any(|s| s == "all") { Vec::new() } else { hair_slots.clone() };
-                let ped = sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix);
-                let mut pieces = match &ped {
-                    Ok(l) => sixng_core::hairexport::character_grooms(&ws.work, &a, &ix.entries, l, look.unwrap_or(0), &slots).map_err(|e| anyhow!(e))?,
-                    Err(_) if !hair_style.is_empty() => Vec::new(),
-                    Err(e) => bail!("--hair: no outfit list for {prefix}: {e}"),
+                let ped = if animal { Err(String::new()) } else { sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix) };
+                let mut pieces = if animal {
+                    let mut skin_entries: Vec<&sixng_core::scan::Entry> = sel
+                        .iter()
+                        .copied()
+                        .filter(|e| e.name.as_deref().is_some_and(|n| !n.to_ascii_lowercase().contains("_fur_")))
+                        .collect();
+                    if skin_entries.is_empty() {
+                        let pfx = format!("{}_", prefix.to_ascii_lowercase());
+                        skin_entries = ix
+                            .entries
+                            .iter()
+                            .filter(|e| e.name.as_deref().is_some_and(|n| { let nl = n.to_ascii_lowercase(); nl.starts_with(&pfx) && !nl.contains("_fur_") }))
+                            .collect();
+                    }
+                    sixng_core::hairexport::animal_grooms(&ws.work, &a, &ix.entries, &prefix, &skin_entries, &slots).map_err(|e| anyhow!(e))?
+                } else {
+                    match &ped {
+                        Ok(l) => sixng_core::hairexport::character_grooms(&ws.work, &a, &ix.entries, l, look.unwrap_or(0), &slots).map_err(|e| anyhow!(e))?,
+                        Err(_) if !hair_style.is_empty() => Vec::new(),
+                        Err(e) => bail!("--hair: no outfit list for {prefix}: {e}"),
+                    }
                 };
                 // the colours the viewer gives each slot: the game's strand tables, else the items' presets
                 let outfit_of = ped.as_ref().ok().and_then(|l| l.outfits.get(look.unwrap_or(0)));
                 let tables = sixng_core::hairtables::load_or_build(&ws, &a).map_err(|e| eprintln!("--hair: strand tables not read: {e:#}")).ok().map(|v| sixng_core::hairtone::StrandData::from_json(&v));
-                let presets = sixng_core::hairtone::Table::load_or_build(&ws).ok();
-                // the strand parameter sets the hair assets name (widths along the strands)
+                let presets = if animal { None } else { sixng_core::hairtone::Table::load_or_build(&ws).ok() };
+                // the strand parameter sets the hair / fur assets name (widths along the strands)
                 let asset_sets = sixng_core::hairsets::get(&ws.work, &a, &ix.entries);
                 for st in hair_style {
                     let re = regex::RegexBuilder::new(st).case_insensitive(true).build()?;
                     pieces.extend(sixng_core::hairexport::placeholder_grooms(&ws.work, &a, &ix.entries, &re).map_err(|e| anyhow!(e))?);
                 }
-                let cat = sixng_core::groom::catalog_cached(&ws.work, &a, &ix.entries)?;
-                let o = sixng_core::hairexport::Options { density: *hair_density, max_strands: *hair_max, points: *hair_points, guides: !*hair_no_guides, settle: !*hair_no_settle };
-                let (mut prims, mut rows) = (Vec::new(), Vec::new());
-                // the head as written, to find which of its UV sets the root UVs are in
-                let model = std::fs::read(&first_glb).ok();
-                let head = model.as_deref().and_then(sixng_core::hairexport::head_from_glb);
-                // a hat of the outfit: the scalp hair is pressed under it, as in the viewer
-                let hats: Vec<String> = outfit_of.map(|of| of.parts.iter().filter(|p| p.slot == "hat").map(|p| p.drawable.to_ascii_lowercase()).collect()).unwrap_or_default();
-                let hat = model.as_deref().and_then(|b| sixng_core::hairexport::hat_shell(b, &hats));
-                // the body's colliders the guides settle against, as in the viewer
-                let colliders = model.as_deref().filter(|_| o.settle).and_then(|b| sixng_core::hairexport::character_colliders(&a, &ix.entries, b, &hats));
-                for (slot, placeholder, grooms, confidence) in &pieces {
-                    for off in grooms {
-                        let g = sixng_core::groom::load(&a, &ix.entries, *off)?;
-                        let bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
-                        let name = format!("{}_{off:x}", slot.replace(' ', "_"));
-                        let mut ex = json!({"slot": slot, "placeholder": placeholder, "groom": format!("{off:x}"), "bones": bones});
-                        let uv_set = sixng_core::hairexport::tag_uv_set(&g, head.as_ref(), &mut ex);
-                        let colour = outfit_of.and_then(|of| sixng_core::hairexport::slot_colour(of, slot, tables.as_ref(), presets.as_ref()));
-                        if hat.is_some() && slot == "hair" {
-                            ex["under_hat"] = json!(hats);
+                if animal && pieces.is_empty() {
+                    hair_report = json!({"file": serde_json::Value::Null, "bytes": 0, "pieces": [], "note": format!("no fur grooms found for {prefix}")});
+                } else {
+                    let cat = sixng_core::groom::catalog_cached(&ws.work, &a, &ix.entries)?;
+                    let o = sixng_core::hairexport::Options { density: *hair_density, max_strands: *hair_max, points: *hair_points, guides: !*hair_no_guides, settle: !*hair_no_settle };
+                    let (mut prims, mut rows) = (Vec::new(), Vec::new());
+                    // the head as written, to find which of its UV sets the root UVs are in
+                    let model = std::fs::read(&first_glb).ok();
+                    let head = model.as_deref().and_then(sixng_core::hairexport::head_from_glb);
+                    // animal fur blends strand colour tables with the animal's baked skin colours
+                    let skin_tint = if animal { model.as_deref().and_then(sixng_core::hairexport::SkinTint::from_glb) } else { None };
+                    // a hat of the outfit: the scalp hair is pressed under it, as in the viewer
+                    let hats: Vec<String> = outfit_of.map(|of| of.parts.iter().filter(|p| p.slot == "hat").map(|p| p.drawable.to_ascii_lowercase()).collect()).unwrap_or_default();
+                    let hat = model.as_deref().and_then(|b| sixng_core::hairexport::hat_shell(b, &hats));
+                    // the body's colliders (human body/garment bounds or animal root fragment bounds)
+                    let colliders = model.as_deref().filter(|_| o.settle).and_then(|b| sixng_core::hairexport::character_colliders(&a, &ix.entries, b, &hats));
+                    for (slot, placeholder, grooms, confidence) in &pieces {
+                        for off in grooms {
+                            let g = sixng_core::groom::load(&a, &ix.entries, *off)?;
+                            let bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
+                            let name = format!("{}_{off:x}", slot.replace(' ', "_"));
+                            let mut ex = json!({"slot": slot, "placeholder": placeholder, "groom": format!("{off:x}"), "bones": bones});
+                            let uv_set = sixng_core::hairexport::tag_uv_set(&g, head.as_ref(), &mut ex);
+                            let (colour, pset, params) = if animal {
+                                sixng_core::hairexport::animal_fur_sets(asset_sets, placeholder, tables.as_ref())
+                            } else {
+                                let colour = outfit_of.and_then(|of| sixng_core::hairexport::slot_colour(of, slot, tables.as_ref(), presets.as_ref()));
+                                let guid = outfit_of.and_then(|of| of.parts.iter().find(|p| p.strands && p.slot == *slot)).and_then(|p| p.guid.as_deref());
+                                let pset = sixng_core::hairexport::slot_param_set(asset_sets, guid, slot);
+                                let params = pset.and_then(|n| tables.as_ref()?.param_set(n));
+                                (colour, pset, params)
+                            };
+                            if hat.is_some() && slot == "hair" {
+                                ex["under_hat"] = json!(hats);
+                            }
+                            if let Some((c, set)) = &colour {
+                                ex["colour_set"] = json!(format!("{set:08x}"));
+                                ex["colour_source"] = json!(match (c, skin_tint.is_some()) {
+                                    (sixng_core::hairexport::HairColour::Set(_), true) => "strand tables + skin tint",
+                                    (sixng_core::hairexport::HairColour::Set(_), false) => "strand tables",
+                                    (sixng_core::hairexport::HairColour::Presets(_), _) => "item presets",
+                                });
+                            } else if skin_tint.is_some() {
+                                ex["colour_source"] = json!("animal skin");
+                            }
+                            if animal {
+                                ex["tint_weight"] = json!(g.tint_weight);
+                            }
+                            if let (Some(n), Some(_)) = (pset, params) {
+                                ex["param_set"] = json!(format!("{n:08x}"));
+                            }
+                            let (p, mut sum) = sixng_core::hairexport::piece_with_skin(
+                                &g,
+                                &name,
+                                &o,
+                                colour.as_ref().map(|c| &c.0),
+                                skin_tint.as_ref(),
+                                params,
+                                colliders.as_ref().map(|c| &c.0),
+                                hat.as_ref().filter(|_| slot == "hair"),
+                                ex,
+                            );
+                            sum["head_uv_set"] = json!(uv_set);
+                            sum["colour_set"] = json!(colour.as_ref().map(|c| format!("{:08x}", c.1)));
+                            sum["slot"] = json!(slot);
+                            sum["placeholder"] = json!(placeholder);
+                            sum["confidence"] = json!(confidence);
+                            rows.push(sum);
+                            prims.extend(p);
                         }
-                        if let Some((c, set)) = &colour {
-                            ex["colour_set"] = json!(format!("{set:08x}"));
-                            ex["colour_source"] = json!(match c { sixng_core::hairexport::HairColour::Set(_) => "strand tables", sixng_core::hairexport::HairColour::Presets(_) => "item presets" });
-                        }
-                        let guid = outfit_of.and_then(|of| of.parts.iter().find(|p| p.strands && p.slot == *slot)).and_then(|p| p.guid.as_deref());
-                        let pset = sixng_core::hairexport::slot_param_set(asset_sets, guid, slot);
-                        let params = pset.and_then(|n| tables.as_ref()?.param_set(n));
-                        if let (Some(n), Some(_)) = (pset, params) {
-                            ex["param_set"] = json!(format!("{n:08x}"));
-                        }
-                        let (p, mut sum) = sixng_core::hairexport::piece_with(&g, &name, &o, colour.as_ref().map(|c| &c.0), params, colliders.as_ref().map(|c| &c.0), hat.as_ref().filter(|_| slot == "hair"), ex);
-                        sum["head_uv_set"] = json!(uv_set);
-                        sum["colour_set"] = json!(colour.as_ref().map(|c| format!("{:08x}", c.1)));
-                        sum["slot"] = json!(slot);
-                        sum["placeholder"] = json!(placeholder);
-                        sum["confidence"] = json!(confidence);
-                        rows.push(sum);
-                        prims.extend(p);
                     }
+                    let file = glb.with_extension("hair.glb");
+                    let bytes = sixng_core::gltf::strands_glb(&format!("{prefix}_hair"), &prims, json!({"character": prefix, "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"}));
+                    let size = bytes.len();
+                    sixng_core::atomic::write(&file, bytes)?;
+                    hair_report = json!({"file": file, "bytes": size, "pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
                 }
-                let file = glb.with_extension("hair.glb");
-                let bytes = sixng_core::gltf::strands_glb(&format!("{prefix}_hair"), &prims, json!({"character": prefix, "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"}));
-                let size = bytes.len();
-                sixng_core::atomic::write(&file, bytes)?;
-                hair_report = json!({"file": file, "bytes": size, "pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
             }
             if results.len() == 1 {
                 let mut r = results.pop().unwrap();
