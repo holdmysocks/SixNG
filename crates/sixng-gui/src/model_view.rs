@@ -1301,6 +1301,8 @@ pub struct Hair {
     pub wind_speed: f32,
     pub wind_yaw_deg: f32,
     pub turbulence: f32,
+    /// Rotating-frame turntable spin rate (rad/s) for live centrifugal flare & whip.
+    pub turntable_spin: f32,
     /// Deterministic CLI step count (`--hair-sim-steps N`); 0 = continuous live clock.
     pub sim_steps_target: u32,
     pub sim_steps_done: u32,
@@ -1374,6 +1376,7 @@ impl Default for Hair {
             wind_speed: 0.0,
             wind_yaw_deg: 0.0,
             turbulence: 1.0,
+            turntable_spin: 0.0,
             sim_steps_target: 0,
             sim_steps_done: 0,
             physics_reset: false,
@@ -2326,6 +2329,8 @@ impl ModelView {
                     });
                     ui.add(egui::Slider::new(&mut self.hair.wind_speed, 0.0..=25.0).text("wind (m/s)"));
                     ui.add(egui::Slider::new(&mut self.hair.wind_yaw_deg, 0.0..=360.0).text("wind angle (°)"));
+                    ui.add(egui::Slider::new(&mut self.hair.turntable_spin, -8.0..=8.0).text("spin inertia (rad/s)"))
+                        .on_hover_text("Rotating-frame turntable angular velocity (centrifugal flare, Coriolis swirl, Euler whip, and rotational air drag).");
                     if sim_count == 0 && !self.hair.loading && total_count > 0 {
                         ui.label(egui::RichText::new("None of the currently shown grooms store simulation data (SimData).").weak().small());
                     }
@@ -6323,13 +6328,19 @@ impl ModelView {
                     .and_then(|l| l.look.as_ref())
                     .and_then(|lk| lk.hair.iter().find_map(|h| sixng_core::hairtables::resolve_bound_modifier(t, &h.placeholder)))
             });
-            let live_col = self.hair.bounds.as_ref().map(|b| b.evaluate_with_modifier(&skin_rage, bound_mod));
+            let at_bind = skin_rage.iter().all(|m| m.abs_diff_eq(Mat4::IDENTITY, 1e-4));
+            let live_col = if at_bind && bound_mod.is_none() && self.hair.collide.is_some() {
+                None
+            } else {
+                self.hair.bounds.as_ref().map(|b| b.evaluate_with_modifier(&skin_rage, bound_mod))
+            };
             let col_ref = live_col.as_ref().or(self.hair.collide.as_deref());
             let base_cfg = sixng_core::hairsim::HairSimConfig {
                 context: self.hair.physics_context,
                 wind_speed: self.hair.wind_speed,
                 wind_yaw_deg: self.hair.wind_yaw_deg,
                 turbulence: self.hair.turbulence,
+                turntable_yaw_rate: self.hair.turntable_spin,
                 ..Default::default()
             };
 

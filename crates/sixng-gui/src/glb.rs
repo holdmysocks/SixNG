@@ -6,6 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
@@ -353,6 +354,105 @@ pub struct Material {
     /// (`ped_standard_muv_alpha`) and retail vehicle glass / polycarbonate
     /// lamp lenses (`standard_vehicle_glass*`, `standard_vehicle_alpha*`).
     pub glass: Option<sixng_core::matlib::Transmission>,
+}
+
+/// Per-material glTF 2.0 PBR extension values (`KHR_materials_sheen`,
+/// `KHR_materials_iridescence`, `KHR_materials_anisotropy`) parsed from loaded
+/// GLBs for live Model Viewer retail shading (e.g. iridescent bird plumage,
+/// `ped_standard_animal` `animalsheencolor` + `anisotex` feathers) without
+/// altering [`Material`]'s struct layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MaterialPbrExt {
+    pub sheen_color: Option<[f32; 3]>,
+    pub sheen_roughness: Option<f32>,
+    pub iridescence_ior: Option<f32>,
+    pub iridescence_thickness_um: Option<f32>,
+    pub anisotropy: Option<f32>,
+}
+
+impl MaterialPbrExt {
+    fn is_empty(&self) -> bool {
+        self.sheen_color.is_none()
+            && self.sheen_roughness.is_none()
+            && self.iridescence_ior.is_none()
+            && self.iridescence_thickness_um.is_none()
+            && self.anisotropy.is_none()
+    }
+}
+
+fn pbr_ext_store() -> &'static Mutex<HashMap<u64, MaterialPbrExt>> {
+    static STORE: OnceLock<Mutex<HashMap<u64, MaterialPbrExt>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pbr_ext_key(name: &str, shader_hash: &str, slots: &[Slot]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h = (*h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        *h = (*h ^ 0xff).wrapping_mul(0x100_0000_01b3);
+    };
+    mix(&mut h, name.as_bytes());
+    mix(&mut h, shader_hash.as_bytes());
+    for s in slots.iter().take(4) {
+        mix(&mut h, s.param_hash.as_bytes());
+        mix(&mut h, s.hash.as_bytes());
+    }
+    h
+}
+
+pub fn parse_material_pbr_ext(m: &Value) -> Option<MaterialPbrExt> {
+    let ext = m.get("extensions")?.as_object()?;
+    let mut out = MaterialPbrExt::default();
+    if let Some(sh) = ext.get("KHR_materials_sheen").and_then(Value::as_object) {
+        if let Some(a) = sh.get("sheenColorFactor").and_then(Value::as_array).filter(|a| a.len() >= 3) {
+            let c = [
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(0.0) as f32,
+                a[2].as_f64().unwrap_or(0.0) as f32,
+            ];
+            if c.iter().all(|v| v.is_finite()) {
+                out.sheen_color = Some(c);
+            }
+        }
+        if let Some(r) = sh.get("sheenRoughnessFactor").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()) {
+            out.sheen_roughness = Some(r.clamp(0.05, 1.0));
+        }
+    }
+    if let Some(ir) = ext.get("KHR_materials_iridescence").and_then(Value::as_object) {
+        if let Some(ior) = ir.get("iridescenceIor").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()) {
+            out.iridescence_ior = Some(ior.clamp(1.05, 3.0));
+        }
+        if let Some(nm) = ir.get("iridescenceThicknessMaximum").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0) {
+            // glTF stores thickness in nanometres; shader `eval_iridescence` takes micrometres.
+            let um = if nm > 10.0 { nm / 1000.0 } else { nm };
+            out.iridescence_thickness_um = Some(um.clamp(0.05, 3.0));
+        }
+    }
+    if let Some(an) = ext.get("KHR_materials_anisotropy").and_then(Value::as_object) {
+        if let Some(s) = an.get("anisotropyStrength").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()) {
+            out.anisotropy = Some(s.clamp(0.0, 0.95));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn register_material_pbr_ext(mt: &Material, ext: MaterialPbrExt) {
+    if ext.is_empty() {
+        return;
+    }
+    let key = pbr_ext_key(&mt.name, &mt.shader_hash, &mt.slots);
+    let mut map = pbr_ext_store().lock().unwrap();
+    if map.len() >= 8192 {
+        map.clear();
+    }
+    map.insert(key, ext);
+}
+
+pub fn material_pbr_ext(mt: &Material) -> Option<MaterialPbrExt> {
+    let key = pbr_ext_key(&mt.name, &mt.shader_hash, &mt.slots);
+    pbr_ext_store().lock().unwrap().get(&key).copied()
 }
 
 /// Retail vehicle window shader hashes (`standard_vehicle_glass*` + `standard_vehicle_2lyr_alpha`).
@@ -1947,6 +2047,11 @@ fn load_materials_and_images(
             decal,
             glass: veh_glass,
         });
+        if let Some(pbr_ext) = parse_material_pbr_ext(&m) {
+            if let Some(mat) = materials.last() {
+                register_material_pbr_ext(mat, pbr_ext);
+            }
+        }
     }
     (images, materials)
 }

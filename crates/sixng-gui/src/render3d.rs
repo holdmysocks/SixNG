@@ -77,11 +77,13 @@ struct MatU {
     /// Retail PBR BRDF extension parameters (`pbr0`: Charlie sheen RGBA/rough,
     /// `pbr1`: [clearcoat, clearcoat_rough, irid_thickness_um, irid_ior],
     /// `pbr2`: [retroreflection, diffraction, custom_f0, eye_cornea_flags],
-    /// `pbr3`: [translucency, translucency_aniso, pom_height_scale, anim_emissive_mode]).
+    /// `pbr3`: [translucency, translucency_aniso, pom_height_scale, anim_emissive_mode],
+    /// `pbr4`: [anisotropy_strength, 0, 0, 0]).
     pbr0: [f32; 4],
     pbr1: [f32; 4],
     pbr2: [f32; 4],
     pbr3: [f32; 4],
+    pbr4: [f32; 4],
 }
 
 #[repr(C)]
@@ -3290,60 +3292,100 @@ fn default_material() -> glb::Material {
     }
 }
 
-/// Derive retail deferred PBR BRDF parameters (`pbr0..pbr3`) from the
+/// Derive retail deferred PBR BRDF parameters (`pbr0..pbr4`) from the
 /// material's shader hash via `sixng_core::material::classify()` (verified
-/// against `tiled_lighting_standard` `TL_PS_PBR_MATERIAL_*` models `0..29`).
-fn retail_pbr_params(shader_hash: &str) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+/// against `tiled_lighting_standard` `TL_PS_PBR_MATERIAL_*` models `0..29`),
+/// overridden by per-material glTF PBR extensions (`KHR_materials_sheen`,
+/// `KHR_materials_iridescence`, `KHR_materials_anisotropy`) when present.
+fn retail_pbr_params(mt: &glb::Material) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     let mut pbr0 = [0.0f32; 4];
     let mut pbr1 = [0.0f32; 4];
     let mut pbr2 = [0.0f32; 4];
     let mut pbr3 = [0.0f32; 4];
-    if shader_hash.is_empty() {
-        return (pbr0, pbr1, pbr2, pbr3);
-    }
-    let cls = sixng_core::material::classify(shader_hash, &[]);
-    let Some(id) = cls["shading_model"]["id"].as_u64() else {
-        return (pbr0, pbr1, pbr2, pbr3);
+    let mut pbr4 = [0.0f32; 4];
+    let ext = glb::material_pbr_ext(mt);
+    let id = if mt.shader_hash.is_empty() {
+        None
+    } else {
+        sixng_core::material::classify(&mt.shader_hash, &[])["shading_model"]["id"].as_u64()
     };
-    match id {
-        // CLEARCOAT / CLEARCOAT_ANISOTROPY / CLEARCOAT_GLINTS
-        1 | 13 | 17 => pbr1 = [1.0, 0.08, 0.0, 0.0],
-        // IRIDESCENCE (Belcour-Barla thin-film interference)
-        3 => pbr1 = [0.0, 0.0, 0.45, 1.38],
-        // TRANSLUCENCY (`trees_*`, `grass_*`, foliage: Henyey-Greenstein backlit SSS)
-        5 => pbr3 = [0.50, 0.55, 0.0, 0.0],
-        // SHEEN / SHEEN_ANISOTROPY (Estevez-Kulla Charlie microfiber sheen)
-        7 | 18 => pbr0 = [0.65, 0.65, 0.65, 0.55],
-        // RETROREFLECTION (license plates, road signs, reflectors)
-        9 => pbr2 = [0.85, 0.0, 0.0, 0.0],
-        // DIFFRACTION (Wyman-Sloan-Shirley CIE 1931 spectral grating)
-        11 => pbr2 = [0.0, 0.75, 0.0, 0.0],
-        // CLEARCOAT_DIFFRACTION
-        14 => {
-            pbr1 = [1.0, 0.08, 0.0, 0.0];
-            pbr2 = [0.0, 0.75, 0.0, 0.0];
+    if let Some(id) = id {
+        match id {
+            // CLEARCOAT / CLEARCOAT_GLINTS
+            1 | 17 => pbr1 = [1.0, 0.08, 0.0, 0.0],
+            // ANISOTROPY
+            2 => pbr4 = [0.5, 0.0, 0.0, 0.0],
+            // IRIDESCENCE (Belcour-Barla thin-film interference)
+            3 => pbr1 = [0.0, 0.0, 0.45, 1.38],
+            // TRANSLUCENCY (`trees_*`, `grass_*`, foliage: Henyey-Greenstein backlit SSS)
+            5 => pbr3 = [0.50, 0.55, 0.0, 0.0],
+            // SHEEN (Estevez-Kulla Charlie microfiber sheen)
+            7 => pbr0 = [0.65, 0.65, 0.65, 0.55],
+            // RETROREFLECTION (license plates, road signs, reflectors)
+            9 => pbr2 = [0.85, 0.0, 0.0, 0.0],
+            // DIFFRACTION (Wyman-Sloan-Shirley CIE 1931 spectral grating)
+            11 => pbr2 = [0.0, 0.75, 0.0, 0.0],
+            // CLEARCOAT_ANISOTROPY
+            13 => {
+                pbr1 = [1.0, 0.08, 0.0, 0.0];
+                pbr4 = [0.5, 0.0, 0.0, 0.0];
+            }
+            // CLEARCOAT_DIFFRACTION
+            14 => {
+                pbr1 = [1.0, 0.08, 0.0, 0.0];
+                pbr2 = [0.0, 0.75, 0.0, 0.0];
+            }
+            // CLEARCOAT_IRIDESCENCE
+            16 => pbr1 = [1.0, 0.08, 0.45, 1.38],
+            // SHEEN_ANISOTROPY
+            18 => {
+                pbr0 = [0.65, 0.65, 0.65, 0.55];
+                pbr4 = [0.5, 0.0, 0.0, 0.0];
+            }
+            // SHEEN_ANISOTROPY_SSS (`ped_standard_animal`): bird feathers carry
+            // per-material `animalsheencolor` + `anisotropyStrength`; mammals
+            // with `animalsheenblend == 0` omit `KHR_materials_sheen` so they
+            // keep backlit SSS without spurious chalky white sheen.
+            19 => {
+                pbr3 = [0.30, 0.35, 0.0, 0.0];
+            }
+            // SHEEN_IRIDESCENCE (`ped_standard_sheen_iridescence`, e.g. Indian
+            // Peafowl & Glossy Ibis): apply iridescence with per-material film
+            // thickness/IOR; only enable sheen when `KHR_materials_sheen` is set
+            // (or when no per-material iridescence override is present).
+            20 => {
+                if ext.is_none() {
+                    pbr0 = [0.65, 0.65, 0.65, 0.55];
+                }
+                pbr1 = [0.0, 0.0, 0.45, 1.38];
+            }
+            // EYE (`ped_standard_eye`: cornea F0=0.02504 IOR=1.376, Snell eta=1/1.33 + tear-film)
+            21 => pbr2 = [0.0, 0.0, 0.02504, 1.0],
+            // EYE_RETROREFLECTION (animal tapetum lucidum eyeshine + cornea)
+            22 => pbr2 = [0.65, 0.0, 0.02504, 1.0],
+            // TERRAIN_GLINTS_TRANSLUCENCY
+            27 => pbr3 = [0.35, 0.45, 0.0, 0.0],
+            _ => {}
         }
-        // CLEARCOAT_IRIDESCENCE
-        16 => pbr1 = [1.0, 0.08, 0.45, 1.38],
-        // SHEEN_ANISOTROPY_SSS (`ped_standard_animal`, velvet/cloth with backlit SSS)
-        19 => {
-            pbr0 = [0.65, 0.65, 0.65, 0.55];
-            pbr3 = [0.30, 0.35, 0.0, 0.0];
-        }
-        // SHEEN_IRIDESCENCE
-        20 => {
-            pbr0 = [0.65, 0.65, 0.65, 0.55];
-            pbr1 = [0.0, 0.0, 0.45, 1.38];
-        }
-        // EYE (`ped_standard_eye`: cornea F0=0.02504 IOR=1.376, Snell eta=1/1.33 + tear-film)
-        21 => pbr2 = [0.0, 0.0, 0.02504, 1.0],
-        // EYE_RETROREFLECTION (animal tapetum lucidum eyeshine + cornea)
-        22 => pbr2 = [0.65, 0.0, 0.02504, 1.0],
-        // TERRAIN_GLINTS_TRANSLUCENCY
-        27 => pbr3 = [0.35, 0.45, 0.0, 0.0],
-        _ => {}
     }
-    (pbr0, pbr1, pbr2, pbr3)
+    if let Some(ext) = ext {
+        if let Some(sc) = ext.sheen_color {
+            let sr = ext.sheen_roughness.unwrap_or(0.5).clamp(0.05, 1.0);
+            pbr0 = [sc[0], sc[1], sc[2], sr];
+        }
+        if let Some(um) = ext.iridescence_thickness_um {
+            pbr1[2] = um;
+            pbr1[3] = ext.iridescence_ior.unwrap_or(if pbr1[3] > 0.0 { pbr1[3] } else { 1.38 });
+        } else if let Some(ior) = ext.iridescence_ior {
+            if pbr1[2] > 0.0 {
+                pbr1[3] = ior;
+            }
+        }
+        if let Some(aniso) = ext.anisotropy {
+            pbr4[0] = aniso;
+        }
+    }
+    (pbr0, pbr1, pbr2, pbr3, pbr4)
 }
 
 fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
@@ -3429,7 +3471,7 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         | if mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x8000 } else { 0 }
         // bit 4: the game's dust and scratch mask is bound (binding 8)
         | if mt.dust_mask.is_some() && mt.wear_mask.is_some() && mt.ramp.is_some() && mt.emissive.is_none() { 0x10 } else { 0 };
-    let (pbr0, pbr1, pbr2, mut pbr3) = retail_pbr_params(&mt.shader_hash);
+    let (pbr0, pbr1, pbr2, mut pbr3, pbr4) = retail_pbr_params(mt);
     if is_pxm {
         pbr3[2] = 0.035;
     }
@@ -3474,6 +3516,7 @@ fn build_mat_uniform(mt: &glb::Material, base: [f32; 4]) -> MatU {
         pbr1,
         pbr2,
         pbr3,
+        pbr4,
     }
 }
 
@@ -6196,7 +6239,7 @@ mod cull_tests {
 
     #[test]
     fn build_mat_uniform_populates_wave3_pom_emissive_interior_and_translucency() {
-        assert_eq!(std::mem::size_of::<super::MatU>(), 208);
+        assert_eq!(std::mem::size_of::<super::MatU>(), 224);
         assert!(std::mem::size_of::<super::MatU>() as u64 <= super::MAT_STRIDE);
 
         // 1. Distance-adaptive POM (`standard_emissive_layer_pxm`, `c6524e8b`) with speculartex2 in wear_mask
@@ -6250,5 +6293,59 @@ mod cull_tests {
         tree.shader_hash = "255417c3".into();
         let tree_u = super::build_mat_uniform(&tree, [1.0; 4]);
         assert!(tree_u.pbr3[0] >= 0.45 && tree_u.pbr3[1] >= 0.5);
+    }
+
+    #[test]
+    fn build_mat_uniform_uses_per_material_bird_feather_pbr_extensions() {
+        assert!(std::mem::size_of::<super::MatU>() <= super::MAT_STRIDE as usize);
+        // 1. Indian Peafowl tail feather (`07a9e517`, 1.60 um @ IOR 1.22, no sheen)
+        let mut peafowl = super::default_material();
+        peafowl.name = "test_peafowl_tail_feather".into();
+        peafowl.shader_hash = "07a9e517".into();
+        crate::glb::register_material_pbr_ext(
+            &peafowl,
+            crate::glb::MaterialPbrExt {
+                iridescence_ior: Some(1.22),
+                iridescence_thickness_um: Some(1.60),
+                ..Default::default()
+            },
+        );
+        let pu = super::build_mat_uniform(&peafowl, [1.0; 4]);
+        assert!((pu.pbr1[2] - 1.60).abs() < 1e-4 && (pu.pbr1[3] - 1.22).abs() < 1e-4, "{:?}", pu.pbr1);
+        assert_eq!(pu.pbr0[3], 0.0, "peafowl clothsheenblend==0 should not emit chalky fallback sheen");
+
+        // 2. Bald Eagle feather (`295b85a9`, animalsheencolor blue + anisotropy 0.66)
+        let mut eagle = super::default_material();
+        eagle.name = "test_eagle_feather".into();
+        eagle.shader_hash = "295b85a9".into();
+        crate::glb::register_material_pbr_ext(
+            &eagle,
+            crate::glb::MaterialPbrExt {
+                sheen_color: Some([0.028, 0.145, 0.420]),
+                sheen_roughness: Some(0.45),
+                anisotropy: Some(0.66),
+                ..Default::default()
+            },
+        );
+        let eu = super::build_mat_uniform(&eagle, [1.0; 4]);
+        assert!((eu.pbr0[2] - 0.420).abs() < 1e-4 && (eu.pbr0[3] - 0.45).abs() < 1e-4);
+        assert!((eu.pbr4[0] - 0.66).abs() < 1e-4);
+        assert!(eu.pbr3[0] > 0.25);
+
+        // 3. Mammal coat (`295b85a9`, animalsheenblend==0 -> no spurious white sheen, no anisotropy)
+        let mut bear = super::default_material();
+        bear.name = "test_bear_body".into();
+        bear.shader_hash = "295b85a9".into();
+        let bu = super::build_mat_uniform(&bear, [1.0; 4]);
+        assert_eq!(bu.pbr0, [0.0; 4]);
+        assert_eq!(bu.pbr4[0], 0.0);
+        assert!(bu.pbr3[0] > 0.25);
+
+        // 4. Brushed anisotropic shader (`7d49797c`, ID 2) gets default 0.5 anisotropy
+        let mut aniso = super::default_material();
+        aniso.name = "test_brushed_metal".into();
+        aniso.shader_hash = "7d49797c".into();
+        let au = super::build_mat_uniform(&aniso, [1.0; 4]);
+        assert!((au.pbr4[0] - 0.5).abs() < 1e-4);
     }
 }

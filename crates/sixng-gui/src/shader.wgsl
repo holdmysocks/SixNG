@@ -32,6 +32,7 @@ struct Mat {
     pbr1: vec4<f32>,      // x clearcoat factor, y clearcoat roughness, z thin-film thickness (um), w thin-film IOR
     pbr2: vec4<f32>,      // x retroreflection, y diffraction grating, z custom dielectric F0, w eye cornea refraction + tear-film
     pbr3: vec4<f32>,      // x translucency (ID 5/19/27), y translucency HG anisotropy g, z POM height scale, w animated emissive mode (1..3)
+    pbr4: vec4<f32>,      // x GGX anisotropy strength (ID 2/13/18/19 & KHR_materials_anisotropy, e.g. bird feathers)
 };
 
 // rows of the part ramp image: 256 each of the first layer's palette rows,
@@ -2952,22 +2953,23 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     let a2 = rough_spec * rough_spec * rough_spec * rough_spec;
     let dd = ndh * ndh * (a2 - 1.0) + 1.0;
     var D = a2 / (3.14159 * dd * dd);
-    // Anisotropy (brushed metal, carbon weave): the highlight is stretched
-    // across the surface's tangent and narrowed along it, and the mirror
-    // image of the surroundings is bent the same way.
+    // Anisotropy (brushed metal, carbon weave, bird feather barbs): the highlight
+    // is stretched across the surface's tangent and narrowed along it, and the
+    // mirror image of the surroundings is bent the same way.
     var n_env = n;
     let tan_len = length(i.tan.xyz);
-    if (fin.x > 0.0 && tan_len > 0.001) {
+    let aniso = clamp(max(fin.x, M.pbr4.x), 0.0, 0.95);
+    if (aniso > 0.0 && tan_len > 0.001) {
         let t = safe_norm(i.tan.xyz - nb * dot(nb, i.tan.xyz), tang);
         let b = cross(nb, t);
         let a = rough_spec * rough_spec;
-        let at = max(a * (1.0 + fin.x), 0.002);
-        let ab = max(a * (1.0 - fin.x), 0.002);
+        let at = max(a * (1.0 + aniso), 0.002);
+        let ab = max(a * (1.0 - aniso), 0.002);
         let th = dot(t, h) / at;
         let bh = dot(b, h) / ab;
         let ad = th * th + bh * bh + ndh * ndh;
         D = 1.0 / (3.14159 * at * ab * ad * ad);
-        n_env = safe_norm(mix(n, cross(cross(b, v), b), fin.x), n);
+        n_env = safe_norm(mix(n, cross(cross(b, v), b), aniso), n);
     }
     let k = (rough_spec + 1.0) * (rough_spec + 1.0) / 8.0;
     let G = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
@@ -3199,8 +3201,12 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         // strands: the fibre model on the strand's direction (the tangent)
         let tdir = normalize(i.tan.xyz);
         let sun = F.sun_col.rgb * F.sun_dir.w * 3.0;
-        let amb_h = sqrt(albedo) * 0.5 * (neutral(F.sky_top.rgb, 0.8) + neutral(F.sky_hor.rgb, 0.8) * 0.6) * 0.5 * F.misc.w;
-        col = hair_light(albedo, tdir, v, l, 0.33, 0.5) * sun * sh * ao_direct + amb_h * ao;
+        let ramped_fb = i.uv1.y > 0.5 && i.uv1.y <= 500.0;
+        let rough_fb = select(0.33, clamp(1.0 - i.uv0.x, 0.12, 0.85), ramped_fb);
+        let fill_fb = select(0.5, clamp(i.uv0.y, 0.15, 0.9), ramped_fb);
+        let depth_ao_fb = select(1.0, 0.65 + 0.35 * clamp(i.uv1.x, 0.0, 1.0), ramped_fb);
+        let amb_h = sqrt(albedo) * 0.5 * (neutral(F.sky_top.rgb, 0.8) + neutral(F.sky_hor.rgb, 0.8) * 0.6) * 0.5 * F.misc.w * depth_ao_fb;
+        col = hair_light(albedo, tdir, v, l, rough_fb, fill_fb) * sun * sh * ao_direct + amb_h * ao;
         // with the game's tables: its own light sum
         let dims = textureDimensions(t_hair_m);
         if (dims.x > 1u) {
