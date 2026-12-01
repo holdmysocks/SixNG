@@ -764,14 +764,32 @@ pub fn landing_gear_door_angles(components: &[serde_json::Value]) -> Option<Land
 
 /// `fSteeringLock` (case-sensitive joaat).
 const STEERING_LOCK: u32 = 0xd9cd_734b;
+/// `fSuspensionRaise` (case-sensitive joaat).
+const SUSPENSION_RAISE: u32 = 0xf413_4b36;
 
-/// The steering lock (radians, the largest angle of the steered wheels) of
-/// every handling record in the PSO files of `entries`: handling name hash
-/// -> (lock where the record has one, base record's name hash). A record
-/// without a lock takes its base's (`steering_lock`).
-pub fn steering_locks(archive: &std::path::Path, entries: &[&crate::scan::Entry]) -> HashMap<u32, (Option<f32>, u32)> {
+/// Per-handling-record fields joined into `vehicles.json` for Model Viewer
+/// parity: steering lock, stock suspension ride-height raise, and aircraft
+/// landing-gear door open angles (`LandingGearHandlingData` `5ed163ea`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HandlingSummary {
+    pub steer_lock: Option<f32>,
+    pub suspension_raise: Option<f32>,
+    pub gear_doors: Option<LandingGearDoorAngles>,
+    pub base: u32,
+}
+
+/// Extract `HandlingSummary` for every handling record in the PSO files of
+/// `entries`, keyed by handling name hash. Inherited fields follow `base` via
+/// [`handling_summary`].
+pub fn handling_summaries(archive: &std::path::Path, entries: &[&crate::scan::Entry]) -> HashMap<u32, HandlingSummary> {
     use rayon::prelude::*;
-    let (hn, hb, lock) = (crate::meta7a::field_name(HANDLING_NAME), crate::meta7a::field_name(HANDLING_BASE), crate::meta7a::field_name(STEERING_LOCK));
+    let (hn, hb, hc, lock, sraise) = (
+        crate::meta7a::field_name(HANDLING_NAME),
+        crate::meta7a::field_name(HANDLING_BASE),
+        crate::meta7a::field_name(HANDLING_COMPONENTS),
+        crate::meta7a::field_name(STEERING_LOCK),
+        crate::meta7a::field_name(SUSPENSION_RAISE),
+    );
     fn find(v: &serde_json::Value, key: &str) -> Option<f64> {
         match v {
             serde_json::Value::Object(o) => o.get(key).and_then(|x| x.as_f64()).or_else(|| o.values().find_map(|x| find(x, key))),
@@ -794,12 +812,59 @@ pub fn steering_locks(archive: &std::path::Path, entries: &[&crate::scan::Entry]
                     let Some(ob) = m.object(h, o, 0) else { continue };
                     let n = ob.get(&hn).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                     let b = ob.get(&hb).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                    v.push((n, (find(&ob, &lock).map(|x| x as f32), b)));
+                    let gear_doors = ob.get(&hc).and_then(|x| x.as_array()).and_then(|a| landing_gear_door_angles(a));
+                    v.push((
+                        n,
+                        HandlingSummary {
+                            steer_lock: find(&ob, &lock).map(|x| x as f32),
+                            suspension_raise: find(&ob, &sraise).map(|x| x as f32),
+                            gear_doors,
+                            base: b,
+                        },
+                    ));
                 }
             }
             Some(v)
         })
         .flatten()
+        .collect()
+}
+
+/// Resolve a handling name's summary fields, inheriting missing ones from its
+/// `base` chain (up to 8 hops).
+pub fn handling_summary(map: &HashMap<u32, HandlingSummary>, name: u32) -> Option<HandlingSummary> {
+    let mut out = *map.get(&name)?;
+    let mut n = out.base;
+    for _ in 0..8 {
+        if out.steer_lock.is_some() && out.suspension_raise.is_some() && out.gear_doors.is_some() {
+            break;
+        }
+        let Some(&b) = map.get(&n) else { break };
+        if out.steer_lock.is_none() {
+            out.steer_lock = b.steer_lock;
+        }
+        if out.suspension_raise.is_none() {
+            out.suspension_raise = b.suspension_raise;
+        }
+        if out.gear_doors.is_none() {
+            out.gear_doors = b.gear_doors;
+        }
+        if b.base == n || b.base == 0 {
+            break;
+        }
+        n = b.base;
+    }
+    Some(out)
+}
+
+/// The steering lock (radians, the largest angle of the steered wheels) of
+/// every handling record in the PSO files of `entries`: handling name hash
+/// -> (lock where the record has one, base record's name hash). A record
+/// without a lock takes its base's (`steering_lock`).
+pub fn steering_locks(archive: &std::path::Path, entries: &[&crate::scan::Entry]) -> HashMap<u32, (Option<f32>, u32)> {
+    handling_summaries(archive, entries)
+        .into_iter()
+        .map(|(k, v)| (k, (v.steer_lock, v.base)))
         .collect()
 }
 
@@ -1199,5 +1264,17 @@ mod tests {
         assert_eq!(arr[0]["bbbb0001"], 2);
         assert_eq!(arr[0]["bbbb0002"], 2.25);
         assert_eq!(arr[0]["bbbb0003"], "second_sso");
+    }
+
+    #[test]
+    fn handling_summary_inherits_missing_fields_from_base() {
+        let mut map = HashMap::new();
+        let base_doors = LandingGearDoorAngles { front: 1.57, rear: 2.0, rear2: 2.0, rear_mid: 1.8 };
+        map.insert(1, HandlingSummary { steer_lock: Some(0.65), suspension_raise: Some(0.04), gear_doors: Some(base_doors), base: 0 });
+        map.insert(2, HandlingSummary { steer_lock: Some(0.72), suspension_raise: None, gear_doors: None, base: 1 });
+        let s = handling_summary(&map, 2).expect("resolved");
+        assert_eq!(s.steer_lock, Some(0.72));
+        assert_eq!(s.suspension_raise, Some(0.04));
+        assert_eq!(s.gear_doors, Some(base_doors));
     }
 }

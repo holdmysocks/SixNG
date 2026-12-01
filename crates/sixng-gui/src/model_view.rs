@@ -804,6 +804,22 @@ pub struct ModelView {
     steer_wheel: Option<(usize, Vec3)>,
     /// How hot the brake discs glow, 0 (cold) to 1.
     pub brake_heat: f32,
+    /// Suspension ride height offset (metres, positive lifts body / lowers wheels;
+    /// initialized from `fSuspensionRaise` in `data.rpf` handling).
+    pub suspension_raise: f32,
+    /// Wheel camber angle in radians (negative = top of wheel tilted inward).
+    pub wheel_camber: f32,
+    /// Active rear spoiler / wing deployment, 0 (stowed) to 1 (deployed).
+    pub spoiler_deploy: f32,
+    /// Windshield wiper arm sweep, 0 (parked) to 1 (full sweep).
+    pub wiper_sweep: f32,
+    /// Exact retail `LandingGearHandlingData` (`5ed163ea`) open angles
+    /// `[front, rear, rear2, rear_mid]` in radians when available.
+    gear_door_angles: Option<[f32; 4]>,
+    /// Active rear spoiler / wing joints on non-aircraft vehicles: (joint, local +Y lift, local pitch axis).
+    spoiler_bones: Vec<(usize, Vec3, Vec3)>,
+    /// Windshield wiper joints: (joint, local sweep axis, direction sign).
+    wiper_bones: Vec<(usize, Vec3, f32)>,
     /// How far the side windows are rolled down, 0 (up) to 1.
     pub windows_down: f32,
     /// The window movers of the loaded model: joint index, the downward
@@ -1356,6 +1372,13 @@ impl ModelView {
             steer_lock_known: false,
             steer_wheel: None,
             brake_heat: 0.0,
+            suspension_raise: 0.0,
+            wheel_camber: 0.0,
+            spoiler_deploy: 0.0,
+            wiper_sweep: 0.0,
+            gear_door_angles: None,
+            spoiler_bones: Vec::new(),
+            wiper_bones: Vec::new(),
             windows_down: 0.0,
             window_movers: Vec::new(),
             window_tint: 0,
@@ -3987,6 +4010,11 @@ impl ModelView {
         self.steer_lock_known = lock.is_some();
         self.steer_lock = lock.unwrap_or(35f32.to_radians());
         self.steer = self.steer.clamp(-self.steer_lock, self.steer_lock);
+        self.suspension_raise = v.suspension_raise.filter(|r| r.is_finite()).unwrap_or(0.0).clamp(-0.15, 0.20);
+        self.gear_door_angles = v.landing_gear_doors;
+        if let (Some(l), Some(doors)) = (&self.loaded, self.gear_door_angles) {
+            apply_gear_door_angles(&mut self.gear, &l.model, doors);
+        }
         if self.wheel_auto {
             if let Some(f) = v.wheel_scale {
                 self.wheel_scale = f * WHEEL_FACTOR;
@@ -4263,6 +4291,8 @@ impl ModelView {
         let steers: Vec<Mat4> = spots.iter().map(|(bone, _, _)| self.gear_at(bone) * self.steer_at(bone)).collect();
         let wheel_spin = self.wheel_spin;
         let brake_heat = self.brake_heat.clamp(0.0, 1.0);
+        let sus_raise = self.suspension_raise;
+        let camber = self.wheel_camber;
         if let Some(ren) = &self.renderer {
             for (is_disc, on, g) in self.brakes.iter_mut() {
                 let inst: Vec<render3d::Instance> = spots
@@ -4272,8 +4302,10 @@ impl ModelView {
                     .map(|((bone, p, r), steer)| {
                         let right = bone.strip_prefix("wheel_").map(|s| s.starts_with('r')).unwrap_or(false);
                         let mirror = if right { Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) } else { Mat4::IDENTITY };
+                        let camb = if camber != 0.0 { Mat4::from_quat(Quat::from_rotation_z(if right { -camber } else { camber })) } else { Mat4::IDENTITY };
                         let spin = if *is_disc { Mat4::from_quat(Quat::from_rotation_x(wheel_spin)) } else { Mat4::IDENTITY };
-                        let mut inst = render3d::Instance::new(*steer * Mat4::from_translation(*p) * spin * mirror * Mat4::from_scale(Vec3::splat(r / 0.5)), false);
+                        let pos = Vec3::new(p.x, p.y - sus_raise, p.z);
+                        let mut inst = render3d::Instance::new(*steer * Mat4::from_translation(pos) * camb * spin * mirror * Mat4::from_scale(Vec3::splat(r / 0.5)), false);
                         if *is_disc {
                             // negative extra.z = brake heat (see the shader)
                             inst.extra[2] = -brake_heat;
@@ -4767,6 +4799,11 @@ impl ModelView {
                 self.window_movers = find_window_movers(&l.model);
                 self.air = find_air_parts(&l.model);
                 self.gear = find_gear(&l.model);
+                if let Some(doors) = self.gear_door_angles {
+                    apply_gear_door_angles(&mut self.gear, &l.model, doors);
+                }
+                self.spoiler_bones = if self.air.is_empty() { find_spoiler_bones(&l.model) } else { Vec::new() };
+                self.wiper_bones = find_wiper_bones(&l.model);
                 self.has_lamps = l.model.joints.iter().any(|j| self.lamps.kind(&j.name).is_some());
                 self.siren_dirty = true;
             }
@@ -4975,13 +5012,16 @@ impl ModelView {
         }
         let xs = self.wheel_xs.1.clone();
         // where the tyres touch the ground
+        let sus_raise = self.suspension_raise;
+        let camber = self.wheel_camber;
         if let Some((tr, _)) = tyre_size(&self.wheel_boxes).filter(|_| !self.wheels.is_empty()) {
             self.wheel_floor = mounts
                 .iter()
                 .enumerate()
                 .map(|(mi, (bone, p))| {
                     let sc = xs.get(mi).map_or(1.0, |x| x[1]) * if is_rear(bone) { self.wheel_scale_rear } else { self.wheel_scale };
-                    (self.gear_at(bone) * self.steer_at(bone)).transform_point3(*p).y - tr * sc
+                    let pos = Vec3::new(p.x, p.y - sus_raise, p.z);
+                    (self.gear_at(bone) * self.steer_at(bone)).transform_point3(pos).y - tr * sc
                 })
                 .reduce(f32::min);
         }
@@ -4999,6 +5039,11 @@ impl ModelView {
                 } else {
                     Mat4::IDENTITY
                 };
+                let camb = if camber != 0.0 {
+                    Mat4::from_quat(Quat::from_rotation_z(if right { -camber } else { camber }))
+                } else {
+                    Mat4::IDENTITY
+                };
                 let spin = Mat4::from_quat(Quat::from_rotation_x(self.wheel_spin));
                 let rear = is_rear(bone);
                 let [width, fit] = xs.get(mi).copied().unwrap_or([1.0, 1.0]);
@@ -5008,9 +5053,11 @@ impl ModelView {
                     } else {
                         self.wheel_scale
                     };
+                let pos = Vec3::new(p.x, p.y - sus_raise, p.z);
                 render3d::Instance::new(
                     self.gear_at(bone) * self.steer_at(bone)
-                        * Mat4::from_translation(*p)
+                        * Mat4::from_translation(pos)
+                        * camb
                         * spin
                         * mirror
                         * Mat4::from_scale(Vec3::new(sc * width, sc, sc)),
@@ -5179,6 +5226,30 @@ impl ModelView {
             if let Some(m) = m {
                 let m = swing.get(&p.joint).map_or(m, |s| *s * m);
                 swing.insert(p.joint, m);
+            }
+        }
+        // Active rear spoiler / deployable wing (`wing`, `spoiler`, `spoiler_1`).
+        if self.spoiler_deploy > 0.0 && !self.spoiler_bones.is_empty() {
+            let t = self.spoiler_deploy.clamp(0.0, 1.0);
+            for &(i, up, pitch_axis) in &self.spoiler_bones {
+                let lift = Mat4::from_translation(up * (0.12 * t));
+                let tilt = if pitch_axis != Vec3::ZERO {
+                    Mat4::from_quat(Quat::from_axis_angle(pitch_axis, (-14.0f32).to_radians() * t))
+                } else {
+                    Mat4::IDENTITY
+                };
+                let m = lift * tilt;
+                let m = swing.get(&i).map_or(m, |s| *s * m);
+                swing.insert(i, m);
+            }
+        }
+        // Windshield wipers (`wiper_arm_lf*`, `wiper_arm_rf*`).
+        if self.wiper_sweep > 0.0 && !self.wiper_bones.is_empty() {
+            let t = self.wiper_sweep.clamp(0.0, 1.0);
+            for &(i, axis, sign) in &self.wiper_bones {
+                let m = Mat4::from_quat(Quat::from_axis_angle(axis, sign * 75.0f32.to_radians() * t));
+                let m = swing.get(&i).map_or(m, |s| *s * m);
+                swing.insert(i, m);
             }
         }
         // characters: the pose turns its bones about the model's axes
@@ -6517,6 +6588,20 @@ impl ModelView {
                 ui.heading("Rig");
                 if caps.wheels {
                     ui.add(egui::Slider::new(&mut self.wheel_spin, -3.14..=3.14).text("wheel spin"));
+                    ui.add(egui::Slider::new(&mut self.suspension_raise, -0.12..=0.15).suffix(" m").text("ride height"))
+                        .on_hover_text("Suspension ride-height offset relative to the wheels (initialized from fSuspensionRaise in data.rpf handling). Negative lowers the chassis; positive lifts it.");
+                    let mut camb_deg = self.wheel_camber.to_degrees();
+                    ui.add(egui::Slider::new(&mut camb_deg, -10.0..=4.0).suffix("°").text("camber"))
+                        .on_hover_text("Wheel & brake camber angle (negative tilts the top of the wheels inward for lowered stance).");
+                    self.wheel_camber = camb_deg.to_radians();
+                }
+                if !self.spoiler_bones.is_empty() {
+                    ui.add(egui::Slider::new(&mut self.spoiler_deploy, 0.0..=1.0).text("active spoiler"))
+                        .on_hover_text("Deploys active rear aero wings/spoilers (wing / spoiler bones).");
+                }
+                if !self.wiper_bones.is_empty() {
+                    ui.add(egui::Slider::new(&mut self.wiper_sweep, 0.0..=1.0).text("wipers"))
+                        .on_hover_text("Sweeps windshield wiper arms (wiper_arm_lf / wiper_arm_rf).");
                 }
                 if caps.doors {
                     ui.add(egui::Slider::new(&mut self.door_open, 0.0..=1.3).text("doors open"));
@@ -6637,16 +6722,18 @@ impl ModelView {
                         ui.checkbox(&mut l.head, "head");
                         ui.checkbox(&mut l.high, "high beam");
                         ui.checkbox(&mut l.day, "daytime");
+                        ui.checkbox(&mut l.fog, "fog / aux");
                         ui.checkbox(&mut l.tail, "tail");
                         ui.checkbox(&mut l.brake, "brake");
                         ui.checkbox(&mut l.reverse, "reversing");
                         ui.checkbox(&mut l.left, "indicator left");
                         ui.checkbox(&mut l.right, "indicator right");
                         ui.checkbox(&mut l.hazard, "hazards");
-                        ui.checkbox(&mut l.interior, "interior");
+                        ui.checkbox(&mut l.interior, "interior / dash");
+                        ui.checkbox(&mut l.nav, "nav / taxi");
                     })
                     .response
-                    .on_hover_text("Lamps are found by their bones (headlight_l, taillight_l, brakelight_l, reversinglight_l, indicator_lf ... and the _glass bone of each lens). A lit lamp's reflector and lens glow in a fixed colour for its kind, and its LED mesh (standard_vehicle_emissive_animated_bones) shows its own colour map. How bright the game makes each lamp, and the light it casts, are not read from the files.");
+                    .on_hover_text("Lamps are found by their retail bones (headlight_*, foglight_*, auxlight_*, taillight*, platelight*, brakelight*/breaklight*, reversinglight*/reverselight*, indicator*/mirrorindicator*, dashglow*/dials/interiorlight*/doorlight*/bootlight*, navlight*/taxi*/neon*, plus *_glass lenses). A lit lamp glows in its retail light-set colour (or kind default), and LED meshes (standard_vehicle_emissive_animated_bones) light up their colour map.");
                 }
                 if !self.sirens.is_empty() {
                     let label = |i: usize, s: &[Siren]| if i == 0 { "off".to_string() } else { s[i - 1].label.clone() };
@@ -11088,12 +11175,76 @@ fn flash(ty: u32, phase: f64) -> f32 {
     if on { 1.0 } else { 0.0 }
 }
 
+/// Apply exact retail `LandingGearHandlingData` (`5ed163ea`) open angles
+/// `[front, rear, rear2, rear_mid]` (radians) to detected aircraft gear doors.
+fn apply_gear_door_angles(gear: &mut [GearPart], model: &glb::Model, doors: [f32; 4]) {
+    let [front, rear, rear2, rear_mid] = doors;
+    for g in gear.iter_mut().filter(|g| g.door && !g.hide) {
+        let Some(j) = model.joints.get(g.joint) else { continue };
+        let n = j.name.to_ascii_lowercase();
+        let a = if n.contains("_f") && !n.contains("_rf") && !n.contains("_lf") {
+            front
+        } else if n.contains("_rm") || n.contains("_lm") || n.contains("mid") {
+            if rear_mid > 0.02 { rear_mid } else { rear }
+        } else if n.contains("inner") || n.ends_with('2') {
+            if rear2 > 0.02 { rear2 } else { rear }
+        } else {
+            rear
+        };
+        if a > 0.02 && a < std::f32::consts::PI {
+            g.angle = a;
+        }
+    }
+}
+
+/// Active rear aero wing / deployable spoiler bones on ground vehicles.
+fn find_spoiler_bones(model: &glb::Model) -> Vec<(usize, Vec3, Vec3)> {
+    let mut out = Vec::new();
+    for (i, j) in model.joints.iter().enumerate() {
+        let n = j.name.to_ascii_lowercase();
+        if matches!(n.as_str(), "wing" | "spoiler" | "spoiler_1") {
+            let ibm = Mat4::from_cols_array(&j.ibm);
+            let up = ibm.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+            let pitch = ibm.transform_vector3(Vec3::X).normalize_or(Vec3::X);
+            out.push((i, up, pitch));
+        }
+    }
+    out
+}
+
+/// Windshield wiper arm bones (`wiper_arm_lf_mover` / `wiper_arm_rf_mover`, falling
+/// back to `wiper_arm_lf` / `wiper_arm_rf` when no `_mover` exists).
+fn find_wiper_bones(model: &glb::Model) -> Vec<(usize, Vec3, f32)> {
+    let has_movers = model.joints.iter().any(|j| {
+        let n = j.name.to_ascii_lowercase();
+        n == "wiper_arm_lf_mover" || n == "wiper_arm_rf_mover"
+    });
+    let mut out = Vec::new();
+    for (i, j) in model.joints.iter().enumerate() {
+        let n = j.name.to_ascii_lowercase();
+        let want = if has_movers {
+            n == "wiper_arm_lf_mover" || n == "wiper_arm_rf_mover"
+        } else {
+            n == "wiper_arm_lf" || n == "wiper_arm_rf"
+        };
+        if want {
+            // Windshield normal leans roughly upward-forward (+Y, -Z) in model space.
+            let axis = Mat4::from_cols_array(&j.ibm)
+                .transform_vector3(Vec3::new(0.0, 0.75, -0.66).normalize())
+                .normalize_or(Vec3::Y);
+            out.push((i, axis, 1.0));
+        }
+    }
+    out
+}
+
 /// Which vehicle lamps are on.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Lamps {
     pub head: bool,
     pub high: bool,
     pub day: bool,
+    pub fog: bool,
     pub tail: bool,
     pub brake: bool,
     pub reverse: bool,
@@ -11101,15 +11252,33 @@ pub struct Lamps {
     pub right: bool,
     pub hazard: bool,
     pub interior: bool,
+    pub nav: bool,
 }
 
 impl Lamps {
-    /// The switch a lamp bone belongs to: 0 head, 1 high beam, 2 daytime,
-    /// 3 tail (and number plate), 4 brake, 5 reversing, 6 left indicator,
-    /// 7 right indicator, 8 interior. The lens bone `<lamp>_glass` goes
-    /// with its lamp.
+    /// The switch a lamp bone belongs to:
+    /// 0 head, 1 high beam, 2 daytime, 3 tail, 4 brake (`brakelight*`/`breaklight*`),
+    /// 5 reversing (`reversinglight*`/`reverselight*`), 6 left indicator,
+    /// 7 right indicator, 8 interior / dashboard (`interiorlight*`/`dashglow*`/
+    /// `dials`/`doorlight*`/`bootlight*`/`baylight*`/`footlight*`/`shiftlight*`),
+    /// 9 fog / aux / search / landing, 10 license-plate light (`platelight*`),
+    /// 11 navigation / taxi / neon (`navlight*`/`taxi*`/`neon*`).
+    /// Housing/mount bones (`*case`, `*casing`, `*base`, `*_mnt`, `*_attach`,
+    /// `*_parent`) are excluded so only actual bulbs, reflectors, and lenses light.
     pub fn kind(&self, bone: &str) -> Option<u8> {
         let n = bone.to_ascii_lowercase();
+        if n.ends_with("case")
+            || n.ends_with("casing")
+            || n.ends_with("base")
+            || n.ends_with("_mnt")
+            || n.ends_with("_attach")
+            || n.ends_with("_parent")
+            || n.contains("case_")
+            || n.contains("casing_")
+            || n.contains("base_")
+        {
+            return None;
+        }
         let n = n.strip_suffix("_glass").unwrap_or(&n);
         Some(if n.starts_with("headlight_hi") {
             1
@@ -11117,18 +11286,47 @@ impl Lamps {
             0
         } else if n.starts_with("drlight") {
             2
-        } else if n.starts_with("taillight") || n.starts_with("platelight") {
+        } else if n.starts_with("foglight")
+            || n.starts_with("auxlight")
+            || n.starts_with("rooflight")
+            || n.starts_with("searchlight")
+            || n.starts_with("landinglight")
+        {
+            9
+        } else if n.starts_with("platelight") {
+            10
+        } else if n.starts_with("taillight") {
             3
-        } else if n.starts_with("brakelight") {
+        } else if n.starts_with("brakelight") || n.starts_with("breaklight") {
             4
-        } else if n.starts_with("reversinglight") {
+        } else if n.starts_with("reversinglight") || n.starts_with("reverselight") {
             5
-        } else if n.starts_with("indicator_l") {
+        } else if n.starts_with("indicator_l")
+            || n.starts_with("indicatorglass_l")
+            || n.starts_with("mirrorindicator_l")
+        {
             6
-        } else if n.starts_with("indicator_r") {
+        } else if n.starts_with("indicator_r")
+            || n.starts_with("indicatorglass_r")
+            || n.starts_with("mirrorindicator_r")
+        {
             7
-        } else if n.starts_with("interiorlight") {
+        } else if n.starts_with("interiorlight")
+            || n.starts_with("linteriorlight")
+            || n.starts_with("intfixlights")
+            || n.starts_with("dashglow")
+            || n == "dials"
+            || n == "dial"
+            || n.starts_with("dialmov")
+            || n.starts_with("shiftlight")
+            || n.starts_with("footlight")
+            || n.starts_with("doorlight")
+            || n.starts_with("bootlight")
+            || n.starts_with("baylight")
+        {
             8
+        } else if n.starts_with("navlight") || n.starts_with("taxi") || n.starts_with("neon") {
+            11
         } else {
             return None;
         })
@@ -11136,11 +11334,12 @@ impl Lamps {
 
     /// Light of a lamp bone at time `t` (seconds): linear colour x
     /// intensity, None when it is off. Indicators blink at 1.5 Hz. The
-    /// colours here are fixed per kind (white, red, amber); the caller swaps
-    /// in the lamp's own colour where the vehicle data has one.
+    /// colours here are fixed per kind (white, red, amber, port/starboard);
+    /// the caller swaps in the lamp's own colour where the vehicle data has one.
     pub fn light(&self, bone: &str, t: f64) -> Option<[f32; 3]> {
         let blink = (t * 1.5).fract() < 0.5;
-        let (on, c) = match self.kind(bone)? {
+        let low = bone.to_ascii_lowercase();
+        let (on, c) = match self.kind(&low)? {
             0 => (self.head, [1.0, 0.95, 0.85]),
             1 => (self.high, [1.0, 0.97, 0.92]),
             2 => (self.day, [0.95, 0.97, 1.0]),
@@ -11149,17 +11348,55 @@ impl Lamps {
             5 => (self.reverse, [1.0, 1.0, 1.0]),
             6 => ((self.left || self.hazard) && blink, [1.0, 0.42, 0.02]),
             7 => ((self.right || self.hazard) && blink, [1.0, 0.42, 0.02]),
-            _ => (self.interior, [1.0, 0.9, 0.75]),
+            8 => {
+                let col = if low.starts_with("shiftlight") {
+                    [1.0, 0.22, 0.03]
+                } else if low.starts_with("dashglow") || low.starts_with("dial") {
+                    [0.85, 0.95, 1.0]
+                } else {
+                    [1.0, 0.9, 0.75]
+                };
+                (self.interior, col)
+            }
+            9 => (self.fog, [1.0, 0.94, 0.78]),
+            10 => (self.tail || self.head, [0.95, 0.92, 0.85]),
+            _ => {
+                let col = if low.starts_with("taxi") {
+                    [1.0, 0.72, 0.12]
+                } else if low.starts_with("neon") {
+                    [0.15, 0.85, 1.2]
+                } else if low.contains("_l") {
+                    [1.1, 0.04, 0.02] // port red
+                } else if low.contains("_r") {
+                    [0.04, 1.1, 0.08] // starboard green
+                } else {
+                    [1.0, 0.98, 0.92] // tail / strobe white
+                };
+                (self.nav, col)
+            }
         };
         // the lens passes a little less than the reflector shows
-        let k = if bone.to_ascii_lowercase().ends_with("_glass") { 0.7 } else { 1.0 };
+        let k = if low.ends_with("_glass") || low.contains("glass_") { 0.7 } else { 1.0 };
         on.then(|| [c[0] * k, c[1] * k, c[2] * k])
     }
 
-    /// From a list such as `head,tail,left` (the `--lights` flag).
+    /// From a list such as `head,fog,tail,left,interior,nav` (the `--lights` flag).
     pub fn parse(s: &str) -> Self {
         let has = |k: &str| s.split(',').any(|x| x.trim().eq_ignore_ascii_case(k));
-        Lamps { head: has("head"), high: has("high"), day: has("day"), tail: has("tail"), brake: has("brake"), reverse: has("reverse"), left: has("left"), right: has("right"), hazard: has("hazard"), interior: has("interior") }
+        Lamps {
+            head: has("head"),
+            high: has("high"),
+            day: has("day"),
+            fog: has("fog") || has("aux"),
+            tail: has("tail"),
+            brake: has("brake"),
+            reverse: has("reverse"),
+            left: has("left"),
+            right: has("right"),
+            hazard: has("hazard"),
+            interior: has("interior") || has("dash"),
+            nav: has("nav") || has("taxi") || has("neon"),
+        }
     }
 }
 
@@ -12534,4 +12771,41 @@ fn morph_vertices(me: &glb::Mesh, weights: &[(String, f32)]) -> Vec<glb::Vertex>
         }
     }
     v
+}
+
+#[cfg(test)]
+mod vehicle_lamp_tests {
+    use super::Lamps;
+
+    #[test]
+    fn retail_lamp_bones_classify_and_exclude_housings() {
+        let all = Lamps::parse("head,high,day,fog,tail,brake,reverse,left,right,interior,nav");
+        assert!(all.fog && all.interior && all.nav);
+        // Retail bones including Rockstar's `breaklight` typo, `foglight`, `dashglow`/`dials`,
+        // `platelight`, `mirrorindicator`, `bootlight`, and `navlight`.
+        assert_eq!(all.kind("foglight_lf"), Some(9));
+        assert_eq!(all.kind("foglight_rf_glass"), Some(9));
+        assert_eq!(all.kind("breaklight_lr_glass"), Some(4));
+        assert_eq!(all.kind("reverselight_l"), Some(5));
+        assert_eq!(all.kind("mirrorindicator_l"), Some(6));
+        assert_eq!(all.kind("indicatorglass_r"), Some(7));
+        assert_eq!(all.kind("dashglow"), Some(8));
+        assert_eq!(all.kind("dials"), Some(8));
+        assert_eq!(all.kind("bootlight_m_glass"), Some(8));
+        assert_eq!(all.kind("platelight"), Some(10));
+        assert_eq!(all.kind("navlight_l"), Some(11));
+        assert_eq!(all.kind("navlight_r"), Some(11));
+        // Housing / mount bones must never light up.
+        assert_eq!(all.kind("headlightcase_lf"), None);
+        assert_eq!(all.kind("foglightcase_rf"), None);
+        assert_eq!(all.kind("taillightcase_l"), None);
+        assert_eq!(all.kind("auxlightbase_1"), None);
+        // Platelight emits warm white (not red taillight), and port/starboard navlights emit red/green.
+        let pl = all.light("platelight", 0.0).unwrap();
+        assert!(pl[0] > 0.8 && pl[1] > 0.8 && pl[2] > 0.7, "platelight={pl:?}");
+        let port = all.light("navlight_l", 0.0).unwrap();
+        let stbd = all.light("navlight_r", 0.0).unwrap();
+        assert!(port[0] > 0.9 && port[1] < 0.1);
+        assert!(stbd[1] > 0.9 && stbd[0] < 0.1);
+    }
 }

@@ -21,6 +21,10 @@ struct Veh {
     #[serde(default)]
     steering_lock: Option<f32>,
     #[serde(default)]
+    suspension_raise: Option<f32>,
+    #[serde(default)]
+    landing_gear_doors: Option<[f32; 4]>,
+    #[serde(default)]
     records_from: Option<String>,
     #[serde(default)]
     display_name: Option<String>,
@@ -252,6 +256,10 @@ pub struct Vehicle {
     pub steer_wheel_mult: Option<f32>,
     /// `fSteeringLock` of the handling record (radians).
     pub steer_lock: Option<f32>,
+    /// `fSuspensionRaise` of the handling record (metres).
+    pub suspension_raise: Option<f32>,
+    /// `LandingGearHandlingData` (`5ed163ea`) open angles `[front, rear, rear2, rear_mid]` (radians).
+    pub landing_gear_doors: Option<[f32; 4]>,
     /// Light patterns (sirens, strobes).
     pub lights: Option<std::sync::Arc<Lights>>,
     /// The game's own name for the model, with its make ("Bravado '19 Buffalo").
@@ -486,6 +494,8 @@ fn load(game: &str, work: &str, path: &Path) -> anyhow::Result<HashMap<String, V
                 vtype,
                 steer_wheel_mult: sm,
                 steer_lock: v.steering_lock,
+                suspension_raise: v.suspension_raise,
+                landing_gear_doors: v.landing_gear_doors,
                 lights: v.lights.map(|l| {
                     let hex = |s: &str| u32::from_str_radix(s, 16).unwrap_or(0);
                     std::sync::Arc::new(Lights {

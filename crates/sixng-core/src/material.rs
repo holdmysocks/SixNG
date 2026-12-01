@@ -218,7 +218,7 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
     ("07fbe618", "weapon_standard", "opaque", "weapon single-layer PBR surface"),
     ("04fc9230", "weapon_standard_anisotropy", "opaque", "weapon anisotropic brushed metal (PBR model 2)"),
     ("4ae2829f", "weapon_standard_dirt", "opaque", "weapon surface with dirt layer"),
-    ("348b6795", "weapon_muv_alpha", "alpha", "weapon multi-UV forward-alpha surface"),
+    ("348b6795", "weapon_muv_alpha", "glass", "weapon optic / sight / flashlight lens glass (multi-UV alpha)"),
     // world LOD wetness & batched props
     ("d76ad078", "terrain_lod_grass_wetness", "opaque", "terrain LOD surface with grass noise and wetness"),
     ("31873a26", "terrain_lod_2lyr_grass_wetness", "opaque", "two-layer terrain LOD surface with grass noise and wetness"),
@@ -1990,5 +1990,12 @@ mod paint_tests {
         assert_eq!(classify("c18881f1", &[0, 0, 0, 0, 8, 0, 0, 0])["alpha_mode"], "MASK");
         assert_eq!(classify("5e1dcc16", &opaque)["shader"], "structure_lod_wetness");
         assert!(slot_role_in("5e1dcc16", "ffb38cd5").unwrap().contains("381999f3"));
+        // 7. Weapon optic lens (`weapon_muv_alpha`, 348b6795) exports as optical glass
+        let wopt = classify("348b6795", &alpha);
+        assert_eq!(wopt["shader"], "weapon_muv_alpha");
+        assert_eq!(wopt["class"], "glass");
+        let wopt_gltf = gltf_fields(&wopt, false);
+        assert_eq!(wopt_gltf["pbrMetallicRoughness"]["roughnessFactor"], 0.05);
+        assert!(wopt_gltf["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64().unwrap() < 0.5);
     }
 }

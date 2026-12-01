@@ -370,6 +370,56 @@ pub fn is_vehicle_plate_shader(hash: &str) -> bool {
     hash == "0b11a70e"
 }
 
+/// Retail weapon optic / scope / reticle / tactical flashlight glass shader hashes:
+/// `weapon_muv_alpha` (`348b6795`), `standard_alpha_looking_glass` (`706a491e`),
+/// and `standard_looking_glass_tube` (`9a1c2a40`).
+pub fn is_weapon_optic_shader(hash: &str) -> bool {
+    matches!(hash, "348b6795" | "706a491e" | "9a1c2a40")
+}
+
+/// Build the dual-source Beer-Lambert `Transmission` record for a retail weapon
+/// optic lens (`weapon_muv_alpha`, `standard_looking_glass_tube`) or etched
+/// scope reticle glass (`standard_alpha_looking_glass`).
+pub fn optic_glass_transmission(hash: &str) -> sixng_core::matlib::Transmission {
+    if hash == "706a491e" {
+        // `standard_alpha_looking_glass` (`w_at_optic_scopeinner_01_hi` 2K etched
+        // reticle crosshair): transparent optic pane (`a0 ~ 0`) with razor-sharp
+        // jet-black etched lines (`a0 = 1.0`, `opaque_from = 0.60`).
+        sixng_core::matlib::Transmission {
+            absorption: [22.0, 18.0, 20.0],
+            absorption_albedo: 0.0,
+            scattering: [0.0; 3],
+            scattering_albedo: 0.0,
+            thickness: 0.004,
+            thickness_mask: 0.0,
+            path_cap: 0.008,
+            anisotropy: 0.5,
+            back_front: -0.1,
+            alpha_divisor: 0.25,
+            opaque_from: 0.60,
+            profile: 0,
+        }
+    } else {
+        // `weapon_muv_alpha` (`348b6795`, red-dot/holo/scope/flashlight lenses) &
+        // `standard_looking_glass_tube` (`9a1c2a40`): clear optical glass with
+        // subtle blue-green anti-reflective coating tint (~91–96% transmission).
+        sixng_core::matlib::Transmission {
+            absorption: [32.0, 20.0, 14.0],
+            absorption_albedo: 0.0,
+            scattering: [0.0; 3],
+            scattering_albedo: 0.0,
+            thickness: 0.003,
+            thickness_mask: 0.0,
+            path_cap: 0.007,
+            anisotropy: 0.8,
+            back_front: -0.1,
+            alpha_divisor: 0.30,
+            opaque_from: 0.85,
+            profile: 0,
+        }
+    }
+}
+
 /// Build the dual-source Beer-Lambert `Transmission` record for a retail
 /// vehicle window or polycarbonate lamp lens.
 ///
@@ -1635,7 +1685,21 @@ fn load_materials_and_images(
             };
         let veh_win = is_vehicle_window_shader(shader_hash_str) && alpha_mode == "BLEND";
         let veh_lens = is_vehicle_lens_shader(shader_hash_str) && alpha_mode == "BLEND";
-        let veh_glass = (veh_win || veh_lens).then(|| vehicle_glass_transmission(veh_win, None));
+        let optic_lens = is_weapon_optic_shader(shader_hash_str) && alpha_mode == "BLEND";
+        // Cached pre-fix exports classified `weapon_muv_alpha` (`348b6795`) as opaque matte white
+        // `"alpha"`; upgrade untextured weapon optic lenses to tinted optical glass on load.
+        let (class, base_factor) = if shader_hash_str == "348b6795" && base.is_none() {
+            ("glass".to_string(), [0.08, 0.09, 0.1, 0.35])
+        } else {
+            (class, base_factor)
+        };
+        let veh_glass = if veh_win || veh_lens {
+            Some(vehicle_glass_transmission(veh_win, None))
+        } else if optic_lens {
+            Some(optic_glass_transmission(shader_hash_str))
+        } else {
+            None
+        };
         let emissive_scale = emissive_scale(&m);
         materials.push(Material {
             name: m["name"].as_str().unwrap_or("").into(),
@@ -2579,6 +2643,15 @@ mod merge_tests {
         assert!(is_vehicle_window_shader("fa9cc069"));
         assert!(is_vehicle_lens_shader("389206d1"));
         assert!(is_vehicle_plate_shader("0b11a70e"));
+        // Weapon optics: etched sniper reticle (706a491e) & AR optical lenses (348b6795, 9a1c2a40)
+        assert!(is_weapon_optic_shader("348b6795"));
+        assert!(is_weapon_optic_shader("706a491e"));
+        assert!(is_weapon_optic_shader("9a1c2a40"));
+        let ret = optic_glass_transmission("706a491e");
+        let ar = optic_glass_transmission("348b6795");
+        assert!(ret.opaque_from < ar.opaque_from);
+        let t_ar = (-ar.absorption[1] * ar.thickness).exp();
+        assert!(t_ar > 0.90, "optic AR lens should stay highly transparent: {t_ar}");
     }
 }
 

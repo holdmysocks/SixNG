@@ -796,21 +796,29 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
             m["make"] = json!(mk);
         }
     }
-    // The steering lock from the handling records (PSO files in data.rpf),
-    // joined by handlingId.
-    let locks = crate::names::work_dir()
+    // Steering lock, stock suspension raise, and aircraft landing-gear door
+    // angles from the handling records (PSO files in data.rpf), joined by handlingId.
+    let handlings = crate::names::work_dir()
         .and_then(|w| crate::scan::load_index(&crate::scan::index_path(&w.join("index"), "data.rpf")).ok())
         .map(|ix| {
             let sel: Vec<&Entry> = ix.entries.iter().filter(|e| e.kind == crate::classify::Kind::Pso).collect();
-            crate::pso::steering_locks(&crate::export::game_root(a).join("data.rpf"), &sel)
+            crate::pso::handling_summaries(&crate::export::game_root(a).join("data.rpf"), &sel)
         })
         .unwrap_or_default();
     let mut n_lock = 0;
     for (h, m) in models.iter_mut() {
         let hid = get(&m["model_info"], HANDLING_ID).and_then(|x| x.as_u64()).filter(|x| *x != 0).map_or(*h, |x| x as u32);
-        if let Some(l) = crate::pso::steering_lock(&locks, hid) {
-            n_lock += 1;
-            m["steering_lock"] = json!(l);
+        if let Some(hs) = crate::pso::handling_summary(&handlings, hid) {
+            if let Some(l) = hs.steer_lock {
+                n_lock += 1;
+                m["steering_lock"] = json!(l);
+            }
+            if let Some(sr) = hs.suspension_raise {
+                m["suspension_raise"] = json!(sr);
+            }
+            if let Some(gd) = hs.gear_doors {
+                m["landing_gear_doors"] = json!([gd.front, gd.rear, gd.rear2, gd.rear_mid]);
+            }
         }
     }
     // A model whose configurations, palettes, parts and liveries are filed
