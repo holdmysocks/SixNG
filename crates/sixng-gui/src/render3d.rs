@@ -3840,7 +3840,8 @@ impl Renderer3D {
         FrameU {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
-            cam_pos: cam.eye().extend(1.0).to_array(),
+            // w carries studio ground plane Y for Model Viewer local light pools (`fs_sky`)
+            cam_pos: cam.eye().extend(self.ground.map_or(0.0, |g| g.centre.y)).to_array(),
             sun_dir: look.sun_dir.extend(look.sun_intensity).to_array(),
             sun_col: [look.sun_col[0], look.sun_col[1], look.sun_col[2], look.bounce],
             sky_top,
@@ -5303,7 +5304,7 @@ impl Renderer3D {
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
-        let glow_b = (self.hdr && !self.glows.is_empty()).then(|| {
+        let glow_b = (!self.glows.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("glows"),
                 contents: bytemuck::cast_slice(&self.glows),

@@ -29,7 +29,15 @@ pub const RMA_ORDERS: [&str; 4] = [
     "R metal / G rough / B AO",
     "ignore packed",
 ];
-pub const FINISHES: [&str; 5] = ["metallic", "matte", "chrome", "gloss", "as stored"];
+pub const FINISHES: [&str; 7] = [
+    "metallic",
+    "matte",
+    "chrome",
+    "gloss",
+    "as stored",
+    "chameleon",
+    "satin",
+];
 /// `standard_vehicle_2lyr_wheel_inst`: the rim material of the shared wheels.
 const RIM_SHADER: &str = "_c5cdbdd2";
 
@@ -903,6 +911,9 @@ pub struct ModelView {
     /// Per joint of the loaded model: the colour of its lamp's light set
     /// (largest channel 1), where the vehicle data has one.
     lamp_rgb: Vec<Option<[f32; 3]>>,
+    /// Whether Model Viewer currently has active vehicle local lights / coronas
+    /// uploaded to [`Renderer3D`], so turning lamps off clears them once.
+    veh_lights_active: bool,
     /// Bonnet and boot opening (radians at the hinge).
     pub bonnet_open: f32,
     pub boot_open: f32,
@@ -1460,6 +1471,7 @@ impl ModelView {
             cfg_patterns: Vec::new(),
             siren_dirty: false,
             lamp_rgb: Vec::new(),
+            veh_lights_active: false,
             bonnet_open: 0.0,
             boot_open: 0.0,
             hinges: HashMap::new(),
@@ -5815,6 +5827,7 @@ impl ModelView {
                 self.siren = self.siren.min(self.sirens.len());
             }
         }
+        let mut lamp_emitters: Vec<ActiveLampEmitter> = Vec::new();
         if (self.has_lamps || !self.sirens.is_empty()) && !crate::METAL4_BUILD {
             let t = ctx.input(|i| i.time);
             if let Some(l) = &self.loaded {
@@ -5829,6 +5842,14 @@ impl ModelView {
                         m.x_axis.w = c[0];
                         m.y_axis.w = c[1];
                         m.z_axis.w = c[2];
+                        if let (Some(kind), Some(g)) = (self.lamps.kind(&j.name), globals.get(i)) {
+                            lamp_emitters.push(ActiveLampEmitter {
+                                kind,
+                                name: j.name.to_ascii_lowercase(),
+                                pos: g.w_axis.truncate(),
+                                rgb: c,
+                            });
+                        }
                     }
                 }
             }
@@ -5865,9 +5886,24 @@ impl ModelView {
                         }
                     };
                     if let (true, Some(m)) = (rgb[0].max(rgb[1]).max(rgb[2]) > 0.0, skin.get_mut(*ji)) {
-                        m.x_axis.w = col[0] * rgb[0];
-                        m.y_axis.w = col[1] * rgb[1];
-                        m.z_axis.w = col[2] * rgb[2];
+                        let out_rgb = [col[0] * rgb[0], col[1] * rgb[1], col[2] * rgb[2]];
+                        m.x_axis.w = out_rgb[0];
+                        m.y_axis.w = out_rgb[1];
+                        m.z_axis.w = out_rgb[2];
+                        if let Some(g) = globals.get(*ji) {
+                            let name = self
+                                .loaded
+                                .as_ref()
+                                .and_then(|l| l.model.joints.get(*ji))
+                                .map(|j| j.name.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            lamp_emitters.push(ActiveLampEmitter {
+                                kind: u8::MAX,
+                                name,
+                                pos: g.w_axis.truncate(),
+                                rgb: out_rgb,
+                            });
+                        }
                     }
                 }
             }
@@ -5894,11 +5930,38 @@ impl ModelView {
         });
         let (under, top) = self.lines(&globals);
         let settled = self.idle_for_shot();
+        let veh_light_ref = (!lamp_emitters.is_empty()).then(|| {
+            let veh_ctr = self
+                .loaded
+                .as_ref()
+                .map(|l| (Vec3::from(l.model.bbox[0]) + Vec3::from(l.model.bbox[1])) * 0.5)
+                .unwrap_or(Vec3::ZERO);
+            let ground_y = ground.map_or(
+                self.loaded.as_ref().map_or(0.0, |l| self.ground_y(l.model.bbox[0][1])),
+                |g| g.centre.y,
+            );
+            (veh_ctr, ground_y)
+        });
         let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
         if let Some(g) = &self.gpu {
             if !skin.is_empty() {
                 ren.set_joints(rs, g, &skin);
             }
+        }
+        if let Some((veh_ctr, ground_y)) = veh_light_ref {
+            let (gpu_lights, glows) = build_vehicle_lights(&lamp_emitters, veh_ctr, ground_y);
+            if !gpu_lights.is_empty() {
+                let (packed, grid) = crate::lights::pack(veh_ctr, &gpu_lights);
+                ren.set_lights(&rs.queue, &packed, &grid);
+            } else {
+                ren.set_lights(&rs.queue, &[], &[]);
+            }
+            ren.glows = glows;
+            self.veh_lights_active = true;
+        } else if self.veh_lights_active {
+            ren.set_lights(&rs.queue, &[], &[]);
+            ren.glows.clear();
+            self.veh_lights_active = false;
         }
         // face expression: combine manual Face panel weights with any active
         // clip's morph-weight animation (e.g. facial clips solved via FaceSolver
@@ -6621,7 +6684,7 @@ impl ModelView {
             });
             ui.add(egui::Slider::new(&mut self.look.pearl_amount, 0.0..=1.0).text("pearl amount"));
             egui::ComboBox::from_label("finish")
-                .selected_text(FINISHES[self.look.finish as usize])
+                .selected_text(FINISHES.get(self.look.finish as usize).copied().unwrap_or(FINISHES[0]))
                 .show_ui(ui, |ui| {
                     for (k, m) in FINISHES.iter().enumerate() {
                         if ui.selectable_value(&mut self.look.finish, k as u32, *m).clicked() {
@@ -12821,9 +12884,143 @@ fn morph_vertices(me: &glb::Mesh, weights: &[(String, f32)]) -> Vec<glb::Vertex>
     v
 }
 
+/// One active vehicle lamp or siren emitter in world space, consumed by
+/// [`build_vehicle_lights`] to populate Model Viewer local point lights and
+/// additive Gaussian coronas.
+struct ActiveLampEmitter {
+    /// Lamp kind from [`Lamps::kind`] (`0..=11`), or `u8::MAX` for an emergency siren.
+    kind: u8,
+    /// Lower-case bone name (used to deduplicate `*_glass` lens pairs).
+    name: String,
+    /// Posed world-space bone origin (m).
+    pos: Vec3,
+    /// Linear RGB emission colour × intensity.
+    rgb: [f32; 3],
+}
+
+/// Turn active vehicle lamp and siren bones into Model Viewer local lights
+/// (illuminating body panels and the studio floor) and Gaussian lens coronas.
+fn build_vehicle_lights(
+    emitters: &[ActiveLampEmitter],
+    veh_ctr: Vec3,
+    ground_y: f32,
+) -> (Vec<crate::lights::GpuLight>, Vec<crate::lights::Glow>) {
+    let mut lights = Vec::new();
+    let mut glows = Vec::new();
+    let mut non_glass: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for e in emitters {
+        if e.kind != u8::MAX && !e.name.ends_with("_glass") {
+            non_glass.insert(e.name.as_str());
+        }
+    }
+    let mut seen: std::collections::HashSet<(&str, u8)> = std::collections::HashSet::new();
+    for e in emitters {
+        let peak = e.rgb[0].max(e.rgb[1]).max(e.rgb[2]);
+        if peak <= 1e-4 {
+            continue;
+        }
+        if e.kind != u8::MAX {
+            let stem = e.name.strip_suffix("_glass").unwrap_or(e.name.as_str());
+            if e.name.ends_with("_glass") && non_glass.contains(stem) {
+                continue;
+            }
+            if !seen.insert((stem, e.kind)) {
+                continue;
+            }
+        }
+        let horiz = Vec3::new(e.pos.x - veh_ctr.x, 0.0, e.pos.z - veh_ctr.z);
+        let out = horiz.normalize_or_zero();
+        // RAGE/glTF vehicle front is -Z and rear is +Z, so signum(z - ctr.z)
+        // points cleanly forward for front lamps and backward for rear lamps.
+        let fwd_z = if (e.pos.z - veh_ctr.z).abs() > 0.15 {
+            (e.pos.z - veh_ctr.z).signum()
+        } else {
+            -1.0
+        };
+        let fwd = Vec3::new(0.0, 0.0, fwd_z);
+        let scale = |k: f32, fe: f32| [e.rgb[0] * k, e.rgb[1] * k, e.rgb[2] * k, fe];
+        let push_light = |lights: &mut Vec<crate::lights::GpuLight>, p: Vec3, range: f32, k: f32, fe: f32| {
+            lights.push(crate::lights::GpuLight {
+                pos_range: [p.x, p.y, p.z, range],
+                col_fe: scale(k, fe),
+            });
+        };
+        let push_glow = |glows: &mut Vec<crate::lights::Glow>, p: Vec3, w: f32| {
+            glows.push(crate::lights::Glow {
+                pos: [p.x, p.y, p.z, w],
+                col: [e.rgb[0], e.rgb[1], e.rgb[2], 1.0],
+            });
+        };
+
+        match e.kind {
+            // Headlight (0) & high beam (1): outer lens corona + near bumper fill + forward road beam pool.
+            0 | 1 => {
+                let high = e.kind == 1;
+                push_glow(&mut glows, e.pos + out * 0.10 + fwd * 0.04, if high { 0.32 } else { 0.22 });
+                push_light(&mut lights, e.pos + out * 0.22 + fwd * 0.14, 4.5, if high { 1.2 } else { 0.85 }, 2.4);
+                let beam_p = Vec3::new(e.pos.x + out.x * 0.35, ground_y + 0.75, e.pos.z + fwd_z * 2.6);
+                push_light(&mut lights, beam_p, if high { 10.0 } else { 7.5 }, if high { 2.2 } else { 1.45 }, 2.0);
+            }
+            // Daytime running lights (2).
+            2 => {
+                push_glow(&mut glows, e.pos + out * 0.08 + fwd * 0.03, 0.12);
+                push_light(&mut lights, e.pos + out * 0.18 + fwd * 0.08, 3.0, 0.45, 2.5);
+            }
+            // Fog / auxiliary / search / landing lights (9): low wide ground pool.
+            9 => {
+                push_glow(&mut glows, e.pos + out * 0.09 + fwd * 0.03, 0.16);
+                let pool_p = Vec3::new(e.pos.x + out.x * 0.25, ground_y + 0.50, e.pos.z + fwd_z * 1.45);
+                push_light(&mut lights, pool_p, 5.2, 0.90, 2.2);
+            }
+            // Taillight (3) & brake (4): red lens corona + tight rear bumper/asphalt glow.
+            3 | 4 => {
+                let brake = e.kind == 4;
+                push_glow(&mut glows, e.pos + out * 0.08 + fwd * 0.03, if brake { 0.19 } else { 0.12 });
+                let rear_p = Vec3::new(
+                    e.pos.x + out.x * 0.20,
+                    e.pos.y.max(ground_y + 0.50),
+                    e.pos.z + fwd_z * 0.45,
+                );
+                push_light(&mut lights, rear_p, if brake { 4.4 } else { 3.6 }, if brake { 0.85 } else { 0.55 }, 2.4);
+            }
+            // Reversing lights (5): crisp white rear floor pool.
+            5 => {
+                push_glow(&mut glows, e.pos + out * 0.08 + fwd * 0.03, 0.16);
+                let rev_p = Vec3::new(e.pos.x + out.x * 0.20, ground_y + 0.60, e.pos.z + fwd_z * 1.15);
+                push_light(&mut lights, rev_p, 5.0, 1.0, 2.2);
+            }
+            // Left / right indicators (6, 7): blinking amber corona + fender/ground wash.
+            6 | 7 => {
+                push_glow(&mut glows, e.pos + out * 0.09, 0.16);
+                push_light(&mut lights, e.pos + out * 0.24, 3.8, 0.80, 2.4);
+            }
+            // Interior / dashboard / footwell / boot (8): soft cabin fill, no exterior corona.
+            8 => {
+                push_light(&mut lights, e.pos + Vec3::new(0.0, 0.12, 0.0), 2.2, 0.40, 2.8);
+            }
+            // License plate light (10): tight downward plate & bumper illumination.
+            10 => {
+                push_light(&mut lights, e.pos + out * 0.06 - Vec3::Y * 0.06, 1.6, 0.35, 2.5);
+            }
+            // Navigation / taxi / neon (11).
+            11 => {
+                push_glow(&mut glows, e.pos + out * 0.08, 0.16);
+                push_light(&mut lights, e.pos + out * 0.20, 4.5, 0.90, 2.3);
+            }
+            // Emergency siren strobe (`u8::MAX`): bright lightbar corona + vivid roof/ground wash.
+            _ => {
+                push_glow(&mut glows, e.pos + out * 0.06 + Vec3::Y * 0.04, 0.28);
+                push_light(&mut lights, e.pos + out * 0.22 + Vec3::Y * 0.16, 8.0, 1.8, 2.0);
+            }
+        }
+    }
+    (lights, glows)
+}
+
 #[cfg(test)]
 mod vehicle_lamp_tests {
-    use super::Lamps;
+    use super::{build_vehicle_lights, ActiveLampEmitter, Lamps, FINISHES};
+    use glam::Vec3;
 
     #[test]
     fn retail_lamp_bones_classify_and_exclude_housings() {
@@ -12855,5 +13052,31 @@ mod vehicle_lamp_tests {
         let stbd = all.light("navlight_r", 0.0).unwrap();
         assert!(port[0] > 0.9 && port[1] < 0.1);
         assert!(stbd[1] > 0.9 && stbd[0] < 0.1);
+    }
+
+    #[test]
+    fn vehicle_lights_dedup_glass_project_beams_and_emit_sirens() {
+        assert_eq!(FINISHES[5], "chameleon");
+        assert_eq!(FINISHES[6], "satin");
+        let ctr = Vec3::new(0.0, 0.7, 0.0);
+        let emitters = vec![
+            ActiveLampEmitter { kind: 0, name: "headlight_l".into(), pos: Vec3::new(-0.7, 0.75, -2.1), rgb: [1.0, 0.95, 0.85] },
+            ActiveLampEmitter { kind: 0, name: "headlight_l_glass".into(), pos: Vec3::new(-0.7, 0.75, -2.12), rgb: [0.7, 0.66, 0.6] },
+            ActiveLampEmitter { kind: 4, name: "brakelight_r_glass".into(), pos: Vec3::new(0.7, 0.8, 2.2), rgb: [1.2, 0.04, 0.02] },
+            ActiveLampEmitter { kind: 8, name: "dashglow".into(), pos: Vec3::new(-0.3, 1.0, -0.4), rgb: [0.85, 0.95, 1.0] },
+            ActiveLampEmitter { kind: u8::MAX, name: "siren1".into(), pos: Vec3::new(-0.35, 1.65, 0.0), rgb: [0.05, 0.25, 1.2] },
+        ];
+        let (lights, glows) = build_vehicle_lights(&emitters, ctr, 0.0);
+        // headlight_l_glass must be deduplicated against headlight_l:
+        // expected glows = headlight_l (1) + brakelight_r_glass (1, no bulb bone) + siren1 (1) = 3 (no glow for dashglow).
+        assert_eq!(glows.len(), 3, "glows={glows:?}");
+        // expected lights = headlight_l (near + forward beam = 2) + brakelight_r_glass (1) + dashglow (1) + siren1 (1) = 5.
+        assert_eq!(lights.len(), 5, "lights={lights:?}");
+        // Forward headlight beam pool projects ahead along -Z well past the bumper (-2.1).
+        assert!(lights[1].pos_range[2] < -4.0, "beam_z={}", lights[1].pos_range[2]);
+        // Brake light projects behind along +Z past the rear bumper (+2.2).
+        assert!(lights[2].pos_range[2] > 2.5, "brake_z={}", lights[2].pos_range[2]);
+        // Siren light carries dominant blue channel on roof.
+        assert!(lights[4].col_fe[2] > lights[4].col_fe[0] * 10.0);
     }
 }

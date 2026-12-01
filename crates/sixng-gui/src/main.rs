@@ -2151,7 +2151,7 @@ impl App {
             m.fit_parts_once = Some(v.to_string());
         }
         if let Some(v) = c.u("finish") {
-            m.look.finish = v.min(4);
+            m.look.finish = v.min((model_view::FINISHES.len() - 1) as u32);
             m.finish_auto = false;
         }
         if let Some(v) = c.f("pearl") {

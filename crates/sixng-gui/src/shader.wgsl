@@ -849,7 +849,6 @@ const LIGHT_MAX_INTENSITY: f32 = 2500.0;
 // range reaches p: inverse square with RAGE `falloffExponent` (`col_fe.w`)
 // and smooth zero window at range.
 fn local_e(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    if (!hdr()) { return vec3(0.0); }
     let cells = LG[3];
     if (cells == 0u) { return vec3(0.0); }
     let o = vec2(bitcast<f32>(LG[0]), bitcast<f32>(LG[1]));
@@ -2286,6 +2285,8 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // the body paint's coat record (the vehicle's own finish only): clear
     // coat intensity and roughness, flake orientation
     var coat = vec3(0.0);
+    var fin = vec3(0.0);
+    var fin2 = vec3(0.0);
     if (painted) {
         albedo = F.paint1.rgb;
         if ((has & 16u) != 0u) { albedo = F.misc2.yzw; }
@@ -2293,6 +2294,18 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         else if (F.mode.z == 1u) { metal = 0.0; rough = 0.8; }
         else if (F.mode.z == 2u) { metal = 1.0; rough = 0.04; albedo = mix(vec3(0.95), albedo, 0.25); }
         else if (F.mode.z == 4u) { metal = F.misc3.w; rough = clamp(F.paint1.w, 0.04, 1.0); coat = F.jitter.xyz; }
+        else if (F.mode.z == 5u) {
+            // Chameleon / iridescent finish: Belcour-Barla spectral thin-film interference + deep clearcoat
+            metal = 0.72; rough = 0.16;
+            coat = vec3(1.0, 0.06, 0.02);
+            fin.z = 0.52;
+            fin2.z = 1.48;
+        }
+        else if (F.mode.z == 6u) {
+            // Satin metallic finish: softened clearcoat and medium-low roughness
+            metal = 0.35; rough = 0.34;
+            coat = vec3(0.45, 0.26, 0.0);
+        }
         else { metal = 0.0; rough = 0.12; }
         pearl = F.paint2.rgb * F.paint2.w;
     }
@@ -2302,8 +2315,6 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // anisotropy, y sheen intensity, z film thickness; fin2: x sheen fade,
     // y sheen reflectance, z film IOR.
     var flake_size = F.sky_top.w;
-    var fin = vec3(0.0);
-    var fin2 = vec3(0.0);
     var coat_row = -1;
     if ((M.flags.w & 16384u) != 0u) {
         if (painted) {
@@ -3265,9 +3276,18 @@ fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
         let cl = clouds_along(F.cam_pos.xyz, d, 1e9, CLOUD_STEPS, i.clip.xy);
         return vec4(safe_hdr((sky(d) * cl.a + cl.rgb) * SCN.v[0].x), 1.0);
     }
+    // Studio floor local-light bounce in Model Viewer (headlight beams, brake pools, flashing sirens).
+    var floor_lit = vec3(0.0);
+    if (d.y < -0.002 && LG[3] > 0u) {
+        let t_fl = (F.cam_pos.w - F.cam_pos.y) / d.y;
+        if (t_fl > 0.0 && t_fl < 60.0) {
+            let p_fl = F.cam_pos.xyz + d * t_fl;
+            floor_lit = local_e(p_fl, vec3(0.0, 1.0, 0.0)) * 0.26;
+        }
+    }
     if (viewer_sky()) {
         let sc = viewer_sky_scale();
-        var c = viewer_sky_rad(d, 0.0);
+        var c = viewer_sky_rad(d, 0.0) + floor_lit;
         if (d.y > -0.01) {
             let cl = clouds_along(vec3(0.0, 2.0, 0.0), d, 1e9, 24, i.clip.xy);
             let upper = (sky_radiance(d) + sky_discs(d)) * cl.a + cl.rgb;
@@ -3276,7 +3296,7 @@ fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
         }
         return vec4(aces(c * F.sky_hor.w), 1.0);
     }
-    return vec4(aces(sky(d) * F.sky_hor.w), 1.0);
+    return vec4(aces((sky(d) + floor_lit) * F.sky_hor.w), 1.0);
 }
 
 // ground shadow: real cast sun shadow (RT or shadow map) plus a subtle
@@ -3568,7 +3588,7 @@ fn fs_glow(i: GlowOut) -> @location(0) vec4<f32> {
     // each corona tone-mapped on its own (hue kept, brightest channel
     // eased towards GLOW_PEAK times the exposure's white), so its core
     // keeps the lamp's colour instead of clipping to white
-    let c = map_finish_added(l, i.world);
+    let c = select(l * F.sky_hor.w, map_finish_added(l, i.world), hdr());
     let m = max(max(c.r, c.g), max(c.b, 1e-6));
     let k = GLOW_PEAK * (1.0 - exp(-m / GLOW_PEAK)) / m;
     return vec4(c * k, 0.0);
