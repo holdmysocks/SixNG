@@ -280,6 +280,8 @@ pub struct Fabric {
     detail_pivot: f32,
     /// `roughnessmapblendmidtone` (`913f3671`): pivoted Overlay midpoint for `speculartex2.G`.
     rough_pivot: f32,
+    /// Preset-level `ped_standard_muv` seam-stitch parameters (`stitchesblendamount` + `stitchtint[0..=2]`).
+    pub stitches: matlib::StitchParams,
 }
 
 fn library_result(game: &Path) -> Result<&'static Library, String> {
@@ -356,6 +358,7 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
         lib.presets.get(&preset)?;
         let sc = |r: Option<f32>| r.map_or((0.0, 1.0), |r| r.sin_cos());
         let pwear = lib.preset_wear(preset);
+        let stitches = lib.stitches(preset);
         let mut subs = Vec::new();
         for s in 0..8 {
             let Some(c) = lib.colour(preset, s, 0) else {
@@ -439,6 +442,7 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 curv_pivot_lin: srgb_to_linear(pwear.curv_pivot),
                 detail_pivot: pwear.detail_pivot,
                 rough_pivot: pwear.roughness_pivot,
+                stitches,
             })
         })
     })();
@@ -933,6 +937,246 @@ pub fn bake(
     Some(Baked { w, h, px, mr_px, main })
 }
 
+/// Decoded shared `ped_standard_muv` seam-stitch atlas (`2048 × 128` RGBA8)
+/// from `textures.rpf`'s global graphics dictionary:
+/// - `diffuse` (`ped_stitches_d`): `R` = tint1 mask, `G` = thread greyscale,
+///   `B` = tint2 mask, `A` = coverage.
+/// - `ma` (`ped_stitches_ma`): `R` = metallic, `G` = roughness.
+/// - `normal` (`ped_stitches_n`): `R, G` = tangent-space normal (`127, 127` flat).
+pub struct StitchAtlas {
+    pub w: u32,
+    pub h: u32,
+    pub diffuse: Vec<u8>,
+    pub ma: Vec<u8>,
+    pub normal: Vec<u8>,
+}
+
+impl StitchAtlas {
+    fn sample_wrapped(px: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+        let (wf, hf) = (w as f32, h as f32);
+        let (x, y) = (u * wf - 0.5, v * hf - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (wi, hi) = (w as i64, h as i64);
+        let at = |dx: i64, dy: i64| -> [f32; 4] {
+            let ix = (x0 as i64 + dx).rem_euclid(wi) as usize;
+            let iy = (y0 as i64 + dy).rem_euclid(hi) as usize;
+            let o = (iy * w as usize + ix) * 4;
+            [px[o] as f32 / 255.0, px[o + 1] as f32 / 255.0, px[o + 2] as f32 / 255.0, px[o + 3] as f32 / 255.0]
+        };
+        let (a, b, c, d) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+        let (wx0, wx1, wy0, wy1) = (1.0 - fx, fx, 1.0 - fy, fy);
+        [0, 1, 2, 3].map(|k| (a[k] * wx0 + b[k] * wx1) * wy0 + (c[k] * wx0 + d[k] * wx1) * wy1)
+    }
+}
+
+/// Load and cache the shared `ped_stitches_d`, `ped_stitches_ma`, and
+/// `ped_stitches_n` atlas textures from `textures.rpf` (errors are not cached).
+pub fn stitch_atlas(game_root: &Path) -> Result<&'static StitchAtlas, String> {
+    static ATLAS: Mutex<Option<&'static StitchAtlas>> = Mutex::new(None);
+    let mut guard = ATLAS.lock().unwrap();
+    if let Some(a) = *guard {
+        return Ok(a);
+    }
+    let arc = game_root.join("textures.rpf");
+    let entries: Vec<crate::scan::Entry> = match crate::names::work_dir()
+        .map(|w| crate::scan::index_path(&w.join("index"), "textures.rpf"))
+        .and_then(|ixp| crate::scan::load_index(&ixp).ok())
+    {
+        Some(ix) => ix.entries.into_iter().filter(|e| e.rtype.as_deref() == Some("txd")).collect(),
+        None if arc.is_file() => crate::scan::scan_entries_in_memory(&arc, "textures.rpf")
+            .map_err(|e| format!("textures.rpf scan: {e}"))?
+            .into_iter()
+            .filter(|e| e.kind == crate::classify::Kind::RageObj)
+            .collect(),
+        None => return Err("textures.rpf not found or indexed".into()),
+    };
+    for e in &entries {
+        let Ok(sys) = crate::resource::Resource::load_sys(&arc, e) else { continue };
+        let infos = crate::texture::find_textures(&sys);
+        if !infos.iter().any(|t| t.name.eq_ignore_ascii_case("ped_stitches_d")) {
+            continue;
+        }
+        let Ok(r) = crate::resource::Resource::load(&arc, e) else { continue };
+        let full = crate::texture::find_textures(&r);
+        let find = |n: &str| full.iter().find(|t| t.name.eq_ignore_ascii_case(n));
+        let (Some(td), Some(tma), Some(tn)) = (find("ped_stitches_d"), find("ped_stitches_ma"), find("ped_stitches_n")) else {
+            continue;
+        };
+        if td.width == 0 || td.height == 0 || tma.width != td.width || tma.height != td.height || tn.width != td.width || tn.height != td.height {
+            continue;
+        }
+        let (Ok(diffuse), Ok(ma), Ok(normal)) = (
+            crate::texture::embedded_rgba(&r, td),
+            crate::texture::embedded_rgba(&r, tma),
+            crate::texture::embedded_rgba(&r, tn),
+        ) else {
+            continue;
+        };
+        let leaked: &'static StitchAtlas = Box::leak(Box::new(StitchAtlas { w: td.width, h: td.height, diffuse, ma, normal }));
+        *guard = Some(leaked);
+        return Ok(leaked);
+    }
+    Err("ped_stitches_d/ma/n not found in textures.rpf".into())
+}
+
+/// One garment triangle carrying both UV0 (garment texture) and UV2 (stitch atlas).
+#[derive(Debug, Clone, Copy)]
+pub struct StitchTri {
+    pub uv0: [[f32; 2]; 3],
+    pub uv2: [[f32; 2]; 3],
+}
+
+/// Composite `ped_standard_muv` seam stitches (`ped_stitches_d` / `ped_stitches_ma` /
+/// `ped_stitches_n` sampled on `TEXCOORD_2`) directly onto a garment's UV0
+/// `diffuse_px` (sRGB RGBA8), optional `mr_px` (glTF metallicRoughness RGBA8:
+/// `G` = roughness, `B` = metallic), and optional `normal_px` (tangent normal
+/// RGBA8 at its own resolution `(nw, nh)`).
+///
+/// Matches `ped_standard_muv`'s exact pixel-shader stitch blend:
+/// - `weight = clamp(params.blend * ped_stitches_d.A, 0, 1)`
+/// - `S = mix(g, grad(tint0, g), tint0.a)`, then `mix(S, grad(tint1, g), tint1.a * R)`
+///   and `mix(S, grad(tint2, g), tint2.a * B)` (each tint is a 3-stop gradient via [`matlib::stops`]).
+/// - `albedo = mix(albedo, S, weight)` in linear space, `metallic = mix(metallic, ma.R, weight)`,
+///   `roughness = mix(roughness, ma.G, weight)`, and RNM tangent normal blend.
+///
+/// Returns the number of UV0 texels painted with non-zero stitch coverage.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_stitches(
+    w: u32,
+    h: u32,
+    diffuse_px: &mut [u8],
+    mut mr_px: Option<&mut [u8]>,
+    mut normal_px: Option<(&mut [u8], u32, u32)>,
+    tris: &[StitchTri],
+    atlas: &StitchAtlas,
+    params: &matlib::StitchParams,
+) -> usize {
+    let blend = params.blend.clamp(0.0, 1.0);
+    if blend <= 0.0 || w == 0 || h == 0 || diffuse_px.len() < (w * h * 4) as usize || tris.is_empty() {
+        return 0;
+    }
+    let tints: [Option<([[f32; 3]; 3], f32)>; 3] = params.tints.map(|c| {
+        c.filter(|x| x[3] > 0).map(|x| (matlib::stops([x[0], x[1], x[2]]), x[3] as f32 / 255.0))
+    });
+    let n = (w * h) as usize;
+    // Rasterize only seam triangles (skip non-seam triangles whose UV2 is collapsed to a point).
+    let mut uv2_map: Vec<[f32; 2]> = vec![[f32::NAN; 2]; n];
+    let mut any_seam = false;
+    for t in tris {
+        let u2_span = t.uv2.iter().map(|q| q[0]).fold(f32::MIN, f32::max) - t.uv2.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+        let v2_span = t.uv2.iter().map(|q| q[1]).fold(f32::MIN, f32::max) - t.uv2.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+        if !u2_span.is_finite() || !v2_span.is_finite() || (u2_span.abs() < 1e-4 && v2_span.abs() < 1e-4) {
+            continue;
+        }
+        let p = t.uv0.map(|q| [q[0] * w as f32, q[1] * h as f32]);
+        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if area.abs() < 1e-6 || !area.is_finite() {
+            continue;
+        }
+        let (x0, x1) = (p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor() as i64, p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil() as i64);
+        let (y0, y1) = (p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor() as i64, p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil() as i64);
+        if (x1 - x0) > 4 * w as i64 || (y1 - y0) > 4 * h as i64 {
+            continue;
+        }
+        let eps = 0.5 / area.abs().sqrt().max(1.0);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let q = [x as f32 + 0.5, y as f32 + 0.5];
+                let b1 = ((q[0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (q[1] - p[0][1])) / area;
+                let b2 = ((p[1][0] - p[0][0]) * (q[1] - p[0][1]) - (q[0] - p[0][0]) * (p[1][1] - p[0][1])) / area;
+                if b1 < -eps || b2 < -eps || b1 + b2 > 1.0 + eps {
+                    continue;
+                }
+                let k = (y.rem_euclid(h as i64) * w as i64 + x.rem_euclid(w as i64)) as usize;
+                uv2_map[k] = [0, 1].map(|i| t.uv2[0][i] + (t.uv2[1][i] - t.uv2[0][i]) * b1 + (t.uv2[2][i] - t.uv2[0][i]) * b2);
+                any_seam = true;
+            }
+        }
+    }
+    if !any_seam {
+        return 0;
+    }
+
+    let mut painted = 0usize;
+    let mr_valid = mr_px.as_ref().is_some_and(|m| m.len() >= n * 4);
+    for k in 0..n {
+        let [u2, v2] = uv2_map[k];
+        if !u2.is_finite() || !v2.is_finite() {
+            continue;
+        }
+        let d = StitchAtlas::sample_wrapped(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
+        let weight = (blend * d[3]).clamp(0.0, 1.0);
+        if weight <= 1e-4 {
+            continue;
+        }
+        painted += 1;
+        // Thread colour: 3-stop gradient indexed by greyscale g (d[1]), then tint1 (d[0]) and tint2 (d[2]).
+        let g = d[1].clamp(0.0, 1.0);
+        let g_lin = srgb_to_linear(g);
+        let mut sc = if let Some((st0, a0)) = tints[0] {
+            let k0 = gradient(&st0, g);
+            [0, 1, 2].map(|i| g_lin * (1.0 - a0) + k0[i] * a0)
+        } else {
+            [g_lin; 3]
+        };
+        if let Some((st1, a1)) = tints[1] {
+            let t1 = (a1 * d[0]).clamp(0.0, 1.0);
+            let k1 = gradient(&st1, g);
+            sc = [0, 1, 2].map(|i| sc[i] + (k1[i] - sc[i]) * t1);
+        }
+        if let Some((st2, a2)) = tints[2] {
+            let t2 = (a2 * d[2]).clamp(0.0, 1.0);
+            let k2 = gradient(&st2, g);
+            sc = [0, 1, 2].map(|i| sc[i] + (k2[i] - sc[i]) * t2);
+        }
+        let o = k * 4;
+        for i in 0..3 {
+            let base = srgb_to_linear(diffuse_px[o + i] as f32 / 255.0);
+            diffuse_px[o + i] = (srgb(base + (sc[i] - base) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        if mr_valid {
+            let ma = StitchAtlas::sample_wrapped(&atlas.ma, atlas.w, atlas.h, u2, v2);
+            let mp = mr_px.as_deref_mut().unwrap();
+            let dst_r = mp[o + 1] as f32 / 255.0;
+            let dst_m = mp[o + 2] as f32 / 255.0;
+            // ped_stitches_ma: R = metallic -> glTF B; G = roughness -> glTF G.
+            mp[o + 1] = ((dst_r + (ma[1] - dst_r) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+            mp[o + 2] = ((dst_m + (ma[0] - dst_m) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+            mp[o + 3] = 255;
+        }
+    }
+
+    // Optional tangent-space normal composite at the normal map's own resolution `(nw, nh)`.
+    if let Some((npx, nw, nh)) = normal_px.as_mut() {
+        if *nw > 0 && *nh > 0 && npx.len() >= (*nw * *nh * 4) as usize {
+            for ny in 0..*nh {
+                let sy = (((ny as f32 + 0.5) / *nh as f32) * h as f32).floor().clamp(0.0, (h - 1) as f32) as usize;
+                for nx in 0..*nw {
+                    let sx = (((nx as f32 + 0.5) / *nw as f32) * w as f32).floor().clamp(0.0, (w - 1) as f32) as usize;
+                    let [u2, v2] = uv2_map[sy * w as usize + sx];
+                    if !u2.is_finite() || !v2.is_finite() {
+                        continue;
+                    }
+                    let d = StitchAtlas::sample_wrapped(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
+                    let weight = (blend * d[3]).clamp(0.0, 1.0);
+                    if weight <= 1e-4 {
+                        continue;
+                    }
+                    let sn = StitchAtlas::sample_wrapped(&atlas.normal, atlas.w, atlas.h, u2, v2);
+                    let o = (ny as usize * *nw as usize + nx as usize) * 4;
+                    let out = crate::peddeco::blend_normal_rnm([npx[o], npx[o + 1], npx[o + 2]], sn[0] * 2.0 - 1.0, sn[1] * 2.0 - 1.0, 1.0, weight, false);
+                    npx[o] = out[0];
+                    npx[o + 1] = out[1];
+                    npx[o + 2] = out[2];
+                    npx[o + 3] = 255;
+                }
+            }
+        }
+    }
+    painted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,6 +1220,7 @@ mod tests {
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
             rough_pivot: 0.5,
+            stitches: Default::default(),
         };
         // a 2 x 2 texture covered by two triangles; shade G 125 left, 250 right
         let shade: Vec<u8> = (0..4).flat_map(|k| [0, if k % 2 == 0 { 125 } else { 250 }, 0, 255]).collect();
@@ -1020,6 +1265,7 @@ mod tests {
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
             rough_pivot: 0.5,
+            stitches: Default::default(),
         };
         let tris = full_quad(0);
         // Neutral speculartex (R=0, G=128, B=128) leaves linear colour near `dark`
@@ -1058,6 +1304,7 @@ mod tests {
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
             rough_pivot: 0.5,
+            stitches: Default::default(),
         };
         let spec_neutral: Vec<u8> = (0..16).flat_map(|_| [0, 128, 128, 255]).collect();
         let b = bake(4, 4, &spec_neutral, Some((4, 4, &spec_neutral)), None, &full_quad(0), &fab, &|_, _| None, false, false).unwrap();
@@ -1134,6 +1381,7 @@ mod tests {
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
             rough_pivot: 0.5,
+            stitches: Default::default(),
         };
         let spec: Vec<u8> = (0..16).flat_map(|_| [0, 128, 128, 255]).collect();
         // Neutral speculartex2.G (~0.5) is identity at pivot 0.5: sub 0 stays r=0.30 (~77), m=0.90 (~230)
@@ -1207,6 +1455,7 @@ mod tests {
             curv_pivot_lin: srgb_to_linear(0.5),
             detail_pivot: 0.5,
             rough_pivot: 0.5,
+            stitches: Default::default(),
         };
         // speculartex.A = 102 (~0.4) on left half, 255 (1.0) on right half (4x4 texture)
         let mut spec = vec![0u8; 4 * 4 * 4];
@@ -1244,5 +1493,66 @@ mod tests {
         assert!(apply_hard_alpha_blend(0.4, 0.9) < 0.1);
         assert!(apply_hard_alpha_blend(0.6, 0.9) > 0.9);
         assert!((apply_hard_alpha_blend(0.5, 0.9) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bake_stitches_composites_three_tints_mr_and_normal_on_seams_only() {
+        // 4x4 synthetic stitch atlas:
+        // left half (u < 0.5): stitch with tint0 only (R=0, G=128, B=0, A=255), cloth thread (M=0, R=200), tilted +X normal
+        // right half (u >= 0.5): metallic stud with tint2 mask (R=0, G=128, B=255, A=255), metal (M=255, R=40), tilted +Y normal
+        let mut diff_a = vec![0u8; 4 * 4 * 4];
+        let mut ma_a = vec![0u8; 4 * 4 * 4];
+        let mut nrm_a = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let o = (y * 4 + x) * 4;
+                if x < 2 {
+                    diff_a[o..o + 4].copy_from_slice(&[0, 128, 0, 255]);
+                    ma_a[o..o + 4].copy_from_slice(&[0, 200, 0, 255]);
+                    nrm_a[o..o + 4].copy_from_slice(&[220, 128, 255, 255]);
+                } else {
+                    diff_a[o..o + 4].copy_from_slice(&[0, 128, 255, 255]);
+                    ma_a[o..o + 4].copy_from_slice(&[255, 40, 0, 255]);
+                    nrm_a[o..o + 4].copy_from_slice(&[128, 220, 255, 255]);
+                }
+            }
+        }
+        let atlas = StitchAtlas { w: 4, h: 4, diffuse: diff_a, ma: ma_a, normal: nrm_a };
+        let params = matlib::StitchParams {
+            blend: 1.0,
+            tints: [
+                Some([255, 200, 80, 255]), // gold denim stitch
+                None,
+                Some([200, 200, 210, 255]), // silver stud
+            ],
+        };
+        // Top half of UV0 (y < 4): active seam quad spanning atlas u=[0..1];
+        // Bottom half of UV0 (y >= 4): collapsed UV2 (resting non-seam triangles) -> must stay untouched!
+        let tris = vec![
+            StitchTri { uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 0.5]], uv2: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]] },
+            StitchTri { uv0: [[1.0, 0.0], [1.0, 0.5], [0.0, 0.5]], uv2: [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] },
+            StitchTri { uv0: [[0.0, 0.5], [1.0, 0.5], [0.0, 1.0]], uv2: [[0.1, 0.1], [0.1, 0.1], [0.1, 0.1]] },
+            StitchTri { uv0: [[1.0, 0.5], [1.0, 1.0], [0.0, 1.0]], uv2: [[0.1, 0.1], [0.1, 0.1], [0.1, 0.1]] },
+        ];
+        let mut diff = vec![20, 40, 120, 255].repeat(8 * 8); // denim blue base
+        let mut mr = vec![255, 240, 0, 255].repeat(8 * 8);
+        let mut nrm = vec![128, 128, 255, 255].repeat(8 * 8);
+        let painted = bake_stitches(8, 8, &mut diff, Some(&mut mr), Some((&mut nrm, 8, 8)), &tris, &atlas, &params);
+        assert_eq!(painted, 32, "only top-half seam texels painted");
+        // Left seam texel (x=1, y=1): gold thread (R > G > B), rough cloth (G~200, B~0), +X normal
+        let l = (1 * 8 + 1) * 4;
+        assert!(diff[l] > 200 && diff[l + 1] > 150 && diff[l + 2] < 120, "gold thread={:?}", &diff[l..l + 4]);
+        assert!((mr[l + 1] as i32 - 200).abs() <= 5 && mr[l + 2] <= 5, "thread mr={:?}", &mr[l..l + 4]);
+        assert!(nrm[l] > 180, "thread nrm={:?}", &nrm[l..l + 4]);
+        // Right seam texel (x=6, y=1): silver stud (high R/G/B), metallic (B~255, G~40), +Y normal
+        let r = (1 * 8 + 6) * 4;
+        assert!(diff[r] > 160 && diff[r + 2] > 160, "stud diff={:?}", &diff[r..r + 4]);
+        assert!(mr[r + 1] <= 50 && mr[r + 2] >= 240, "stud mr={:?}", &mr[r..r + 4]);
+        assert!(nrm[r + 1] > 180, "stud nrm={:?}", &nrm[r..r + 4]);
+        // Non-seam bottom texel (x=2, y=6): completely untouched denim blue + flat normal
+        let b = (6 * 8 + 2) * 4;
+        assert_eq!(&diff[b..b + 4], &[20, 40, 120, 255]);
+        assert_eq!(&mr[b..b + 4], &[255, 240, 0, 255]);
+        assert_eq!(&nrm[b..b + 4], &[128, 128, 255, 255]);
     }
 }

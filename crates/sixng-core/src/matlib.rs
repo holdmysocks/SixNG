@@ -168,6 +168,10 @@ pub const TILE_METALLIC: u32 = 0x6c75_b6b2;
 /// bit `0x10000` selects `tilematerialmap.B` instead of scalar `tilemetallic`.
 pub const TILE_FLAGS: u32 = 0x521a_cac3;
 pub const TILE_PRESET_FLAGS: u32 = 0x424e_c6e2;
+/// Clothing seam-stitch blend amount (`stitchesblendamount`, preset-level, default `1.0`).
+pub const STITCHES_BLEND: u32 = 0x22a0_3a4c;
+/// Clothing seam-stitch 3-channel tint colours (`stitchtint[0..=2]`, preset-level sRGB RGBA8).
+pub const STITCH_TINT: u32 = 0x1c85_bdf6;
 
 /// Index format version of [`Index`].
 pub const VERSION: u32 = 7;
@@ -330,6 +334,23 @@ pub struct PresetWear {
 impl Default for PresetWear {
     fn default() -> Self {
         Self { albedo_var: 0.0, curv_pivot: 0.5, detail_pivot: 0.5, roughness_pivot: 0.5 }
+    }
+}
+
+/// Preset-level `ped_standard_muv` seam-stitch parameters (`stitchesblendamount`
+/// + `stitchtint[0..=2]` sRGB RGBA8, composited over `TEXCOORD_2` from the shared
+/// `ped_stitches_d` / `ped_stitches_ma` / `ped_stitches_n` atlas).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StitchParams {
+    /// `stitchesblendamount` (`22a03a4c`, default `1.0`): overall stitch coverage multiplier.
+    pub blend: f32,
+    /// `stitchtint[0..=2]` (`1c85bdf6`, sRGB RGBA8; alpha 0 leaves that tint unused).
+    pub tints: [Option<[u8; 4]>; 3],
+}
+
+impl Default for StitchParams {
+    fn default() -> Self {
+        Self { blend: 1.0, tints: [None, None, None] }
     }
 }
 
@@ -582,6 +603,28 @@ impl Library {
             detail_pivot: pick_scalar(0x7d57_8005, 0.5),
             roughness_pivot: pick_scalar(ROUGHNESS_MAP_MIDTONE, 0.5),
         }
+    }
+
+    /// Preset-level `ped_standard_muv` seam-stitch parameters (`stitchesblendamount`
+    /// and `stitchtint[0..=2]`).
+    pub fn stitches(&self, preset: u32) -> StitchParams {
+        let Some(p) = self.presets.get(&preset) else { return StitchParams::default() };
+        let blend = p
+            .floats
+            .iter()
+            .find(|x| x.0 == STITCHES_BLEND && (x.1 == 0 || x.1 == 255) && x.2 == 255)
+            .map(|x| x.3)
+            .or_else(|| self.defaults.float(STITCHES_BLEND))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        let tint_at = |idx: u8| {
+            p.colours
+                .iter()
+                .find(|c| c.0 == STITCH_TINT && c.1 == idx && c.2 == 255)
+                .map(|c| rgba(c.3))
+                .filter(|c| c[3] > 0)
+        };
+        StitchParams { blend, tints: [tint_at(0), tint_at(1), tint_at(2)] }
     }
 
     /// Per-sub-material clothing roughness and metallic parameters (at wear = 0):
@@ -1334,5 +1377,24 @@ mod tests {
         assert!((layers[0].roughness_opacity - 0.8).abs() < 1e-6);
         assert!((layers[0].metallic - 1.0).abs() < 1e-6);
         assert!((layers[0].metallic_opacity - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stitches_resolves_blend_and_three_tints() {
+        assert_eq!(crate::meta7a::joaat("stitchesblendamount"), STITCHES_BLEND);
+        assert_eq!(crate::meta7a::joaat("stitchtint"), STITCH_TINT);
+        let mut lib = Library::default();
+        lib.defaults.floats.insert(format!("{STITCHES_BLEND:08x}"), 1.0);
+        let mut p = Record::default();
+        p.floats.push((STITCHES_BLEND, 255, 255, 0.65));
+        p.colours.push((STITCH_TINT, 0, 255, 0xff85_d1ff)); // RGBA = [0xff, 0xd1, 0x85, 0xff]
+        p.colours.push((STITCH_TINT, 1, 255, 0x001f_1d5d)); // alpha 0 -> ignored
+        p.colours.push((STITCH_TINT, 2, 255, 0xc0ba_baba)); // alpha 0xc0 -> kept
+        lib.presets.insert(0x42, p);
+        let st = lib.stitches(0x42);
+        assert!((st.blend - 0.65).abs() < 1e-6);
+        assert_eq!(st.tints[0], Some([0xff, 0xd1, 0x85, 0xff]));
+        assert_eq!(st.tints[1], None);
+        assert_eq!(st.tints[2], Some([0xba, 0xba, 0xba, 0xc0]));
     }
 }

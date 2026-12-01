@@ -1047,6 +1047,10 @@ pub const SEAM_WRAP: u32 = 0x20;
 /// normal lerp flag paired with [`CONST_NORMAL`] to flatten underlying fabric
 /// weave under smooth vinyl/screenprint decals.
 pub const NORMAL_LERP: u32 = 0x0000_0200;
+/// Layer flag (`ped_standard_muv` runtime overlay / garment prints): skip
+/// diffuse albedo blend (apply normal + spec/roughness only; resets skin
+/// cavity toward `0.494118` when coverage `w > 0.1`).
+pub const SKIP_ALBEDO: u32 = 0x0000_1000;
 /// Layer flag (`ped_standard_muv` runtime overlay / garment prints): replace
 /// base normal (`lerp(base_N, overlay_N, w)`) instead of additive/RNM detail
 /// normal blending.
@@ -1560,24 +1564,35 @@ pub fn bake_pbr_mapped(
         } else {
             l
         };
+        let skip_albedo = l.flags & SKIP_ALBEDO != 0;
         let const_diff = l.flags & CONST_DIFFUSE != 0;
         let tex = if const_diff {
             None
         } else {
-            let Some(t) = l.diffuse_texture().and_then(decal) else {
-                stats.skipped.missing += 1;
-                continue;
-            };
-            if !l.uses_ink() && t.is_mask() {
-                stats.skipped.uncoloured_masks += 1;
-                continue;
+            match l.diffuse_texture().and_then(decal) {
+                Some(t) => {
+                    if !skip_albedo && !l.uses_ink() && t.is_mask() {
+                        stats.skipped.uncoloured_masks += 1;
+                        continue;
+                    }
+                    Some(t)
+                }
+                None if skip_albedo => None,
+                None => {
+                    stats.skipped.missing += 1;
+                    continue;
+                }
             }
-            Some(t)
         };
-        let const_rgba = const_diff.then(|| {
+        let const_rgba = if const_diff {
             let c = l.const_diffuse_rgba();
-            (saturate([c[0], c[1], c[2]], l.saturation), c[3])
-        });
+            Some((saturate([c[0], c[1], c[2]], l.saturation), c[3]))
+        } else if skip_albedo && tex.is_none() {
+            // Normal/spec-only `SKIP_ALBEDO` layer with no diffuse coverage texture: full coverage inside clip/zone.
+            Some(([0.0; 3], 1.0))
+        } else {
+            None
+        };
         let (wrap_u, wrap_v) = (l.flags & WRAP_U != 0, l.flags & WRAP_V != 0);
         let dither = l.flags & STOCHASTIC_DITHER != 0;
         let skip_uv = l.flags & SKIP_UV_TRANSFORM != 0;
@@ -1646,39 +1661,41 @@ pub fn bake_pbr_mapped(
             Some(SampledPixel { u, v, du, dv, c, k })
         };
 
-        // Pass 1: diffuse + optional straight-alpha overlay at `(w, h)`.
-        let paint_row = |y: usize, row: &mut [u8], mut ov_row: Option<&mut [u8]>| {
-            for x in 0..w {
-                let Some(sp) = eval_at(x, y, w, h) else { continue };
-                let p = &mut row[4 * x..4 * x + 3];
-                for i in 0..3 {
-                    let s = srgb_to_lin(p[i] as f32 / 255.0);
-                    let d = blend.apply(s, sp.c[i].clamp(0.0, 1.0));
-                    p[i] = (lin_to_srgb(s + (d - s) * sp.k) * 255.0).round() as u8;
-                }
-                if let Some(or) = ov_row.as_deref_mut() {
-                    let op = &mut or[4 * x..4 * x + 4];
-                    let da = op[3] as f32 / 255.0;
-                    let oa = (sp.k + da * (1.0 - sp.k)).clamp(0.0, 1.0);
-                    if oa > 1e-6 {
-                        for i in 0..3 {
-                            let d_lin = srgb_to_lin(op[i] as f32 / 255.0);
-                            let out_lin = (sp.c[i].clamp(0.0, 1.0) * sp.k + d_lin * da * (1.0 - sp.k)) / oa;
-                            op[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
+        // Pass 1: diffuse + optional straight-alpha overlay at `(w, h)` (skipped when `SKIP_ALBEDO` is set).
+        if !skip_albedo {
+            let paint_row = |y: usize, row: &mut [u8], mut ov_row: Option<&mut [u8]>| {
+                for x in 0..w {
+                    let Some(sp) = eval_at(x, y, w, h) else { continue };
+                    let p = &mut row[4 * x..4 * x + 3];
+                    for i in 0..3 {
+                        let s = srgb_to_lin(p[i] as f32 / 255.0);
+                        let d = blend.apply(s, sp.c[i].clamp(0.0, 1.0));
+                        p[i] = (lin_to_srgb(s + (d - s) * sp.k) * 255.0).round() as u8;
+                    }
+                    if let Some(or) = ov_row.as_deref_mut() {
+                        let op = &mut or[4 * x..4 * x + 4];
+                        let da = op[3] as f32 / 255.0;
+                        let oa = (sp.k + da * (1.0 - sp.k)).clamp(0.0, 1.0);
+                        if oa > 1e-6 {
+                            for i in 0..3 {
+                                let d_lin = srgb_to_lin(op[i] as f32 / 255.0);
+                                let out_lin = (sp.c[i].clamp(0.0, 1.0) * sp.k + d_lin * da * (1.0 - sp.k)) / oa;
+                                op[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
+                            }
+                            op[3] = (oa * 255.0).round() as u8;
                         }
-                        op[3] = (oa * 255.0).round() as u8;
                     }
                 }
+            };
+            if let Some(ov_buf) = ov.as_deref_mut() {
+                skin.rgba.par_chunks_mut(4 * w).zip(ov_buf.par_chunks_mut(4 * w)).enumerate().for_each(|(y, (row, or))| {
+                    paint_row(y, row, Some(or));
+                });
+            } else {
+                skin.rgba.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
+                    paint_row(y, row, None);
+                });
             }
-        };
-        if let Some(ov_buf) = ov.as_deref_mut() {
-            skin.rgba.par_chunks_mut(4 * w).zip(ov_buf.par_chunks_mut(4 * w)).enumerate().for_each(|(y, (row, or))| {
-                paint_row(y, row, Some(or));
-            });
-        } else {
-            skin.rgba.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
-                paint_row(y, row, None);
-            });
         }
 
         // Pass 2: normal (`SV_Target1`) — RNM or replace at `normal`'s native size.
@@ -1745,11 +1762,14 @@ pub fn bake_pbr_mapped(
                             p[3] = 255;
                         } else {
                             // Skin/head speculartex: R = translucency, G = roughness, B = occlusion.
-                            // Preserve dst.B on CONST_SPEC artist layers that leave B = 0.
+                            // Preserve dst.B on CONST_SPEC artist layers that leave B = 0,
+                            // except `SKIP_ALBEDO` (`0x1000`) which resets cavity to 0.494118 (126/255) when w > 0.1.
                             p[0] = lerp_u8(p[0], s[0], sp.k);
                             p[1] = lerp_u8(p[1], s[1], sp.k);
                             if const_s.is_none() || s[2] > 0.0 {
                                 p[2] = lerp_u8(p[2], s[2], sp.k);
+                            } else if skip_albedo && sp.k > 0.1 {
+                                p[2] = 126;
                             }
                             p[3] = 255;
                         }
@@ -2578,5 +2598,49 @@ mod tests {
         assert!((g_nrm.rgba[0] as i32 - 128).abs() <= 2 && (g_nrm.rgba[1] as i32 - 128).abs() <= 2 && g_nrm.rgba[2] >= 253, "g_nrm={:?}", &g_nrm.rgba[..4]);
         // glTF MR: R preserved (255), G = 100 (roughness), B = 200 (metallic).
         assert_eq!(&g_mr.rgba[..4], &[255, 100, 200, 255]);
+    }
+
+    #[test]
+    fn skip_albedo_flag_preserves_diffuse_while_blending_normal_and_spec() {
+        let mask = std::sync::Arc::new(Image { w: 2, h: 2, rgba: vec![255, 255, 255, 255].repeat(4), srgb: true });
+        let decal = |h: u64| (h == 50).then(|| mask.clone());
+        let mut l = layer();
+        l.textures = vec![50];
+        l.flags = SKIP_ALBEDO | CONST_NORMAL | NORMAL_REPLACE | CONST_SPEC;
+        l.const_extra = [0xffff_80c0, 0xff00_32dc, 0, 0]; // tilted normal + R=220 metallic, G=50 roughness
+        let mut diff = Image { w: 2, h: 2, rgba: vec![42, 84, 126, 255].repeat(4), srgb: true };
+        let mut nrm = Image { w: 2, h: 2, rgba: vec![128, 128, 255, 255].repeat(4), srgb: false };
+        let mut mr = Image { w: 2, h: 2, rgba: vec![255, 230, 0, 255].repeat(4), srgb: false };
+        let mut skin_spec = Image { w: 2, h: 2, rgba: vec![20, 180, 240, 255].repeat(4), srgb: false };
+        let stats = bake_pbr_mapped(
+            &mut diff,
+            PbrTargets { overlay: None, normal: Some(&mut nrm), spec: Some(SpecTarget::GltfMetallicRoughness(&mut mr)), spec2: None },
+            &[(&l, None)],
+            &[],
+            &[],
+            &decal,
+            None,
+            Space::Part,
+        );
+        assert_eq!(stats.skipped, Skipped::default());
+        assert_eq!((stats.normal_layers, stats.spec_layers), (1, 1));
+        // Diffuse untouched by SKIP_ALBEDO (`0x1000`), even with mask-only diffuse texture.
+        assert_eq!(&diff.rgba[..4], &[42, 84, 126, 255]);
+        // Normal replaced & MR blended.
+        assert!(nrm.rgba[0] > 175, "nrm={:?}", &nrm.rgba[..4]);
+        assert_eq!(&mr.rgba[..4], &[255, 50, 220, 255]);
+
+        // On SkinSpec with CONST_SPEC B=0 and SKIP_ALBEDO, cavity resets to 126 (0.494118) when w > 0.1.
+        let _ = bake_pbr_mapped(
+            &mut diff,
+            PbrTargets { overlay: None, normal: None, spec: Some(SpecTarget::SkinSpec(&mut skin_spec)), spec2: None },
+            &[(&l, None)],
+            &[],
+            &[],
+            &decal,
+            None,
+            Space::Part,
+        );
+        assert_eq!(skin_spec.rgba[2], 126);
     }
 }
