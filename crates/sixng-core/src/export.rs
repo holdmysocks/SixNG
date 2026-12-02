@@ -2418,10 +2418,20 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         &r.gfx[(b.gfx_off as usize).min(end)..end]
     };
     let skin = ped_skin(a, e, r, info, o, item);
-    // Ped heads: the face network's expression shape keys (`facegraph`).
+    // Ped heads: the face network's expression shape keys (`facegraph`),
+    // named from the head's paired ComputeScheme + Formula solver when present.
     let face_nets = match e.name.as_deref() {
         Some(n) if n.to_ascii_lowercase().contains("head") => crate::facegraph::nets_for_head(a, n),
         _ => Vec::new(),
+    };
+    let face_names: Option<Vec<String>> = if !face_nets.is_empty() {
+        e.name.as_deref().and_then(|n| {
+            crate::facegraph::solver_for_head(a, n, false)
+                .or_else(|| crate::facegraph::solver_for_head(a, n, true))
+                .map(|s| s.morph_names())
+        })
+    } else {
+        None
     };
     // Other ped parts: shape keys from the character's pose network, named
     // after the ped model (`facegraph::surface_map`); only parts whose
@@ -2436,7 +2446,10 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         let mut m = crate::drawable::decode_mesh(slice(g.vertex_buffer), h, slice(g.index_buffer));
         let stream8 = || h.sections.iter().find(|s| s.0 == 8 && s.2 == 0x8c).map(|s| slice(g.vertex_buffer).get(s.1 as usize..).unwrap_or(&[]));
         let morphs = if !face_nets.is_empty() {
-            stream8().and_then(|b| crate::facegraph::vertex_map(b, m.positions.len())).map(|map| crate::facegraph::morph_targets(&face_nets, &map)).unwrap_or_default()
+            stream8()
+                .and_then(|b| crate::facegraph::vertex_map(b, m.positions.len()))
+                .map(|map| crate::facegraph::morph_targets_named(&face_nets, &map, face_names.as_deref()))
+                .unwrap_or_default()
         } else if let Some(map) = (skin.geometry_map.contains_key(&gi) || m.joints.is_some()).then(stream8).flatten().and_then(|b| crate::facegraph::surface_map(b, m.positions.len())) {
             crate::facegraph::pose_targets(pose_nets_of(), &map)
         } else {

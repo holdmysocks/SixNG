@@ -600,7 +600,7 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
                         opt.morph_weights
                             .iter()
                             .rev()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&m.0))
+                            .find(|(k, _)| crate::facegraph::morph_name_matches(k, &m.0))
                             .map_or(0.0, |(_, w)| if w.is_finite() { *w } else { 0.0 })
                     })
                     .collect();
@@ -1496,6 +1496,18 @@ mod tests {
         assert_eq!(ws.len(), 2);
         assert!(ws[0].abs() < 1e-6);
         assert!((ws[1] - 0.65).abs() < 1e-5);
+
+        // Bare shorthand ("face_001") also matches named target ("face_001_r_innerbrow_raise")
+        let mut named_groups = groups.clone();
+        named_groups[0].prims[0].morphs[0].0 = "face_000_l_innerbrow_raise".into();
+        named_groups[0].prims[0].morphs[1].0 = "face_001_r_innerbrow_raise".into();
+        let glb_n = mesh_glb_with("m", &named_groups, &[], &[], json!({}), &opt_w);
+        let jlen_n = u32::from_le_bytes(glb_n[12..16].try_into().unwrap()) as usize;
+        let doc_n: Value = serde_json::from_slice(&glb_n[20..20 + jlen_n]).unwrap();
+        let ws_n: Vec<f64> = doc_n["meshes"][0]["weights"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(ws_n.len(), 2);
+        assert!(ws_n[0].abs() < 1e-6);
+        assert!((ws_n[1] - 0.65).abs() < 1e-5);
     }
 
     #[test]

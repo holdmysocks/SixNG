@@ -355,7 +355,7 @@ pub fn bake_expr_into_groups(groups: &mut [NodeGroup], expr: &[(String, f32)]) -
                     let w = expr
                         .iter()
                         .rev()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(&m.0))
+                        .find(|(k, _)| crate::facegraph::morph_name_matches(k, &m.0))
                         .map(|(_, w)| *w)?;
                     (w.is_finite() && w.abs() > 1e-5).then_some((m.1.as_slice(), w))
                 })
@@ -493,7 +493,7 @@ mod tests {
                 weights: None,
                 joints1: None,
                 weights1: None,
-                morphs: vec![("face_039".into(), vec![[0.0, 0.0, 0.2], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])],
+                morphs: vec![("face_039_jaw_open".into(), vec![[0.0, 0.0, 0.2], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])],
             }],
         }];
         assert_eq!(bake_expr_into_groups(&mut groups, &parsed), 1);

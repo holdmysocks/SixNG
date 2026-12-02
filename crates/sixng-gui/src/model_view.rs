@@ -2707,7 +2707,11 @@ impl ModelView {
                                             .collect();
                                         if !active_idx.is_empty() {
                                             morph_keys_driven = active_idx.len();
-                                            let target_names: Vec<String> = active_idx.iter().map(|&k| sixng_core::facegraph::control_name(k)).collect();
+                                            let solver_names = solver.morph_names();
+                                            let target_names: Vec<String> = active_idx
+                                                .iter()
+                                                .map(|&k| solver_names.get(k).cloned().unwrap_or_else(|| sixng_core::facegraph::control_name(k)))
+                                                .collect();
                                             let mut weights = Vec::with_capacity(times.len() * active_idx.len());
                                             for fw in &frames {
                                                 for &k in &active_idx {
@@ -4338,7 +4342,7 @@ impl ModelView {
                 }
                 self.expr_shown = vec![0.0; self.expr.len()];
                 for (n, w) in &self.expr_auto {
-                    if let Some(e) = self.expr.iter_mut().find(|e| &e.0 == n) {
+                    if let Some(e) = self.expr.iter_mut().find(|e| sixng_core::facegraph::morph_name_matches(n, &e.0)) {
                         e.1 = *w;
                     }
                 }
@@ -6541,8 +6545,15 @@ impl ModelView {
                         ma.sample(t, &mut clip_morphs);
                         if !clip_morphs.is_empty() {
                             let by_name: std::collections::HashMap<&str, f32> = clip_morphs.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+                            let by_idx: std::collections::HashMap<usize, f32> = clip_morphs
+                                .iter()
+                                .filter_map(|(n, w)| sixng_core::facegraph::morph_index(n).map(|i| (i, *w)))
+                                .collect();
                             for (name, w) in &mut effective_expr {
-                                if let Some(&cw) = by_name.get(name.as_str()) {
+                                if let Some(&cw) = by_name
+                                    .get(name.as_str())
+                                    .or_else(|| sixng_core::facegraph::morph_index(name).and_then(|i| by_idx.get(&i)))
+                                {
                                     *w += cw;
                                 }
                             }
@@ -6556,8 +6567,15 @@ impl ModelView {
                     ma.sample(t, &mut clip_morphs);
                     if !clip_morphs.is_empty() {
                         let by_name: std::collections::HashMap<&str, f32> = clip_morphs.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+                        let by_idx: std::collections::HashMap<usize, f32> = clip_morphs
+                            .iter()
+                            .filter_map(|(n, w)| sixng_core::facegraph::morph_index(n).map(|i| (i, *w)))
+                            .collect();
                         for (name, w) in &mut effective_expr {
-                            if let Some(&cw) = by_name.get(name.as_str()) {
+                            if let Some(&cw) = by_name
+                                .get(name.as_str())
+                                .or_else(|| sixng_core::facegraph::morph_index(name).and_then(|i| by_idx.get(&i)))
+                            {
                                 *w += cw;
                             }
                         }

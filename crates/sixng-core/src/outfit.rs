@@ -2893,6 +2893,7 @@ mod tests {
                 slots: vec![0],
             }],
             bone_inputs: Vec::new(),
+            aux_inputs: Vec::new(),
             bone_outputs: vec![
                 crate::facegraph::SchemeBoneChannel {
                     hash: h_jaw_bone,

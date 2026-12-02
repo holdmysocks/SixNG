@@ -7,9 +7,9 @@
 //! the game files: they were recovered by matching joaat hashes of FACS-style
 //! word combinations (`face_[l_|r_]<region>_<action>`) against the 91 ids
 //! human facial clips use. Every left/right name also has its mirror, which is
-//! a check on each find. 88 of the 91 ids are named (100% of the controls read
-//! by the human face and mouth rigs); only 3 clip-only ids remain unnamed and
-//! show as hex (`922d157a`, `daa5fd3f`, and 2-D `9b4f936f`).
+//! a check on each find. 90 of the 91 ids are named (100% of the controls read
+//! by the human face/mouth rigs and head `ComputeScheme`s); only 1 clip-only
+//! 2-D id remains unnamed and shows as hex (`9b4f936f`).
 //!
 //! The face and mouth rigs in `anim.facerigdict` (`Mouth_Shapes_Male`,
 //! `LOD0_Face_Shapes_Male`/`Female`, `LOD3_Face_Shapes_Male`/`Female`) read
@@ -49,6 +49,7 @@ pub const NAMES: &[&str] = &[
     "face_l_lipcorner_depressor",
     "face_l_lipcorner_dimpler",
     "face_l_lipcorner_puller",
+    "face_l_lipcorner_sharppuller",
     "face_l_lipcorner_stretcher",
     "face_l_lowerlip_depressor",
     "face_l_lowerlip_funnel",
@@ -86,6 +87,7 @@ pub const NAMES: &[&str] = &[
     "face_r_lipcorner_depressor",
     "face_r_lipcorner_dimpler",
     "face_r_lipcorner_puller",
+    "face_r_lipcorner_sharppuller",
     "face_r_lipcorner_stretcher",
     "face_r_lowerlip_depressor",
     "face_r_lowerlip_funnel",
@@ -249,14 +251,16 @@ mod tests {
         assert_eq!(name(0x288904be), Some("face_r_nasolabial_crease"));
         assert_eq!(name(0xaa766440), Some("face_l_eyepupil"));
         assert_eq!(name(0xe1f018f0), Some("face_r_eyepupil"));
-        assert_eq!(name(0x922d157a), None);
-        assert_eq!(label(0x922d157a), "922d157a");
+        assert_eq!(name(0xdaa5fd3f), Some("face_l_lipcorner_sharppuller"));
+        assert_eq!(name(0x922d157a), Some("face_r_lipcorner_sharppuller"));
+        assert_eq!(name(0x9b4f936f), None);
+        assert_eq!(label(0x9b4f936f), "9b4f936f");
         assert_eq!(crate::meta7a::joaat("facialtranslation"), FACIAL_TRANSLATION);
     }
 
     #[test]
     fn sides_mirror() {
-        assert_eq!(NAMES.len(), 88);
+        assert_eq!(NAMES.len(), 90);
         assert!(NAMES.windows(2).all(|w| w[0] < w[1]), "NAMES must stay sorted");
         for n in NAMES {
             let m = if let Some(r) = n.strip_prefix("face_l_") { format!("face_r_{r}") } else if let Some(r) = n.strip_prefix("face_r_") { format!("face_l_{r}") } else { continue };

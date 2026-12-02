@@ -439,6 +439,17 @@ pub fn nets_for_head(a: &crate::game::ArchiveInfo, head_name: &str) -> Vec<std::
 /// `map` is [`vertex_map`] of the geometry; the network used is the
 /// smallest one that covers every graph vertex the mesh names.
 pub fn morph_targets(nets: &[std::sync::Arc<FaceNet>], map: &[Option<u32>]) -> Vec<(String, Vec<[f32; 3]>)> {
+    morph_targets_named(nets, map, None)
+}
+
+/// Like [`morph_targets`], using solver-derived human-readable names when
+/// `names` is supplied (falling back to [`control_name`] for any out-of-range
+/// index).
+pub fn morph_targets_named(
+    nets: &[std::sync::Arc<FaceNet>],
+    map: &[Option<u32>],
+    names: Option<&[String]>,
+) -> Vec<(String, Vec<[f32; 3]>)> {
     let Some(top) = map.iter().flatten().max().copied() else { return Vec::new() };
     let Some(net) = nets.iter().find(|n| n.vertices() > top as usize) else { return Vec::new() };
     (0..net.inputs)
@@ -451,7 +462,11 @@ pub fn morph_targets(nets: &[std::sync::Arc<FaceNet>], map: &[Option<u32>]) -> V
                     None => [0.0; 3],
                 })
                 .collect();
-            d.iter().any(|x| x.iter().any(|&c| c != 0.0)).then(|| (control_name(i), d))
+            let name = names
+                .and_then(|ns| ns.get(i))
+                .cloned()
+                .unwrap_or_else(|| control_name(i));
+            d.iter().any(|x| x.iter().any(|&c| c != 0.0)).then_some((name, d))
         })
         .collect()
 }
@@ -534,9 +549,40 @@ pub fn pose_targets(nets: &[std::sync::Arc<FaceNet>], map: &[Option<[u32; 3]>]) 
         .collect()
 }
 
-/// Parse the index from a [`control_name`] morph target (`"face_042"` -> `Some(42)`).
+/// Parse the blendshape index from a face morph target name (`"face_042"` or
+/// `"face_042_r_lipcorner_depressor"` -> `Some(42)`).
 pub fn morph_index(name: &str) -> Option<usize> {
-    name.strip_prefix("face_").and_then(|s| s.parse().ok())
+    let rest = name
+        .strip_prefix("face_")
+        .or_else(|| (name.len() > 5 && name[..5].eq_ignore_ascii_case("face_")).then(|| &name[5..]))?;
+    let digits = rest.split('_').next()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Whether an expression weight query (e.g. `--expr face_039=1` or
+/// `--expr face_039_jaw_open=1`) matches a mesh morph target name.
+///
+/// Matches exact names case-insensitively, and also matches bare numeric
+/// shorthands (`"face_039"`) against named targets (`"face_039_jaw_open"`)
+/// and vice versa by [`morph_index`].
+pub fn morph_name_matches(query: &str, target: &str) -> bool {
+    if query.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let is_bare = |s: &str| {
+        s.len() > 5
+            && s[..5].eq_ignore_ascii_case("face_")
+            && s[5..].bytes().all(|b| b.is_ascii_digit())
+    };
+    if is_bare(query) || is_bare(target) {
+        if let (Some(a), Some(b)) = (morph_index(query), morph_index(target)) {
+            return a == b;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -641,6 +687,23 @@ pub struct SchemeInput {
     pub slots: Vec<u16>,
 }
 
+/// One auxiliary scalar input entry in `ComputeScheme` section 3 (`+0x98`).
+///
+/// Human head schemes store 75–77 runtime scalar parameters here (track hash
+/// `0x833288fb`, value tag `5`) driving character/injury/tweak blendshapes and
+/// expression modulation weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchemeAuxInput {
+    /// Parameter name joaat hash.
+    pub hash: u32,
+    /// Track / channel kind hash (observed `0x833288fb`).
+    pub track: u32,
+    /// Flat input buffer slot index.
+    pub slot: u16,
+    /// Element kind byte (observed `5`).
+    pub kind: u8,
+}
+
 /// Decoded `ComputeScheme` resource (TOC resource type 99).
 ///
 /// Maps named animation tracks (facial controls, bone rotations/translations,
@@ -654,6 +717,8 @@ pub struct ComputeScheme {
     pub facial_inputs: Vec<SchemeInput>,
     /// Section 2 (`+0x58`): input bone tracks (e.g. `CTRL_analog_*` on animal rigs).
     pub bone_inputs: Vec<SchemeBoneChannel>,
+    /// Section 3 (`+0x98`): auxiliary runtime float inputs (e.g. character/injury/modulation).
+    pub aux_inputs: Vec<SchemeAuxInput>,
     /// Output bone section (`+0x128`): driven facial bones (e.g. `FACIAL_*` on animal rigs).
     pub bone_outputs: Vec<SchemeBoneChannel>,
     /// Total number of scalar input floats across all input sections.
@@ -712,11 +777,35 @@ pub fn parse_scheme(sys: &[u8]) -> Option<ComputeScheme> {
     if !has_facial_track || k != n_floats {
         return None;
     }
-    // Parse input bone section (`+0x58`) and output bone section (`+0x128`).
+    // Parse input bone section (`+0x58`), auxiliary float section (`+0x98`),
+    // and output bone section (`+0x128`).
     let (bone_inputs, bone_in_max) = parse_bone_section(sys, 0x58).unwrap_or_default();
     let (bone_outputs, _) = parse_bone_section(sys, 0x128).unwrap_or_default();
+    let mut aux_inputs = Vec::new();
+    let mut aux_max = 0usize;
+    {
+        let n_aux = u32le(sys, 0x98)? as usize;
+        let n_slots = u32le(sys, 0xa8)? as usize;
+        let n_kinds = u32le(sys, 0xb8)? as usize;
+        if n_aux > 0 && n_aux == n_slots {
+            if let (Some(pk), Some(pi)) = (u64le(sys, 0xa0).and_then(ptr_off), u64le(sys, 0xb0).and_then(ptr_off)) {
+                let pd = u64le(sys, 0xc0).and_then(ptr_off);
+                if pk + n_aux * 8 <= sys.len() && pi + n_aux * 2 <= sys.len() {
+                    aux_inputs.reserve(n_aux);
+                    for i in 0..n_aux {
+                        let hash = u32le(sys, pk + i * 8)?;
+                        let track = u32le(sys, pk + i * 8 + 4)?;
+                        let slot = u16le(sys, pi + i * 2)?;
+                        let kind = pd.filter(|_| i < n_kinds).and_then(|p| sys.get(p + i).copied()).unwrap_or(0);
+                        aux_max = aux_max.max(slot as usize + 1);
+                        aux_inputs.push(SchemeAuxInput { hash, track, slot, kind });
+                    }
+                }
+            }
+        }
+    }
     // Account for additional input sections (+0x68 bone rot, +0xa8 aux, +0xd8).
-    let mut total_inputs = max_slot.max(n_floats).max(bone_in_max);
+    let mut total_inputs = max_slot.max(n_floats).max(bone_in_max).max(aux_max);
     for off in [0x68usize, 0xa8, 0xd8] {
         let count = u32le(sys, off)? as usize;
         if count > 0 {
@@ -730,7 +819,7 @@ pub fn parse_scheme(sys: &[u8]) -> Option<ComputeScheme> {
             }
         }
     }
-    Some(ComputeScheme { id, facial_inputs, bone_inputs, bone_outputs, total_inputs })
+    Some(ComputeScheme { id, facial_inputs, bone_inputs, aux_inputs, bone_outputs, total_inputs })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1070,6 +1159,415 @@ impl FaceSolver {
             })
             .collect()
     }
+
+    /// Unique, Blender-friendly (`<= 63` ASCII bytes) human-readable morph
+    /// target names for each output (`0..formula.outputs`), derived directly
+    /// from the paired [`ComputeScheme`] and [`Formula`] VM.
+    ///
+    /// Every name retains the `face_{i:03}` prefix (guaranteeing uniqueness,
+    /// numeric ordering, and [`morph_index`] compatibility), followed by a
+    /// signed anatomical suffix when the formula identifies its driving
+    /// control(s):
+    /// - Primary single-control keys (e.g. `face_039_jaw_open`,
+    ///   `face_020_l_eyelid_close`, `face_036_jaw_open_half`)
+    /// - Auxiliary runtime parameter keys from `ComputeScheme` section 3
+    ///   (e.g. `face_104_aux_1e1e4aa9`)
+    /// - Multi-control corrective combos (e.g.
+    ///   `face_149_l_innerbrow_raise_x_l_outerbrow_raiser`)
+    pub fn morph_names(&self) -> Vec<String> {
+        // Map each input slot to its (control_name, axis, dim) or aux hash.
+        let mut facial_slot: HashMap<usize, (String, usize, usize)> = HashMap::new();
+        for inp in &self.scheme.facial_inputs {
+            let base = crate::facecontrols::label(inp.hash);
+            let dim = inp.slots.len();
+            for (c, &slot) in inp.slots.iter().enumerate() {
+                facial_slot.insert(slot as usize, (base.clone(), c, dim));
+            }
+        }
+        let mut aux_slot: HashMap<usize, u32> = HashMap::new();
+        for aux in &self.scheme.aux_inputs {
+            aux_slot.insert(aux.slot as usize, aux.hash);
+        }
+
+        let n_in = self.formula.inputs.max(self.scheme.total_inputs);
+        let n_out = self.formula.outputs;
+        let zero = self.formula.eval(&vec![0.0; n_in]);
+
+        // Single-input probes at +/-1.0 and +/-0.5 to detect direct primary
+        // drivers, bipolar signs, and mid-range peaks (like half-open jaw).
+        #[derive(Clone, Copy)]
+        struct SingleHit {
+            slot: usize,
+            sign: f32,
+            peak_half: bool,
+            mag: f32,
+        }
+        let mut single_hits: Vec<Vec<SingleHit>> = vec![Vec::new(); n_out];
+        let mut probe_buf = vec![0.0f32; n_in];
+        for slot in 0..n_in {
+            if !facial_slot.contains_key(&slot) && !aux_slot.contains_key(&slot) {
+                continue;
+            }
+            for sign in [1.0f32, -1.0] {
+                probe_buf[slot] = sign;
+                let out_full = self.formula.eval(&probe_buf);
+                probe_buf[slot] = sign * 0.5;
+                let out_half = self.formula.eval(&probe_buf);
+                probe_buf[slot] = 0.0;
+                for oi in 0..n_out {
+                    let df = (out_full[oi] - zero[oi]).abs();
+                    let dh = (out_half[oi] - zero[oi]).abs();
+                    if df > 0.01 || dh > 0.01 {
+                        let peak_half = dh > df + 0.05 && df < 0.1;
+                        single_hits[oi].push(SingleHit { slot, sign, peak_half, mag: df.max(dh) });
+                    }
+                }
+            }
+        }
+
+        let deps = self.formula.output_input_deps();
+        let mut out_names = Vec::with_capacity(n_out);
+
+        for oi in 0..n_out {
+            let prefix = control_name(oi);
+            let f_hits: Vec<SingleHit> = single_hits[oi]
+                .iter()
+                .copied()
+                .filter(|h| facial_slot.contains_key(&h.slot))
+                .collect();
+            let a_hits: Vec<SingleHit> = single_hits[oi]
+                .iter()
+                .copied()
+                .filter(|h| aux_slot.contains_key(&h.slot))
+                .collect();
+
+            let suffix: Option<String> = if f_hits.len() == 1 {
+                let h = f_hits[0];
+                let (ref base, axis, dim) = facial_slot[&h.slot];
+                Some(semantic_control_label(base, axis, dim, Some(h.sign), h.peak_half))
+            } else if f_hits.len() == 2 && f_hits[0].slot == f_hits[1].slot {
+                // Same single facial control fires on both + and - (symmetric)
+                let h = if f_hits[0].mag >= f_hits[1].mag { f_hits[0] } else { f_hits[1] };
+                let (ref base, axis, dim) = facial_slot[&h.slot];
+                Some(semantic_control_label(base, axis, dim, None, h.peak_half))
+            } else if !f_hits.is_empty() {
+                // Multiple single facial controls individually drive this key
+                let mut parts: Vec<String> = Vec::new();
+                for h in &f_hits {
+                    let (ref base, axis, dim) = facial_slot[&h.slot];
+                    let lbl = semantic_control_label(base, axis, dim, Some(h.sign), h.peak_half);
+                    if !parts.contains(&lbl) {
+                        parts.push(lbl);
+                    }
+                }
+                Some(join_combo_labels(&parts, true))
+            } else if f_hits.is_empty() && a_hits.len() == 1 && deps[oi].iter().all(|s| !facial_slot.contains_key(s)) {
+                // Pure single aux runtime parameter (e.g. character/injury/tweak)
+                let h = a_hits[0];
+                let hash = aux_slot[&h.slot];
+                if h.sign < 0.0 {
+                    Some(format!("aux_{hash:08x}_neg"))
+                } else {
+                    Some(format!("aux_{hash:08x}"))
+                }
+            } else {
+                // Multi-control corrective / combo key: inspect facial deps first
+                let f_deps: Vec<usize> = deps[oi]
+                    .iter()
+                    .copied()
+                    .filter(|s| facial_slot.contains_key(s))
+                    .collect();
+                if !f_deps.is_empty() {
+                    // For 2..=3 facial deps, probe sign combinations (and
+                    // aux-gated combos if needed) to recover the exact polarity
+                    // of each required driving control, dropping mask-only
+                    // inhibitors (like `1 - jaw_open`) from the label.
+                    let a_deps: Vec<usize> = deps[oi]
+                        .iter()
+                        .copied()
+                        .filter(|s| aux_slot.contains_key(s))
+                        .collect();
+                    let signed = if f_deps.len() <= 3 {
+                        probe_combo_signs(&self.formula, &zero, n_in, oi, &f_deps, &a_deps)
+                    } else {
+                        None
+                    };
+                    let parts: Vec<String> = if let Some(active) = signed {
+                        active
+                            .into_iter()
+                            .map(|(s, sg)| {
+                                let (ref base, axis, dim) = facial_slot[&s];
+                                semantic_control_label(base, axis, dim, Some(sg), false)
+                            })
+                            .collect()
+                    } else {
+                        f_deps
+                            .iter()
+                            .map(|&s| {
+                                let (ref base, axis, dim) = facial_slot[&s];
+                                semantic_control_label(base, axis, dim, None, false)
+                            })
+                            .collect()
+                    };
+                    Some(join_combo_labels(&parts, false))
+                } else {
+                    let a_deps: Vec<u32> = deps[oi]
+                        .iter()
+                        .filter_map(|s| aux_slot.get(s).copied())
+                        .collect();
+                    if a_deps.len() == 1 {
+                        Some(format!("aux_{:08x}", a_deps[0]))
+                    } else if !a_deps.is_empty() {
+                        Some(format!("aux_{:08x}_x_{}", a_deps[0], a_deps.len()))
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let full = match suffix {
+                Some(suf) if !suf.is_empty() => format_morph_name(&prefix, &suf),
+                _ => prefix,
+            };
+            out_names.push(full);
+        }
+        out_names
+    }
+}
+
+/// Probe `2^k` sign combinations (`+1.0` / `-1.0`, falling back to `±0.5`, and
+/// retrying with `aux_slots = 1.0` for aux-gated combos) for a small (`k <= 3`)
+/// corrective combo. Returns only the `(slot, sign)` pairs that are actually
+/// required to drive output `oi` (filtering out mask-only inhibitors that
+/// remain active when zero).
+fn probe_combo_signs(
+    formula: &Formula,
+    zero: &[f32],
+    n_in: usize,
+    oi: usize,
+    slots: &[usize],
+    aux_slots: &[usize],
+) -> Option<Vec<(usize, f32)>> {
+    let k = slots.len();
+    if k == 0 || k > 3 {
+        return None;
+    }
+    let mut buf = vec![0.0f32; n_in];
+    let aux_modes: &[f32] = if aux_slots.is_empty() { &[0.0] } else { &[0.0, 1.0] };
+    let mut best: Option<(f32, f32, f32, Vec<f32>)> = None; // (delta, scale, aux_val, signs)
+    for &aux_val in aux_modes {
+        for &a in aux_slots {
+            buf[a] = aux_val;
+        }
+        let base_val = if aux_val == 0.0 { zero[oi] } else { formula.eval(&buf)[oi] };
+        for scale in [1.0f32, 0.5] {
+            for mask in 0..(1usize << k) {
+                let mut signs = Vec::with_capacity(k);
+                for (bit, &sl) in slots.iter().enumerate() {
+                    let sg = if (mask & (1 << bit)) == 0 { 1.0 } else { -1.0 };
+                    buf[sl] = sg * scale;
+                    signs.push(sg);
+                }
+                let out = formula.eval(&buf);
+                for &sl in slots {
+                    buf[sl] = 0.0;
+                }
+                let d = (out[oi] - base_val).abs();
+                if d > 0.01 && best.as_ref().is_none_or(|(bm, _, _, _)| d > *bm) {
+                    best = Some((d, scale, aux_val, signs));
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        for &a in aux_slots {
+            buf[a] = 0.0;
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    let (best_d, scale, aux_val, signs) = best?;
+    // Prune non-required mask/inhibitor inputs (e.g. `1 - jaw_open` staying at
+    // full output when `jaw = 0.0`).
+    for &a in aux_slots {
+        buf[a] = aux_val;
+    }
+    let base_val = if aux_val == 0.0 { zero[oi] } else { formula.eval(&buf)[oi] };
+    let mut required = vec![true; k];
+    for drop_i in 0..k {
+        for (j, (&sl, &sg)) in slots.iter().zip(&signs).enumerate() {
+            buf[sl] = if j != drop_i && required[j] { sg * scale } else { 0.0 };
+        }
+        let d = (formula.eval(&buf)[oi] - base_val).abs();
+        if d >= best_d * 0.5 {
+            required[drop_i] = false;
+        }
+    }
+    let mut active: Vec<(usize, f32)> = slots
+        .iter()
+        .zip(&signs)
+        .enumerate()
+        .filter(|(i, _)| required[*i])
+        .map(|(_, (&sl, &sg))| (sl, sg))
+        .collect();
+    if active.is_empty() {
+        active = slots.iter().copied().zip(signs).collect();
+    }
+    Some(active)
+}
+
+/// Convert a retail facial control name + axis + polarity into a concise,
+/// anatomical morph suffix (stripping the redundant leading `"face_"` prefix).
+fn semantic_control_label(base: &str, axis: usize, dim: usize, sign: Option<f32>, peak_half: bool) -> String {
+    let stem = base.strip_prefix("face_").unwrap_or(base);
+    let (side, body) = if let Some(rest) = stem.strip_prefix("l_") {
+        ("l_", rest)
+    } else if let Some(rest) = stem.strip_prefix("r_") {
+        ("r_", rest)
+    } else {
+        ("", stem)
+    };
+    let core = match (body, axis, dim, sign) {
+        ("innerbrow_raiserlowerer", _, _, Some(s)) => {
+            if s > 0.0 { format!("{side}innerbrow_raise") } else { format!("{side}innerbrow_lower") }
+        }
+        ("mouth_suckpuff", _, _, Some(s)) => {
+            if s > 0.0 { format!("{side}cheek_puff") } else { format!("{side}cheek_suck") }
+        }
+        ("eyelid", _, _, Some(s)) => {
+            if s < 0.0 { format!("{side}eyelid_close") } else { format!("{side}eyelid_wide") }
+        }
+        ("eye", 0, 2, Some(s)) => {
+            // +X moves left in character space (out for L eye, in for R eye)
+            let dir = match (side, s > 0.0) {
+                ("l_", true) | ("r_", false) => "out",
+                _ => "in",
+            };
+            format!("{side}eye_look_{dir}")
+        }
+        ("eye", 1, 2, Some(s)) => {
+            if s > 0.0 { format!("{side}eye_look_up") } else { format!("{side}eye_look_down") }
+        }
+        ("eye", 0, 2, None) => format!("{side}eye_look_lr"),
+        ("eye", 1, 2, None) => format!("{side}eye_look_ud"),
+        ("jaw", 0, 2, Some(s)) => {
+            if s > 0.0 { "jaw_left".into() } else { "jaw_right".into() }
+        }
+        ("jaw", 1, 2, Some(s)) => {
+            if s < 0.0 { "jaw_open".into() } else { "jaw_close".into() }
+        }
+        ("jaw", 0, 2, None) => "jaw_lr".into(),
+        ("jaw", 1, 2, None) => "jaw_open_close".into(),
+        ("jaw_forwardback", _, _, Some(s)) => {
+            if s > 0.0 { "jaw_forward".into() } else { "jaw_back".into() }
+        }
+        ("mouth", 0, 2, Some(s)) => {
+            if s > 0.0 { "mouth_left".into() } else { "mouth_right".into() }
+        }
+        ("mouth", 1, 2, Some(s)) => {
+            if s > 0.0 { "mouth_up".into() } else { "mouth_down".into() }
+        }
+        ("mouth", 0, 2, None) => "mouth_lr".into(),
+        ("mouth", 1, 2, None) => "mouth_ud".into(),
+        ("nose_dilatorcompressor", _, _, Some(s)) => {
+            if s > 0.0 { format!("{side}nose_dilate") } else { format!("{side}nose_compress") }
+        }
+        (b, _, _, Some(s)) if b.ends_with("_together_part") => {
+            let p = b.trim_end_matches("_together_part");
+            if s > 0.0 { format!("{side}{p}_together") } else { format!("{side}{p}_part") }
+        }
+        (b, _, _, Some(s)) if b.ends_with("_suckblow") => {
+            let p = b.trim_end_matches("_suckblow");
+            if s > 0.0 { format!("{side}{p}_blow") } else { format!("{side}{p}_suck") }
+        }
+        (_, a, d, _) if d > 1 => format!("{stem}_{a}"),
+        _ => stem.to_string(),
+    };
+    if peak_half {
+        format!("{core}_mid")
+    } else {
+        core
+    }
+}
+
+/// Join multiple contributing control labels into a concise combo suffix.
+/// Factors out a shared `l_`/`r_` side prefix when all controls belong to the
+/// same side (e.g. `l_innerbrow_raise_x_outerbrow_raiser`) to save space.
+fn join_combo_labels(parts: &[String], additive: bool) -> String {
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.len() == 1 {
+        return parts[0].clone();
+    }
+    let common_side = if parts.iter().all(|p| p.starts_with("l_")) {
+        Some("l_")
+    } else if parts.iter().all(|p| p.starts_with("r_")) {
+        Some("r_")
+    } else {
+        None
+    };
+    let strip = |p: &String| -> String {
+        if let Some(side) = common_side {
+            p.strip_prefix(side).unwrap_or(p).to_string()
+        } else {
+            p.clone()
+        }
+    };
+    let sep = if additive { "_or_" } else { "_x_" };
+    let body = if parts.len() <= 2 {
+        format!("{}{sep}{}", strip(&parts[0]), strip(&parts[1]))
+    } else if parts.len() == 3 {
+        format!("{}{sep}{}{sep}{}", strip(&parts[0]), strip(&parts[1]), strip(&parts[2]))
+    } else {
+        format!("{}{sep}{}_plus{}", strip(&parts[0]), strip(&parts[1]), parts.len() - 2)
+    };
+    match common_side {
+        Some(side) => format!("{side}{body}"),
+        None => body,
+    }
+}
+
+/// Combine `face_{i:03}` with a suffix while keeping the total length `<= 63`
+/// ASCII bytes so Blender's 63-byte `ShapeKey.name` limit never truncates it.
+fn format_morph_name(prefix: &str, suffix: &str) -> String {
+    const MAX_LEN: usize = 63;
+    let full = format!("{prefix}_{suffix}");
+    if full.len() <= MAX_LEN {
+        return full;
+    }
+    // Shorten verbose anatomical stems before falling back to hard truncation.
+    let short = suffix
+        .replace("innerbrow", "ibrow")
+        .replace("outerbrow", "obrow")
+        .replace("lipcorner", "corner")
+        .replace("lowerlipchin", "llipchin")
+        .replace("upperlipchin", "ulipchin")
+        .replace("lowerlip", "llip")
+        .replace("upperlip", "ulip")
+        .replace("nasolabial_crease", "nasolab")
+        .replace("depressor", "depr")
+        .replace("stretcher", "stretch")
+        .replace("tightener", "tight")
+        .replace("sharppuller", "shpull")
+        .replace("raiserlowerer", "rslw")
+        .replace("dilatorcompressor", "dilcmp")
+        .replace("wrinkler", "wrink")
+        .replace("together_part", "togprt")
+        .replace("together", "tog")
+        .replace("suckpuff", "skpf")
+        .replace("suckblow", "skbl");
+    let compact = format!("{prefix}_{short}");
+    if compact.len() <= MAX_LEN {
+        return compact;
+    }
+    let mut cut = MAX_LEN;
+    while cut > prefix.len() + 1 && !compact.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    compact[..cut].trim_end_matches('_').to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -3024,6 +3522,19 @@ mod tests {
         let mandy_s1 = solver_for_head(&a, "head_fr1_cau_150_y_full", true).expect("mandy LOD1 solver");
         assert_eq!(mandy_s0.formula.outputs, mandy_nets[1].inputs);
         assert_eq!(mandy_s1.formula.outputs, mandy_nets[0].inputs);
+        assert_eq!(mandy_s0.scheme.aux_inputs.len(), 75);
+        let mandy_names = mandy_s0.morph_names();
+        assert_eq!(mandy_names.len(), 445);
+        assert_eq!(mandy_names.iter().collect::<std::collections::HashSet<_>>().len(), 445);
+        assert!(mandy_names.iter().all(|n| n.len() <= 63));
+        assert_eq!(mandy_names[0], "face_000_l_innerbrow_raise");
+        assert_eq!(mandy_names[20], "face_020_l_eyelid_close");
+        assert_eq!(mandy_names[36], "face_036_jaw_open_mid");
+        assert_eq!(mandy_names[39], "face_039_jaw_open");
+        assert_eq!(mandy_names[75], "face_075_l_lipcorner_sharppuller");
+        assert_eq!(mandy_names[79], "face_079_l_lipcorner_puller");
+        assert_eq!(mandy_names[88], "face_088_l_nose_wrinkler");
+        assert_eq!(mandy_names[94], "face_094_neck_swallow_mid");
 
         // Class base female & male heads resolve shared 437-in nets and matching 437-out solver + MLP.
         for (nm, expected_mlp) in [("head_fr1_base_000_m_full", 0x017f_d0aa), ("head_mr1_base_000_m_full", 0x8169_507b)] {
@@ -3033,6 +3544,13 @@ mod tests {
             assert_eq!((nets[1].inputs, nets[1].vertices()), (437, 5154));
             let s0 = solver_for_head(&a, nm, false).unwrap_or_else(|| panic!("LOD0 solver for {nm}"));
             assert_eq!(s0.formula.outputs, 437);
+            assert_eq!(s0.scheme.aux_inputs.len(), 77);
+            let names = s0.morph_names();
+            assert_eq!(names.len(), 437);
+            assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 437);
+            assert!(names.iter().all(|n| n.len() <= 63));
+            assert_eq!(names[39], "face_039_jaw_open");
+            assert_eq!(names[104], "face_104_aux_4c888511");
             let mlp = mlp_for_head(&a, nm, false).unwrap_or_else(|| panic!("LOD0 MLP for {nm}"));
             assert_eq!(mlp.scheme.id, expected_mlp);
         }
@@ -3040,5 +3558,135 @@ mod tests {
         // Lightweight ambient crowd head without a 051c6b17 PSO stays empty.
         assert!(nets_for_head(&a, "head_fr1_cau_000_m_full").is_empty());
         assert!(solver_for_head(&a, "head_fr1_cau_000_m_full", false).is_none());
+    }
+
+    #[test]
+    fn morph_names_derives_signed_primary_mid_combo_inhibitor_and_aux_labels() {
+        assert_eq!(morph_index("face_042"), Some(42));
+        assert_eq!(morph_index("face_042_r_lipcorner_depressor"), Some(42));
+        assert_eq!(morph_index("FACE_039_jaw_open"), Some(39));
+        assert_eq!(morph_index("face_abc"), None);
+        assert_eq!(morph_index("pose_001"), None);
+
+        assert!(morph_name_matches("face_039", "face_039_jaw_open"));
+        assert!(morph_name_matches("face_039_jaw_open", "face_039"));
+        assert!(morph_name_matches("FACE_039_JAW_OPEN", "face_039_jaw_open"));
+        assert!(!morph_name_matches("face_038", "face_039_jaw_open"));
+        assert!(!morph_name_matches("face_039_other", "face_039_jaw_open"));
+
+        // Synthetic solver with 6 scalar inputs:
+        //  0: face_l_innerbrow_raiserlowerer (bipolar)
+        //  1: face_l_outerbrow_raiser
+        //  2: face_jaw[0]
+        //  3: face_jaw[1] (open < 0, close > 0)
+        //  4: face_l_upperlip_pucker
+        //  5: aux 0x1e1e4aa9
+        // and 7 outputs:
+        //  0: max(0, in0)                                 -> face_000_l_innerbrow_raise
+        //  1: max(0, -in0)                                -> face_001_l_innerbrow_lower
+        //  2: max(0, -in3)                                -> face_002_jaw_open
+        //  3: max(0, 1 - abs((-in3)*2 - 1)) [mid peak]    -> face_003_jaw_open_mid
+        //  4: max(0, in0) * max(0, in1)                   -> face_004_l_innerbrow_raise_x_outerbrow_raiser
+        //  5: max(0, in1) * max(0, in4) * (1 - max(0,-in3)) (in3 is inhibitor only!)
+        //                                                 -> face_005_l_outerbrow_raiser_x_upperlip_pucker
+        //  6: max(0, in5)                                 -> face_006_aux_1e1e4aa9
+        let scheme = ComputeScheme {
+            id: 0x1234_5678,
+            facial_inputs: vec![
+                SchemeInput {
+                    hash: crate::meta7a::joaat("face_l_innerbrow_raiserlowerer"),
+                    track: crate::facecontrols::FACIAL_TRANSLATION,
+                    slots: vec![0],
+                },
+                SchemeInput {
+                    hash: crate::meta7a::joaat("face_l_outerbrow_raiser"),
+                    track: crate::facecontrols::FACIAL_TRANSLATION,
+                    slots: vec![1],
+                },
+                SchemeInput {
+                    hash: crate::meta7a::joaat("face_jaw"),
+                    track: crate::facecontrols::FACIAL_TRANSLATION,
+                    slots: vec![2, 3],
+                },
+                SchemeInput {
+                    hash: crate::meta7a::joaat("face_l_upperlip_pucker"),
+                    track: crate::facecontrols::FACIAL_TRANSLATION,
+                    slots: vec![4],
+                },
+            ],
+            bone_inputs: Vec::new(),
+            aux_inputs: vec![SchemeAuxInput {
+                hash: 0x1e1e_4aa9,
+                track: 0x8332_88fb,
+                slot: 5,
+                kind: 5,
+            }],
+            bone_outputs: Vec::new(),
+            total_inputs: 6,
+        };
+        // Scratch layout: [in0..in5 (0..6), pad (6..8), f16_consts: 0.0(8), 1.0(9), 2.0(10), work 11..30]
+        let formula = Formula {
+            id: 1,
+            inputs: 6,
+            outputs: 7,
+            f16_base: 8,
+            f16_consts: vec![0.0, 1.0, 2.0],
+            scratch_len: 32,
+            clamp: Some((0.0, 1.0)),
+            ops: vec![
+                // out 0 = max(0, in0)
+                FormulaOp::Binary { op: 10, dst: 11, a: 0, b: 8 },
+                FormulaOp::StoreOut { out: 0, src: 11 },
+                // out 1 = max(0, -in0)
+                FormulaOp::Unary { op: 8, dst: 12, a: 0 },
+                FormulaOp::Binary { op: 10, dst: 13, a: 12, b: 8 },
+                FormulaOp::StoreOut { out: 1, src: 13 },
+                // out 2 = max(0, -in3)
+                FormulaOp::Unary { op: 8, dst: 14, a: 3 },
+                FormulaOp::Binary { op: 10, dst: 15, a: 14, b: 8 },
+                FormulaOp::StoreOut { out: 2, src: 15 },
+                // out 3 = max(0, 1 - abs(2 * max(0,-in3) - 1))
+                FormulaOp::Binary { op: 5, dst: 16, a: 15, b: 10 },
+                FormulaOp::Binary { op: 4, dst: 17, a: 16, b: 9 },
+                FormulaOp::Unary { op: 7, dst: 18, a: 17 },
+                FormulaOp::Binary { op: 4, dst: 19, a: 9, b: 18 },
+                FormulaOp::Binary { op: 10, dst: 20, a: 19, b: 8 },
+                FormulaOp::StoreOut { out: 3, src: 20 },
+                // out 4 = max(0, in0) * max(0, in1)
+                FormulaOp::Binary { op: 10, dst: 21, a: 1, b: 8 },
+                FormulaOp::Binary { op: 5, dst: 22, a: 11, b: 21 },
+                FormulaOp::StoreOut { out: 4, src: 22 },
+                // out 5 = max(0, in1) * max(0, in4) * (1 - max(0, -in3))
+                FormulaOp::Binary { op: 10, dst: 23, a: 4, b: 8 },
+                FormulaOp::Binary { op: 5, dst: 24, a: 21, b: 23 },
+                FormulaOp::Binary { op: 4, dst: 25, a: 9, b: 15 },
+                FormulaOp::Binary { op: 5, dst: 26, a: 24, b: 25 },
+                FormulaOp::StoreOut { out: 5, src: 26 },
+                // out 6 = max(0, in5)
+                FormulaOp::Binary { op: 10, dst: 27, a: 5, b: 8 },
+                FormulaOp::StoreOut { out: 6, src: 27 },
+            ],
+        };
+        let solver = FaceSolver { scheme, formula };
+        let names = solver.morph_names();
+        assert_eq!(
+            names,
+            vec![
+                "face_000_l_innerbrow_raise",
+                "face_001_l_innerbrow_lower",
+                "face_002_jaw_open",
+                "face_003_jaw_open_mid",
+                "face_004_l_innerbrow_raise_x_outerbrow_raiser",
+                "face_005_l_outerbrow_raiser_x_upperlip_pucker",
+                "face_006_aux_1e1e4aa9",
+            ]
+        );
+        // Verify Blender 63-byte cap on long corrective names
+        let long = format_morph_name(
+            "face_399",
+            "jaw_close_x_l_lowerlipchin_raiser_x_l_upperlipchin_raiser_x_l_nasolabial_crease",
+        );
+        assert!(long.len() <= 63, "len={} for {long}", long.len());
+        assert!(long.starts_with("face_399_"));
     }
 }
