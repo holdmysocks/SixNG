@@ -2635,6 +2635,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             if let Some(p) = worn.iter().find(|p| same_or_cull_twin(&n, &p.drawable)) {
                                 let mut q = (*p).clone();
                                 q.drawable = n;
+                                // Keep cross-layer hides and preset/tint from the character's
+                                // wardrobe, but drop `SELF_HIDE_LAYER` (`0x275822c4`) on
+                                // manually added parts outside `--look`: otherwise the first
+                                // outfit's variant toggle (e.g. hiding one chain of a dual
+                                // necklace) silently culls geometry the viewer showed whole.
+                                q.hides.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
+                                q.hides_sub.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
                                 all.push(q);
                             }
                         }

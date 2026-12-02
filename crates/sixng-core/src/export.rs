@@ -2995,7 +2995,7 @@ fn bake_fabric(
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
         let key = crate::meta7a::joaat(&format!(
-            "v5:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
+            "v6:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),

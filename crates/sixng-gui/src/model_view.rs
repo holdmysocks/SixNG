@@ -9881,7 +9881,10 @@ fn pose_feet_for_heels(m: &mut glb::Model, skin: &[std::ops::Range<usize>], shoe
     }
     for side in &sides {
         let mt = mats(side.0, side.1, best.0, best.1);
-        for i in skin.iter().cloned().flatten() {
+        for i in 0..m.meshes.len() {
+            if shoes.iter().any(|r| r.contains(&i)) {
+                continue;
+            }
             let Some(me) = m.meshes.get_mut(i) else { continue };
             for v in &mut me.verts {
                 if let Some(p) = moved(v, side, &mt) {
@@ -13695,6 +13698,83 @@ mod tests {
         // with the exact same head_shape matrix; invalidation must force re-applying `head`.
         cache.invalidate();
         assert!(cache.needs_apply(head, 7));
+    }
+
+    #[test]
+    fn pose_feet_for_heels_moves_toenails_with_feet_and_leaves_shoes_fixed() {
+        let j = |name: &str, parent: Option<usize>, p: Vec3| glb::Joint {
+            name: name.into(),
+            parent,
+            local: Mat4::IDENTITY.to_cols_array(),
+            ibm: Mat4::from_translation(-p).to_cols_array(),
+        };
+        let mk_mesh = |verts: Vec<glb::Vertex>, skinned: bool| glb::Mesh {
+            name: String::new(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let joints = vec![
+            j("SKEL_L_Foot", None, Vec3::new(0.15, 0.0, 0.0)),
+            j("SKEL_L_Toe0", Some(0), Vec3::new(0.15, -0.05, 0.10)),
+            j("BM_L_Toe", Some(0), Vec3::new(0.15, -0.05, 0.10)),
+            j("SKEL_R_Foot", None, Vec3::new(-0.15, 0.0, 0.0)),
+            j("SKEL_R_Toe0", Some(3), Vec3::new(-0.15, -0.05, 0.10)),
+            j("BM_R_Toe", Some(3), Vec3::new(-0.15, -0.05, 0.10)),
+        ];
+        let vtx = |pos: [f32; 3], ji: u16| glb::Vertex { pos, nrm: [0.0, 1.0, 0.0], joints: [ji, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() };
+        // Flat foot skin at y=-0.05, z=0.05..0.14; heeled shoe sole sloped down to y=-0.11 at toes.
+        let skin = mk_mesh(
+            vec![
+                vtx([0.15, -0.05, 0.06], 0),
+                vtx([0.15, -0.05, 0.12], 1),
+                vtx([-0.15, -0.05, 0.06], 3),
+                vtx([-0.15, -0.05, 0.12], 4),
+            ],
+            true,
+        );
+        // Toenails weighted to BM_L_Toe / BM_R_Toe (separate non-skin mesh).
+        let nails = mk_mesh(vec![vtx([0.15, -0.045, 0.13], 2), vtx([-0.15, -0.045, 0.13], 5)], true);
+        // Shoe sole triangle tilted down toward -Y at +Z so pose_feet_for_heels picks deg >= 20.
+        let mut shoe = mk_mesh(
+            vec![
+                vtx([0.13, -0.075, 0.05], 0),
+                vtx([0.17, -0.075, 0.05], 0),
+                vtx([0.15, -0.105, 0.13], 0),
+                vtx([-0.17, -0.075, 0.05], 3),
+                vtx([-0.13, -0.075, 0.05], 3),
+                vtx([-0.15, -0.105, 0.13], 3),
+            ],
+            true,
+        );
+        shoe.indices = vec![0, 1, 2, 3, 4, 5];
+        let orig_nail_y = nails.verts[0].pos[1];
+        let orig_shoe_y = shoe.verts[2].pos[1];
+        let mut m = glb::Model {
+            path: PathBuf::new(),
+            meshes: vec![skin, nails, shoe],
+            materials: Vec::new(),
+            joints,
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        let deg = pose_feet_for_heels(&mut m, &[0..1], &[2..3]).expect("heel tilt solved");
+        assert!(deg >= 10.0, "expected noticeable heel tilt, got {deg}");
+        // Skin and toenails both moved down into the heel; shoe mesh stayed untouched.
+        assert!(m.meshes[0].verts[1].pos[1] < -0.07, "skin toe={:?}", m.meshes[0].verts[1].pos);
+        assert!(m.meshes[1].verts[0].pos[1] < orig_nail_y - 0.02, "toenail did not move with foot: {:?}", m.meshes[1].verts[0].pos);
+        assert!((m.meshes[1].verts[0].pos[1] - m.meshes[0].verts[1].pos[1]).abs() < 0.02, "toenail detached from skin toe");
+        assert!((m.meshes[2].verts[2].pos[1] - orig_shoe_y).abs() < 1e-6, "shoe mesh must stay fixed");
     }
 }
 
