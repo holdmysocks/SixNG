@@ -1732,6 +1732,10 @@ enum Cmd {
         /// the body's colliders)
         #[arg(long)]
         hair_no_settle: bool,
+        /// Skip baking painted scalp/brow/beard hair under-layers onto the
+        /// head diffuse texture (same effect as `SIXNG_NO_UNDER=1`).
+        #[arg(long)]
+        no_hair_under: bool,
         /// Target skeleton mode: `native` (full RAGE skeleton) or `simple`
         /// (clean ~68-bone `SKEL_*` humanoid rig with active body-shape /
         /// `BM_*` / `GM_*` baked into rest-pose geometry and helper weights
@@ -2451,7 +2455,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, rig, cloth } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth } => {
             let rig_mode = sixng_core::outfit::RigMode::parse(rig)?;
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
@@ -2550,15 +2554,59 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let mut hide_twins: std::collections::HashMap<String, String> = Default::default();
             let mut layers: std::collections::HashMap<String, sixng_core::export::PartLayer> = Default::default();
             if !animal {
-                let name_of = |off: u64| ix.entries.iter().find(|e| e.off == off).and_then(|e| e.name.as_ref()).map(|n| n.to_ascii_lowercase());
-                let mut all = look_outfit.clone();
-                let extra: Vec<u64> = offs.iter().copied().filter(|o| !look_parts.iter().any(|p| p.0 == *o)).collect();
+                let name_of = |off: u64| {
+                    let e = match sixng_core::packparts::is_pack_key(off) {
+                        true => sixng_core::packparts::loaded().and_then(|t| t.entries.iter().find(|e| e.off == off)),
+                        false => ix.entries.iter().find(|e| e.off == off),
+                    };
+                    e.and_then(|e| e.name.as_ref()).map(|n| n.to_ascii_lowercase())
+                };
+                let selected_names: Vec<String> = offs.iter().filter_map(|&o| name_of(o)).collect();
+                let same_or_cull_twin = |sel_name: &str, look_drawable: &str| -> bool {
+                    sel_name == look_drawable
+                        || sel_name
+                            .strip_suffix("_cull_00")
+                            .is_some_and(|s| look_drawable.strip_suffix("_full") == Some(s))
+                };
+                // When `--parts` explicitly selects a subset/replacement (e.g. from the
+                // GUI Parts panel after removing clothes), only apply hide masks from
+                // the parts actually being exported — never from garments the user
+                // removed from `--look`!
+                let mut all: Vec<sixng_core::pedlook::LookPart> = if !parts.is_empty() {
+                    look_parts
+                        .iter()
+                        .filter_map(|(off, p)| {
+                            if offs.contains(off) {
+                                Some(p.clone())
+                            } else {
+                                selected_names.iter().find(|n| same_or_cull_twin(n, &p.drawable)).map(|n| {
+                                    let mut q = p.clone();
+                                    q.drawable = n.clone();
+                                    q
+                                })
+                            }
+                        })
+                        .collect()
+                } else {
+                    look_outfit.clone()
+                };
+                let extra: Vec<u64> = offs
+                    .iter()
+                    .copied()
+                    .filter(|o| {
+                        !look_parts.iter().any(|(lo, lp)| {
+                            lo == o || name_of(*o).is_some_and(|n| same_or_cull_twin(&n, &lp.drawable))
+                        })
+                    })
+                    .collect();
                 if !extra.is_empty() {
                     if let Ok(l) = sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix) {
                         let worn: Vec<&sixng_core::pedlook::LookPart> = l.outfits.iter().chain(&l.other_variations).flat_map(|o| &o.parts).filter(|p| !p.strands).collect();
                         for n in extra.iter().filter_map(|&o| name_of(o)) {
-                            if let Some(p) = worn.iter().find(|p| p.drawable == n) {
-                                all.push((*p).clone());
+                            if let Some(p) = worn.iter().find(|p| same_or_cull_twin(&n, &p.drawable)) {
+                                let mut q = (*p).clone();
+                                q.drawable = n;
+                                all.push(q);
                             }
                         }
                     }
@@ -2685,31 +2733,34 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).map_err(|_| anyhow!("--tex-remap: bad hash {s:?}"));
                 eo.tex_remap.insert(hex(k)?, hex(v)?);
             }
-            for (_, p) in &look_parts {
+            for p in look_parts.iter().map(|(_, p)| p).chain(&hide_parts) {
+                let key = hide_twins.get(&p.drawable).unwrap_or(&p.drawable);
                 // a head's face and a body item's painted skin, where stored
                 if (matches!(p.slot.as_str(), "head" | "body upper" | "body lower") || sixng_core::pedlook::is_skin_insert(&p.slot)) && !p.skins.is_empty() {
-                    eo.part_skins.insert(p.drawable.clone(), p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect());
+                    eo.part_skins.entry(key.clone()).or_insert_with(|| p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect());
                 }
                 // tattoos, makeup and body marks the outfit bakes into the skin
                 if !p.decorations.is_empty() {
-                    eo.part_decorations.insert(p.drawable.to_ascii_lowercase(), p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect());
-                    if let Some(t) = p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()) {
-                        eo.skin_tone = t;
+                    eo.part_decorations.entry(key.to_ascii_lowercase()).or_insert_with(|| p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect());
+                    if eo.skin_tone == 0 {
+                        if let Some(t) = p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()) {
+                            eo.skin_tone = t;
+                        }
                     }
                 }
                 // as the viewer colours a part: its garment preset (with the
                 // preset's fabric) wins over the stored swatch/average flat
                 // colour (`46d26d93`), else flat colour, else its tint palette
                 if p.preset_colours.iter().any(|c| c.is_some()) {
-                    eo.part_colours.insert(p.drawable.clone(), p.preset_colours.clone());
+                    eo.part_colours.entry(key.clone()).or_insert_with(|| p.preset_colours.clone());
                     if let Some(h) = p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
-                        eo.part_presets.insert(p.drawable.clone(), h);
+                        eo.part_presets.entry(key.clone()).or_insert(h);
                     }
                 } else if let Some(c) = p.colour {
-                    eo.part_flat_colours.insert(p.drawable.clone(), [c[1], c[2], c[3]]);
+                    eo.part_flat_colours.entry(key.clone()).or_insert([c[1], c[2], c[3]]);
                 }
                 if let Some((pal, t)) = p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t))) {
-                    eo.ped_tints.insert(p.drawable.clone(), (pal, t.rows));
+                    eo.ped_tints.entry(key.clone()).or_insert((pal, t.rows));
                 }
             }
             eo.part_layers = layers;
@@ -2736,7 +2787,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             // Painted scalp hair / brow under-layers for the head diffuse (matching the
             // Model Viewer's `bake_under`, and also exporting standalone scalp overlay +
             // raw mask/direction/detail PNGs). Falls back to outfit 0 when `--look` is omitted.
-            let under_paints: Vec<sixng_core::hairtone::UnderPaint> = if !animal && !*anim_only && std::env::var("SIXNG_NO_UNDER").is_err() {
+            let under_paints: Vec<sixng_core::hairtone::UnderPaint> = if !animal && !*anim_only && !*no_hair_under && std::env::var("SIXNG_NO_UNDER").is_err() {
                 let fallback_parts: Vec<sixng_core::pedlook::LookPart> = if look_outfit.is_empty() {
                     sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix)
                         .ok()

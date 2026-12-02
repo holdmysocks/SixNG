@@ -2771,6 +2771,43 @@ impl ModelView {
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
         }
+        // When the user hid/removed or swapped parts in the Parts panel (e.g.
+        // removing clothes to export only the body and head), forward the exact
+        // selected drawables so `sixng outfit` exports only those parts and
+        // does not apply hide masks from removed garments.
+        if let Some(l) = self.loaded.as_ref().filter(|l| l.base.split("#look=").next() == Some(id)) {
+            if !l.parts.is_empty() && !l.selected.is_empty() {
+                let mut def_offs: Vec<u64> = l.parts.iter().filter(|o| o.default).map(|o| o.off).collect();
+                def_offs.sort_unstable();
+                def_offs.dedup();
+                let mut sel_offs = l.selected.clone();
+                sel_offs.sort_unstable();
+                sel_offs.dedup();
+                if sel_offs != def_offs {
+                    let escape_exact = |s: &str| -> String {
+                        let mut out = String::with_capacity(s.len() + 2);
+                        out.push('^');
+                        for ch in s.chars() {
+                            if matches!(ch, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$') {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                        }
+                        out.push('$');
+                        out
+                    };
+                    let pats: Vec<String> = l
+                        .parts
+                        .iter()
+                        .filter(|o| l.selected.contains(&o.off))
+                        .map(|o| escape_exact(&o.name))
+                        .collect();
+                    if !pats.is_empty() {
+                        args.extend(["--parts".into(), pats.join(",")]);
+                    }
+                }
+            }
+        }
         let coat = ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed);
         if coat > 0 {
             let bound = ANIMAL_COAT_ROOT.lock().unwrap().clone();
@@ -3134,8 +3171,18 @@ impl ModelView {
             .and_then(|p| lod_level(p))
             .unwrap_or_else(|| primary_lod(&l.info));
         if let Some(look) = &l.look {
-            let id = format!("packs.rpf#outfit:{}", look.model);
+            let id = l
+                .base
+                .split("#look=")
+                .next()
+                .filter(|s| s.contains("#outfit:"))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("packs.rpf#outfit:{}", look.model));
             return self.outfit_export(&id, out_root, Some(active_lod), obj);
+        }
+        if l.base.contains("#outfit:") {
+            let id = l.base.split("#look=").next().unwrap_or(&l.base);
+            return self.outfit_export(id, out_root, Some(active_lod), obj);
         }
         let first_tok = l.source.split_whitespace().next().unwrap_or("");
         let name_tok = l.source.split_whitespace().nth(1).unwrap_or(first_tok);
@@ -10333,6 +10380,9 @@ fn load_query_sel(
                     let table = sixng_core::hairtone::Table::load_or_build(&ws).ok();
                     let mut under = Vec::new();
                     for (slot, drawable, _) in &info.strands {
+                        if !sixng_core::hairtone::is_head_hair_slot(slot) {
+                            continue;
+                        }
                         let Some(t) = table.as_ref() else { continue };
                         let Some(set) = info.strand_presets.iter().find(|p| p.0 == *slot).map(|p| p.1) else { continue };
                         let key = info.strand_layer_sets.iter().find(|p| p.0 == *slot).map(|p| p.1).unwrap_or_else(|| sixng_core::meta7a::joaat(drawable.to_ascii_lowercase().trim_end_matches("_full")));
@@ -13006,6 +13056,69 @@ mod tests {
         assert!(!args_no_hair.iter().any(|x| x == "--hair"));
         assert!(args_no_hair.iter().any(|x| x == "--pose"));
         assert!(args_no_hair.iter().any(|x| x == "--expr"));
+    }
+
+    #[test]
+    fn outfit_export_forwards_modified_parts_selection() {
+        let mut mv = super::ModelView::new("", "");
+        let look = super::LookInfo { model: "cs_jason".into(), current: 0, ..Default::default() };
+        let parts = vec![
+            crate::assemble::PartOpt { off: 1, id: "packs.rpf@1".into(), name: "player_story000_01_head_mr1_cau_000_m".into(), group: "head".into(), label: "head".into(), default: true },
+            crate::assemble::PartOpt { off: 2, id: "packs.rpf@2".into(), name: "hand_mr1_000_nude_cull".into(), group: "body upper".into(), label: "body upper".into(), default: true },
+            crate::assemble::PartOpt { off: 3, id: "packs.rpf@3".into(), name: "feet_mr1_000_nude_cull".into(), group: "body lower".into(), label: "body lower".into(), default: true },
+            crate::assemble::PartOpt { off: 4, id: "packs.rpf@4".into(), name: "tanktopcasual_mr1_001_regular_un_full".into(), group: "top".into(), label: "tanktop".into(), default: true },
+            crate::assemble::PartOpt { off: 5, id: "packs.rpf@5".into(), name: "jacket_mr1_002_full".into(), group: "top".into(), label: "jacket".into(), default: false },
+        ];
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: vec![],
+                materials: vec![],
+                images: vec![],
+                joints: vec![],
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: vec![],
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "cs_jason".into(),
+            info: serde_json::Value::Null,
+            parts,
+            selected: vec![1, 2, 3, 4],
+            base: "packs.rpf#outfit:cs_jason#look=0".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            look: Some(look),
+            hair_bounds: None,
+        });
+        fn flag_val<'a>(args: &'a [String], f: &str) -> Option<&'a str> {
+            args.iter().position(|x| x == f).map(|i| args[i + 1].as_str())
+        }
+
+        // Unmodified default outfit selection omits --parts.
+        let (_, args_def) = mv.outfit_export("packs.rpf#outfit:cs_jason", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(flag_val(&args_def, "--look"), Some("0"));
+        assert_eq!(flag_val(&args_def, "--parts"), None);
+
+        // Removing clothes (leaving only head + nude body) forwards exact --parts.
+        mv.loaded.as_mut().unwrap().selected = vec![1, 2, 3];
+        let (_, args_nude) = mv.outfit_export("packs.rpf#outfit:cs_jason", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(flag_val(&args_nude, "--look"), Some("0"));
+        assert_eq!(
+            flag_val(&args_nude, "--parts"),
+            Some("^player_story000_01_head_mr1_cau_000_m$,^hand_mr1_000_nude_cull$,^feet_mr1_000_nude_cull$")
+        );
+
+        // Swapping top to a non-default variant also forwards --parts.
+        mv.loaded.as_mut().unwrap().selected = vec![1, 2, 3, 5];
+        let (_, args_swap) = mv.outfit_export("packs.rpf#outfit:cs_jason", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(
+            flag_val(&args_swap, "--parts"),
+            Some("^player_story000_01_head_mr1_cau_000_m$,^hand_mr1_000_nude_cull$,^feet_mr1_000_nude_cull$,^jacket_mr1_002_full$")
+        );
     }
 
     #[test]

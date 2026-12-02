@@ -518,10 +518,19 @@ pub struct UnderPaint {
     pub b: [f32; 3],
 }
 
-/// Resolve all active painted hair/brow under-layers for an outfit's parts.
+/// True when a strand hair slot belongs on the head mesh (scalp, brows,
+/// lashes, beard/stubble), as opposed to body-hair slots (`chesthairfull`,
+/// `leghairfull`, `armpithair*`, `genitalhair*`, `body hair`) whose under-layer
+/// masks live in body UVs and must not be painted onto the head diffuse.
+pub fn is_head_hair_slot(slot: &str) -> bool {
+    matches!(slot, "hair" | "brows" | "lashes" | "beard" | "chin" | "chops" | "stubble")
+}
+
+/// Resolve all active painted head hair/brow/beard under-layers for an outfit's
+/// parts (excluding body-hair slots such as `chesthairfull` / `leghairfull`).
 pub fn under_paints_for_parts(parts: &[crate::pedlook::LookPart], table: &Table) -> Vec<UnderPaint> {
     let mut out = Vec::new();
-    for p in parts.iter().filter(|p| p.strands) {
+    for p in parts.iter().filter(|p| p.strands && is_head_hair_slot(&p.slot)) {
         let Some(set) = p.hair_preset.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok()) else { continue };
         let key = p
             .layer_set
@@ -1152,5 +1161,15 @@ mod tests {
         assert!(px[(2 * 12 + 0) * 4] < 160, "expected gutter x=0 dilated, got {}", px[(2 * 12 + 0) * 4]);
         // Covered non-scalp triangle column x=8 (row 2) stayed unpainted skin.
         assert_eq!(px[(2 * 12 + 8) * 4], 220, "must not bleed into occupied non-scalp triangle");
+    }
+
+    #[test]
+    fn head_hair_slot_filter_excludes_body_hair_under_layers() {
+        for ok in ["hair", "brows", "lashes", "beard", "chin", "chops", "stubble"] {
+            assert!(is_head_hair_slot(ok), "expected head hair slot {ok:?} accepted");
+        }
+        for body in ["leghairfull", "chesthairfull", "genitalhairfull", "armpithairfull", "body hair", "bodyhair"] {
+            assert!(!is_head_hair_slot(body), "expected body hair slot {body:?} excluded from head under-layers");
+        }
     }
 }
