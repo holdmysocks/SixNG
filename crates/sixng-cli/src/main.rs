@@ -364,11 +364,21 @@ enum Cmd {
         #[arg(long, default_value_t = 1.0)]
         density: f32,
         /// Also write each exported groom as an Unreal Engine 5 / MetaHuman
-        /// Groom v1.5 Alembic Ogawa file (<offset>.abc, cm Y-up, groom_width,
+        /// Groom v1.5 Alembic Ogawa file (<offset>.abc, groom_width,
         /// groom_root_uv, groom_group_id, groom_group_name, groom_guide,
         /// groom_id) beside <offset>.glb.
         #[arg(long)]
         abc: bool,
+        /// With --abc: output coordinate space: `ue` (default, UE5 / MetaHuman
+        /// Z-up cm: imports upright in UE 5.8 with default Rotation=(0,0,0),
+        /// Scale=(1,1,1)) or `maya` (right-handed Y-up cm for Maya/Houdini/
+        /// Blender or UE Maya preset Rotation=(90,0,0), Scale=(1,-1,1)).
+        #[arg(long, default_value = "ue")]
+        abc_space: String,
+        /// With --abc: translation offset `X,Y,Z` in centimetres applied in
+        /// the output `--abc-space` (falls back to `SIXNG_ABC_OFFSET_CM` env).
+        #[arg(long, allow_hyphen_values = true)]
+        abc_offset: Option<String>,
         /// Export the fur of this animal (its root name, e.g.
         /// crm_cat_feral_m_00): the grooms of its default body and head
         /// fur, in the animal's model space, so they sit on the model that
@@ -1698,12 +1708,31 @@ enum Cmd {
         hair: bool,
         /// Also write the character's strand hair to <out>.hair.abc as an
         /// Unreal Engine 5 / MetaHuman Groom v1.5 Alembic Ogawa archive
-        /// (cm Y-up, AbcGeom_Curve_v2 with groom_width, groom_root_uv,
-        /// groom_group_id, groom_group_name, groom_guide, groom_color,
-        /// groom_id, groom_clumpid) for hair, brows, lashes, beard, and fur.
+        /// (AbcGeom_Curve_v2 with groom_width, groom_root_uv, groom_group_id,
+        /// groom_group_name, groom_guide, groom_color, groom_id,
+        /// groom_clumpid) for hair, brows, lashes, beard, and fur.
         /// Can be used alone or alongside --hair.
         #[arg(long)]
         hair_abc: bool,
+        /// With --hair-abc: output coordinate space: `ue` (default, UE5 /
+        /// MetaHuman Z-up cm: imports upright in UE 5.8 with default
+        /// Rotation=(0,0,0), Scale=(1,1,1)) or `maya` (right-handed Y-up cm
+        /// for Maya/Houdini/Blender or UE Maya preset Rotation=(90,0,0),
+        /// Scale=(1,-1,1)).
+        #[arg(long, default_value = "ue")]
+        abc_space: String,
+        /// With --hair-abc: generic origin alignment computed from the
+        /// exported model: `model` (default, character model space matching
+        /// the GLB), `floor` (shifts the model's lowest vertex to 0 cm so
+        /// feet sit on the ground plane), or `head` (centers `SKEL_Head` at
+        /// `(0,0,0)`). Combined with `--abc-offset` when both are given.
+        #[arg(long, default_value = "model")]
+        abc_origin: String,
+        /// With --hair-abc: translation offset `X,Y,Z` in centimetres applied
+        /// in the output `--abc-space` on top of `--abc-origin` (falls back
+        /// to `SIXNG_ABC_OFFSET_CM` env when omitted).
+        #[arg(long, allow_hyphen_values = true)]
+        abc_offset: Option<String>,
         /// With --hair / --hair-abc: share of the stored strands to write, 0 to 1.
         #[arg(long, default_value_t = 1.0)]
         hair_density: f32,
@@ -2455,7 +2484,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth } => {
             let rig_mode = sixng_core::outfit::RigMode::parse(rig)?;
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
@@ -2890,10 +2919,17 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     }
                     sixng_core::hairexport::animal_grooms(&ws.work, &a, &ix.entries, &prefix, &skin_entries, &slots).map_err(|e| anyhow!(e))?
                 } else {
-                    match &ped {
+                    let base = match &ped {
                         Ok(l) => sixng_core::hairexport::character_grooms(&ws.work, &a, &ix.entries, l, look.unwrap_or(0), &slots).map_err(|e| anyhow!(e))?,
-                        Err(_) if !hair_style.is_empty() => Vec::new(),
+                        Err(_) if !hair_style.is_empty() || !parts.is_empty() => Vec::new(),
                         Err(e) => bail!("--hair: no outfit list for {prefix}: {e}"),
+                    };
+                    if !parts.is_empty() {
+                        let sel_names: Vec<String> = sel.iter().filter_map(|e| e.name.clone()).collect();
+                        let part_ov = sixng_core::hairexport::parts_grooms(&ws.work, &a, &ix.entries, &sel_names, &slots).map_err(|e| anyhow!(e))?;
+                        sixng_core::hairexport::merge_slot_overrides(base, part_ov)
+                    } else {
+                        base
                     }
                 };
                 // the colours the viewer gives each slot: the game's strand tables, else the items' presets
@@ -2902,10 +2938,12 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let presets = if animal { None } else { sixng_core::hairtone::Table::load_or_build(&ws).ok() };
                 // the strand parameter sets the hair / fur assets name (widths along the strands)
                 let asset_sets = sixng_core::hairsets::get(&ws.work, &a, &ix.entries);
+                let mut style_ov = Vec::new();
                 for st in hair_style {
                     let re = regex::RegexBuilder::new(st).case_insensitive(true).build()?;
-                    pieces.extend(sixng_core::hairexport::placeholder_grooms(&ws.work, &a, &ix.entries, &re).map_err(|e| anyhow!(e))?);
+                    style_ov.extend(sixng_core::hairexport::placeholder_grooms(&ws.work, &a, &ix.entries, &re).map_err(|e| anyhow!(e))?);
                 }
+                pieces = sixng_core::hairexport::merge_slot_overrides(pieces, style_ov);
                 if animal && pieces.is_empty() {
                     hair_report = json!({"file": serde_json::Value::Null, "bytes": 0, "pieces": [], "note": format!("no fur grooms found for {prefix}")});
                 } else {
@@ -3017,12 +3055,32 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         rep["bytes"] = json!(size);
                     }
                     if *hair_abc {
+                        let space = sixng_core::alembic::AbcSpace::parse(abc_space).map_err(|e| anyhow!(e))?;
+                        let origin_off = model
+                            .as_deref()
+                            .map(|b| sixng_core::hairexport::glb_origin_offset_cm(b, abc_origin, space))
+                            .transpose()
+                            .map_err(|e| anyhow!(e))?
+                            .unwrap_or([0.0; 3]);
+                        let user_off = match abc_offset.as_deref() {
+                            Some(s) => sixng_core::alembic::parse_offset_cm(s).map_err(|e| anyhow!(e))?,
+                            None => sixng_core::alembic::env_offset_cm().map_err(|e| anyhow!(e))?.unwrap_or([0.0; 3]),
+                        };
+                        let offset_cm = [
+                            origin_off[0] + user_off[0],
+                            origin_off[1] + user_off[1],
+                            origin_off[2] + user_off[2],
+                        ];
+                        let abc_opts = sixng_core::alembic::AbcOptions { space, offset_cm };
                         let abc_file = glb.with_extension("hair.abc");
-                        let abc_bytes = sixng_core::alembic::strands_abc(&format!("{prefix}_hair"), &prims);
+                        let abc_bytes = sixng_core::alembic::strands_abc_with(&format!("{prefix}_hair"), &prims, abc_opts);
                         let abc_size = abc_bytes.len();
                         sixng_core::atomic::write(&abc_file, abc_bytes)?;
                         rep["abc_file"] = json!(abc_file);
                         rep["abc_bytes"] = json!(abc_size);
+                        rep["abc_space"] = json!(space.as_str());
+                        rep["abc_origin"] = json!(abc_origin);
+                        rep["abc_offset_cm"] = json!(offset_cm);
                         if !*hair {
                             rep["file"] = json!(abc_file);
                             rep["bytes"] = json!(abc_size);
@@ -3482,7 +3540,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let r = sixng_core::coverpoints::export(&ws, po.as_deref(), &o)?;
             out.print(&json!({"ok": true, "result": r}));
         }
-        Cmd::Grooms { archive, roots, ribbons, full, density, abc, animal, only, list, head, out: po } => {
+        Cmd::Grooms { archive, roots, ribbons, full, density, abc, abc_space, abc_offset, animal, only, list, head, out: po } => {
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let t = Instant::now();
@@ -3537,7 +3595,17 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     Some(p) => Some(sixng_core::hairexport::head_from_glb(&std::fs::read(p)?).ok_or_else(|| anyhow!("--head: no mesh in {}", p.display()))?),
                     None => None,
                 };
-                let (n, errors) = sixng_core::groom::export_grooms_with_abc(&a, &ix.entries, &only, po, *roots, ribbons.map(|mm| mm / 1000.0), full.then_some(density.clamp(0.0, 1.0)), head.as_ref(), *abc, pr)?;
+                let abc_opts = if *abc {
+                    let space = sixng_core::alembic::AbcSpace::parse(abc_space).map_err(|e| anyhow!(e))?;
+                    let offset_cm = match abc_offset.as_deref() {
+                        Some(s) => sixng_core::alembic::parse_offset_cm(s).map_err(|e| anyhow!(e))?,
+                        None => sixng_core::alembic::env_offset_cm().map_err(|e| anyhow!(e))?.unwrap_or([0.0; 3]),
+                    };
+                    Some(sixng_core::alembic::AbcOptions { space, offset_cm })
+                } else {
+                    None
+                };
+                let (n, errors) = sixng_core::groom::export_grooms_with_abc_opts(&a, &ix.entries, &only, po, *roots, ribbons.map(|mm| mm / 1000.0), full.then_some(density.clamp(0.0, 1.0)), head.as_ref(), abc_opts, pr)?;
                 out.print(&json!({"ok": true, "archive": a.id, "grooms": n, "errors": errors, "fur": fur,
                     "seconds": t.elapsed().as_secs_f64(), "index": po.join("grooms").join(a.id.trim_end_matches(".rpf")).join("index.jsonl")}));
             }

@@ -564,6 +564,133 @@ pub fn placeholder_grooms(work: &std::path::Path, a: &crate::game::ArchiveInfo, 
     Ok(seen.into_values().map(|l| (crate::pedlook::slot_of(&l.placeholder), l.placeholder.clone(), t.uncontested(l), l.confidence)).collect())
 }
 
+/// Resolve any selected `--parts` drawable names that are strand placeholders
+/// in `hairlink` (filtered by `slots` when non-empty).
+pub fn parts_grooms(
+    work: &std::path::Path,
+    a: &crate::game::ArchiveInfo,
+    all: &[crate::scan::Entry],
+    part_names: &[String],
+    slots: &[String],
+) -> Result<Vec<(String, String, Vec<u64>, f32)>, String> {
+    if part_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let t = crate::hairlink::get(work, a, all)?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in part_names {
+        let name = raw.to_ascii_lowercase();
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(l) = t.by_placeholder(&name).filter(|l| !l.grooms.is_empty()) else {
+            continue;
+        };
+        let slot = crate::pedlook::slot_of(&l.placeholder);
+        if !slots.is_empty() && !slots.iter().any(|s| s.eq_ignore_ascii_case(&slot)) {
+            continue;
+        }
+        out.push((slot, l.placeholder.clone(), t.uncontested(l), l.confidence));
+    }
+    Ok(out)
+}
+
+/// Replace any pieces in `base` whose slot (case-insensitive) appears in
+/// `overrides`, then append `overrides`. Keeps non-overridden slots (such as
+/// `brows` and `lashes`) intact when overriding `hair` or `beard`.
+pub fn merge_slot_overrides(
+    mut base: Vec<(String, String, Vec<u64>, f32)>,
+    overrides: Vec<(String, String, Vec<u64>, f32)>,
+) -> Vec<(String, String, Vec<u64>, f32)> {
+    if overrides.is_empty() {
+        return base;
+    }
+    let slots: Vec<String> = overrides.iter().map(|p| p.0.to_ascii_lowercase()).collect();
+    base.retain(|p| !slots.iter().any(|s| s == &p.0.to_ascii_lowercase()));
+    base.extend(overrides);
+    base
+}
+
+/// Compute a generic `.abc` centimetre translation offset in `space` from an
+/// exported model GLB for `--abc-origin`:
+/// - `"model"`: `[0, 0, 0]` (character model space, matching the exported GLB).
+/// - `"floor"`: shifts the groom upward so the exported model's lowest vertex
+///   sits on the ground plane (`Z = 0` in `Ue`, `Y = 0` in `Maya`).
+/// - `"head"`: shifts the groom so the model's `SKEL_Head` / `BM_Head` bone
+///   (or head mesh centroid fallback) sits at the origin `(0, 0, 0)`.
+pub fn glb_origin_offset_cm(
+    model: &[u8],
+    origin: &str,
+    space: crate::alembic::AbcSpace,
+) -> Result<[f32; 3], String> {
+    match origin.trim().to_ascii_lowercase().as_str() {
+        "" | "model" | "none" => Ok([0.0; 3]),
+        "floor" | "ground" | "feet" => {
+            let Some((doc, bin)) = glb_parts(model) else {
+                return Ok([0.0; 3]);
+            };
+            let mut min_y = f32::INFINITY;
+            for node in doc["nodes"].as_array().into_iter().flatten() {
+                let Some(mi) = node["mesh"].as_u64() else { continue };
+                for pr in doc["meshes"][mi as usize]["primitives"].as_array().into_iter().flatten() {
+                    let Some(pos) = glb_floats(&doc, bin, &pr["attributes"]["POSITION"]) else { continue };
+                    for c in pos.chunks_exact(3) {
+                        if c[1].is_finite() && c[1] < min_y {
+                            min_y = c[1];
+                        }
+                    }
+                }
+            }
+            if !min_y.is_finite() {
+                return Ok([0.0; 3]);
+            }
+            let shift_yup_cm = [0.0, -min_y * crate::alembic::METRES_TO_CM, 0.0];
+            Ok(space.from_yup(shift_yup_cm))
+        }
+        "head" => {
+            // Prefer SKEL_Head (or BM_Head) bind/world translation from the GLB skeleton;
+            // fall back to head mesh centroid if the GLB has no skeleton.
+            let head_yup_m = glb_joints(model)
+                .into_iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("SKEL_Head"))
+                .or_else(|| {
+                    glb_joints(model)
+                        .into_iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case("BM_Head"))
+                })
+                .map(|(_, ibm)| {
+                    let world = glam::Mat4::from_cols_array(&ibm).inverse();
+                    world.w_axis.truncate().to_array()
+                })
+                .or_else(|| {
+                    let h = head_from_glb(model)?;
+                    if h.pos.is_empty() {
+                        return None;
+                    }
+                    let mut sum = [0.0f64; 3];
+                    for p in &h.pos {
+                        sum[0] += p[0] as f64;
+                        sum[1] += p[1] as f64;
+                        sum[2] += p[2] as f64;
+                    }
+                    let n = h.pos.len() as f64;
+                    Some([(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32])
+                });
+            let Some(h) = head_yup_m else {
+                return Ok([0.0; 3]);
+            };
+            let neg_yup_cm = [
+                -h[0] * crate::alembic::METRES_TO_CM,
+                -h[1] * crate::alembic::METRES_TO_CM,
+                -h[2] * crate::alembic::METRES_TO_CM,
+            ];
+            Ok(space.from_yup(neg_yup_cm))
+        }
+        other => Err(format!("unknown --abc-origin {other:?} (expected `model`, `floor`, or `head`)")),
+    }
+}
+
 /// A character's head mesh read back from its model GLB: the vertex
 /// positions (glTF space) and every UV set (`TEXCOORD_n`).
 pub struct HeadUvs {
@@ -1282,5 +1409,64 @@ mod tests {
         let mut limb_skins = skins.clone();
         limb_skins.insert("BM_L_Forearm".into(), bm.to_cols_array());
         assert!(piece_skin_transform("body hair", &["BM_L_Forearm".into(), "SKEL_Spine3".into()], &limb_skins).is_none());
+    }
+
+    #[test]
+    fn merge_slot_overrides_replaces_matching_slots_and_preserves_others() {
+        let base = vec![
+            ("hair".into(), "default_ponytail".into(), vec![0x10], 1.0),
+            ("brows".into(), "default_brows".into(), vec![0x20], 1.0),
+            ("lashes".into(), "default_lashes".into(), vec![0x30], 1.0),
+        ];
+        let overrides = vec![("hair".into(), "custom_bob".into(), vec![0x40], 1.0)];
+        let merged = merge_slot_overrides(base, overrides);
+        assert_eq!(merged.len(), 3);
+        assert!(merged.iter().any(|p| p.0 == "brows" && p.1 == "default_brows"));
+        assert!(merged.iter().any(|p| p.0 == "lashes" && p.1 == "default_lashes"));
+        assert!(merged.iter().any(|p| p.0 == "hair" && p.1 == "custom_bob"));
+        assert!(!merged.iter().any(|p| p.1 == "default_ponytail"));
+    }
+
+    #[test]
+    fn glb_origin_offset_cm_computes_floor_and_head_in_ue_and_maya_spaces() {
+        use crate::alembic::AbcSpace;
+        use crate::gltf::{mesh_glb_with, GlbOptions, Joint, NodeGroup, TriPrim};
+        use glam::{Mat4, Vec3};
+
+        // Mesh with feet at RAGE z = -0.89 m (glTF y = -0.89 m) and SKEL_Head at RAGE (0.0, -0.02, 0.66) m
+        let prim = TriPrim {
+            name: "body".into(),
+            positions: vec![[0.0, 0.0, -0.89], [0.1, 0.0, -0.89], [0.0, 0.0, 0.70]],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let head_bind = Mat4::from_translation(Vec3::new(0.0, -0.02, 0.66)).to_cols_array();
+        let joints = vec![Joint { name: "SKEL_Head".into(), parent: None, bind: head_bind, pose: None }];
+        let groups = [NodeGroup { name: "body".into(), prims: vec![prim] }];
+        let glb = mesh_glb_with("char", &groups, &[], &joints, json!({}), &GlbOptions::default());
+
+        assert_eq!(glb_origin_offset_cm(&glb, "model", AbcSpace::Ue).unwrap(), [0.0, 0.0, 0.0]);
+
+        let floor_ue = glb_origin_offset_cm(&glb, "floor", AbcSpace::Ue).unwrap();
+        assert!((floor_ue[0]).abs() < 1e-4 && (floor_ue[1]).abs() < 1e-4 && (floor_ue[2] - 89.0).abs() < 1e-3, "{floor_ue:?}");
+        let floor_maya = glb_origin_offset_cm(&glb, "floor", AbcSpace::Maya).unwrap();
+        assert!((floor_maya[0]).abs() < 1e-4 && (floor_maya[1] - 89.0).abs() < 1e-3 && (floor_maya[2]).abs() < 1e-4, "{floor_maya:?}");
+
+        // RAGE SKEL_Head (0, -0.02, 0.66) m -> glTF/Maya (0, 0.66, +0.02) m -> UE (0, +2.0, +66.0) cm -> negated (0, -2.0, -66.0) cm
+        let head_ue = glb_origin_offset_cm(&glb, "head", AbcSpace::Ue).unwrap();
+        assert!((head_ue[0]).abs() < 1e-4 && (head_ue[1] + 2.0).abs() < 1e-3 && (head_ue[2] + 66.0).abs() < 1e-3, "{head_ue:?}");
+        assert!(glb_origin_offset_cm(&glb, "bogus", AbcSpace::Ue).is_err());
     }
 }

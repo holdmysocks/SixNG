@@ -10,10 +10,14 @@
 //! ## Coordinate & unit convention
 //! - Input [`StrandPrim::positions`] are in RAGE Z-up metres (`[x, y, z]`)
 //!   with optional glTF Y-up node matrix [`StrandPrim::transform`].
-//! - Each point is converted to right-handed Y-up (`[x, z, -y]`), transformed
-//!   by `transform` when present, and scaled by `100.0` to **centimetres**
-//!   (Maya / UE5 default Groom importer convention: `+X` right, `+Y` up,
-//!   `+Z` forward, `1 unit = 1 cm`).
+//! - Each point is converted to glTF/Maya Y-up (`[x, z, -y]`), transformed by
+//!   `transform` when present, scaled by `100.0` to **centimetres**, mapped to
+//!   the requested [`AbcSpace`] (`Ue` default: `[x, z, y]` = Unreal Engine 5 /
+//!   MetaHuman left-handed Z-up cm with `+Z` up and `+Y` forward so UE 5.8
+//!   imports upright with default `Rotation=(0,0,0), Scale=(1,1,1)`; `Maya`:
+//!   `[x, y, z]` = right-handed Y-up cm for Maya/Houdini/Blender or UE's Maya
+//!   preset `Rotation=(90,0,0), Scale=(1,-1,1)`), and finally translated by
+//!   [`AbcOptions::offset_cm`].
 //! - Strand diameters (`_WIDTH` in metres) are scaled to centimetres and written
 //!   to both standard `AbcGeom::OCurves` `width` and `arbGeomParams/groom_width`.
 //! - Root UVs (`TEXCOORD_0`, glTF top-down V) are converted to standard Alembic
@@ -44,6 +48,87 @@ use std::collections::BTreeMap;
 
 /// Metres to centimetres conversion (UE5 / Maya Alembic Groom units).
 pub const METRES_TO_CM: f32 = 100.0;
+
+/// Output coordinate space for `.abc` hair & fur grooms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AbcSpace {
+    /// Unreal Engine 5 / MetaHuman native left-handed Z-up centimetres
+    /// (`+Z` up, `+Y` forward, matching Maya Y-up after UE's
+    /// `Scale=(1,-1,1) * RotX(+90 deg)`). Imports upright in UE 5.8 Groom
+    /// Importer with default `Rotation=(0,0,0), Scale=(1,1,1)`.
+    #[default]
+    Ue,
+    /// Maya / Blender / Houdini right-handed Y-up centimetres (`+Y` up,
+    /// `+Z` forward). Imports upright in Blender/Maya/Houdini, or in UE 5.8
+    /// with Conversion Settings `Rotation=(90,0,0), Scale=(1,-1,1)`.
+    Maya,
+}
+
+impl AbcSpace {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ue" | "ue5" | "unreal" | "metahuman" | "zup" | "z-up" => Ok(Self::Ue),
+            "maya" | "blender" | "yup" | "y-up" => Ok(Self::Maya),
+            other => Err(format!("unknown --abc-space {other:?} (expected `ue` or `maya`)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ue => "ue",
+            Self::Maya => "maya",
+        }
+    }
+
+    /// Map a glTF/Maya right-handed Y-up point `(x, y, z)` to this output space.
+    #[inline]
+    pub fn from_yup(self, p: [f32; 3]) -> [f32; 3] {
+        match self {
+            // UE5 FTransform SRT: Scale(1, -1, 1) -> (x, -y, z), then LH RotX(+90 deg) -> (x, z, y).
+            Self::Ue => [p[0], p[2], p[1]],
+            Self::Maya => p,
+        }
+    }
+}
+
+/// Export options for [`strands_abc_with`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AbcOptions {
+    pub space: AbcSpace,
+    /// Translation offset in centimetres, applied in the output [`Self::space`].
+    pub offset_cm: [f32; 3],
+}
+
+impl Default for AbcOptions {
+    fn default() -> Self {
+        Self { space: AbcSpace::Ue, offset_cm: [0.0; 3] }
+    }
+}
+
+/// Parse a comma-separated `"X,Y,Z"` centimetre translation offset.
+pub fn parse_offset_cm(spec: &str) -> Result<[f32; 3], String> {
+    let parts: Vec<&str> = spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.len() != 3 {
+        return Err(format!("invalid --abc-offset {spec:?}: expected `X,Y,Z` in cm"));
+    }
+    let mut out = [0.0f32; 3];
+    for (i, s) in parts.iter().enumerate() {
+        let v: f32 = s.parse().map_err(|_| format!("invalid number {s:?} in --abc-offset {spec:?}"))?;
+        if !v.is_finite() {
+            return Err(format!("non-finite value {s:?} in --abc-offset {spec:?}"));
+        }
+        out[i] = v;
+    }
+    Ok(out)
+}
+
+/// Read `SIXNG_ABC_OFFSET_CM` (comma-separated `"X,Y,Z"` in cm) when set.
+pub fn env_offset_cm() -> Result<Option<[f32; 3]>, String> {
+    match std::env::var("SIXNG_ABC_OFFSET_CM") {
+        Ok(s) if !s.trim().is_empty() => parse_offset_cm(&s).map(Some),
+        _ => Ok(None),
+    }
+}
 
 /// Ogawa bit flag indicating a Data reference (rather than a Group reference).
 const OGAWA_DATA_BIT: u64 = 1u64 << 63;
@@ -448,6 +533,7 @@ fn write_curves_piece(
     group_id: i32,
     group_name: &str,
     is_guide: bool,
+    opts: AbcOptions,
 ) -> (u64, [f64; 6]) {
     let k = p.k;
     let n_pts = p.positions.len();
@@ -465,16 +551,20 @@ fn write_curves_piece(
         })
         .unwrap_or(1.0);
 
-    // 1. P (V3fArray, cm Y-up) + exact bounding box
+    // 1. P (V3fArray, cm in opts.space + opts.offset_cm) + exact bounding box
     let mut p_bytes = Vec::with_capacity(n_pts * 12);
     let mut bmin = [f64::INFINITY; 3];
     let mut bmax = [f64::NEG_INFINITY; 3];
     for &v in &p.positions {
-        // RAGE Z-up metres -> glTF/Maya Y-up metres -> optional bone transform -> cm
+        // RAGE Z-up metres -> glTF/Maya Y-up metres -> optional bone transform -> cm -> output space + offset
         let y_m = glam::Vec3::new(v[0], v[2], -v[1]);
         let transformed = mat.map_or(y_m, |m| m.transform_point3(y_m));
-        let cm = transformed * METRES_TO_CM;
-        let arr = cm.to_array();
+        let cm = opts.space.from_yup((transformed * METRES_TO_CM).to_array());
+        let arr = [
+            cm[0] + opts.offset_cm[0],
+            cm[1] + opts.offset_cm[1],
+            cm[2] + opts.offset_cm[2],
+        ];
         for axis in 0..3 {
             let d = arr[axis] as f64;
             if d < bmin[axis] {
@@ -694,14 +784,21 @@ fn write_curves_piece(
 }
 
 /// Build an Unreal Engine 5 / MetaHuman Groom v1.5 Alembic Ogawa (`.abc`)
-/// archive from [`StrandPrim`] slices.
+/// archive from [`StrandPrim`] slices using default options
+/// ([`AbcSpace::Ue`] Z-up cm, zero offset).
+pub fn strands_abc(name: &str, prims: &[StrandPrim]) -> Vec<u8> {
+    strands_abc_with(name, prims, AbcOptions::default())
+}
+
+/// Like [`strands_abc`], with configurable output coordinate space
+/// ([`AbcSpace::Ue`] vs [`AbcSpace::Maya`]) and centimetre translation offset.
 ///
 /// Pieces are grouped under a root `/<name>` `OXForm` carrying
 /// `groom_version_major = 1` and `groom_version_minor = 5`, with one
 /// `OXForm` -> `OCurves` (`AbcGeom_Curve_v2`) child per piece (and per
 /// `_guides` piece, linked to its render strands via shared `groom_group_id`
 /// and `groom_group_name`).
-pub fn strands_abc(name: &str, prims: &[StrandPrim]) -> Vec<u8> {
+pub fn strands_abc_with(name: &str, prims: &[StrandPrim], opts: AbcOptions) -> Vec<u8> {
     let valid: Vec<&StrandPrim> = prims
         .iter()
         .filter(|p| p.k >= 2 && !p.positions.is_empty() && p.positions.len() % p.k == 0)
@@ -735,7 +832,7 @@ pub fn strands_abc(name: &str, prims: &[StrandPrim]) -> Vec<u8> {
         *count += 1;
         let shape_name = format!("{xform_name}Shape");
 
-        let (curves_obj, bnds) = write_curves_piece(&mut w, p, gid, &gname, is_guide);
+        let (curves_obj, bnds) = write_curves_piece(&mut w, p, gid, &gname, is_guide, opts);
         for axis in 0..3 {
             if bnds[axis] < total_min[axis] {
                 total_min[axis] = bnds[axis];
@@ -803,9 +900,11 @@ pub fn strands_abc(name: &str, prims: &[StrandPrim]) -> Vec<u8> {
     );
 
     // Archive metadata string
-    let arch_meta = w.write_data(
-        b"_ai_AlembicVersion=Alembic 1.8.3;_ai_Application=SixNG Extractor;_ai_Description=UE5 MetaHuman Groom v1.5 (cm Y-up)",
-    );
+    let desc = match opts.space {
+        AbcSpace::Ue => "_ai_AlembicVersion=Alembic 1.8.3;_ai_Application=SixNG Extractor;_ai_Description=UE5 MetaHuman Groom v1.5 (cm Z-up UE native)",
+        AbcSpace::Maya => "_ai_AlembicVersion=Alembic 1.8.3;_ai_Application=SixNG Extractor;_ai_Description=UE5 MetaHuman Groom v1.5 (cm Y-up Maya)",
+    };
+    let arch_meta = w.write_data(desc.as_bytes());
 
     // Default identity TimeSampling (max_sample = 1, time_per_cycle = 1.0, num_samples = 1, t[0] = 0.0)
     let mut ts_bytes = Vec::with_capacity(24);
@@ -923,6 +1022,7 @@ mod tests {
         assert!(geom_hdrs.contains(".arbGeomParams"));
 
         // P is child 1 of .geom ([.selfBnds, P, nVertices, curveBasisAndType, width, .arbGeomParams, headers])
+        // Default AbcSpace::Ue: RAGE Z-up (0.1, -0.2, 1.7) m -> UE Z-up LH (10, +20 forward, +170 up) cm
         let p_prop = read_group(&bytes, geom[1]);
         let p_raw = &read_data(&bytes, p_prop[0])[16..];
         let p0 = [
@@ -931,8 +1031,8 @@ mod tests {
             f32::from_le_bytes(p_raw[8..12].try_into().unwrap()),
         ];
         assert!((p0[0] - 10.0).abs() < 1e-4);
-        assert!((p0[1] - 170.0).abs() < 1e-4);
-        assert!((p0[2] - 20.0).abs() < 1e-4);
+        assert!((p0[1] - 20.0).abs() < 1e-4);
+        assert!((p0[2] - 170.0).abs() < 1e-4);
 
         // arbGeomParams is child 5 of .geom
         let arb = read_group(&bytes, geom[5]);
@@ -996,14 +1096,81 @@ mod tests {
         let hair_shape = read_group(&bytes, hair_xform[1]);
         let geom = read_group(&bytes, read_group(&bytes, hair_shape[0])[0]);
 
-        // (0, 1.0, 0) * 2 + (0, 0.10, 0) = (0, 2.10, 0) m = (0, 210, 0) cm
+        // In default Ue space: (0, 1.0, 0) * 2 + (0, 0.10, 0) = (0, 2.10, 0) m Y-up -> (0, 0, 210) cm Z-up
         let p_raw = &read_data(&bytes, read_group(&bytes, geom[1])[0])[16..];
-        let py = f32::from_le_bytes(p_raw[4..8].try_into().unwrap());
-        assert!((py - 210.0).abs() < 1e-4, "expected 210 cm, got {py}");
+        let pz = f32::from_le_bytes(p_raw[8..12].try_into().unwrap());
+        assert!((pz - 210.0).abs() < 1e-4, "expected 210 cm Z-up, got {pz}");
 
         // width: 0.0001 m * 2.0 * 100 = 0.02 cm
         let w_raw = &read_data(&bytes, read_group(&bytes, geom[4])[0])[16..];
         let w0 = f32::from_le_bytes(w_raw[0..4].try_into().unwrap());
         assert!((w0 - 0.02).abs() < 1e-6, "expected 0.02 cm, got {w0}");
+    }
+
+    #[test]
+    fn ue_space_matches_ue5_maya_conversion_matrix_and_applies_offset_cm() {
+        // Explicit verification of UE5 FGroomConversionSettings SRT order:
+        // Scale(1, -1, 1) * LH FRotationMatrix(Roll = +90 deg around X)
+        // Row-vector UE matrix for Roll=+90:
+        //   Row 0 (X): (1, 0, 0)
+        //   Row 1 (Y): (0, 0, -1)
+        //   Row 2 (Z): (0, 1, 0)
+        let ue_convert_maya = |m: [f32; 3]| -> [f32; 3] {
+            let s = [m[0], -m[1], m[2]]; // Scale(1, -1, 1)
+            [s[0], s[2], -s[1]] // s * RotX(+90 deg LH)
+        };
+
+        // Sample asymmetric head points in RAGE Z-up metres (+X right, -Y nose/forward, +Z crown/up)
+        let pts_rage = [[0.08, -0.10, 0.68], [0.0, 0.0, 0.85]];
+        let prim = StrandPrim {
+            name: "hair".into(),
+            k: 2,
+            positions: pts_rage.to_vec(),
+            uv: vec![[0.5, 0.5]; 2],
+            colour: Vec::new(),
+            attrs: vec![("_WIDTH".into(), vec![0.0001; 2])],
+            transform: None,
+            extras: json!({"slot": "hair"}),
+        };
+
+        let read_p0 = |bytes: &[u8]| -> [f32; 3] {
+            let root = read_group(bytes, read_u64(bytes, 8));
+            let groom = read_group(bytes, read_group(bytes, root[2])[1]);
+            let shape = read_group(bytes, read_group(bytes, groom[1])[1]);
+            let geom = read_group(bytes, read_group(bytes, shape[0])[0]);
+            let raw = &read_data(bytes, read_group(bytes, geom[1])[0])[16..];
+            [
+                f32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                f32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                f32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            ]
+        };
+
+        let maya_bytes = strands_abc_with("m", std::slice::from_ref(&prim), AbcOptions { space: AbcSpace::Maya, offset_cm: [0.0; 3] });
+        let ue_bytes = strands_abc_with("u", std::slice::from_ref(&prim), AbcOptions { space: AbcSpace::Ue, offset_cm: [0.0; 3] });
+        let p_maya = read_p0(&maya_bytes);
+        let p_ue = read_p0(&ue_bytes);
+        let expected_ue = ue_convert_maya(p_maya);
+        for axis in 0..3 {
+            assert!((p_ue[axis] - expected_ue[axis]).abs() < 1e-4, "axis {axis}: got {} vs {}", p_ue[axis], expected_ue[axis]);
+        }
+        // Nose (-Y in RAGE) -> +Y forward (+10 cm); crown (+Z in RAGE) -> +Z up (+68 cm)
+        assert!((p_ue[0] - 8.0).abs() < 1e-4);
+        assert!((p_ue[1] - 10.0).abs() < 1e-4);
+        assert!((p_ue[2] - 68.0).abs() < 1e-4);
+
+        // Verify --abc-offset translation in output cm space
+        let off = parse_offset_cm("0, -0.45, 88.75").unwrap();
+        let off_bytes = strands_abc_with("u_off", &[prim], AbcOptions { space: AbcSpace::Ue, offset_cm: off });
+        let p_off = read_p0(&off_bytes);
+        assert!((p_off[0] - 8.0).abs() < 1e-4);
+        assert!((p_off[1] - 9.55).abs() < 1e-4);
+        assert!((p_off[2] - 156.75).abs() < 1e-4);
+
+        assert!(parse_offset_cm("1,2").is_err());
+        assert!(parse_offset_cm("1,abc,3").is_err());
+        assert_eq!(AbcSpace::parse("UE").unwrap(), AbcSpace::Ue);
+        assert_eq!(AbcSpace::parse("maya").unwrap(), AbcSpace::Maya);
+        assert!(AbcSpace::parse("invalid").is_err());
     }
 }

@@ -2372,7 +2372,7 @@ impl ModelView {
                         self.start_hair_export(&ctx);
                     }
                     ui.checkbox(&mut self.hair.export_full, "full strands").on_hover_text("Write the strands the groom stores per root triangle, grown between its guides, instead of the guide strands alone, with clumping, curl and noise as the viewer draws them (same as `sixng grooms --full`; the density slider below sets the share). Each groom names the head UV set its root UVs are in, for scripts/blender_hair_curves.py.");
-                    ui.checkbox(&mut self.hair.export_abc, "UE5 .abc").on_hover_text("Also write each groom as an Unreal Engine 5 / MetaHuman Groom v1.5 Alembic Ogawa file (<offset>.abc, cm Y-up, groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_id).");
+                    ui.checkbox(&mut self.hair.export_abc, "UE5 .abc").on_hover_text("Also write each groom as an Unreal Engine 5 / MetaHuman Groom v1.5 Alembic Ogawa file (<offset>.abc, UE5 Z-up cm: imports upright in UE 5.8 with default Rotation=(0,0,0), Scale=(1,1,1); groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_id).");
                     if self.hair.exporting {
                         ui.spinner();
                         ui.label("exporting (the first run reads the groom list, about a minute) …");
@@ -6164,7 +6164,7 @@ impl ModelView {
                 ui.checkbox(&mut self.export_cloth, "+Cloth")
                     .on_hover_text("Export with `--cloth`: writes a companion `.cloth.glb` with paired garment Verlet cloth surfaces, pin weights, stretch/bend constraints, and bone-attached collision hulls");
                 ui.checkbox(&mut self.export_hair_abc, "+Hair .abc")
-                    .on_hover_text("Export with `--hair-abc`: writes a companion `.hair.abc` Unreal Engine 5 / MetaHuman Groom v1.5 Alembic file (cm Y-up, groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_color, groom_id) for hair, beard, brows & lashes");
+                    .on_hover_text("Export with `--hair-abc`: writes a companion `.hair.abc` Unreal Engine 5 / MetaHuman Groom v1.5 Alembic file (UE5 Z-up cm: imports upright in UE 5.8 with default Rotation=(0,0,0), Scale=(1,1,1); groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_color, groom_id) for hair, beard, brows & lashes");
             }
             ui.separator();
             if ui.button("📷 Screenshot").clicked() {
