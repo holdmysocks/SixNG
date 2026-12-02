@@ -2992,26 +2992,31 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     let hat = model.as_deref().and_then(|b| sixng_core::hairexport::hat_shell(b, &hats));
                     // the body's colliders (human body/garment bounds or animal root fragment bounds)
                     let colliders = model.as_deref().filter(|_| o.settle).and_then(|b| sixng_core::hairexport::character_colliders(&a, &ix.entries, b, &hats));
-                    // Base-head -> sculpted-head deformer for shared generic rig grooms (brows, lashes, beard, shared hair)
-                    let head_conform: Option<(String, sixng_core::hairexport::HeadConform)> = if animal {
+                    // Base-head -> sculpted-head deformer cache keyed by the groom's authored rig
+                    // class (supports cross-class combinations like fr1 lashes on fb1/fo1 heads).
+                    let head_entry: Option<(&sixng_core::scan::Entry, String)> = if animal {
                         None
                     } else {
                         sel.iter()
                             .copied()
                             .find(|e| e.name.as_deref().is_some_and(sixng_core::headskin::is_head))
-                            .and_then(|e| {
-                                let hn = e.name.clone()?;
-                                let hc = sixng_core::hairexport::HeadConform::from_archive(&a, &ix.entries, e, &hn)?;
-                                Some((hn, hc))
-                            })
+                            .and_then(|e| Some((e, e.name.clone()?)))
                     };
+                    let mut head_conforms: std::collections::HashMap<String, Option<sixng_core::hairexport::HeadConform>> =
+                        std::collections::HashMap::new();
                     for (slot, placeholder, grooms, confidence) in &pieces {
                         for off in grooms {
                             let mut g = sixng_core::groom::load(&a, &ix.entries, *off)?;
-                            let conformed = head_conform
+                            let conformed = head_entry
                                 .as_ref()
-                                .filter(|(hn, _)| sixng_core::hairexport::is_shared_rig_groom(placeholder, hn, &prefix))
-                                .is_some_and(|(_, hc)| hc.conform_groom(&mut g));
+                                .and_then(|(he, hn)| {
+                                    let gcls = sixng_core::hairexport::shared_groom_rig_class(placeholder, hn, &prefix)?;
+                                    let hc = head_conforms.entry(gcls.clone()).or_insert_with(|| {
+                                        sixng_core::hairexport::HeadConform::from_archive_for_class(&a, &ix.entries, he, &gcls)
+                                    });
+                                    hc.as_ref()
+                                })
+                                .is_some_and(|hc| hc.conform_groom(&mut g));
                             let mut bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
                             let is_head_hair = matches!(slot.to_ascii_lowercase().as_str(), "hair" | "brows" | "lashes" | "beard")
                                 || bones.iter().any(|b| b.to_ascii_lowercase().ends_with("_head"));

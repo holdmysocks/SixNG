@@ -1677,37 +1677,53 @@ impl Groom {
         let clump_seed = self.head.get(0x80..0x84).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) ^ self.seed;
         let mode16 = self.clump_type == 1 && self.guide_tri.len() == self.strands && self.corners.len() == self.strands && self.strands > 0;
         if mode16 {
-            // Mode 16 (`smh_gen_16`): single-guide clump transport. Picks one guide via up to 4
-            // rejection tries against `corners[g][0]` (density byte 0), places the child root on
-            // a unit disk of radius `corners[g][1] * 0.001 * (1 - pull(0))` in the guide root's
-            // tangent plane, and parallel-transports the transverse offset along the guide.
+            // Mode 16 (`smh_gen_16`): single-guide clump transport. Allocates `n16` strands
+            // deterministically across guides in proportion to `corners[g][0]` (density byte 0,
+            // falling back to uniform weight when all are 0) via largest-remainder apportionment
+            // with a spatial-hash tie-breaker. Unlike random-with-replacement sampling (which
+            // drops ~13-37% of unit- and low-count eyelash/eyebrow guides to zero strands), every
+            // weighted guide receives its authored share cleanly.
             let total: u32 = self.tri_counts.iter().map(|q| q[1] as u32).sum();
             let n16 = (total as f32 * share).round() as u32;
-            let max_d16 = self.corners.iter().map(|q| q[0]).max().unwrap_or(0) as f32;
-            for m in 0..n16 {
-                let mseed = clump_seed ^ m.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15);
-                let mut draws = hairgen::Draws(mseed);
-                let idx = if max_d16 > 0.0 {
-                    let mut best = 0usize;
-                    let mut best_d = -1.0f32;
-                    let mut picked = None;
-                    for _ in 0..4 {
-                        let cand = ((draws.next() * self.strands as f32) as usize).min(self.strands - 1);
-                        let d = self.corners[cand][0] as f32;
-                        if d > best_d {
-                            best = cand;
-                            best_d = d;
-                        }
-                        if d > 0.0 && draws.next() * max_d16 <= d {
-                            picked = Some(cand);
-                            break;
-                        }
-                    }
-                    picked.unwrap_or(best)
-                } else {
-                    ((draws.next() * self.strands as f32) as usize).min(self.strands - 1)
+            let sum_w: u64 = self.corners.iter().map(|q| q[0] as u64).sum();
+            let den: u64 = if sum_w > 0 { sum_w } else { self.strands as u64 };
+            let mut counts = vec![0u32; self.strands];
+            let mut rems: Vec<(u64, u32, usize)> = Vec::with_capacity(self.strands);
+            let mut assigned = 0u32;
+            for g in 0..self.strands {
+                let wg = if sum_w > 0 { self.corners[g][0] as u64 } else { 1 };
+                if wg == 0 {
+                    continue;
+                }
+                let num = wg * n16 as u64;
+                let base = (num / den) as u32;
+                let rem = num % den;
+                counts[g] = base;
+                assigned += base;
+                if rem > 0 {
+                    let mut h = clump_seed ^ (g as u32).wrapping_mul(0x9e37_79b9);
+                    h ^= h >> 16;
+                    h = h.wrapping_mul(0x7feb_352d);
+                    h ^= h >> 15;
+                    rems.push((rem, h, g));
+                }
+            }
+            let left = n16.saturating_sub(assigned) as usize;
+            if left > 0 && !rems.is_empty() {
+                rems.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for &(_, _, g) in rems.iter().take(left) {
+                    counts[g] += 1;
+                }
+            }
+            let mut m = 0u32;
+            for (idx, count) in counts.into_iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let Some(&t) = self.roots.get(self.guide_tri[idx] as usize) else {
+                    m = m.wrapping_add(count);
+                    continue;
                 };
-                let Some(&t) = self.roots.get(self.guide_tri[idx] as usize) else { continue };
                 let nr = normal(t);
                 let centre: Vec<[f32; 3]> = self.points[idx * k..idx * k + k].to_vec();
                 let head = sub(centre[1.min(k - 1)], centre[0]);
@@ -1725,24 +1741,29 @@ impl Groom {
                 let fa = unit(u_axis.unwrap_or_else(|| in_plane(head)), unit(in_plane(head), [1.0, 0.0, 0.0]));
                 let fb = unit(cross(fa, nr), [0.0, 1.0, 0.0]);
                 let radius = 0.001 * self.corners[idx][1] as f32;
-                let disk_r = draws.next().sqrt();
-                let disk_a = draws.next() * std::f32::consts::TAU;
-                let (tx, ty) = (disk_r * disk_a.cos() * self.clump_scale[0], disk_r * disk_a.sin() * self.clump_scale[1]);
-                let (d_len, d_var) = (draws.next(), draws.next());
-                let len = if self.lengths.len() == self.strands { hairgen::length(self.lengths[idx], d_len, self.length_var) } else { f32::MAX };
-                walk_transport(&mut c.points, &centre, fa, fb, radius, tx, ty, len, nr);
-                let at = c.points.len() - k;
-                let root_pt = c.points[at];
-                hairgen::apply_style(&mut c.points[at..], &curl, mseed, d_len, fb);
-                // the style frame starts on the root frame's axis, the same for every strand of guide idx (the
-                // generator carries it along from the root frame): the guide's strands curl together into one ringlet
-                style(&mut c.points[at..], nr, d_var, &[(idx, 1.0)], Some(fa));
-                // scalp triangle barycentrics at the child's root (for scalp UV/colour/skin)
-                let w = tri_bary(t, root_pt, idx);
-                c.normals.push(nr);
-                c.guides.push((t, w));
-                c.variants.push(hairgen::variant(d_var, steps(t, w)));
-                c.clumps.push(idx as u32 + 1);
+                for _ in 0..count {
+                    let mseed = clump_seed ^ m.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15);
+                    m = m.wrapping_add(1);
+                    let mut draws = hairgen::Draws(mseed);
+                    let disk_r = draws.next().sqrt();
+                    let disk_a = draws.next() * std::f32::consts::TAU;
+                    let (tx, ty) = (disk_r * disk_a.cos() * self.clump_scale[0], disk_r * disk_a.sin() * self.clump_scale[1]);
+                    let (d_len, d_var) = (draws.next(), draws.next());
+                    let len = if self.lengths.len() == self.strands { hairgen::length(self.lengths[idx], d_len, self.length_var) } else { f32::MAX };
+                    walk_transport(&mut c.points, &centre, fa, fb, radius, tx, ty, len, nr);
+                    let at = c.points.len() - k;
+                    let root_pt = c.points[at];
+                    hairgen::apply_style(&mut c.points[at..], &curl, mseed, d_len, fb);
+                    // the style frame starts on the root frame's axis, the same for every strand of guide idx (the
+                    // generator carries it along from the root frame): the guide's strands curl together into one ringlet
+                    style(&mut c.points[at..], nr, d_var, &[(idx, 1.0)], Some(fa));
+                    // scalp triangle barycentrics at the child's root (for scalp UV/colour/skin)
+                    let w = tri_bary(t, root_pt, idx);
+                    c.normals.push(nr);
+                    c.guides.push((t, w));
+                    c.variants.push(hairgen::variant(d_var, steps(t, w)));
+                    c.clumps.push(idx as u32 + 1);
+                }
             }
             return c.interleaved();
         }
@@ -3045,5 +3066,73 @@ mod tests {
             (p0[0] - p1[0]).abs() + (p0[1] - p1[1]).abs() + (p0[2] - p1[2]).abs()
         }).sum();
         assert!(diff > 0.1, "expected style_steps to switch style curves, diff={diff}");
+    }
+
+    #[test]
+    fn mode16_covers_every_weighted_guide_without_poisson_dropout() {
+        // 100 unit-weight eyelash guides with 1 strand per guide: deterministic
+        // proportional allocation must cover 100/100 guides at share=1.0 (0 dropped)
+        // and 50 distinct guides at share=0.5 (no duplicate stacking).
+        let n = 100usize;
+        let mut pts = Vec::with_capacity(n * 2);
+        let mut roots = Vec::with_capacity(n);
+        let mut tri_counts = Vec::with_capacity(n);
+        let mut guide_tri = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = i as f32 * 0.001;
+            pts.push([x, 0.0, 0.0]);
+            pts.push([x, -0.005, 0.002]);
+            roots.push([i as u32, ((i + 1) % n) as u32, ((i + 2) % n) as u32]);
+            tri_counts.push([0, 1, 1, 4]);
+            guide_tri.push(i as u32);
+        }
+        let g = Groom {
+            tint_weight: 1.0,
+            strands: n,
+            points_per_strand: 2,
+            points: pts,
+            w: vec![0.0; n * 2],
+            roots,
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts,
+            width: 0.0001,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 7,
+            length_var: [0.0, 1.0],
+            head: vec![0u8; 0xC0],
+            corners: vec![[1, 4, 1, 255]; n],
+            clump_scale: [0.0, 0.0],
+            styles: vec![],
+            clump_type: 1,
+            guide_tri,
+            twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        let full = g.coat(1.0);
+        assert_eq!(full.clumps.len(), n);
+        let mut uniq_full: Vec<u32> = full.clumps.clone();
+        uniq_full.sort_unstable();
+        uniq_full.dedup();
+        assert_eq!(uniq_full.len(), n, "every weighted guide must get a strand at share=1.0");
+
+        let half = g.coat(0.5);
+        assert_eq!(half.clumps.len(), n / 2);
+        let mut uniq_half: Vec<u32> = half.clumps.clone();
+        uniq_half.sort_unstable();
+        uniq_half.dedup();
+        assert_eq!(uniq_half.len(), n / 2, "share=0.5 must sample without replacement");
     }
 }

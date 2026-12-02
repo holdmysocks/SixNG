@@ -596,6 +596,14 @@ pub fn parts_grooms(
     Ok(out)
 }
 
+fn is_rig_class_tok(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 3
+        && matches!(b[0], b'f' | b'm')
+        && b[1].is_ascii_alphabetic()
+        && b[2].is_ascii_digit()
+}
+
 /// Extract the 3-character head rig class (e.g. `"fr1"`, `"mr1"`, `"fb1"`,
 /// `"mb1"`, `"fo1"`, `"mo1"`, `"mi1"`, `"mk1"`, `"fc1"`, `"mc1"`) from a head
 /// drawable name like `cs_char_head_fr1_cau_000_m_full` or
@@ -611,50 +619,68 @@ pub fn head_rig_class(head_name: &str) -> Option<String> {
     };
     let rest = rest.strip_prefix("base_").unwrap_or(rest);
     let tok = rest.split('_').next()?;
-    let b = tok.as_bytes();
-    (b.len() == 3
-        && matches!(b[0], b'f' | b'm')
-        && b[1].is_ascii_alphabetic()
-        && b[2].is_ascii_digit())
-    .then(|| tok.to_string())
+    is_rig_class_tok(tok).then(|| tok.to_string())
 }
 
-/// True when `placeholder` is a shared generic rig groom (e.g.
+/// When `placeholder` is a shared generic rig groom (e.g.
 /// `browsflat_fr1_000_short_m_full`, `lashescat_fr1_001_full`, generic
-/// `beard*_mr1_*` / `hair*_fr1_*`) authored on the rig's canonical base head
-/// rather than sculpted specifically for `head_name` / `character_prefix`.
-pub fn is_shared_rig_groom(placeholder: &str, head_name: &str, character_prefix: &str) -> bool {
+/// `beard*_mr1_*` / `hair*_fr1_*`) authored on a canonical base head rather
+/// than sculpted specifically for `head_name` / `character_prefix`, returns
+/// the **groom's** authored 3-character rig class (e.g. `"fr1"`, `"mr1"`).
+///
+/// Cross-class combinations are supported because all human rig classes
+/// (`fr1`, `mr1`, `fb1`, `mb1`, `fo1`, `mo1`, `fc1`, `mc1`, `mi1`, `mk1`)
+/// share the same canonical head mesh topology: e.g. an `fb1`/`fo1` character
+/// wearing `lashesnatural_fr1_000_full` conforms from `head_fr1_base_000_*`
+/// onto their sculpted `fb1`/`fo1` head.
+pub fn shared_groom_rig_class(placeholder: &str, head_name: &str, character_prefix: &str) -> Option<String> {
     let head_lo = head_name.to_ascii_lowercase();
-    if head_lo.contains("_base_000_") || head_lo.contains("_head_base_") {
-        return false;
-    }
-    let Some(class) = head_rig_class(&head_lo) else {
-        return false;
-    };
+    head_rig_class(&head_lo)?;
     let ph_lo = placeholder.to_ascii_lowercase();
-    if !ph_lo.contains(&format!("_{class}_")) {
-        return false;
-    }
     // Character-specific or head-owner-specific grooms are already sculpted to their head.
     if let Some((owner, _)) = head_lo.split_once("_head_") {
         if !owner.is_empty() && ph_lo.starts_with(&format!("{owner}_")) {
-            return false;
+            return None;
         }
     }
     let cp_lo = character_prefix.to_ascii_lowercase();
     if !cp_lo.is_empty() && ph_lo.starts_with(&format!("{cp_lo}_")) {
-        return false;
+        return None;
     }
-    matches!(
+    if ["cs_", "ig_", "u_", "player_", "mp_", "s_", "a_"]
+        .iter()
+        .any(|p| ph_lo.starts_with(p))
+    {
+        return None;
+    }
+    if !matches!(
         crate::pedlook::slot_of(&ph_lo).as_str(),
         "hair" | "brows" | "lashes" | "beard"
-    )
+    ) {
+        return None;
+    }
+    let gcls = ph_lo.split('_').skip(1).find(|t| is_rig_class_tok(t))?;
+    // Skip only when the target head IS the canonical base head of this groom's class.
+    if head_lo.starts_with(&format!("head_{gcls}_base_000_"))
+        || head_lo.starts_with(&format!("a_head_base_{gcls}_"))
+    {
+        return None;
+    }
+    Some(gcls.to_string())
+}
+
+/// True when `placeholder` is a shared generic rig groom authored on a
+/// canonical base head rather than sculpted specifically for `head_name` /
+/// `character_prefix`.
+pub fn is_shared_rig_groom(placeholder: &str, head_name: &str, character_prefix: &str) -> bool {
+    shared_groom_rig_class(placeholder, head_name, character_prefix).is_some()
 }
 
 #[derive(Clone, Copy)]
 struct MatchedHeadTri {
     base: [glam::Vec3; 3],
     target: [glam::Vec3; 3],
+    base_n: glam::Vec3,
     rot: glam::Mat3,
 }
 
@@ -764,7 +790,10 @@ impl HeadConform {
                 glam::Vec3::from_array(target_pos[t1]),
                 glam::Vec3::from_array(target_pos[t2]),
             ];
-            let rot = match (tri_frame(base[0], base[1], base[2]), tri_frame(target[0], target[1], target[2])) {
+            let fb = tri_frame(base[0], base[1], base[2]);
+            let ft = tri_frame(target[0], target[1], target[2]);
+            let base_n = fb.map_or(glam::Vec3::ZERO, |f| f.z_axis);
+            let rot = match (fb, ft) {
                 (Some(fb), Some(ft)) => {
                     let r = ft * fb.transpose();
                     if r.determinant() > 0.5 { r } else { glam::Mat3::IDENTITY }
@@ -772,7 +801,7 @@ impl HeadConform {
                 _ => glam::Mat3::IDENTITY,
             };
             let idx = tris.len();
-            tris.push(MatchedHeadTri { base, target, rot });
+            tris.push(MatchedHeadTri { base, target, base_n, rot });
             let lo = base[0].min(base[1]).min(base[2]);
             let hi = base[0].max(base[1]).max(base[2]);
             let (x0, x1) = ((lo.x / cell).floor() as i32, (hi.x / cell).floor() as i32);
@@ -803,6 +832,20 @@ impl HeadConform {
             return None;
         }
         let class = head_rig_class(&head_lo)?;
+        Self::from_archive_for_class(a, entries, target_entry, &class)
+    }
+
+    /// Load the canonical base head for `base_class` (e.g. `"fr1"`, `"mr1"`)
+    /// and `target_entry` from `packs.rpf`, then build a [`HeadConform`]
+    /// deformer between them. Supports cross-class conforming (e.g. `"fr1"`
+    /// lashes/brows onto an `"fb1"` or `"fo1"` sculpted head).
+    pub fn from_archive_for_class(
+        a: &crate::game::ArchiveInfo,
+        entries: &[crate::scan::Entry],
+        target_entry: &crate::scan::Entry,
+        base_class: &str,
+    ) -> Option<Self> {
+        let class = base_class.to_ascii_lowercase();
         let pfx1 = format!("head_{class}_base_000_");
         let pfx2 = format!("a_head_base_{class}_cau_000_");
         let pick_lod0 = |pred: &dyn Fn(&str) -> bool| -> Option<&crate::scan::Entry> {
@@ -851,16 +894,24 @@ impl HeadConform {
         Self::from_meshes(&bp, &bi, &bu0, bu2.as_deref(), &tp, &tu0, tu2.as_deref())
     }
 
-    fn nearest_tri(&self, p: glam::Vec3) -> Option<(usize, [f32; 3], glam::Vec3, f32)> {
+    fn nearest_tri(&self, p: glam::Vec3, strand_dir: Option<glam::Vec3>) -> Option<(usize, [f32; 3], glam::Vec3, f32)> {
         let cx = (p.x / self.cell).floor() as i32;
         let cy = (p.y / self.cell).floor() as i32;
         let cz = (p.z / self.cell).floor() as i32;
-        let mut best: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
-        let consider = |ti: usize, best: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>| {
+        let mut best_any: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
+        let mut best_fwd: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
+        let consider = |ti: usize,
+                        best_any: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>,
+                        best_fwd: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>| {
             let t = &self.tris[ti];
             let (bary, q, d2) = closest_point_on_tri(p, t.base[0], t.base[1], t.base[2]);
-            if best.is_none_or(|b| d2 < b.3) {
-                *best = Some((ti, bary, q, d2));
+            if best_any.is_none_or(|b| d2 < b.3) {
+                *best_any = Some((ti, bary, q, d2));
+            }
+            if let Some(dir) = strand_dir {
+                if t.base_n.length_squared() > 0.5 && t.base_n.dot(dir) >= -0.25 && best_fwd.is_none_or(|b| d2 < b.3) {
+                    *best_fwd = Some((ti, bary, q, d2));
+                }
             }
         };
         for dx in -1..=1 {
@@ -868,18 +919,25 @@ impl HeadConform {
                 for dz in -1..=1 {
                     if let Some(list) = self.grid.get(&(cx + dx, cy + dy, cz + dz)) {
                         for &ti in list {
-                            consider(ti, &mut best);
+                            consider(ti, &mut best_any, &mut best_fwd);
                         }
                     }
                 }
             }
         }
-        if best.is_none() {
+        if best_any.is_none() {
             for ti in 0..self.tris.len() {
-                consider(ti, &mut best);
+                consider(ti, &mut best_any, &mut best_fwd);
             }
         }
-        best
+        // On thin eyelid rims, prefer an outward-facing triangle (consistent with
+        // the strand's growth direction) when it lies within 5 mm of the root and
+        // within 2 mm of the unconstrained nearest hit, preventing snapping onto
+        // back-facing interior eyelid-socket triangles.
+        match (best_fwd, best_any) {
+            (Some(f), Some(a)) if f.3 <= 0.005 * 0.005 && f.3.sqrt() <= a.3.sqrt() + 0.002 => Some(f),
+            (_, a) => a,
+        }
     }
 
     /// Deform all guide strands of `g` from the canonical base head onto the
@@ -894,7 +952,11 @@ impl HeadConform {
         let mut dists_sq: Vec<f32> = Vec::with_capacity(g.strands);
         for s in 0..g.strands {
             let r = glam::Vec3::from_array(g.points[s * k]);
-            let Some(h) = self.nearest_tri(r) else {
+            let dir = (k > 1)
+                .then(|| glam::Vec3::from_array(g.points[s * k + 1]) - r)
+                .filter(|v| v.length_squared() > 1e-10)
+                .map(|v| v.normalize());
+            let Some(h) = self.nearest_tri(r, dir) else {
                 return false;
             };
             dists_sq.push(h.3);
@@ -1872,11 +1934,16 @@ mod tests {
         assert_eq!(head_rig_class("a_head_base_fb1_cau_000_m_full").as_deref(), Some("fb1"));
         assert_eq!(head_rig_class("crm_bear_head_00"), None);
 
-        assert!(is_shared_rig_groom("browsflat_fr1_000_short_m_full", "cs_char_head_fr1_cau_000_m_full", "cs_char"));
-        assert!(is_shared_rig_groom("lashescat_fr1_001_full", "cs_char_head_fr1_cau_000_m_full", "cs_char"));
+        assert_eq!(shared_groom_rig_class("browsflat_fr1_000_short_m_full", "cs_char_head_fr1_cau_000_m_full", "cs_char").as_deref(), Some("fr1"));
+        assert_eq!(shared_groom_rig_class("lashescat_fr1_001_full", "cs_char_head_fr1_cau_000_m_full", "cs_char").as_deref(), Some("fr1"));
+        // Cross-class: fr1 shared lashes/brows worn on fb1/fo1 heads, mr1 worn on mb1/mo1 heads
+        assert_eq!(shared_groom_rig_class("lashesnatural_fr1_000_full", "cs_char_head_fb1_cau_000_m_full", "cs_char").as_deref(), Some("fr1"));
+        assert_eq!(shared_groom_rig_class("browsangle_fr1_000_medium_n_full", "cs_char_head_fo1_afr_000_m_full", "cs_char").as_deref(), Some("fr1"));
+        assert_eq!(shared_groom_rig_class("lashesnatural_mr1_000_full", "cs_char_head_mb1_afr_000_m_full", "cs_char").as_deref(), Some("mr1"));
         assert!(!is_shared_rig_groom("cs_char_hairbun_fr1_000_straight_l06_non_sm_m_full", "cs_char_head_fr1_cau_000_m_full", "cs_char"));
         assert!(!is_shared_rig_groom("player_story000_01_browsflat_mr1_000_medium_m_full", "player_story000_01_head_mr1_cau_000_m", "cs_story"));
         assert!(!is_shared_rig_groom("browsflat_fr1_000_short_m_full", "head_fr1_base_000_m_full", "head_fr1"));
+        assert_eq!(shared_groom_rig_class("lashesnatural_fr1_000_full", "head_fb1_base_000_m_full", "head_fb1").as_deref(), Some("fr1"));
 
         // Base brow quad shifted +4 mm in X and -2 mm in Z on target head (with permuted vertex order!)
         let base_pos = [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.02, 0.0, 0.02], [0.0, 0.0, 0.02]];
