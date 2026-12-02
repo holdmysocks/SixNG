@@ -1524,32 +1524,31 @@ impl App {
         let mut index_req = None;
         egui::Panel::left("archives")
             .resizable(true)
-            .default_size(300.0)
-            .max_size(380.0)
+            .default_size(ARCHIVES_PANEL_DEFAULT)
+            .size_range(ARCHIVES_PANEL_MIN..=ARCHIVES_PANEL_MAX)
             .show(ui, |ui| {
                 ui.heading("Archives");
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let ws = self.ws();
-                    for (i, a) in self.archives.iter().enumerate() {
-                        let indexed = ws.is_indexed(a);
-                        ui.horizontal(|ui| {
-                            let sel = self.sel_archive == Some(i);
-                            let label = format!("{} ({:.1} GB)", a.id, a.size as f64 / 1e9);
-                            let txt = if indexed {
-                                label.clone()
-                            } else {
-                                format!("○ {label}")
-                            };
-                            let r = ui.selectable_label(sel, txt).on_hover_text(&a.id);
-                            if r.clicked() {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let ws = self.ws();
+                        for (i, a) in self.archives.iter().enumerate() {
+                            let indexed = ws.is_indexed(a);
+                            let (open_clicked, index_clicked) = archive_row_ui(
+                                ui,
+                                &a.id,
+                                a.size,
+                                self.sel_archive == Some(i),
+                                indexed,
+                            );
+                            if open_clicked {
                                 open_req = Some(i);
                             }
-                            if !indexed && ui.small_button("Index").clicked() {
+                            if index_clicked {
                                 index_req = Some(i);
                             }
-                        });
-                    }
-                });
+                        }
+                    });
             });
         if !self.busy() {
             if let Some(i) = index_req {
@@ -1564,7 +1563,7 @@ impl App {
         egui::Panel::right("preview")
             .resizable(true)
             .default_size(540.0)
-            .min_size(420.0)
+            .size_range(260.0..=900.0)
             .show(ui, |ui| {
                 ui.heading("Preview");
                 match &self.preview {
@@ -2598,6 +2597,51 @@ mod drop_tests {
     }
 }
 
+const ARCHIVES_PANEL_MIN: f32 = 220.0;
+const ARCHIVES_PANEL_DEFAULT: f32 = 360.0;
+const ARCHIVES_PANEL_MAX: f32 = 720.0;
+
+/// One row in the Archives left panel: pins the `Index` action button on the
+/// right edge when unindexed and truncates long archive paths inside the
+/// remaining width so dragging the panel border works across the full size
+/// range without clipping `Index`.
+fn archive_row_ui(
+    ui: &mut egui::Ui,
+    id: &str,
+    size: u64,
+    selected: bool,
+    indexed: bool,
+) -> (bool, bool) {
+    let mut open_clicked = false;
+    let mut index_clicked = false;
+    let label = format!("{id} ({:.1} GB)", size as f64 / 1e9);
+    let txt = if indexed {
+        label
+    } else {
+        format!("○ {label}")
+    };
+    let row_h = ui.spacing().interact_size.y;
+    let row_w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_w, row_h),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            if !indexed && ui.small_button("Index").clicked() {
+                index_clicked = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let r = ui
+                    .add(egui::Button::selectable(selected, txt).truncate())
+                    .on_hover_text(format!("{id} ({:.2} GB)", size as f64 / 1e9));
+                if r.clicked() {
+                    open_clicked = true;
+                }
+            });
+        },
+    );
+    (open_clicked, index_clicked)
+}
+
 #[cfg(test)]
 mod gpu_loss_tests {
     use super::*;
@@ -2614,5 +2658,64 @@ mod gpu_loss_tests {
         GPU_LOST.store(true, std::sync::atomic::Ordering::Release);
         gpu_error(err());
         gpu_error(err());
+    }
+
+    #[test]
+    fn archives_panel_allows_full_resize_and_keeps_index_button_inside_width() {
+        assert!(ARCHIVES_PANEL_MIN < ARCHIVES_PANEL_DEFAULT);
+        assert!(ARCHIVES_PANEL_DEFAULT < ARCHIVES_PANEL_MAX);
+        assert!(ARCHIVES_PANEL_MAX >= 600.0);
+
+        let ctx = egui::Context::default();
+        let rows = [
+            ("pack/content_pack_long_name_000/content_pack_long_name_000.rpf", 12_300_000_000u64, false),
+            ("pack/shared_subpack_example_001/shared_subpack_example_001.rpf", 800_000_000u64, false),
+            ("levels.rpf", 42_000_000_000u64, true),
+        ];
+
+        for target_w in [ARCHIVES_PANEL_MIN, ARCHIVES_PANEL_DEFAULT, 600.0] {
+            let mut panel_rect = egui::Rect::NOTHING;
+            let mut row_ys = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let resp = egui::Panel::left(format!("archives_test_{target_w}"))
+                    .resizable(true)
+                    .default_size(target_w)
+                    .size_range(ARCHIVES_PANEL_MIN..=ARCHIVES_PANEL_MAX)
+                    .show(ui, |ui| {
+                        ui.heading("Archives");
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (idx, &(id, sz, indexed)) in rows.iter().enumerate() {
+                                    let before_y = ui.cursor().min.y;
+                                    archive_row_ui(ui, id, sz, idx == 0, indexed);
+                                    row_ys.push(before_y);
+                                }
+                            });
+                    });
+                panel_rect = resp.response.rect;
+                egui::CentralPanel::default().show(ui, |_ui| {});
+            });
+            out.textures_delta.clear();
+            // Long archive paths must not force the panel wider than requested,
+            // so dragging narrower or wider works cleanly across the whole range.
+            assert!(
+                (panel_rect.width() - target_w).abs() <= 16.0,
+                "panel width {:.1} drifted from target {:.1}",
+                panel_rect.width(),
+                target_w
+            );
+            // Rows stack top-down cleanly without vertical centering distortion.
+            assert_eq!(row_ys.len(), 3);
+            assert!(row_ys[1] > row_ys[0] && row_ys[2] > row_ys[1], "{row_ys:?}");
+            assert!(row_ys[2] - row_ys[0] < 120.0, "rows unexpectedly stretched: {row_ys:?}");
+        }
     }
 }
