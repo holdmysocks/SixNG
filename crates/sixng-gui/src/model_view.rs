@@ -10291,7 +10291,11 @@ fn load_query_sel(
                 let k = want_look.unwrap_or(0).min(look.outfits.len().saturating_sub(1));
                 let by_name = sixng_core::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
                     let n = e.name.as_ref()?.to_ascii_lowercase();
-                    look.outfits.iter().any(|o| o.parts.iter().any(|p| p.drawable == n)).then_some((n, e))
+                    let in_outfits = look.outfits.iter().any(|o| o.parts.iter().any(|p| p.drawable == n));
+                    let in_alt_head = look.other_variations.iter().any(|o| {
+                        o.parts.iter().any(|p| !p.strands && matches!(p.slot.as_str(), "head" | "eyes") && p.drawable == n)
+                    });
+                    (in_outfits || in_alt_head).then_some((n, e))
                 }));
                 // A garment another shown item hides regions of (a t-shirt under an open shirt) is drawn
                 // as its `_cull_00` twin: the same garment cut a little closer to the body, whose vertices
@@ -10369,6 +10373,34 @@ fn load_query_sel(
                             }
                             fx.insert(e.off, PartFx { tint: p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows[0]))).filter(|t| t.1 != 255), colour: p.colour.map(|c| [c[1], c[2], c[3]]), tag: p.colour_tag, subs: p.preset_colours.clone(), preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()), head: p.slot == "head", body, insert: sixng_core::pedlook::is_skin_insert(&p.slot), skeletal: body || matches!(p.slot.as_str(), "head" | "eyes" | "teeth" | "teeth accessory"), covers: matches!(p.slot.as_str(), "top" | "outer" | "bottom" | "full" | "feet" | "gloves"), layer: match p.slot.as_str() { "outer" => 2, "top" | "bottom" | "full" => 1, _ => 0 }, heel: p.slot == "feet" && p.drawable.split('_').any(|t| matches!(t, "sh" | "mh" | "hh")), region_layer: p.layer.as_deref().and_then(|l| u32::from_str_radix(l, 16).ok()).unwrap_or(match p.slot.as_str() { "body upper" => 0xb4d9_d470, "body lower" => 0xe062_2b84, _ => 0 }), hides: p.hides.iter().filter_map(|(l, m)| Some((u32::from_str_radix(l, 16).ok()?, m.clone()))).collect(), hides_sub: p.hides_sub.iter().filter_map(|(l, k, m)| Some((u32::from_str_radix(l, 16).ok()?, *k, m.clone()))).collect(), under: Vec::new(), decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(), skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0), skins: if p.slot == "head" || body { p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect() } else { Vec::new() } });
                         }
+                    }
+                }
+                // Alternate head / eyes variants from `other_variations` (e.g.
+                // alias cutscene heads alongside a protagonist's default hero
+                // head): expose as non-default options in Parts -> head / eyes.
+                for o in &look.other_variations {
+                    for p in o.parts.iter().filter(|p| !p.strands && matches!(p.slot.as_str(), "head" | "eyes")) {
+                        let Some(e) = by_name.get(&p.drawable) else { continue };
+                        if !opts.iter().any(|x| x.off == e.off) {
+                            opts.push(crate::assemble::PartOpt {
+                                off: e.off,
+                                id: e.id.clone(),
+                                name: p.drawable.clone(),
+                                group: p.slot.clone(),
+                                label: p.drawable.trim_start_matches(&format!("{prefix}_")).to_string(),
+                                default: false,
+                            });
+                        }
+                        fx.entry(e.off).or_insert_with(|| PartFx {
+                            head: p.slot == "head",
+                            skeletal: true,
+                            skins: if p.slot == "head" {
+                                p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect()
+                            } else {
+                                Vec::new()
+                            },
+                            ..Default::default()
+                        });
                     }
                 }
                 // The painted hair of the head skin: the layers of each hair and brow item's layer set (its tag 023e5a2f

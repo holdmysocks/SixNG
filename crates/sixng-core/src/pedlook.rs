@@ -1715,11 +1715,22 @@ pub fn mesh_points(a: &ArchiveInfo, e: &crate::scan::Entry) -> Option<Vec<[f32; 
     crate::headdelta::meshes(&r).into_iter().map(|m| m.0).max_by_key(|p| p.len())
 }
 
+/// True when a display-name alias character (e.g. a cutscene prefix mapped to
+/// a playable protagonist model) should keep the base model's blendshape hero
+/// head as default — exposing the alias's own non-blendshape variant head as an
+/// alternate in `other_variations` — rather than replacing a full-blendshape
+/// hero head with a 0-blendshape cutscene head.
+fn should_prefer_base_head(is_display_alias: bool, base_has_nets: bool, own_has_nets: bool) -> bool {
+    is_display_alias && base_has_nets && !own_has_nets
+}
+
 /// For a character the outfit list has under another model: the model
 /// whose character name in the ped model table is this prefix without its
 /// first word (`cs_lucia` -> "lucia" -> `player_story000_00`), when exactly
 /// one model carries that name. The character's own head and eyes replace
-/// the model's when it has them (`cs_jason` has none).
+/// the model's when it has them, except when a display-name alias's own head
+/// lacks facial blendshapes while the base model's hero head has them (in
+/// which case both heads are exposed, defaulting to the blendshape hero head).
 fn look_by_alias(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) -> Option<Look> {
     let short = model.split_once('_')?.1;
     // the one model the table names after the character; else the listed
@@ -1730,6 +1741,7 @@ fn look_by_alias(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) ->
         Some([target]) => Some((*target, short.to_string())),
         _ => None,
     };
+    let is_display_alias = by_name.is_some();
     let variant = || {
         let words: Vec<&str> = model.split('_').collect();
         let mut c = Vec::new();
@@ -1748,26 +1760,83 @@ fn look_by_alias(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) ->
     let names: Vec<String> = ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| e.name.as_ref().map(|n| n.to_ascii_lowercase())).filter(|n| n.starts_with(&format!("{model}_head_"))).collect();
     let head = names.iter().filter(|n| !n.contains("_eye") && !n.contains("_earring")).min().cloned();
     let eyes = head.as_ref().and_then(|h| [format!("{}_eyes_full", h.trim_end_matches("_full")), format!("{}_eyes", h.trim_end_matches("_full"))].into_iter().find(|n| names.contains(n)));
-    let was = l.outfits.first().and_then(|o| o.parts.iter().find(|p| p.slot == "head")).map(|p| crate::outfit::outfit_prefix(&p.drawable).unwrap_or_default()).unwrap_or_default();
-    for o in &mut l.outfits {
-        for p in &mut o.parts {
-            match (p.slot.as_str(), &head, &eyes) {
-                ("head", Some(h), _) => {
-                    p.drawable = h.clone();
-                    p.skins.clear();
-                    p.found_by = "own";
+    let was_head = l.outfits.first().and_then(|o| o.parts.iter().find(|p| p.slot == "head")).cloned();
+    let was_eyes = l.outfits.first().and_then(|o| o.parts.iter().find(|p| p.slot == "eyes")).cloned();
+    let was = was_head.as_ref().map(|p| crate::outfit::outfit_prefix(&p.drawable).unwrap_or_default()).unwrap_or_default();
+    let prefer_base = match (&head, &was_head) {
+        (Some(h), Some(base)) => should_prefer_base_head(
+            is_display_alias,
+            !crate::facegraph::nets_for_head(a, &base.drawable).is_empty(),
+            !crate::facegraph::nets_for_head(a, h).is_empty(),
+        ),
+        _ => false,
+    };
+    let mut alt_parts: Vec<LookPart> = Vec::new();
+    if prefer_base {
+        if let (Some(h), Some(base)) = (&head, &was_head) {
+            if base.drawable != *h {
+                let mut alt_h = base.clone();
+                alt_h.drawable = h.clone();
+                alt_h.skins.clear();
+                alt_h.found_by = "own";
+                alt_parts.push(alt_h);
+                if let (Some(e), Some(be)) = (&eyes, &was_eyes) {
+                    if be.drawable != *e {
+                        let mut alt_e = be.clone();
+                        alt_e.drawable = e.clone();
+                        alt_e.found_by = "own";
+                        alt_parts.push(alt_e);
+                    }
                 }
-                ("eyes", Some(_), Some(e)) => {
-                    p.drawable = e.clone();
-                    p.found_by = "own";
+            }
+        }
+    } else {
+        if let (Some(h), Some(base)) = (&head, &was_head) {
+            if base.drawable != *h {
+                alt_parts.push(base.clone());
+                if let (Some(e), Some(be)) = (&eyes, &was_eyes) {
+                    if be.drawable != *e {
+                        alt_parts.push(be.clone());
+                    }
                 }
-                _ => {}
+            }
+        }
+        for o in &mut l.outfits {
+            for p in &mut o.parts {
+                match (p.slot.as_str(), &head, &eyes) {
+                    ("head", Some(h), _) => {
+                        p.drawable = h.clone();
+                        p.skins.clear();
+                        p.found_by = "own";
+                    }
+                    ("eyes", Some(_), Some(e)) => {
+                        p.drawable = e.clone();
+                        p.found_by = "own";
+                    }
+                    _ => {}
+                }
             }
         }
     }
-    l.note = Some(match head {
-        Some(_) => format!("{model} is not in the outfit list under its own name. The outfits of the model named after \"{short}\" ({was}) are shown with this character's own head."),
-        None => format!("{model} has no head of its own and is not in the outfit list. The outfits and head of the model named after \"{short}\" ({was}) are shown."),
+    if !alt_parts.is_empty() {
+        l.other_variations.push(Outfit {
+            id: "alt_head".into(),
+            outfit_type: String::new(),
+            scale: 1.0,
+            label: "alternate head".into(),
+            body_shape: None,
+            body_preset_items: Vec::new(),
+            parts: alt_parts,
+            strand_colours: Vec::new(),
+            unresolved: Vec::new(),
+            not_shown: Vec::new(),
+            variations: Vec::new(),
+        });
+    }
+    l.note = Some(match (&head, prefer_base) {
+        (Some(h), true) => format!("{model} is not in the outfit list under its own name. The outfits and blendshape hero head of the model named after \"{short}\" ({was}) are shown; {h} is available as an alternate head in Parts."),
+        (Some(_), false) => format!("{model} is not in the outfit list under its own name. The outfits of the model named after \"{short}\" ({was}) are shown with this character's own head."),
+        (None, _) => format!("{model} has no head of its own and is not in the outfit list. The outfits and head of the model named after \"{short}\" ({was}) are shown."),
     });
     Some(l)
 }
@@ -2779,5 +2848,18 @@ mod tests {
         assert_eq!(word.as_deref(), Some("Average"));
         // Base BodyShapePreset comes first; outfit-level overrides follow so they win; non-body presets are excluded.
         assert_eq!(items, vec!["63c708e9".to_string(), "ed10e0d7".to_string(), "6fa91f56".to_string()]);
+    }
+
+    #[test]
+    fn alias_prefers_base_blendshape_hero_head_over_non_blendshape_cutscene_head() {
+        // Display-name alias (e.g. cutscene prefix mapped to playable protagonist) keeps the
+        // blendshape hero head when the alias head itself has no blendshapes.
+        assert!(should_prefer_base_head(true, true, false));
+        // If the alias head also has blendshapes, keep the alias's own head.
+        assert!(!should_prefer_base_head(true, true, true));
+        // If neither has blendshapes, keep the alias's own head.
+        assert!(!should_prefer_base_head(true, false, false));
+        // Non-display-name variants (e.g. `hc_cs_*` / `u_*`) keep their own variant head.
+        assert!(!should_prefer_base_head(false, true, false));
     }
 }
