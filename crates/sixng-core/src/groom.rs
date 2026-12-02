@@ -2244,6 +2244,24 @@ pub fn load(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry], off: u64) 
 /// (`hairexport::tag_uv_set`).
 /// Returns (grooms written, errors).
 pub fn export_grooms(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry], only: &[u64], out: &std::path::Path, roots: bool, ribbons: Option<f32>, full: Option<f32>, head: Option<&crate::hairexport::HeadUvs>, progress: crate::export::Progress) -> Result<(usize, usize)> {
+    export_grooms_with_abc(a, all, only, out, roots, ribbons, full, head, false, progress)
+}
+
+/// Like [`export_grooms`], and when `abc` is true also writes a UE5 / MetaHuman
+/// Groom v1.5 Alembic Ogawa file (`<offset>.abc`) beside each `<offset>.glb`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_grooms_with_abc(
+    a: &crate::game::ArchiveInfo,
+    all: &[crate::scan::Entry],
+    only: &[u64],
+    out: &std::path::Path,
+    roots: bool,
+    ribbons: Option<f32>,
+    full: Option<f32>,
+    head: Option<&crate::hairexport::HeadUvs>,
+    abc: bool,
+    progress: crate::export::Progress,
+) -> Result<(usize, usize)> {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     // the cached list when there is a work folder (reading it anew takes minutes)
@@ -2304,6 +2322,22 @@ pub fn export_grooms(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry], o
             if crate::atomic::write(&file, bytes).is_err() {
                 errors.fetch_add(1, Ordering::Relaxed);
                 return None;
+            }
+            if abc {
+                let has_coat = full.is_some() && g.stored_strands() > 0;
+                let o = crate::hairexport::Options {
+                    density: full.unwrap_or(0.0),
+                    guides: has_coat,
+                    settle: false,
+                    ..Default::default()
+                };
+                let mut ex = serde_json::json!({"source": e.id, "groom": format!("{:x}", e.off), "bones": info.bones, "slot": info.category});
+                crate::hairexport::tag_uv_set(&g, head, &mut ex);
+                let (abc_prims, _) = crate::hairexport::piece(&g, &name, &o, None, None, ex);
+                let abc_bytes = crate::alembic::strands_abc(&name, &abc_prims);
+                if crate::atomic::write(dir.join(format!("{:x}.abc", e.off)), abc_bytes).is_err() {
+                    errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
             let len: f32 = g.lengths.iter().sum();
             Some((e.off, serde_json::json!({"id": e.id, "file": format!("{:x}.glb", e.off), "strands": g.strands, "points_per_strand": g.points_per_strand,

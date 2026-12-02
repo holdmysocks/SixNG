@@ -363,6 +363,12 @@ enum Cmd {
         /// With --full: share of the stored strands to write, 0 to 1.
         #[arg(long, default_value_t = 1.0)]
         density: f32,
+        /// Also write each exported groom as an Unreal Engine 5 / MetaHuman
+        /// Groom v1.5 Alembic Ogawa file (<offset>.abc, cm Y-up, groom_width,
+        /// groom_root_uv, groom_group_id, groom_group_name, groom_guide,
+        /// groom_id) beside <offset>.glb.
+        #[arg(long)]
+        abc: bool,
         /// Export the fur of this animal (its root name, e.g.
         /// crm_cat_feral_m_00): the grooms of its default body and head
         /// fur, in the animal's model space, so they sit on the model that
@@ -1690,7 +1696,15 @@ enum Cmd {
         /// Blender hair curves of it.
         #[arg(long)]
         hair: bool,
-        /// With --hair: share of the stored strands to write, 0 to 1.
+        /// Also write the character's strand hair to <out>.hair.abc as an
+        /// Unreal Engine 5 / MetaHuman Groom v1.5 Alembic Ogawa archive
+        /// (cm Y-up, AbcGeom_Curve_v2 with groom_width, groom_root_uv,
+        /// groom_group_id, groom_group_name, groom_guide, groom_color,
+        /// groom_id, groom_clumpid) for hair, brows, lashes, beard, and fur.
+        /// Can be used alone or alongside --hair.
+        #[arg(long)]
+        hair_abc: bool,
+        /// With --hair / --hair-abc: share of the stored strands to write, 0 to 1.
         #[arg(long, default_value_t = 1.0)]
         hair_density: f32,
         /// With --hair: at most this many strands per piece (0 = no cap).
@@ -2437,7 +2451,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, rig, cloth } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, rig, cloth } => {
             let rig_mode = sixng_core::outfit::RigMode::parse(rig)?;
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
@@ -2780,7 +2794,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 results.push(r);
             }
             let mut hair_report = serde_json::Value::Null;
-            if *hair && !*anim_only {
+            if (*hair || *hair_abc) && !*anim_only {
                 // the strand pieces of the outfit (human hair or animal fur), then any extra styles
                 let slots: Vec<String> = if hair_slots.iter().any(|s| s == "all") { Vec::new() } else { hair_slots.clone() };
                 let ped = if animal { Err(String::new()) } else { sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix) };
@@ -2917,11 +2931,28 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             prims.extend(p);
                         }
                     }
-                    let file = glb.with_extension("hair.glb");
-                    let bytes = sixng_core::gltf::strands_glb(&format!("{prefix}_hair"), &prims, json!({"character": prefix, "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"}));
-                    let size = bytes.len();
-                    sixng_core::atomic::write(&file, bytes)?;
-                    hair_report = json!({"file": file, "bytes": size, "pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
+                    let mut rep = json!({"pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
+                    if *hair {
+                        let file = glb.with_extension("hair.glb");
+                        let bytes = sixng_core::gltf::strands_glb(&format!("{prefix}_hair"), &prims, json!({"character": prefix, "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"}));
+                        let size = bytes.len();
+                        sixng_core::atomic::write(&file, bytes)?;
+                        rep["file"] = json!(file);
+                        rep["bytes"] = json!(size);
+                    }
+                    if *hair_abc {
+                        let abc_file = glb.with_extension("hair.abc");
+                        let abc_bytes = sixng_core::alembic::strands_abc(&format!("{prefix}_hair"), &prims);
+                        let abc_size = abc_bytes.len();
+                        sixng_core::atomic::write(&abc_file, abc_bytes)?;
+                        rep["abc_file"] = json!(abc_file);
+                        rep["abc_bytes"] = json!(abc_size);
+                        if !*hair {
+                            rep["file"] = json!(abc_file);
+                            rep["bytes"] = json!(abc_size);
+                        }
+                    }
+                    hair_report = rep;
                 }
             }
             if results.len() == 1 {
@@ -3375,7 +3406,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let r = sixng_core::coverpoints::export(&ws, po.as_deref(), &o)?;
             out.print(&json!({"ok": true, "result": r}));
         }
-        Cmd::Grooms { archive, roots, ribbons, full, density, animal, only, list, head, out: po } => {
+        Cmd::Grooms { archive, roots, ribbons, full, density, abc, animal, only, list, head, out: po } => {
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let t = Instant::now();
@@ -3430,7 +3461,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     Some(p) => Some(sixng_core::hairexport::head_from_glb(&std::fs::read(p)?).ok_or_else(|| anyhow!("--head: no mesh in {}", p.display()))?),
                     None => None,
                 };
-                let (n, errors) = sixng_core::groom::export_grooms(&a, &ix.entries, &only, po, *roots, ribbons.map(|mm| mm / 1000.0), full.then_some(density.clamp(0.0, 1.0)), head.as_ref(), pr)?;
+                let (n, errors) = sixng_core::groom::export_grooms_with_abc(&a, &ix.entries, &only, po, *roots, ribbons.map(|mm| mm / 1000.0), full.then_some(density.clamp(0.0, 1.0)), head.as_ref(), *abc, pr)?;
                 out.print(&json!({"ok": true, "archive": a.id, "grooms": n, "errors": errors, "fur": fur,
                     "seconds": t.elapsed().as_secs_f64(), "index": po.join("grooms").join(a.id.trim_end_matches(".rpf")).join("index.jsonl")}));
             }

@@ -1,4 +1,5 @@
 //! sixng-core: GTA VI (RPF9, Xbox Series) asset extraction core.
+pub mod alembic;
 pub mod anim;
 pub mod animscenes;
 pub mod movenet;

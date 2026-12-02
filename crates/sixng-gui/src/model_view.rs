@@ -1070,6 +1070,9 @@ pub struct ModelView {
     /// Also export companion `.cloth.glb` (`--cloth`: garment Verlet cloth
     /// surfaces, pin weights, constraints, and bone-attached collision hulls).
     pub export_cloth: bool,
+    /// Also export companion `.hair.abc` (`--hair-abc`: Unreal Engine 5 /
+    /// MetaHuman Groom v1.5 Alembic Ogawa archive for hair, beard, brows & lashes).
+    pub export_hair_abc: bool,
     /// Set when the user clicks Export in the Model Viewer toolbar; drained into `App.jobs`.
     pub export_request: Option<(String, Vec<String>)>,
     pub size: [u32; 2],
@@ -1287,6 +1290,8 @@ pub struct Hair {
     /// Export of the shown grooms: write the full strand set, a run in
     /// progress, its result and where the last one went.
     pub export_full: bool,
+    /// Also write UE5 / MetaHuman Groom v1.5 Alembic (`.abc`) beside each `.glb`.
+    pub export_abc: bool,
     exporting: bool,
     export_done: Arc<Mutex<Option<String>>>,
     export_status: String,
@@ -1363,6 +1368,7 @@ impl Default for Hair {
             rig: None,
             tables: None,
             export_full: true,
+            export_abc: true,
             exporting: false,
             export_done: Arc::new(Mutex::new(None)),
             export_status: String::new(),
@@ -1613,6 +1619,7 @@ impl ModelView {
             export_obj: false,
             export_simple_rig: false,
             export_cloth: false,
+            export_hair_abc: false,
             export_request: None,
             size: [0, 0],
             last_shot: None,
@@ -2222,6 +2229,7 @@ impl ModelView {
         let ws = Workspace::new(&self.game, &self.work);
         let (idx, sel, slot, ctx) = (self.indexes.clone(), self.hair.selected.clone(), self.hair.export_done.clone(), ctx.clone());
         let full = self.hair.export_full.then_some(self.hair.density.clamp(0.05, 1.0));
+        let abc = self.hair.export_abc;
         let (shown, cache): (Vec<u64>, PathBuf) = (self.loaded.as_ref().map_or_else(Vec::new, |l| l.selected.clone()), self.cache_dir());
         // a folder per model, so an earlier `sixng grooms` export and its index stay as they are
         let model: String = self.loaded.as_ref().map_or("grooms", |l| l.source.split_whitespace().next().unwrap_or("").rsplit([':', '#', '/']).find(|s| !s.is_empty() && !s.starts_with("look=")).unwrap_or("grooms")).chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
@@ -2237,9 +2245,9 @@ impl ModelView {
                     .filter(|e| e.name.as_deref().is_some_and(sixng_core::headskin::is_head))
                     .find_map(|e| std::fs::read(cache.join("models").join(sixng_core::game::index_stem(&a.id)).join(export::export_base_name(e)).join("model.glb")).ok())
                     .and_then(|b| sixng_core::hairexport::head_from_glb(&b));
-                let (written, errors) = sixng_core::groom::export_grooms(&a, &ix.entries, &sel, &out, false, None, full, head.as_ref(), sixng_core::export::no_progress())?;
+                let (written, errors) = sixng_core::groom::export_grooms_with_abc(&a, &ix.entries, &sel, &out, false, None, full, head.as_ref(), abc, sixng_core::export::no_progress())?;
                 let dir = out.join("grooms").join("packs");
-                Ok(format!("{written} groom(s) written to {}{}{}", dir.display(), if full.is_some() { " with the full strand set and a growth.json each" } else { " (guide strands)" }, if errors > 0 { format!("; {errors} failed") } else { String::new() }))
+                Ok(format!("{written} groom(s) written to {}{}{}{}", dir.display(), if full.is_some() { " with the full strand set and a growth.json each" } else { " (guide strands)" }, if abc { " + UE5 Groom .abc" } else { "" }, if errors > 0 { format!("; {errors} failed") } else { String::new() }))
             })()
             .unwrap_or_else(|e| format!("export failed: {e:#}"));
             *slot.lock().unwrap() = Some(r);
@@ -2294,6 +2302,7 @@ impl ModelView {
                         self.start_hair_export(&ctx);
                     }
                     ui.checkbox(&mut self.hair.export_full, "full strands").on_hover_text("Write the strands the groom stores per root triangle, grown between its guides, instead of the guide strands alone, with clumping, curl and noise as the viewer draws them (same as `sixng grooms --full`; the density slider below sets the share). Each groom names the head UV set its root UVs are in, for scripts/blender_hair_curves.py.");
+                    ui.checkbox(&mut self.hair.export_abc, "UE5 .abc").on_hover_text("Also write each groom as an Unreal Engine 5 / MetaHuman Groom v1.5 Alembic Ogawa file (<offset>.abc, cm Y-up, groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_id).");
                     if self.hair.exporting {
                         ui.spinner();
                         ui.label("exporting (the first run reads the groom list, about a minute) …");
@@ -2755,6 +2764,9 @@ impl ModelView {
         }
         if self.export_cloth {
             args.push("--cloth".into());
+        }
+        if self.export_hair_abc {
+            args.push("--hair-abc".into());
         }
         if let Some(k) = look {
             args.extend(["--look".into(), k.to_string()]);
@@ -6034,6 +6046,8 @@ impl ModelView {
                     .on_hover_text("Export with `--rig simple`: bakes body-shape / BM_* / GM_* into rest-pose geometry and merges helper bone weights onto a clean ~68-bone SKEL_* humanoid skeleton (for Blender Rigify, Mixamo, Unity, Unreal)");
                 ui.checkbox(&mut self.export_cloth, "+Cloth")
                     .on_hover_text("Export with `--cloth`: writes a companion `.cloth.glb` with paired garment Verlet cloth surfaces, pin weights, stretch/bend constraints, and bone-attached collision hulls");
+                ui.checkbox(&mut self.export_hair_abc, "+Hair .abc")
+                    .on_hover_text("Export with `--hair-abc`: writes a companion `.hair.abc` Unreal Engine 5 / MetaHuman Groom v1.5 Alembic file (cm Y-up, groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_color, groom_id) for hair, beard, brows & lashes");
             }
             ui.separator();
             if ui.button("📷 Screenshot").clicked() {
@@ -12826,11 +12840,14 @@ mod tests {
         let mut mv_simple = super::ModelView::new("", "");
         mv_simple.export_simple_rig = true;
         mv_simple.export_cloth = true;
+        mv_simple.export_hair_abc = true;
         let (_, asimple) = mv_simple.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
         let ridx = asimple.iter().position(|x| x == "--rig").unwrap();
         assert_eq!(asimple[ridx + 1], "simple");
         assert!(asimple.iter().any(|x| x == "--cloth"));
+        assert!(asimple.iter().any(|x| x == "--hair-abc"));
         assert!(!aall.iter().any(|x| x == "--cloth"));
+        assert!(!aall.iter().any(|x| x == "--hair-abc"));
     }
 
     #[test]
