@@ -128,9 +128,92 @@ pub struct Groom {
     /// System +0xCC: `HairLODPresetDatabase` preset hash (joaat of lowercase
     /// LOD preset name, e.g. `Groom_Long_Main`, `Fur_Whiskers_Main`; 0 when absent).
     pub lod_preset: u32,
+    /// System +0x78: 64-bit `ttpf` texture hash of the groom's root-tint /
+    /// coat albedo map (populated on animal fur grooms; 0 when absent).
+    pub tint_map: u64,
+    /// System +0x80: 64-bit `ttpf` texture hash of the groom's length map
+    /// (0 when absent).
+    pub length_map: u64,
+    /// System +0x88: 64-bit `ttpf` texture hash of the groom's `MatMap`
+    /// (4-channel RGBA strand variant weight map sampled at `root_uv` in
+    /// `CS_InterpolateStrands` to override per-guide `pick_steps`; 0 when absent).
+    pub mat_map: u64,
     /// The game's strand simulation inputs (`SimData`), None when the
     /// groom stores none.
     pub sim: Option<SimData>,
+}
+
+/// Decoded 4-channel RGBA strand variant weight map (`MatMap`), sourced either
+/// from a groom resource header (`sys+0x88`) or a wardrobe `MaterialMapPreset`
+/// tag (`0x2cd31b46` -> `hair_tables.json` `material_map_presets`).
+///
+/// In the game's strand generation compute shader (`CS_InterpolateStrands`,
+/// feature bit 64), the `MatMap` is sampled at each generated strand's
+/// barycentrically blended `root_uv = (u, v)` with bilinear filtering, wrap
+/// addressing, and mip 0 (no V-flip). Its RGBA channels encode the relative
+/// weights of the 4 colour/parameter variants `(v0, v1, v2, v3)`, producing
+/// cumulative thresholds `[r/sum, (r+g)/sum, (r+g+b)/sum]` that override
+/// per-guide `pick_steps`.
+#[derive(Clone, Debug)]
+pub struct MatMap {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl MatMap {
+    /// Wrap a decoded RGBA8 image (`width * height * 4` bytes, row-major top-to-bottom).
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        let need = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        (width > 0 && height > 0 && rgba.len() >= need).then_some(Self { width, height, rgba })
+    }
+
+    /// Load and decode mip 0 of a `MatMap` texture from the game's `ttpf`
+    /// stores by its 64-bit texture hash (`0` returns `None`).
+    pub fn load(game_root: &std::path::Path, hash: u64) -> Option<Self> {
+        if hash == 0 {
+            return None;
+        }
+        let (store, tex) = crate::ttpf::global(game_root).get(hash)?;
+        let data = store.data(tex).ok()?;
+        let (rgba, width, height) = crate::ttpf::decode_rgba(tex, &data, 0).ok()?;
+        Self::new(width, height, rgba)
+    }
+
+    /// Bilinear wrap sample at `(u, v)` (no V-flip), returning normalized `[r, g, b, a]` in `0..=1`.
+    pub fn sample_rgba(&self, u: f32, v: f32) -> [f32; 4] {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let fx = u.rem_euclid(1.0) * w as f32 - 0.5;
+        let fy = v.rem_euclid(1.0) * h as f32 - 0.5;
+        let flx = fx.floor();
+        let fly = fy.floor();
+        let x0 = (flx as isize).rem_euclid(w as isize) as usize;
+        let y0 = (fly as isize).rem_euclid(h as isize) as usize;
+        let x1 = (x0 + 1) % w;
+        let y1 = (y0 + 1) % h;
+        let tx = fx - flx;
+        let ty = fy - fly;
+        let px = |x: usize, y: usize| -> [f32; 4] {
+            let o = (y * w + x) * 4;
+            [
+                self.rgba[o] as f32 / 255.0,
+                self.rgba[o + 1] as f32 / 255.0,
+                self.rgba[o + 2] as f32 / 255.0,
+                self.rgba[o + 3] as f32 / 255.0,
+            ]
+        };
+        let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+        let (w00, w10, w01, w11) = ((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
+        [0, 1, 2, 3].map(|i| c00[i] * w00 + c10[i] * w10 + c01[i] * w01 + c11[i] * w11)
+    }
+
+    /// Cumulative 2-bit variant thresholds `[r/sum, (r+g)/sum, (r+g+b)/sum]`
+    /// matching the game's `CS_InterpolateStrands` `MatMap` path.
+    pub fn sample_steps(&self, u: f32, v: f32) -> [f32; 3] {
+        let [r, g, b, a] = self.sample_rgba(u, v);
+        let sum = r + g + b + a + 1.192_092_9e-7;
+        [r / sum, (r + g) / sum, (r + g + b) / sum]
+    }
 }
 
 /// What the game's strand simulation (`smh_sim`) reads from a groom, per
@@ -1136,7 +1219,10 @@ pub fn parse(r: &Resource) -> Result<Groom> {
     let driver_bones = if r.sys.len() >= 0xC8 { [0xB8, 0xBC, 0xC0, 0xC4].map(|o| r.u32(o)) } else { [0; 4] };
     let context_preset = if r.sys.len() >= 0xCC { r.u32(0xC8) } else { 0 };
     let lod_preset = if r.sys.len() >= 0xD0 { r.u32(0xCC) } else { 0 };
-    Ok(Groom { tint_weight: r.sys.get(0x12C).map_or(1.0, |b| *b as f32 / 255.0), strands: s, points_per_strand: k, points, w, roots, lengths, root_uv, bones, skin_bones, skin_weights, root_box, group_box, tri_counts, width, taper, pick_steps, seed: gu32(0x7C), length_var: [f16(gu16(0x60)), f16(gu16(0x62))], head: g.get(..0xC0).map_or(Vec::new(), |h| h.to_vec()), corners, clump_scale: [0x12A, 0x12B].map(|o| r.sys.get(o).map_or(1.0, |b| *b as f32 / 255.0)), styles, clump_type: r.sys.get(0x12D).copied().unwrap_or(0), guide_tri, twist, style_steps, cull_groups, driver_bones, context_preset, lod_preset, curl: style, sim })
+    let tint_map = if r.sys.len() >= 0x80 { r.u64(0x78) } else { 0 };
+    let length_map = if r.sys.len() >= 0x88 { r.u64(0x80) } else { 0 };
+    let mat_map = if r.sys.len() >= 0x90 { r.u64(0x88) } else { 0 };
+    Ok(Groom { tint_weight: r.sys.get(0x12C).map_or(1.0, |b| *b as f32 / 255.0), strands: s, points_per_strand: k, points, w, roots, lengths, root_uv, bones, skin_bones, skin_weights, root_box, group_box, tri_counts, width, taper, pick_steps, seed: gu32(0x7C), length_var: [f16(gu16(0x60)), f16(gu16(0x62))], head: g.get(..0xC0).map_or(Vec::new(), |h| h.to_vec()), corners, clump_scale: [0x12A, 0x12B].map(|o| r.sys.get(o).map_or(1.0, |b| *b as f32 / 255.0)), styles, clump_type: r.sys.get(0x12D).copied().unwrap_or(0), guide_tri, twist, style_steps, cull_groups, driver_bones, context_preset, lod_preset, tint_map, length_map, mat_map, curl: style, sim })
 }
 
 impl Groom {
@@ -1426,11 +1512,18 @@ impl Groom {
     /// game's exact direction is not read; see `hairgen::apply_style`). The
     /// style record pass comes after it.
     pub fn coat(&self, share: f32) -> Coat {
-        self.coat_with(share, None)
+        self.coat_with_mat_map(share, None, None)
     }
 
     /// `coat`, with the style pass damped against `colliders`.
     pub fn coat_with(&self, share: f32, colliders: Option<&Colliders>) -> Coat {
+        self.coat_with_mat_map(share, colliders, None)
+    }
+
+    /// `coat_with`, also sampling `mat_map` (from `sys+0x88` or a wardrobe
+    /// `MaterialMapPreset`) at each strand's blended `root_uv` to override
+    /// per-guide `pick_steps` when assigning its 2-bit variant.
+    pub fn coat_with_mat_map(&self, share: f32, colliders: Option<&Colliders>, mat_map: Option<&MatMap>) -> Coat {
         use crate::hairgen;
         let k = self.points_per_strand;
         let mut c = Coat { k, points: Vec::new(), guides: Vec::new(), normals: Vec::new(), variants: Vec::new(), clumps: Vec::new(), stored: self.stored_strands() };
@@ -1459,7 +1552,19 @@ impl Groom {
         let mix = |t: [u32; 3], w: [f32; 3], f: &dyn Fn(usize) -> f32| f(t[0] as usize) * w[0] + f(t[1] as usize) * w[1] + f(t[2] as usize) * w[2];
         // without stored lengths the strand is not cut
         let length = |t: [u32; 3], w: [f32; 3], d: f32| if self.lengths.len() == self.strands { hairgen::length(mix(t, w, &|s| self.lengths[s]), d, self.length_var) } else { f32::MAX };
-        let steps = |t: [u32; 3], w: [f32; 3]| [0usize, 1, 2].map(|q| mix(t, w, &|s| self.pick_steps.get(s).map_or([64u8, 128, 191][q], |b| b[q]) as f32) / 255.0);
+        let steps = |t: [u32; 3], w: [f32; 3]| -> [f32; 3] {
+            if let Some(mm) = mat_map {
+                if self.root_uv.len() == self.strands {
+                    let a = self.root_uv[t[0] as usize];
+                    let b = self.root_uv[t[1] as usize];
+                    let d = self.root_uv[t[2] as usize];
+                    let u = a[0] * w[0] + b[0] * w[1] + d[0] * w[2];
+                    let v = a[1] * w[0] + b[1] * w[1] + d[1] * w[2];
+                    return mm.sample_steps(u, v);
+                }
+            }
+            [0usize, 1, 2].map(|q| mix(t, w, &|s| self.pick_steps.get(s).map_or([64u8, 128, 191][q], |b| b[q]) as f32) / 255.0)
+        };
 
         // the style pass: the stored style shape laid over every generated
         // strand in a frame that turns along it. The strand's style is picked by the generator (not read); here by
@@ -1854,6 +1959,9 @@ impl Groom {
             "points_per_strand": self.points_per_strand,
             "context_preset": (self.context_preset != 0).then(|| format!("{:08x}", self.context_preset)),
             "lod_preset": (self.lod_preset != 0).then(|| format!("{:08x}", self.lod_preset)),
+            "tint_map": (self.tint_map != 0).then(|| format!("{:016x}", self.tint_map)),
+            "length_map": (self.length_map != 0).then(|| format!("{:016x}", self.length_map)),
+            "mat_map": (self.mat_map != 0).then(|| format!("{:016x}", self.mat_map)),
             "root_triangles": self.roots,
             "triangle_counts": self.tri_counts,
             "triangle_counts_note": "per root triangle [c0, c1, c2, c3]: c0 = strands grown in the triangle, c1 = strands in clumps (inferred), c2 = clumps (inferred), c3 unknown. Lower LODs saturate at 255",
@@ -2352,14 +2460,18 @@ pub fn export_grooms_with_conform(
                 }
             };
             let conformed = conform.is_some_and(|f| f(e.off, &mut g));
+            let mat_map = MatMap::load(&crate::export::game_root(a), g.mat_map);
             let name = format!("groom_{:x}", e.off);
             let mut extras = serde_json::json!({"source": e.id, "strands": g.strands, "points_per_strand": g.points_per_strand, "bones": info.bones, "category": info.category, "chain": info.chain, "lod": info.lod,
                 "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y)"});
             if conformed {
                 extras["head_conformed"] = serde_json::json!(true);
             }
+            if g.mat_map != 0 {
+                extras["mat_map"] = serde_json::json!(format!("{:016x}", g.mat_map));
+            }
             // the full strand set, where the groom stores what to grow
-            let coat = full.filter(|_| g.stored_strands() > 0).map(|share| g.coat(share));
+            let coat = full.filter(|_| g.stored_strands() > 0).map(|share| g.coat_with_mat_map(share, None, mat_map.as_ref()));
             if let Some(c) = &coat {
                 extras["full_strands"] = serde_json::json!({"written": c.guides.len(), "stored": c.stored,
                     "note": "strands grown between the guides from the stored per-triangle counts (barycentric blend of three guides); noise and curl follow the first style group; clumping is not decoded"});
@@ -2373,8 +2485,11 @@ pub fn export_grooms_with_conform(
                 (None, Some(_)) => {
                     let o = crate::hairexport::Options { density: full.unwrap_or(1.0), guides: false, settle: false, ..Default::default() };
                     let mut ex = serde_json::json!({"source": e.id, "groom": format!("{:x}", e.off), "bones": info.bones});
+                    if g.mat_map != 0 {
+                        ex["mat_map"] = serde_json::json!(format!("{:016x}", g.mat_map));
+                    }
                     crate::hairexport::tag_uv_set(&g, head, &mut ex);
-                    let (prims, _) = crate::hairexport::piece(&g, &name, &o, None, None, ex);
+                    let (prims, _) = crate::hairexport::piece_with_skin_and_mat_map(&g, &name, &o, None, None, None, None, None, mat_map.as_ref(), ex);
                     crate::gltf::strands_glb(&name, &prims, extras)
                 }
                 (Some(hw), None) => g.ribbon_glb(&name, hw, [0.08, 0.05, 0.03], extras),
@@ -2397,8 +2512,11 @@ pub fn export_grooms_with_conform(
                     ..Default::default()
                 };
                 let mut ex = serde_json::json!({"source": e.id, "groom": format!("{:x}", e.off), "bones": info.bones, "slot": info.category});
+                if g.mat_map != 0 {
+                    ex["mat_map"] = serde_json::json!(format!("{:016x}", g.mat_map));
+                }
                 crate::hairexport::tag_uv_set(&g, head, &mut ex);
-                let (abc_prims, _) = crate::hairexport::piece(&g, &name, &o, None, None, ex);
+                let (abc_prims, _) = crate::hairexport::piece_with_skin_and_mat_map(&g, &name, &o, None, None, None, None, None, mat_map.as_ref(), ex);
                 let abc_bytes = crate::alembic::strands_abc_with(&name, &abc_prims, abc_opts);
                 if crate::atomic::write(dir.join(format!("{:x}.abc", e.off)), abc_bytes).is_err() {
                     errors.fetch_add(1, Ordering::Relaxed);
@@ -2434,7 +2552,7 @@ mod tests {
         let rest: Vec<f32> = (0..k).map(|j| if j == 0 { l * (k - 1) as f32 } else { l }).collect();
         let w: Vec<f32> = rest.iter().map(|r| r / 10.0).collect();
         let cs: Vec<f32> = (0..k).map(|j| if j == 0 { 0.0 } else { c }).collect();
-        Groom { tint_weight: 1.0, strands: 1, points_per_strand: k, points, w, roots: vec![], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: Some(SimData { c: cs, bend: vec![bend; k], bend_on, rest, velocity_clamping: 65504.0, damping: 0.0, leash: vec![], leash_e: 0 }) }
+        Groom { tint_weight: 1.0, strands: 1, points_per_strand: k, points, w, roots: vec![], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: Some(SimData { c: cs, bend: vec![bend; k], bend_on, rest, velocity_clamping: 65504.0, damping: 0.0, leash: vec![], leash_e: 0 }) }
     }
 
     fn seg(g: &Groom, j: usize) -> f32 {
@@ -2615,6 +2733,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             sim: None,
         };
         let c = g.coat(1.0);
@@ -2794,7 +2915,7 @@ mod tests {
     }
     #[test]
     fn segments() {
-        let g = Groom { tint_weight: 1.0, strands: 2, points_per_strand: 3, points: vec![[0.0; 3]; 6], w: vec![0.0; 6], roots: vec![[0, 1, 1]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 2, points_per_strand: 3, points: vec![[0.0; 3]; 6], w: vec![0.0; 6], roots: vec![[0, 1, 1]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: None };
         assert_eq!(g.segments(), vec![0, 1, 1, 2, 3, 4, 4, 5]);
         assert_eq!(g.root_indices(), vec![0, 3, 3]);
     }
@@ -2802,7 +2923,7 @@ mod tests {
     fn coat_from_strand_counts() {
         // one root triangle of three 2-point guides, 40 + 10 stored strands
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 1.0, 0.0], [0.0, 1.0, 0.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 1, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 1, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: None };
         assert_eq!(g.stored_strands(), 50);
         let c = g.coat(1.0);
         assert_eq!((c.guides.len(), c.points.len(), c.stored), (50, 100, 50));
@@ -2835,7 +2956,7 @@ mod tests {
             }
         }
         let roots: Vec<[u32; 3]> = (0..20u32).map(|i| [2 * i, 2 * i + 2, 2 * i + 1]).collect();
-        let g = Groom { tint_weight: 1.0, strands: 42, points_per_strand: 2, points: pts, w: vec![0.0; 84], roots, lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[0, 20, 2, 0]; 20], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 42, points_per_strand: 2, points: pts, w: vec![0.0; 84], roots, lengths: vec![], root_uv: vec![], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[0, 20, 2, 0]; 20], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: None };
         let c = g.coat(1.0);
         assert_eq!(c.guides.len(), 400);
         // the first fifth (the share drawn at a distance) is spread over the strip: in the grown order it held
@@ -2935,6 +3056,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -2998,6 +3122,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -3053,6 +3180,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -3118,6 +3248,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -3134,5 +3267,91 @@ mod tests {
         uniq_half.sort_unstable();
         uniq_half.dedup();
         assert_eq!(uniq_half.len(), n / 2, "share=0.5 must sample without replacement");
+    }
+
+    #[test]
+    fn mat_map_bilinear_wrap_and_variant_override() {
+        // 2x2 RGBA MatMap:
+        //   (x=0, y=0) = pure R (v0), (x=1, y=0) = pure G (v1),
+        //   (x=0, y=1) = pure B (v2), (x=1, y=1) = pure A (v3).
+        let mm = MatMap::new(2, 2, vec![
+            255, 0, 0, 0,   0, 255, 0, 0,
+            0, 0, 255, 0,   0, 0, 0, 255,
+        ]).expect("valid 2x2 MatMap");
+        // Exact texel centres (no V-flip):
+        let s00 = mm.sample_steps(0.25, 0.25);
+        assert!((s00[0] - 1.0).abs() < 1e-5 && (s00[1] - 1.0).abs() < 1e-5 && (s00[2] - 1.0).abs() < 1e-5);
+        let s10 = mm.sample_steps(0.75, 0.25);
+        assert!(s10[0].abs() < 1e-5 && (s10[1] - 1.0).abs() < 1e-5 && (s10[2] - 1.0).abs() < 1e-5);
+        let s01 = mm.sample_steps(0.25, 0.75);
+        assert!(s01[0].abs() < 1e-5 && s01[1].abs() < 1e-5 && (s01[2] - 1.0).abs() < 1e-5);
+        let s11 = mm.sample_steps(0.75, 0.75);
+        assert!(s11[0].abs() < 1e-5 && s11[1].abs() < 1e-5 && s11[2].abs() < 1e-5);
+        // Wrap addressing and bilinear midpoint between R and G:
+        assert_eq!(mm.sample_steps(1.25, 0.25), s00);
+        assert_eq!(mm.sample_steps(0.25, -0.25), s01);
+        let mid = mm.sample_steps(0.5, 0.25);
+        assert!((mid[0] - 0.5).abs() < 1e-5 && (mid[1] - 1.0).abs() < 1e-5);
+
+        // Two root triangles: tri 0 in pure R (v0), tri 1 in pure G (v1).
+        // Even with uniform pick_steps [64, 128, 191, 255], MatMap must override variants
+        // on both scattered (c0) and clumped (c1) strands.
+        let pts = vec![
+            // tri 0 (u=0.25, v=0.25 -> pure R)
+            [0.0, 0.0, 0.0], [0.0, 0.0, 0.1],
+            [0.1, 0.0, 0.0], [0.1, 0.0, 0.1],
+            [0.0, 0.1, 0.0], [0.0, 0.1, 0.1],
+            // tri 1 (u=0.75, v=0.25 -> pure G)
+            [1.0, 0.0, 0.0], [1.0, 0.0, 0.1],
+            [1.1, 0.0, 0.0], [1.1, 0.0, 0.1],
+            [1.0, 0.1, 0.0], [1.0, 0.1, 0.1],
+        ];
+        let mut g = Groom {
+            tint_weight: 1.0,
+            strands: 6,
+            points_per_strand: 2,
+            points: pts,
+            w: vec![0.0; 12],
+            roots: vec![[0, 1, 2], [3, 4, 5]],
+            lengths: vec![0.1; 6],
+            root_uv: vec![[0.25, 0.25]; 3].into_iter().chain(vec![[0.75, 0.25]; 3]).collect(),
+            bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![[20, 20, 2, 0], [20, 20, 2, 0]],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![[64, 128, 191, 255]; 6],
+            seed: 9,
+            length_var: [0.0, 1.0],
+            head: vec![0u8; 0xC0],
+            corners: vec![[255, 2, 0, 0]; 6],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 0,
+            guide_tri: vec![0, 0, 0, 1, 1, 1],
+            twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        for clump_type in [0u8, 1u8] {
+            g.clump_type = clump_type;
+            let coat = g.coat_with_mat_map(1.0, None, Some(&mm));
+            assert_eq!(coat.variants.len(), 80);
+            for (s, (tri, _)) in coat.guides.iter().enumerate() {
+                let expected = if tri[0] < 3 { 0u8 } else { 1u8 };
+                assert_eq!(coat.variants[s], expected, "clump_type={clump_type} strand {s} tri={tri:?}");
+            }
+        }
     }
 }

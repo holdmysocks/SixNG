@@ -2951,7 +2951,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 };
                 // the colours the viewer gives each slot: the game's strand tables, else the items' presets
                 let outfit_of = ped.as_ref().ok().and_then(|l| l.outfits.get(look.unwrap_or(0)));
-                let tables = sixng_core::hairtables::load_or_build(&ws, &a).map_err(|e| eprintln!("--hair: strand tables not read: {e:#}")).ok().map(|v| sixng_core::hairtone::StrandData::from_json(&v));
+                let raw_tables = sixng_core::hairtables::load_or_build(&ws, &a).map_err(|e| eprintln!("--hair: strand tables not read: {e:#}")).ok();
+                let tables = raw_tables.as_ref().map(sixng_core::hairtone::StrandData::from_json);
                 let presets = if animal { None } else { sixng_core::hairtone::Table::load_or_build(&ws).ok() };
                 // the strand parameter sets the hair / fur assets name (widths along the strands)
                 let asset_sets = sixng_core::hairsets::get(&ws.work, &a, &ix.entries);
@@ -3004,7 +3005,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     };
                     let mut head_conforms: std::collections::HashMap<String, Option<sixng_core::hairexport::HeadConform>> =
                         std::collections::HashMap::new();
+                    let mut mat_maps: std::collections::HashMap<u64, Option<sixng_core::groom::MatMap>> =
+                        std::collections::HashMap::new();
                     for (slot, placeholder, grooms, confidence) in &pieces {
+                        let wardrobe_mm = if animal {
+                            None
+                        } else {
+                            outfit_of.and_then(|of| sixng_core::hairexport::slot_mat_map(of, slot, raw_tables.as_ref()))
+                        };
                         for off in grooms {
                             let mut g = sixng_core::groom::load(&a, &ix.entries, *off)?;
                             let conformed = head_entry
@@ -3059,7 +3067,32 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             if let (Some(n), Some(_)) = (pset, params) {
                                 ex["param_set"] = json!(format!("{n:08x}"));
                             }
-                            let (mut p, mut sum) = sixng_core::hairexport::piece_with_skin(
+                            let (mm_hash, mm_src, mm_tex) = if let Some((tex, h)) = wardrobe_mm.as_ref() {
+                                if mat_maps.entry(*h).or_insert_with(|| sixng_core::groom::MatMap::load(&ws.game, *h)).is_some() {
+                                    (*h, Some("wardrobe"), Some(tex.as_str()))
+                                } else if g.mat_map != 0 {
+                                    mat_maps.entry(g.mat_map).or_insert_with(|| sixng_core::groom::MatMap::load(&ws.game, g.mat_map));
+                                    (g.mat_map, Some("groom"), None)
+                                } else {
+                                    (0, None, None)
+                                }
+                            } else if g.mat_map != 0 {
+                                mat_maps.entry(g.mat_map).or_insert_with(|| sixng_core::groom::MatMap::load(&ws.game, g.mat_map));
+                                (g.mat_map, Some("groom"), None)
+                            } else {
+                                (0, None, None)
+                            };
+                            let mat_map = (mm_hash != 0).then(|| mat_maps.get(&mm_hash).and_then(|o| o.as_ref())).flatten();
+                            if mat_map.is_some() {
+                                ex["mat_map"] = json!(format!("{mm_hash:016x}"));
+                                if let Some(src) = mm_src {
+                                    ex["mat_map_source"] = json!(src);
+                                }
+                                if let Some(tex) = mm_tex {
+                                    ex["mat_map_texture"] = json!(tex);
+                                }
+                            }
+                            let (mut p, mut sum) = sixng_core::hairexport::piece_with_skin_and_mat_map(
                                 &g,
                                 &name,
                                 &o,
@@ -3068,6 +3101,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 params,
                                 colliders.as_ref().map(|c| &c.0),
                                 hat.as_ref().filter(|_| slot == "hair"),
+                                mat_map,
                                 ex,
                             );
                             if let (true, Some(br)) = (is_head_hair, baked_head_rage.as_ref()) {
@@ -3080,6 +3114,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             }
                             sum["head_uv_set"] = json!(uv_set);
                             sum["colour_set"] = json!(colour.as_ref().map(|c| format!("{:08x}", c.1)));
+                            if mat_map.is_some() {
+                                sum["mat_map"] = json!(format!("{mm_hash:016x}"));
+                            }
                             sum["slot"] = json!(slot);
                             sum["placeholder"] = json!(placeholder);
                             sum["confidence"] = json!(confidence);

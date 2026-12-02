@@ -31,7 +31,7 @@
 //! `head_mesh` and `head_uv_set`: the head mesh and which of its UV sets
 //! (`TEXCOORD_n`) the root UVs are coordinates in (`root_uv_set`).
 use crate::gltf::StrandPrim;
-use crate::groom::{Coat, Colliders, Cuboid, Groom, Shell, Surface, Taper};
+use crate::groom::{Coat, Colliders, Cuboid, Groom, MatMap, Shell, Surface, Taper};
 use serde_json::{json, Value};
 
 /// How much of the hair to write.
@@ -134,15 +134,30 @@ pub const SLOT_CATEGORY: [(&str, &str); 5] = [("hair", "864b03ae"), ("brows", "7
 /// colours and the set's name hash.
 pub fn slot_colour(outfit: &crate::pedlook::Outfit, slot: &str, tables: Option<&crate::hairtone::StrandData>, presets: Option<&crate::hairtone::Table>) -> Option<(HairColour, u32)> {
     let hex = |h: &str| u32::from_str_radix(h, 16).ok();
-    let preset = outfit.parts.iter().find(|p| p.strands && p.slot == slot).and_then(|p| p.hair_preset.as_deref()).and_then(hex);
+    let part = outfit.parts.iter().find(|p| p.strands && p.slot == slot);
+    let preset = part.and_then(|p| p.hair_preset.as_deref()).and_then(hex);
+    let item_set = part.and_then(|p| p.hair_colour_set.as_deref()).and_then(hex);
     let cat = SLOT_CATEGORY.iter().find(|c| c.0 == slot).map(|c| c.1);
-    let set = cat.and_then(|c| outfit.strand_colours.iter().find(|x| x.0 == c)).and_then(|x| hex(&x.1)).or(preset)?;
+    let set = cat.and_then(|c| outfit.strand_colours.iter().find(|x| x.0 == c)).and_then(|x| hex(&x.1)).or(item_set).or(preset)?;
     if let Some(cs) = tables.and_then(|t| t.colour_set(set)) {
         return Some((HairColour::Set(Box::new(cs.clone())), set));
     }
     let p = preset?;
     let v = presets?.variants(p)?;
     (!v[0].flag).then(|| (HairColour::Presets(Box::new(v)), p))
+}
+
+/// Resolve a strand slot's wardrobe `MaterialMapPreset` (`0x2cd31b46`) through
+/// `hair_tables.json["material_map_presets"]`, returning `(texture_name, ttpf_hash)`.
+pub fn slot_mat_map(outfit: &crate::pedlook::Outfit, slot: &str, tables: Option<&serde_json::Value>) -> Option<(String, u64)> {
+    let preset = outfit
+        .parts
+        .iter()
+        .find(|p| p.strands && p.slot == slot)
+        .and_then(|p| p.material_map_preset.as_deref())
+        .and_then(|h| u32::from_str_radix(h, 16).ok())?;
+    let (tex, hash) = crate::hairtables::resolve_material_map_texture(tables?, preset)?;
+    Some((tex.to_string(), hash))
 }
 
 /// Parameter set per hair slot for a piece whose hair asset names none
@@ -444,6 +459,25 @@ pub fn piece_with_skin(
     hat: Option<&Shell>,
     extras: Value,
 ) -> (Vec<StrandPrim>, Value) {
+    piece_with_skin_and_mat_map(g, name, o, colour, skin, params, colliders, hat, None, extras)
+}
+
+/// Like [`piece_with_skin`], also sampling `mat_map` (`sys+0x88` or wardrobe
+/// `0x2cd31b46` `MaterialMapPreset`) at each strand's blended `root_uv` to
+/// select its 2-bit colour/parameter variant.
+#[allow(clippy::too_many_arguments)]
+pub fn piece_with_skin_and_mat_map(
+    g: &Groom,
+    name: &str,
+    o: &Options,
+    colour: Option<&HairColour>,
+    skin: Option<&SkinTint>,
+    params: Option<&[crate::hairtone::ParamRamp; 4]>,
+    colliders: Option<&Colliders>,
+    hat: Option<&Shell>,
+    mat_map: Option<&MatMap>,
+    extras: Value,
+) -> (Vec<StrandPrim>, Value) {
     let k = g.points_per_strand;
     let mut out = Vec::new();
     let mut pressed = 0;
@@ -468,7 +502,7 @@ pub fn piece_with_skin(
         g
     };
     let sh = share(g, o);
-    let mut coat = g.coat_with(sh, colliders);
+    let mut coat = g.coat_with_mat_map(sh, colliders, mat_map);
     if let Some(h) = hat {
         pressed += h.press_strands(&mut coat.points, k, 0.003);
     }
@@ -1696,7 +1730,7 @@ mod tests {
         let head = HeadUvs { name: "h".into(), pos: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], sets: vec![vec![[0.9, 0.9], [0.1, 0.5], [0.5, 0.1]], vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]]] };
         // guide roots in RAGE space: glTF (x, y, z) is RAGE (x, -z, y)
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 0.0, 1.0], [0.0, 0.0, 1.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: None };
         assert_eq!(root_uv_set(&g, &head), Some((1, 0.0)));
         // no set close enough
         let far = Groom { root_uv: vec![[0.7, 0.7]; 3], ..g.clone() };
@@ -1715,7 +1749,7 @@ mod tests {
     #[test]
     fn piece_writes_grown_strands_with_their_attributes() {
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 1.0, 0.0], [0.0, 1.0, 0.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 2, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 2, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: None };
         let (p, s) = piece(&g, "t", &Options { points: 3, ..Default::default() }, None, None, json!({}));
         assert_eq!(p.len(), 2);
         assert_eq!((s["written"].as_u64(), s["guides"].as_u64()), (Some(50), Some(3)));
@@ -1809,6 +1843,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -1990,6 +2027,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: None,
         };
@@ -1998,5 +2038,84 @@ mod tests {
         assert!((g.points[0][1] - (-0.0005 + shift[1])).abs() < 1e-5);
         assert!((g.points[0][2] - (0.01 + shift[2])).abs() < 1e-5);
         assert!((g.points[1][1] - (-0.0055 + shift[1])).abs() < 1e-5);
+    }
+
+    #[test]
+    fn slot_colour_prefers_item_colour_set_and_slot_mat_map_resolves() {
+        let base_h = crate::meta7a::joaat("base_brown");
+        let item_h = crate::meta7a::joaat("multicolor_brown_blonde_000");
+        let outfit_h = crate::meta7a::joaat("outfit_override");
+        let mmp_h = crate::meta7a::joaat("multi_color_highlights_012");
+        let curve = [[0.0, 0.0], [0.1, 0.1], [0.2, 0.2], [0.3, 0.3], [0.4, 0.4], [0.5, 0.5], [0.6, 0.6], [0.7, 0.7], [0.8, 0.8], [1.0, 1.0]];
+        let tables_json = json!({
+            "colour_ramps": {
+                "R0": { "colours": [[0.1, 0.1, 0.1], [0.1, 0.1, 0.1], [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]], "curve": curve },
+                "R1": { "colours": [[0.9, 0.2, 0.5], [0.9, 0.2, 0.5], [0.9, 0.2, 0.5], [0.9, 0.2, 0.5]], "curve": curve }
+            },
+            "colour_sets": {
+                "Base_Brown": { "hash": format!("{base_h:08x}"), "colours": ["R0", "R0", "R0", "R0"] },
+                "MultiColor_Brown_Blonde_000": { "hash": format!("{item_h:08x}"), "colours": ["R0", "R1", "R0", "R0"] },
+                "Outfit_Override": { "hash": format!("{outfit_h:08x}"), "colours": ["R1", "R1", "R1", "R1"] }
+            },
+            "material_map_presets": {
+                "Multi_Color_Highlights_012": {
+                    "hash": format!("{mmp_h:08x}"),
+                    "texture": "Multi_Color_Highlights_012_MatMap"
+                }
+            }
+        });
+        let sd = crate::hairtone::StrandData::from_json(&tables_json);
+        let mk_outfit = |strand_colours: Vec<(String, String)>, item_set: Option<String>| crate::pedlook::Outfit {
+            id: "1".into(),
+            outfit_type: String::new(),
+            scale: 1.0,
+            label: "test".into(),
+            body_shape: None,
+            body_preset_items: vec![],
+            parts: vec![crate::pedlook::LookPart {
+                slot: "hair".into(),
+                drawable: "hair_test_full".into(),
+                item: "1".into(),
+                strands: true,
+                guid: None,
+                tint: None,
+                colour: None,
+                colour_tag: None,
+                hair_preset: Some(format!("{base_h:08x}")),
+                hair_colour_set: item_set,
+                material_map_preset: Some(format!("{mmp_h:08x}")),
+                layer_set: None,
+                preset_colours: vec![],
+                preset: None,
+                tex_remap: vec![],
+                skins: vec![],
+                decorations: vec![],
+                skin_tone: None,
+                skin_overlays: vec![],
+                found_by: "test",
+                category: None,
+                layer: None,
+                hides: vec![],
+                hides_sub: vec![],
+                hair_state: None,
+                skin_from: None,
+                state_guids: vec![],
+            }],
+            strand_colours,
+            unresolved: vec![],
+            not_shown: vec![],
+            variations: vec![],
+        };
+
+        // 1. Hair item's direct `0x3938f375` colour set beats parent `hair_preset`
+        let o1 = mk_outfit(vec![], Some(format!("{item_h:08x}")));
+        assert_eq!(slot_colour(&o1, "hair", Some(&sd), None).map(|x| x.1), Some(item_h));
+        // 2. Outfit-level `strand_colours` (`0xb28c2b3f`) still beats item colour set
+        let o2 = mk_outfit(vec![("864b03ae".into(), format!("{outfit_h:08x}"))], Some(format!("{item_h:08x}")));
+        assert_eq!(slot_colour(&o2, "hair", Some(&sd), None).map(|x| x.1), Some(outfit_h));
+        // 3. `slot_mat_map` resolves wardrobe `0x2cd31b46` to texture name + asset_id
+        let (tex, h) = slot_mat_map(&o1, "hair", Some(&tables_json)).expect("mat_map resolved");
+        assert_eq!(tex, "Multi_Color_Highlights_012_MatMap");
+        assert_eq!(h, crate::meta7a::asset_id("Multi_Color_Highlights_012_MatMap"));
     }
 }

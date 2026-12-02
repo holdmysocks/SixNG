@@ -1312,6 +1312,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: Some(SimData {
                 c: cs,

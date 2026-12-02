@@ -72,6 +72,17 @@ pub struct Part {
     /// key of `hairtone` for a hair, brow, lash or beard item.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hair_preset: Option<String>,
+    /// Direct hair colour set override on a hair item variant (tag `3938f375`,
+    /// hex), first along the chain (e.g. `MultiColor_Brown_Blonde_000`,
+    /// `Neon_Teal_000`): overrides the base `hair_preset` in `hair_tables.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hair_colour_set: Option<String>,
+    /// Strand `MatMap` preset (tag `2cd31b46`, hex), first along the chain:
+    /// keys `hair_tables.json["material_map_presets"]` (e.g.
+    /// `Multi_Color_Highlights_012`, `LashesNatural_FR1_000`) to override
+    /// per-guide variant thresholds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_map_preset: Option<String>,
     /// Painted hair layer set (tag `023e5a2f`, hex), first along the chain: the key of the head skin's hair
     /// layers (`hairtone::Table::under_layers`). Often the hash of the drawable name without `_full`, but an
     /// item can inherit another one from its parent (one story character's default ponytail does).
@@ -448,6 +459,8 @@ pub fn variations(m: &Meta, pre: &HashMap<u32, (String, String)>, tu: &TexUsers,
             let colour_tag = chain.iter().find_map(|c| tags(c, 0xe606_17ae).into_iter().find_map(crate::pedtint::colour_word)).map(|x| x.0);
             let colour = chain.iter().filter_map(|c| state(c)).find_map(|s| s[f(0x46d2_6d93)].as_u64().filter(|&x| x != 0)).map(|x| (x as u32).to_be_bytes());
             let hair_preset = chain.iter().find_map(|c| tags(c, crate::hairtone::TAG).into_iter().next()).map(|x| format!("{x:08x}"));
+            let hair_colour_set = chain.iter().find_map(|c| tags(c, 0x3938_f375).into_iter().next()).map(|x| format!("{x:08x}"));
+            let material_map_preset = chain.iter().find_map(|c| tags(c, 0x2cd3_1b46).into_iter().next()).map(|x| format!("{x:08x}"));
             let layer_set = chain.iter().find_map(|c| tags(c, 0x023e_5a2f).into_iter().next()).map(|x| format!("{x:08x}"));
             let mut tex_remap = Vec::new();
             if let Some(mats) = drawable.as_deref().and_then(|d| model_mats.get(d)) {
@@ -490,7 +503,7 @@ pub fn variations(m: &Meta, pre: &HashMap<u32, (String, String)>, tu: &TexUsers,
                     }
                 }
             }
-            parts.push(Part { layer, hides, hides_sub, state_guids, item: format!("{:08x}", it[f(0x6512_1749)].as_u64().unwrap_or(0)), category, name: name.map(|p| p.0.clone()), drawable, tex_remap, tags: tg, tint, named, guid, colour, colour_tag, hair_preset, layer_set, strand_colour, preset, state: format!("{want_state:08x}"), skins, decorations, category_hash, candidates: counts });
+            parts.push(Part { layer, hides, hides_sub, state_guids, item: format!("{:08x}", it[f(0x6512_1749)].as_u64().unwrap_or(0)), category, name: name.map(|p| p.0.clone()), drawable, tex_remap, tags: tg, tint, named, guid, colour, colour_tag, hair_preset, hair_colour_set, material_map_preset, layer_set, strand_colour, preset, state: format!("{want_state:08x}"), skins, decorations, category_hash, candidates: counts });
         }
         let mut tags = BTreeMap::new();
         tag_words(&v, pre, &mut tags);

@@ -315,6 +315,10 @@ pub struct LookInfo {
     pub strand_tints: Vec<(String, u32, u8)>,
     /// Hair colour preset (name hash) of the strand parts, by slot.
     pub strand_presets: Vec<(String, u32)>,
+    /// Direct hair colour set override (tag `3938f375`) of strand parts, by slot.
+    pub strand_colour_sets: Vec<(String, u32)>,
+    /// Strand `MatMap` preset (tag `2cd31b46`) of strand parts, by slot.
+    pub strand_mat_maps: Vec<(String, u32)>,
     /// Painted hair layer set per strand item (slot, tag `023e5a2f` along the item's chain).
     pub strand_layer_sets: Vec<(String, u32)>,
     /// What the viewer did or could not do (skin tone source, unresolved items).
@@ -361,6 +365,9 @@ pub struct HairPick {
     pub colour: Option<[u8; 3]>,
     /// The item's hair colour preset, when it names one.
     pub tone: Option<HairTone>,
+    /// Wardrobe `MaterialMapPreset` tag hash (`0x2cd31b46`), overriding per-guide
+    /// variant thresholds via `hair_tables.json["material_map_presets"]`.
+    pub mat_map_preset: Option<u32>,
 }
 
 /// A character's hair piece (hair, brows, lashes, beard ...) and how it is
@@ -1894,10 +1901,14 @@ impl ModelView {
             Some((head_opt.off, head_opt.name.clone(), prefix))
         });
         let mut groom_placeholder: HashMap<u64, String> = HashMap::new();
+        let mut groom_mat_map_preset: HashMap<u64, u32> = HashMap::new();
         if let Some(lk) = self.loaded.as_ref().and_then(|l| l.look.as_ref()) {
             for h in &lk.hair {
                 for &g in &h.grooms {
                     groom_placeholder.entry(g).or_insert_with(|| h.placeholder.clone());
+                    if let Some(mm) = h.mat_map_preset {
+                        groom_mat_map_preset.entry(g).or_insert(mm);
+                    }
                 }
             }
         }
@@ -1979,6 +1990,8 @@ impl ModelView {
                 });
                 let mut head_conforms: std::collections::HashMap<String, Option<sixng_core::hairexport::HeadConform>> =
                     std::collections::HashMap::new();
+                let mut mat_maps: std::collections::HashMap<u64, Option<sixng_core::groom::MatMap>> =
+                    std::collections::HashMap::new();
                 let stored: usize = grooms.iter().map(|g| g.1.stored_strands()).sum();
                 let share = density * (COAT_STRANDS as f32 / stored.max(1) as f32).min(1.0);
                 let mut drawn = 0;
@@ -2035,7 +2048,27 @@ impl ModelView {
                         // never thins eyelashes or eyebrows.
                         let piece_share = if g.stored_strands() <= 2_000 { density } else { share };
                         let piece_share = piece_share.min(750_000.0 / (g.stored_strands() * k).max(1) as f32);
-                        let mut coat = g.coat_with(piece_share, collide.as_deref());
+                        let wardrobe_mm = groom_mat_map_preset
+                            .get(&off)
+                            .and_then(|&preset| game_tables.as_ref().and_then(|gt| sixng_core::hairtables::resolve_material_map_texture(gt, preset)))
+                            .map(|(_, h)| h);
+                        let mm_hash = if let Some(h) = wardrobe_mm {
+                            if mat_maps.entry(h).or_insert_with(|| sixng_core::groom::MatMap::load(&ws.game, h)).is_some() {
+                                h
+                            } else if g.mat_map != 0 {
+                                mat_maps.entry(g.mat_map).or_insert_with(|| sixng_core::groom::MatMap::load(&ws.game, g.mat_map));
+                                g.mat_map
+                            } else {
+                                0
+                            }
+                        } else if g.mat_map != 0 {
+                            mat_maps.entry(g.mat_map).or_insert_with(|| sixng_core::groom::MatMap::load(&ws.game, g.mat_map));
+                            g.mat_map
+                        } else {
+                            0
+                        };
+                        let mat_map = (mm_hash != 0).then(|| mat_maps.get(&mm_hash).and_then(|o| o.as_ref())).flatten();
+                        let mut coat = g.coat_with_mat_map(piece_share, collide.as_deref(), mat_map);
                         // noise, curl and clumping move grown strands off the
                         // pressed guides: press them again
                         if let Some(h) = hat.as_ref().filter(|_| under_hat.contains(&off)) {
@@ -2050,7 +2083,7 @@ impl ModelView {
                         // reads as 1 in the normal state (its per-instance scale is not fully read), and drawing fewer
                         // strands does not widen the rest
                         let share_widen = 1.0f32;
-                        if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { let mut h = [0usize; 4]; for s in 0..coat.guides.len() { h[var(s)] += 1; } let mut st: std::collections::BTreeMap<[u8; 4], usize> = Default::default(); for p in &g.pick_steps { *st.entry(*p).or_default() += 1; } eprintln!("coat {off:x}: stored {} k {} share {share:.3} width {:.2} mm (base {:.2} mm) tint weight {:.3} variants {h:?} thresholds {:?}", g.stored_strands(), k, w * 1000.0, base * 1000.0, g.tint_weight, st.iter().take(6).collect::<Vec<_>>()); eprintln!("  head +0x20 {:x} +0x24 {:x} clump {} styles {:?}", g.head.get(0x20..0x24).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.head.get(0x24..0x28).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.clump_type, g.styles.iter().map(|s| (s.lo, s.hi, s.samples.len())).collect::<Vec<_>>()); }
+                        if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { let mut h = [0usize; 4]; for s in 0..coat.guides.len() { h[var(s)] += 1; } let mut st: std::collections::BTreeMap<[u8; 4], usize> = Default::default(); for p in &g.pick_steps { *st.entry(*p).or_default() += 1; } eprintln!("coat {off:x}: stored {} k {} share {share:.3} width {:.2} mm (base {:.2} mm) tint weight {:.3} mat_map {:016x} ({}) variants {h:?} thresholds {:?}", g.stored_strands(), k, w * 1000.0, base * 1000.0, g.tint_weight, mm_hash, mat_map.is_some(), st.iter().take(6).collect::<Vec<_>>()); eprintln!("  head +0x20 {:x} +0x24 {:x} clump {} styles {:?}", g.head.get(0x20..0x24).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.head.get(0x24..0x28).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.clump_type, g.styles.iter().map(|s| (s.lo, s.hi, s.samples.len())).collect::<Vec<_>>()); }
                         // the atlas colour is stored sRGB-encoded: the linear base colour is its sRGB decode
                         let lin8 = |c: [f32; 3], m: [u8; 3]| -> [u8; 4] { [0, 1, 2].map(|q| ({ let x = c[q].clamp(0.0, 1.0); if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) } } * m[q] as f32 + 0.5) as u8).iter().copied().chain([255u8]).collect::<Vec<u8>>().try_into().unwrap() };
                         let blend = |s: usize| -> [u8; 3] {
@@ -2365,12 +2398,38 @@ impl ModelView {
                     .collect()
             })
             .unwrap_or_default();
+        let groom_mat_map_preset: std::collections::HashMap<u64, u32> = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.look.as_ref())
+            .map(|look| {
+                look.hair
+                    .iter()
+                    .filter_map(|h| h.mat_map_preset.map(|mm| (h, mm)))
+                    .flat_map(|(h, mm)| h.grooms.iter().map(move |&off| (off, mm)))
+                    .collect()
+            })
+            .unwrap_or_default();
         // a folder per model, so an earlier `sixng grooms` export and its index stay as they are
         let model: String = self.loaded.as_ref().map_or("grooms", |l| l.source.split_whitespace().next().unwrap_or("").rsplit([':', '#', '/']).find(|s| !s.is_empty() && !s.starts_with("look=")).unwrap_or("grooms")).chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let out = self.hair_export_dir(&model);
         std::thread::spawn(move || {
             let r = (|| -> anyhow::Result<String> {
                 let (a, ix) = index_for(&ws, "packs", &idx)?;
+                let wardrobe_mat_maps: std::collections::HashMap<u64, u64> = if groom_mat_map_preset.is_empty() {
+                    Default::default()
+                } else if let Ok(gt) = sixng_core::hairtables::load_or_build(&ws, &a) {
+                    let ttpf = sixng_core::ttpf::global(&ws.game);
+                    groom_mat_map_preset
+                        .iter()
+                        .filter_map(|(&off, &preset)| {
+                            let (_, h) = sixng_core::hairtables::resolve_material_map_texture(&gt, preset)?;
+                            ttpf.get(h).map(|_| (off, h))
+                        })
+                        .collect()
+                } else {
+                    Default::default()
+                };
                 // the shown character's head as the viewer exported it, to name the
                 // head UV set the root UVs are in (`hairexport::tag_uv_set`)
                 let head = shown
@@ -2397,6 +2456,9 @@ impl ModelView {
                         (!map.is_empty()).then(|| (hname.clone(), pfx.clone(), map))
                     });
                 let conform_hook = |off: u64, g: &mut sixng_core::groom::Groom| -> bool {
+                    if let Some(&h) = wardrobe_mat_maps.get(&off) {
+                        g.mat_map = h;
+                    }
                     if let (Some((hname, pfx, map)), Some(ph)) = (&head_conforms, groom_placeholder.get(&off)) {
                         if let Some(gcls) = sixng_core::hairexport::shared_groom_rig_class(ph, hname, pfx) {
                             if let Some(hc) = map.get(&gcls) {
@@ -2416,7 +2478,7 @@ impl ModelView {
                     full,
                     head.as_ref(),
                     abc.then(sixng_core::alembic::AbcOptions::default),
-                    head_conforms.as_ref().map(|_| &conform_hook as &(dyn Fn(u64, &mut sixng_core::groom::Groom) -> bool + Sync)),
+                    (head_conforms.is_some() || !wardrobe_mat_maps.is_empty()).then_some(&conform_hook as &(dyn Fn(u64, &mut sixng_core::groom::Groom) -> bool + Sync)),
                     sixng_core::export::no_progress(),
                 )?;
                 let dir = out.join("grooms").join("packs");
@@ -10544,6 +10606,12 @@ fn load_query_sel(
                                 if let Some(h) = p.hair_preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
                                     info.strand_presets.push((p.slot.clone(), h));
                                 }
+                                if let Some(h) = p.hair_colour_set.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
+                                    info.strand_colour_sets.push((p.slot.clone(), h));
+                                }
+                                if let Some(h) = p.material_map_preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
+                                    info.strand_mat_maps.push((p.slot.clone(), h));
+                                }
                                 if let Some(h) = p.layer_set.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
                                     info.strand_layer_sets.push((p.slot.clone(), h));
                                 }
@@ -10662,12 +10730,14 @@ fn load_query_sel(
                             let Some(l) = by_name.or_else(|| u64::from_str_radix(guid, 16).ok().and_then(|g| t.resolve(g, look.fit.as_deref()))).or_else(|| guid.is_empty().then(|| t.by_placeholder(placeholder)).flatten()) else { continue };
                             let colour = info.strand_tints.iter().find(|t| t.0 == *slot && t.1 == 0x1e64_f584).and_then(|t| Some(sixng_core::pedtint::palettes(&ws.game).ok()?.get(&t.1)?.sample(t.2, 128)));
                             // presets whose colours are white are not hair colours (their flag is set)
-                            let tone = info.strand_presets.iter().find(|p| p.0 == *slot).and_then(|p| Some((p.1, presets.as_ref()?.variants(p.1)?))).filter(|(_, v)| !v[0].flag).map(|(name, variants)| HairTone { name, set: { let cat = match slot.as_str() { "hair" => "864b03ae", "brows" => "7c50ad43", "lashes" => "83a664e7", "beard" => "44d2709f", "body hair" => "a228cc57", _ => "" }; look.outfits[k].strand_colours.iter().find(|c| c.0 == cat).and_then(|c| u32::from_str_radix(&c.1, 16).ok()).unwrap_or(name) }, slot: slot.clone(), param: 0, variants });
-                            // a piece whose item names no colour preset (lashes): the colour set the outfit's colour item gives its
-                            // category, when there is one; the stand-in colours here are only used without the strand tables
+                            let cat = match slot.as_str() { "hair" => "864b03ae", "brows" => "7c50ad43", "lashes" => "83a664e7", "beard" => "44d2709f", "body hair" => "a228cc57", _ => "" };
+                            let outfit_set = look.outfits[k].strand_colours.iter().find(|c| c.0 == cat).and_then(|c| u32::from_str_radix(&c.1, 16).ok());
+                            let item_set = info.strand_colour_sets.iter().find(|p| p.0 == *slot).map(|p| p.1);
+                            let tone = info.strand_presets.iter().find(|p| p.0 == *slot).and_then(|p| Some((p.1, presets.as_ref()?.variants(p.1)?))).filter(|(_, v)| !v[0].flag).map(|(name, variants)| HairTone { name, set: outfit_set.or(item_set).unwrap_or(name), slot: slot.clone(), param: 0, variants });
+                            // a piece whose item names no colour preset (lashes) or overrides colour set directly (`0x3938f375`):
+                            // use the outfit's colour item or the item's direct colour set; the stand-in colours here are only used without the strand tables
                             let tone = tone.or_else(|| {
-                                let cat = match slot.as_str() { "hair" => "864b03ae", "brows" => "7c50ad43", "lashes" => "83a664e7", "beard" => "44d2709f", "body hair" => "a228cc57", _ => return None };
-                                let set = look.outfits[k].strand_colours.iter().find(|c| c.0 == cat).and_then(|c| u32::from_str_radix(&c.1, 16).ok())?;
+                                let set = outfit_set.or(item_set)?;
                                 let dark = sixng_core::hairtone::Preset { a: [20, 14, 10], b: [20, 14, 10], texture: 0, flag: false, values: Default::default() };
                                 Some(HairTone { name: set, set, slot: slot.clone(), param: 0, variants: [dark.clone(), dark.clone(), dark.clone(), dark] })
                             });
@@ -10684,7 +10754,8 @@ fn load_query_sel(
                                 t
                             });
                             let colour = colour.or(tone.as_ref().map(|t| sixng_core::hairtone::display(t.variants[0].a)));
-                            info.hair.push(HairPick { slot: slot.clone(), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: l.confidence >= 0.5 && slot != "body hair" && l.part != "body", colour, tone });
+                            let mat_map_preset = info.strand_mat_maps.iter().find(|p| p.0 == *slot).map(|p| p.1);
+                            info.hair.push(HairPick { slot: slot.clone(), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: l.confidence >= 0.5 && slot != "body hair" && l.part != "body", colour, tone, mat_map_preset });
                             // research: SIXNG_HAIR_GROOMS=hair:10c5cc010+10c605010+... draws those pieces (first LOD offsets) for the slot
                             if let Ok(v) = std::env::var("SIXNG_HAIR_GROOMS") {
                                 for part in v.split(',') {
@@ -10712,7 +10783,7 @@ fn load_query_sel(
                     for l in extra {
                         let slot = sixng_core::pedlook::slot_of(&l.placeholder);
                         if slot == "hair" || slot == "beard" {
-                            info.hair.push(HairPick { slot: format!("other {slot}"), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: false, colour: None, tone: None });
+                            info.hair.push(HairPick { slot: format!("other {slot}"), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: false, colour: None, tone: None, mat_map_preset: None });
                         }
                     }
                 }
@@ -10755,7 +10826,7 @@ fn load_query_sel(
                         let Some(l) = t.by_placeholder(&o.name.to_ascii_lowercase()) else { continue };
                         let slot = sixng_core::pedlook::slot_of(&l.placeholder);
                         let shown = l.confidence >= 0.5 && slot != "body hair" && l.part != "body";
-                        info.hair.push(HairPick { slot, placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown, colour: None, tone: None });
+                        info.hair.push(HairPick { slot, placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown, colour: None, tone: None, mat_map_preset: None });
                     }
                     if !info.hair.is_empty() {
                         if missing_tu {
@@ -13229,6 +13300,7 @@ mod tests {
                     shown: true,
                     colour: None,
                     tone: None,
+                    mat_map_preset: None,
                 },
                 super::HairPick {
                     slot: "brows".into(),
@@ -13240,6 +13312,7 @@ mod tests {
                     shown: true,
                     colour: None,
                     tone: None,
+                    mat_map_preset: None,
                 },
             ],
             ..Default::default()
@@ -13418,6 +13491,7 @@ mod tests {
             shown: true,
             colour: None,
             tone: None,
+            mat_map_preset: None,
         };
         let fallback_empty = super::LookInfo { model: "char_a".into(), current: 0, ..Default::default() };
         let fallback_own = super::LookInfo { model: "char_a".into(), current: 0, hair: vec![pick("hair", "char_a_hair", 5)], ..Default::default() };
@@ -13726,6 +13800,9 @@ mod tests {
             driver_bones: [0; 4],
             context_preset: 0,
             lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
             curl: Default::default(),
             sim: None,
         };

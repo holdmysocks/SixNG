@@ -1284,6 +1284,8 @@ mod tests {
             colour: None,
             colour_tag: None,
             hair_preset: Some("00000999".into()),
+            hair_colour_set: None,
+            material_map_preset: None,
             layer_set: Some(ls.into()),
             preset: None,
             preset_colours: vec![],

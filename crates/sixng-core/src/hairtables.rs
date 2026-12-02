@@ -387,6 +387,25 @@ pub fn resolve_lod_preset<'a>(tables: &'a Value, lod_preset_hash: u32) -> Option
         .map(|(k, v)| (k.as_str(), v))
 }
 
+/// Resolve a wardrobe `MaterialMapPreset` tag hash (`0x2cd31b46`) through
+/// `hair_tables.json["material_map_presets"]`, returning
+/// `(texture_name, asset_id(texture_name))` for `ttpf` lookup.
+pub fn resolve_material_map_texture<'a>(tables: &'a Value, preset_hash: u32) -> Option<(&'a str, u64)> {
+    if preset_hash == 0 {
+        return None;
+    }
+    let hex = format!("{preset_hash:08x}");
+    let tex = tables
+        .get("material_map_presets")?
+        .as_object()?
+        .values()
+        .find(|v| v.get("hash").and_then(|h| h.as_str()) == Some(hex.as_str()))?
+        .get("texture")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some((tex, crate::meta7a::asset_id(tex)))
+}
+
 fn items(root: &Elem) -> impl Iterator<Item = &Elem> {
     root.children.first().into_iter().flat_map(|l| l.children.iter())
 }
@@ -735,5 +754,23 @@ mod tests {
         assert!((bm.translation_offset[0] - 0.03).abs() < 1e-5);
         assert!((bm.translation_offset[1] + 0.02).abs() < 1e-5);
         assert!(resolve_bound_modifier(&tables, "nonexistent_hair").is_none());
+    }
+
+    #[test]
+    fn resolves_material_map_preset_texture_by_hash() {
+        let tables = json!({
+            "material_map_presets": {
+                "Multi_Color_Highlights_012": {
+                    "hash": hash_hex("Multi_Color_Highlights_012"),
+                    "texture": "Multi_Color_Highlights_012_MatMap"
+                }
+            }
+        });
+        let preset_h = crate::meta7a::joaat("multi_color_highlights_012");
+        let (tex, asset_h) = resolve_material_map_texture(&tables, preset_h).expect("preset resolved");
+        assert_eq!(tex, "Multi_Color_Highlights_012_MatMap");
+        assert_eq!(asset_h, crate::meta7a::asset_id("Multi_Color_Highlights_012_MatMap"));
+        assert!(resolve_material_map_texture(&tables, 0).is_none());
+        assert!(resolve_material_map_texture(&tables, 0xdead_beef).is_none());
     }
 }
