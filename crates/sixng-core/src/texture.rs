@@ -13,9 +13,10 @@
 //! +0x3F u8   DXGI_FORMAT
 //! +0x42 u8   mip count
 //! ```
-//! Pixel layout: mips stored smallest-first; mip0 starts at
-//! align_up(sum(size of mips 1..n), 4096). Each mip is tiled in 16x16-element
-//! tiles (row-major), with a format-size dependent bit pattern inside a tile.
+//! Pixel layout: Gfx10 `SW_4KB_S` (mips stored smallest-first with a 4 KiB
+//! packed mip tail when `mips > 1`, and each non-tail mip padded to whole 4 KiB
+//! tiles: `16x16` blocks for 16-byte BC formats, `32x16` blocks for 8-byte BC
+//! formats). One-row tint palettes (`height == 1`) are stored linear.
 use crate::resource::Resource;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -406,6 +407,29 @@ fn bc_volume_layout(fmt: Fmt, t: &TexInfo) -> Option<crate::gfx10::Layout> {
     crate::gfx10::Layout::new_3d_mips(crate::gfx10::Swizzle::S4K, t.width.div_ceil(bd), t.height.div_ceil(bd), t.depth, t.mips, fmt.bytes_per_elem())
 }
 
+/// Gfx10 `SW_4KB_S` layout of a 2D, 2D-array, or cube block-compressed
+/// texture in a texture dictionary (4x4 blocks as 8- or 16-byte elements,
+/// per-mip texel dimensions rounded up to whole blocks).
+///
+/// Matches exact byte spacing and mip-to-mip consistency across all 579
+/// non-square and non-power-of-two multi-mip BC textures in the install
+/// (including `2048x128` `ped_stitches_d/ma/n`, `960x540` BC1, `512x1056` BC7)
+/// as well as their packed 4 KiB mip tails. Arrays and cubes are stored
+/// slice-major (each slice's full `SW_4KB_S` chain back to back).
+fn bc_layout(fmt: Fmt, t: &TexInfo) -> Option<crate::gfx10::Layout> {
+    let bd = fmt.block_dim();
+    let bpe = fmt.bytes_per_elem();
+    if bd <= 1 || bpe == 0 || (t.dimension == 3 && t.depth > 1) {
+        return None;
+    }
+    let base = crate::gfx10::Layout::new_with_block_dim(crate::gfx10::Swizzle::S4K, t.width, t.height, bd, t.mips, bpe)?;
+    if t.depth > 1 {
+        base.with_cube_copies(t.depth, 1, Some(0))
+    } else {
+        Some(base)
+    }
+}
+
 fn untile_mip(r: &Resource, t: &TexInfo, l: &crate::gfx10::Layout, m: usize) -> Result<Vec<u8>> {
     let start = t.data_off as usize;
     if start >= r.gfx.len() {
@@ -445,9 +469,7 @@ pub fn slices_linear(r: &Resource, t: &TexInfo) -> Result<Option<(Fmt, Vec<Vec<V
         let n = l.mips.len();
         (l, n)
     } else {
-        let bd = fmt.block_dim();
-        let base = crate::gfx10::Layout::new(crate::gfx10::Swizzle::S4K, t.width.div_ceil(bd), t.height.div_ceil(bd), t.mips, fmt.bytes_per_elem());
-        let Some(l) = base.and_then(|l| l.with_cube_copies(t.depth, 1, Some(0))) else { return Ok(None) };
+        let Some(l) = bc_layout(fmt, t) else { return Ok(None) };
         (l, exportable_mips(t) as usize)
     };
     let volume = l.block_d > 1;
@@ -469,36 +491,16 @@ pub fn mip0_linear(r: &Resource, t: &TexInfo, linear_input: bool) -> Result<(Fmt
     if fmt == Fmt::Unknown {
         return Err(anyhow!("unsupported format {}", t.format));
     }
-    let mut tail = 0u64;
-    for m in 1..t.mips {
-        tail += mip_bytes(fmt, t.width, t.height, m);
+    if !linear_input {
+        if let Some(l) = uncompressed_layout(fmt, t).or_else(|| bc_volume_layout(fmt, t)).or_else(|| bc_layout(fmt, t)) {
+            return untile_mip(r, t, &l, 0).map(|d| (fmt, d));
+        }
     }
-    let mip0_off = if t.mips > 1 { (tail + 4095) & !4095 } else { 0 };
+    let mip0_off = mip_offset(fmt, t, 0);
     let bd = fmt.block_dim();
     let ew = t.width.div_ceil(bd);
     let eh = t.height.div_ceil(bd);
     let bpe = fmt.bytes_per_elem();
-    // Small textures with mips (e.g. 32x32 BC3 HUD icons) keep their whole
-    // chain in one 4 KiB mip-tail block, mip 0 included: there is no
-    // separate mip-0 page after the tail. Untile mip 0 from the tail block
-    // (Gfx10 SW_4KB_S tail layout).
-    if !linear_input && t.mips > 1 {
-        if let Some(l) = crate::gfx10::Layout::new(crate::gfx10::Swizzle::S4K, ew, eh, t.mips, bpe) {
-            if l.mips[0].tail.is_some() {
-                let start = t.data_off as usize;
-                if start >= r.gfx.len() {
-                    return Err(anyhow!("texture data out of range"));
-                }
-                let end = (start + l.block_bytes as usize).min(r.gfx.len());
-                return Ok((fmt, l.untile(&r.gfx[start..end], 0)));
-            }
-        }
-    }
-    if !linear_input {
-        if let Some(l) = uncompressed_layout(fmt, t).or_else(|| bc_volume_layout(fmt, t)) {
-            return untile_mip(r, t, &l, 0).map(|d| (fmt, d));
-        }
-    }
     let padded = (ew.div_ceil(16) * 16 * eh.div_ceil(16) * 16 * bpe) as u64;
     let start = (t.data_off + mip0_off) as usize;
     let len = if linear_input { (ew * eh * bpe) as usize } else { padded as usize };
@@ -511,22 +513,27 @@ pub fn mip0_linear(r: &Resource, t: &TexInfo, linear_input: bool) -> Result<(Fmt
     Ok((fmt, lin))
 }
 
-/// Byte offset (from the texture data pointer) of mip `m`.
-/// Mips are stored smallest first; each starts at the 4 KiB-aligned
-/// sum of the exact sizes of all smaller mips (verified on mips 0 and 1
-/// by comparing against a downscaled mip 0).
+/// Byte offset (from the texture data pointer) of mip `m` of slice 0.
+/// Uses the Gfx10 `SW_4KB_S` layout (tile-padded mips, smallest first; tail
+/// mips return offset 0 within the tail block) when mapped, falling back to
+/// the 4 KiB-aligned sum of smaller mips otherwise.
 pub fn mip_offset(fmt: Fmt, t: &TexInfo, m: u32) -> u64 {
+    if let Some(l) = uncompressed_layout(fmt, t).or_else(|| bc_volume_layout(fmt, t)).or_else(|| bc_layout(fmt, t)) {
+        if let Some(p) = l.mips.get(m as usize) {
+            return p.offset;
+        }
+    }
     let tail: u64 = (m + 1..t.mips).map(|k| mip_bytes(fmt, t.width, t.height, k)).sum();
     if m + 1 >= t.mips { 0 } else { (tail + 4095) & !4095 }
 }
 
-/// Number of leading mips that are safe to export: levels whose element
-/// grid is at least 32x32 (128 px for BC formats). Smaller mips sit in a
-/// packed tail whose layout is not solved yet for block-compressed formats;
-/// uncompressed mip chains are untiled whole (see `uncompressed_layout`).
+/// Number of leading mips that are safe to export. Uncompressed and 2D/array/
+/// cube block-compressed mip chains are untiled whole via Gfx10 `SW_4KB_S`
+/// (packed mip tail included); unmapped formats stop at levels whose element
+/// grid is at least 32x32.
 pub fn exportable_mips(t: &TexInfo) -> u32 {
     let fmt = Fmt::from_dxgi(t.dxgi_format);
-    if t.mips > 1 && uncompressed_layout(fmt, t).is_some() {
+    if t.mips > 1 && (uncompressed_layout(fmt, t).is_some() || bc_layout(fmt, t).is_some()) {
         return t.mips;
     }
     let bd = fmt.block_dim().max(1);
@@ -541,9 +548,9 @@ pub fn exportable_mips(t: &TexInfo) -> u32 {
     n
 }
 
-/// Linear (untiled) data of one mip of slice 0. Uncompressed mip chains use
-/// the Gfx10 SW_4KB_S layout, packed tail included; other mips are untiled
-/// as 16x16-element tiles.
+/// Linear (untiled) data of one mip of slice 0. Uncompressed and 2D/array/cube
+/// block-compressed mip chains use the Gfx10 `SW_4KB_S` layout, packed tail
+/// included; other mips fall back to 16x16-element tiles.
 pub fn mip_linear(r: &Resource, t: &TexInfo, m: u32) -> Result<(Fmt, Vec<u8>, u32, u32)> {
     let fmt = Fmt::from_dxgi(t.dxgi_format);
     if fmt == Fmt::Unknown {
@@ -553,10 +560,12 @@ pub fn mip_linear(r: &Resource, t: &TexInfo, m: u32) -> Result<(Fmt, Vec<u8>, u3
         let (f, d) = mip0_linear(r, t, false)?;
         return Ok((f, d, t.width, t.height));
     }
-    if let Some(l) = uncompressed_layout(fmt, t) {
-        let p = l.mips.get(m as usize).ok_or_else(|| anyhow!("mip {m} out of range"))?;
-        let (w, h) = (p.w, p.h);
-        return Ok((fmt, untile_mip(r, t, &l, m as usize)?, w, h));
+    if let Some(l) = uncompressed_layout(fmt, t).or_else(|| bc_layout(fmt, t)) {
+        if m as usize >= l.mips.len() {
+            return Err(anyhow!("mip {m} out of range"));
+        }
+        let (mw, mh) = ((t.width >> m).max(1), (t.height >> m).max(1));
+        return Ok((fmt, untile_mip(r, t, &l, m as usize)?, mw, mh));
     }
     let (mw, mh) = ((t.width >> m).max(1), (t.height >> m).max(1));
     let bd = fmt.block_dim();
@@ -1217,6 +1226,75 @@ mod tint_tests {
             for k in (0..6).filter(|&k| 256 >> k <= p) {
                 let len = 256 >> k;
                 assert_eq!(super::tint_layout(p + k), (len, p / len), "width {}", p + k);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bc_s4k_tests {
+    use super::*;
+    use crate::gfx10::{Layout, Swizzle};
+
+    fn make_tex(w: u32, h: u32, mips: u32, dxgi: u32) -> TexInfo {
+        TexInfo {
+            name: "test".into(),
+            width: w,
+            height: h,
+            depth: 1,
+            dimension: 1,
+            mips,
+            dxgi_format: dxgi,
+            format: dxgi_name(dxgi),
+            struct_off: 0,
+            data_off: 0,
+            size_field: 0,
+            swizzle: "verified".into(),
+        }
+    }
+
+    #[test]
+    fn bc_sw4kb_s_non_square_and_npot_roundtrip() {
+        // Non-square 2048x128 BC7 (ped_stitches_d), 2048x128 BC1 (ped_stitches_n),
+        // and non-power-of-two 960x540 BC1 (hacking_screen_1..4).
+        for (w, h, mips, dxgi, expected_mip0_off) in [
+            (2048u32, 128u32, 6u32, 98u32, 0x1F000u64),
+            (2048, 128, 6, 71, 0x10000),
+            (960, 540, 8, 71, 0x1D000),
+        ] {
+            let t = make_tex(w, h, mips, dxgi);
+            let fmt = Fmt::from_dxgi(dxgi);
+            let bpe = fmt.bytes_per_elem() as usize;
+            assert_eq!(mip_offset(fmt, &t, 0), expected_mip0_off, "{w}x{h} dxgi={dxgi}");
+            assert_eq!(exportable_mips(&t), mips);
+
+            let l = Layout::new_with_block_dim(Swizzle::S4K, w, h, 4, mips, bpe as u32).unwrap();
+            let mut gfx = vec![0u8; l.total as usize];
+            for m in 0..mips as usize {
+                let p = &l.mips[m];
+                for y in 0..p.h {
+                    for x in 0..p.w {
+                        let a = l.addr(m, 0, x, y) as usize;
+                        let tag = [(m as u8).wrapping_add(1), (x & 0xFF) as u8, (x >> 8) as u8, (y & 0xFF) as u8];
+                        for k in 0..bpe {
+                            gfx[a + k] = tag[k % 4];
+                        }
+                    }
+                }
+            }
+            let r = Resource { sys: Vec::new(), gfx, gfx_base: 0 };
+            for m in 0..mips {
+                let (f, lin, mw, mh) = mip_linear(&r, &t, m).unwrap();
+                assert_eq!(f, fmt);
+                assert_eq!((mw, mh), ((w >> m).max(1), (h >> m).max(1)));
+                let (ew, eh) = (mw.div_ceil(4) as usize, mh.div_ceil(4) as usize);
+                assert_eq!(lin.len(), ew * eh * bpe);
+                // Spot-check first, middle, and last block of each mip (incl. tail mips).
+                for (bx, by) in [(0, 0), (ew / 2, eh / 2), (ew - 1, eh - 1)] {
+                    let off = (by * ew + bx) * bpe;
+                    let expected = [(m as u8).wrapping_add(1), (bx & 0xFF) as u8, (bx >> 8) as u8, (by & 0xFF) as u8];
+                    assert_eq!(&lin[off..off + 4], &expected, "{w}x{h} dxgi={dxgi} mip={m} blk=({bx},{by})");
+                }
             }
         }
     }

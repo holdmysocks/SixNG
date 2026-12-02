@@ -123,6 +123,17 @@ pub struct Layout {
 impl Layout {
     /// `w`, `h` in elements (BCn blocks), `bpe` bytes per element.
     pub fn new(sw: Swizzle, w: u32, h: u32, mips: u32, bpe: u32) -> Option<Layout> {
+        Self::new_with_block_dim(sw, w, h, 1, mips, bpe)
+    }
+
+    /// 2D layout for texel dimensions `(w, h)` and texel-per-element block
+    /// dimension `block_dim` (`1` for uncompressed formats, `4` for BC1–BC7).
+    ///
+    /// Matches AMD addrlib's per-mip block-dimension rounding: mip `i` has
+    /// `((w >> i).max(1)).div_ceil(block_dim)` × `((h >> i).max(1)).div_ceil(block_dim)`
+    /// elements, which differs from shifting mip-0 block counts on non-power-of-two
+    /// block-compressed textures (e.g. `960×540` BC1, `512×1056` BC7).
+    pub fn new_with_block_dim(sw: Swizzle, w: u32, h: u32, block_dim: u32, mips: u32, bpe: u32) -> Option<Layout> {
         let eq = equation(sw, bpe)?;
         let nx = eq.iter().filter(|e| e.0 == X).count() as u32;
         let (bw, bh) = (1u32 << nx, 1u32 << (eq.len() as u32 - nx));
@@ -131,7 +142,10 @@ impl Layout {
         let max_tail = if log2 <= 11 { 1 + (1 << (log2 - 9)) } else { log2 - 4 };
         let (tw, th) = (bw / 2, bh);
         let nm = mips.max(1);
-        let dims: Vec<(u32, u32)> = (0..nm).map(|i| ((w >> i).max(1), (h >> i).max(1))).collect();
+        let bd = block_dim.max(1);
+        let dims: Vec<(u32, u32)> = (0..nm)
+            .map(|i| (((w >> i).max(1)).div_ceil(bd), ((h >> i).max(1)).div_ceil(bd)))
+            .collect();
         // AMD addrlib (Gfx10 swizzle patterns, MIT): the mip tail exists only
         // for more than one mip; a single mip starts at offset 0 even when it
         // would fit in the tail (measured on the install: 16x8 RGBA8 and other
@@ -511,5 +525,31 @@ mod tests {
         assert_eq!(l.addr(3, 8, 0, 0), 43 * 4096 + 2048);
         // single mip: unchanged
         assert_eq!(Layout::new_3d_mips(Swizzle::S4K, 32, 32, 32, 1, 1).unwrap().total, 8 * 4096);
+    }
+
+    #[test]
+    fn non_square_and_npot_bc_s4k_spacing() {
+        // 2048x128 BC7, 6 mips (ped_stitches_d / ped_stitches_ma):
+        // 16x16 tiles (tail width <= 8), so mips 2..5 (128x8 down to 16x1 blocks)
+        // each pad to 16 blocks tall and sit outside the tail.
+        let bc7 = Layout::new_with_block_dim(Swizzle::S4K, 2048, 128, 4, 6, 16).unwrap();
+        assert_eq!(bc7.mips[0].offset, 0x1F000);
+        assert_eq!(bc7.total, 0x5F000);
+        assert!(bc7.mips[5].tail.is_none());
+
+        // 2048x128 BC1, 6 mips (ped_stitches_n): 32x16 tiles (tail width <= 16),
+        // so mip 5 (16x1 blocks) lands in the 4 KiB tail.
+        let bc1 = Layout::new_with_block_dim(Swizzle::S4K, 2048, 128, 4, 6, 8).unwrap();
+        assert_eq!(bc1.mips[0].offset, 0x10000);
+        assert_eq!(bc1.total, 0x30000);
+        assert!(bc1.mips[4].tail.is_none() && bc1.mips[5].tail.is_some());
+
+        // Non-power-of-two BC textures round each mip's texel dimensions up to
+        // 4x4 blocks rather than right-shifting mip-0 block counts:
+        // 960x540 BC1 (8 mips) and 512x1056 BC7 (8 mips).
+        let npot_bc1 = Layout::new_with_block_dim(Swizzle::S4K, 960, 540, 4, 8, 8).unwrap();
+        assert_eq!((npot_bc1.mips[0].offset, npot_bc1.total), (0x1D000, 413_696));
+        let npot_bc7 = Layout::new_with_block_dim(Swizzle::S4K, 512, 1056, 4, 8, 16).unwrap();
+        assert_eq!(npot_bc7.total, 770_048);
     }
 }
