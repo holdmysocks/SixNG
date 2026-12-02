@@ -2742,10 +2742,10 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 // tattoos, makeup and body marks the outfit bakes into the skin
                 if !p.decorations.is_empty() {
                     eo.part_decorations.entry(key.to_ascii_lowercase()).or_insert_with(|| p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect());
-                    if eo.skin_tone == 0 {
-                        if let Some(t) = p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()) {
-                            eo.skin_tone = t;
-                        }
+                }
+                if (!p.decorations.is_empty() || !p.skin_overlays.is_empty()) && eo.skin_tone == 0 {
+                    if let Some(t) = p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()) {
+                        eo.skin_tone = t;
                     }
                 }
                 // as the viewer colours a part: its garment preset (with the
@@ -2784,24 +2784,48 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 _ => lod_sel.resolve_levels(1),
             };
-            // Painted scalp hair / brow under-layers for the head diffuse (matching the
-            // Model Viewer's `bake_under`, and also exporting standalone scalp overlay +
-            // raw mask/direction/detail PNGs). Falls back to outfit 0 when `--look` is omitted.
-            let under_paints: Vec<sixng_core::hairtone::UnderPaint> = if !animal && !*anim_only && !*no_hair_under && std::env::var("SIXNG_NO_UNDER").is_err() {
-                let fallback_parts: Vec<sixng_core::pedlook::LookPart> = if look_outfit.is_empty() {
-                    sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix)
-                        .ok()
-                        .and_then(|l| l.outfits.into_iter().next().map(|o| o.parts))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let src_parts = if look_outfit.is_empty() { &fallback_parts } else { &look_outfit };
-                if src_parts.iter().any(|p| p.strands) {
-                    sixng_core::hairtone::Table::load_or_build(&ws)
-                        .ok()
-                        .map(|t| sixng_core::hairtone::under_paints_for_parts(src_parts, &t))
-                        .unwrap_or_default()
+            // Painted hair under-layers (head scalp/brows/beard + body/genital
+            // hair) and retail skin overlays (areolae/nipples, genital tinting,
+            // freckles, moles). Falls back to outfit 0 when `--look` is omitted.
+            let fallback_parts: Vec<sixng_core::pedlook::LookPart> = if !animal && !*anim_only && look_outfit.is_empty() {
+                sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix)
+                    .ok()
+                    .and_then(|l| l.outfits.into_iter().next().map(|o| o.parts))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let src_parts = if look_outfit.is_empty() { &fallback_parts } else { &look_outfit };
+            if eo.skin_tone == 0 {
+                if let Some(t) = src_parts.iter().find_map(|p| p.skin_tone.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok())) {
+                    eo.skin_tone = t;
+                }
+            }
+            let under_paints: Vec<sixng_core::hairtone::UnderPaint> = if !animal && !*anim_only && !*no_hair_under && std::env::var("SIXNG_NO_UNDER").is_err() && src_parts.iter().any(|p| p.strands) {
+                sixng_core::hairtone::Table::load_or_build(&ws)
+                    .ok()
+                    .map(|t| sixng_core::hairtone::under_paints_for_all_zones(src_parts, &t))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let skin_overlay_layers: Vec<(u8, sixng_core::skinoverlay::OverlayLayer)> = if !animal && !*anim_only && std::env::var("SIXNG_NO_SKIN_OVERLAYS").is_err() && src_parts.iter().any(|p| !p.skin_overlays.is_empty()) {
+                if let Ok(ov_tab) = sixng_core::skinoverlay::Table::load_or_build(&ws) {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut layers_out = Vec::new();
+                    for (s, op) in src_parts.iter().flat_map(|p| &p.skin_overlays) {
+                        if *op <= 0.0 {
+                            continue;
+                        }
+                        let Ok(h) = u32::from_str_radix(s, 16) else { continue };
+                        if seen.insert(h) {
+                            for (z, mut l) in ov_tab.resolve(h) {
+                                l.opacity *= *op;
+                                layers_out.push((z, l));
+                            }
+                        }
+                    }
+                    layers_out
                 } else {
                     Vec::new()
                 }
@@ -2825,7 +2849,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     first_glb = target_path.clone();
                 }
                 let cloth_path = (*cloth && !*anim_only && li == 0).then(|| target_path.with_extension("cloth.glb"));
-                let r = sixng_core::outfit::export_outfit_lod_full(
+                let r = sixng_core::outfit::export_outfit_lod_complete(
                     &a,
                     Some(&ix),
                     &sel,
@@ -2841,6 +2865,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     &under_paints,
                     rig_mode,
                     cloth_path.as_deref().map(|p| (ws.work.as_path(), p)),
+                    &skin_overlay_layers,
                 )?;
                 results.push(r);
             }

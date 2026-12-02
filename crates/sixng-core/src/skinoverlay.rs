@@ -1,0 +1,1252 @@
+//! Ped skin overlays (`data.rpf` appearance library PSO, `skinLayers`):
+//! anatomical pigmentation (areolae, genital tinting), freckles, moles, scars,
+//! blemishes, and bodypaint layered live on `ped_standard_skin` /
+//! `ped_standard_head` in `TEXCOORD_2` UV space.
+//!
+//! Wardrobe items and variations name overlay presets (`8a641355`) via
+//! property tag [`TAG`] (`0x3719_2355`). Each preset targets a body zone
+//! (`229ac1bf`: `0` = head, `1` = upper body + nipples, `2` = lower body +
+//! genitals) and holds enabled layer entries (`9b5a0392`) referencing an
+//! overlay layer (`aa690696`: mask texture + mode `e05dc473`) and a tiled
+//! overlay material (`18a74dd2`: tile texture, tangent normal `ee3ef19c`,
+//! UV scale/offset/rotation, chromophore deltas, 3-stop gradient inks).
+//!
+//! Colour & shading match `PS_DeferredPedTexturedNC` (`ped_standard_skin` /
+//! `ped_standard_head`):
+//! - `Mask` is sampled on `TEXCOORD_2` (clamped); `tile` and tangent `normal`
+//!   are sampled on wrapped `rot(uv2) * scale + offset`.
+//! - **Modes 4 & 5** (chromophore shifts, including areola pigmentation):
+//!   multiply linear skin diffuse by the ratio from the retail `32 × 16 × 16`
+//!   `R16G16B16A16_FLOAT` 3D LUT `skinalbedolut` (`textures.rpf`), whose axes
+//!   are `U = saturate(2 * melanin)`, `V = saturate(melanin_blend)`
+//!   (pheomelanin → eumelanin), `W = saturate(hemoglobin)`.
+//! - **Mode 6** (RGBA or 3-stop gradient tint + normal, including genital
+//!   pigmentation, moles, freckles, scars): multiplies or blends the decoded
+//!   colour (`tile.rgb^2` or 3-channel `0xAAVVSSHH` HSV stops when `02e58abf`
+//!   is set) with `mix(1, albedo, tintAmount)`.
+//! - **Modes 2 & 3** (single-RGBA tint) and **Mode 8** (opaque bodypaint):
+//!   composite with their respective tint/opaque blend rules.
+//!
+//! Built once from `data.rpf` and cached as `<work>/index/skin_overlays.json`.
+
+use crate::meta7a::field_name;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// Wardrobe property tag key (`PropertyTags` / `12f85293`) whose u32 values
+/// name skin-overlay presets (`8a641355`) or preset groups (`f2cbcb23`).
+pub const TAG: u32 = 0x3719_2355;
+/// Wardrobe numeric property key (`9a289423`) whose integer percentages
+/// (`0..=100`) scale the opacity of the item's skin-overlay presets.
+pub const OPACITY_KEY: u32 = 0xae94_7435;
+
+/// Struct hash (low 32 bits) of a skin-overlay preset (`047633d98a641355`).
+pub const PRESET: u32 = 0x8a64_1355;
+/// Struct hash of a preset group (`05efff29f2cbcb23`).
+pub const PRESET_GROUP: u32 = 0xf2cb_cb23;
+/// Struct hash of a skin-overlay layer (`5371d339aa690696`).
+pub const LAYER: u32 = 0xaa69_0696;
+/// Struct hash of a skin-overlay tiled material (`322dfbfa18a74dd2`).
+pub const TILE_MAT: u32 = 0x18a7_4dd2;
+/// Struct hash of the appearance library base skin chromophore profile (`f0616cf224526cbf`).
+pub const SKIN_BASE: u32 = 0x2452_6cbf;
+/// Struct hash of the skin tone record (`8a7e7db827a7a4ef`).
+pub const SKIN_TONE: u32 = 0x27a7_a4ef;
+
+const VERSION: u32 = 1;
+
+/// Default skin chromophore triple `[melanin, melanin_blend, hemoglobin]`
+/// (light-medium baseline when an outfit carries no `SKIN_TONE_TAG`).
+pub const DEFAULT_CHROMOPHORE: [f32; 3] = [0.134, 0.5, 0.102];
+
+/// One flattened skin-overlay layer ready for offline CPU baking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayLayer {
+    /// Overlay pipeline mode (`e05dc473`: 0..9).
+    pub mode: u8,
+    /// Layer slot index (`d467ec33`).
+    pub slot: u8,
+    /// Outer preset-layer opacity (`9b5a0392.opacity`).
+    pub opacity: f32,
+    /// Inner material opacity (`18a74dd2.1b4c7b84`).
+    pub layer_opacity: f32,
+    /// Mask texture hash (0 when disabled; sampled on `TEXCOORD_2`, clamped).
+    pub mask: u64,
+    /// Tile texture hash (0 when disabled; sampled on transformed `TEXCOORD_2`, wrapped).
+    pub tile: u64,
+    /// Tangent-space normal texture hash (`ee3ef19c`, 0 when disabled).
+    pub normal: u64,
+    /// Tile UV scale, offset, and rotation in degrees (`upassengerNormals`).
+    pub scale: [f32; 2],
+    pub offset: [f32; 2],
+    pub rotation_deg: f32,
+    /// Mask erosion exponent (`18a74dd2.saturation` on modes 2..8; desaturation on mode 0).
+    pub pow_exp: f32,
+    /// Linear weight bias / scale (`aa690696.8ee22d6b` / `9a39b1a3`).
+    pub w_bias: f32,
+    pub w_scale: f32,
+    /// Chromophore shifts `[Δmelanin (c4aa266e), Δmelanin_blend (a26a90a6), Δhemoglobin (ec8428de)]`.
+    pub delta_chromo: [f32; 3],
+    /// Tangent normal strength (`18a74dd2.9c9664f5`).
+    pub normal_strength: f32,
+    /// Mode 6 `flags & 2` (`18a74dd2.02e58abf`): 3-channel 3-stop HSV gradient tint.
+    pub use_gradient: bool,
+    /// Mode 2/3/8 RGBA8 tint word (`18a74dd2.tint`, `0xAABBGGRR` or `0xAARRGGBB`).
+    pub tint: u32,
+    /// Multiply-vs-replace skin albedo factor (`18a74dd2.tintAmount`).
+    pub tint_amount: f32,
+    /// Mode 6 3-stop HSV ink words (`0xAAVVSSHH`: `[368c8ac3, b69e0ae8, ec69767e]`).
+    pub inks: [u32; 3],
+    /// Mode 6 3-stop gradient dark/bright range (`darkRange`, `brightRange`).
+    pub dark_range: f32,
+    pub bright_range: f32,
+    /// Optional threshold cut (`aa690696.useThreshold`).
+    #[serde(default)]
+    pub use_threshold: bool,
+}
+
+/// One skin-overlay preset (`8a641355`): target body zone and enabled layers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayPreset {
+    /// Body zone (`229ac1bf`: 0 = head, 1 = upper body + nipples, 2 = lower body + genitals).
+    pub zone: u8,
+    pub layers: Vec<OverlayLayer>,
+}
+
+/// Cached appearance-library skin-overlay catalogue (`<work>/index/skin_overlays.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Table {
+    version: u32,
+    /// Preset name hash (8-char lowercase hex) -> preset.
+    pub presets: BTreeMap<String, OverlayPreset>,
+    /// Preset group name hash (8-char lowercase hex) -> `[(preset_hex, opacity)]`.
+    #[serde(default)]
+    pub groups: BTreeMap<String, Vec<(String, f32)>>,
+    /// Skin tone name hash (8-char lowercase hex) -> `[melanin, melanin_blend, hemoglobin]`.
+    #[serde(default)]
+    pub skin_tones: BTreeMap<String, [f32; 3]>,
+}
+
+fn tex_ref_hash(m: &Value) -> u64 {
+    const ENABLE: u32 = 0x9105_3a31;
+    let enabled = m
+        .get(field_name(ENABLE))
+        .or_else(|| m.get("91053a31"))
+        .or_else(|| m.get("enable"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !enabled {
+        return 0;
+    }
+    m["name"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0)
+}
+
+fn f32_field(v: &Value, key: &str, hash: u32, default: f32) -> f32 {
+    v.get(key)
+        .or_else(|| v.get(field_name(hash)))
+        .or_else(|| v.get(&format!("{hash:08x}")))
+        .and_then(Value::as_f64)
+        .map_or(default, |x| x as f32)
+}
+
+fn u32_field(v: &Value, key: &str, hash: u32, default: u32) -> u32 {
+    v.get(key)
+        .or_else(|| v.get(field_name(hash)))
+        .or_else(|| v.get(&format!("{hash:08x}")))
+        .and_then(Value::as_u64)
+        .map_or(default, |x| x as u32)
+}
+
+fn bool_field(v: &Value, key: &str, hash: u32, default: bool) -> bool {
+    v.get(key)
+        .or_else(|| v.get(field_name(hash)))
+        .or_else(|| v.get(&format!("{hash:08x}")))
+        .and_then(Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn uv_xform(v: &Value) -> ([f32; 2], [f32; 2], f32) {
+    let u = v.get("upassengerNormals").or_else(|| v.get(field_name(0x7051_a291))).unwrap_or(&Value::Null);
+    let pair = |k: &str, def: f32| -> [f32; 2] {
+        let a = u.get(k).and_then(Value::as_array);
+        let x = a.and_then(|a| a.first()).and_then(Value::as_f64).map_or(def, |v| v as f32);
+        let y = a.and_then(|a| a.get(1)).and_then(Value::as_f64).map_or(def, |v| v as f32);
+        [x, y]
+    };
+    let rot = u.get("rotation").and_then(Value::as_f64).map_or(0.0, |v| v as f32);
+    (pair("scale", 1.0), pair("offset", 0.0), rot)
+}
+
+fn is_identity_xform(scale: [f32; 2], offset: [f32; 2], rot: f32) -> bool {
+    (scale[0] - 1.0).abs() < 1e-6 && (scale[1] - 1.0).abs() < 1e-6 && offset[0].abs() < 1e-6 && offset[1].abs() < 1e-6 && rot.abs() < 1e-6
+}
+
+fn read_inks(v: &Value) -> ([u32; 3], f32, f32) {
+    let i0 = u32_field(v, "368c8ac3", 0x368c_8ac3, 0);
+    let i1 = u32_field(v, "b69e0ae8", 0xb69e_0ae8, 0);
+    let i2 = u32_field(v, "ec69767e", 0xec69_767e, 0);
+    let dr = f32_field(v, "darkRange", 0x0f87_2c41, 0.10);
+    let br = f32_field(v, "brightRange", 0x5c36_3271, 0.55);
+    ([i0, i1, i2], dr, br)
+}
+
+impl Table {
+    /// Populate skin-overlay presets, groups, and skin-tone chromophores from a
+    /// decoded appearance-library PSO (`Pso::to_json`).
+    pub fn add(&mut self, pso_json: &Value) {
+        let of = |s: u32| {
+            let end = format!("{s:08x}");
+            pso_json["objects"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(move |(k, _)| k.ends_with(&end))
+                .flat_map(|(_, v)| v.as_array().into_iter().flatten())
+        };
+
+        // 1. Base skin chromophores (24526cbf) and per-tone offsets (27a7a4ef).
+        let mut bases: HashMap<u32, [f32; 3]> = HashMap::new();
+        for b in of(SKIN_BASE) {
+            let Some(name) = b["name"].as_u64() else { continue };
+            let c = &b["d3b0dc1f"];
+            let mel = f32_field(c, "56e18aa8", 0x56e1_8aa8, 0.134);
+            let blend = f32_field(c, "ca2645cc", 0xca26_45cc, 0.5);
+            let hem = f32_field(c, "d0f032b0", 0xd0f0_32b0, 0.102);
+            bases.insert(name as u32, [mel, blend, hem]);
+        }
+        for t in of(SKIN_TONE) {
+            let Some(name) = t["name"].as_u64() else { continue };
+            let base_id = u32_field(t, "ec99182d", 0xec99_182d, 0);
+            let base = bases.get(&base_id).copied().unwrap_or(DEFAULT_CHROMOPHORE);
+            let o = &t["offsets"];
+            let mel = (base[0] + f32_field(o, "56e18aa8", 0x56e1_8aa8, 0.0)).clamp(0.0, 1.0);
+            let blend = (base[1] + f32_field(o, "ca2645cc", 0xca26_45cc, 0.0)).clamp(0.0, 1.0);
+            let hem = (base[2] + f32_field(o, "d0f032b0", 0xd0f0_32b0, 0.0)).clamp(0.0, 1.0);
+            self.skin_tones.insert(format!("{:08x}", name as u32), [mel, blend, hem]);
+        }
+
+        // 2. Layers (aa690696) and tile materials (18a74dd2).
+        let layers_map: HashMap<u32, &Value> = of(LAYER).filter_map(|o| Some((o["name"].as_u64()? as u32, o))).collect();
+        let mats_map: HashMap<u32, &Value> = of(TILE_MAT).filter_map(|o| Some((o["name"].as_u64()? as u32, o))).collect();
+
+        // 3. Presets (8a641355).
+        for pr in of(PRESET) {
+            let Some(name) = pr["name"].as_u64() else { continue };
+            let zone = u32_field(pr, "229ac1bf", 0x229a_c1bf, 0) as u8;
+            let mut out_layers = Vec::new();
+            let arr = pr.get("LAYERS").or_else(|| pr.get(field_name(0x76b2_c49c))).and_then(Value::as_array);
+            for lref in arr.into_iter().flatten() {
+                if !bool_field(lref, "enable", 0x9105_3a31, true) {
+                    continue;
+                }
+                let Some(lid) = lref["name"].as_u64().map(|x| x as u32) else { continue };
+                let Some(la) = layers_map.get(&lid) else { continue };
+                let mat_id = u32_field(la, "d0d034f7", 0xd0d0_34f7, 0);
+                let Some(mat) = mats_map.get(&mat_id) else { continue };
+
+                let mode = u32_field(la, "e05dc473", 0xe05d_c473, u32_field(mat, "e05dc473", 0xe05d_c473, 0)) as u8;
+                let slot = u32_field(lref, "d467ec33", 0xd467_ec33, 0) as u8;
+                let opacity = f32_field(lref, "opacity", 0xc88b_9e6d, 1.0);
+                let layer_opacity = f32_field(mat, "1b4c7b84", 0x1b4c_7b84, 1.0);
+
+                // Mask: per-preset override (a5690cb7) wins when enabled, else layer Mask.
+                let ov_mask = lref.get("a5690cb7").map(tex_ref_hash).unwrap_or(0);
+                let la_mask = la.get("Mask").or_else(|| la.get(field_name(0x528d_002a))).map(tex_ref_hash).unwrap_or(0);
+                let mask = if ov_mask != 0 { ov_mask } else { la_mask };
+
+                let tile = mat.get("tile").map(tex_ref_hash).unwrap_or(0);
+                let normal = mat.get("ee3ef19c").map(tex_ref_hash).unwrap_or(0);
+
+                // Tile UV transform: 18a74dd2.upassengerNormals, falling back to aa690696 / 9b5a0392 when identity.
+                let (mut scale, mut offset, mut rotation_deg) = uv_xform(mat);
+                if is_identity_xform(scale, offset, rotation_deg) {
+                    let (s2, o2, r2) = uv_xform(la);
+                    if !is_identity_xform(s2, o2, r2) {
+                        (scale, offset, rotation_deg) = (s2, o2, r2);
+                    } else {
+                        let (s3, o3, r3) = uv_xform(lref);
+                        if !is_identity_xform(s3, o3, r3) {
+                            (scale, offset, rotation_deg) = (s3, o3, r3);
+                        }
+                    }
+                }
+
+                let pow_exp = f32_field(mat, "saturation", 0x9b5a_2d4c, 1.0);
+                let w_bias = f32_field(la, "8ee22d6b", 0x8ee2_2d6b, 0.0);
+                let w_scale = f32_field(la, "9a39b1a3", 0x9a39_b1a3, 1.0);
+                let delta_chromo = [
+                    f32_field(mat, "c4aa266e", 0xc4aa_266e, 0.0),
+                    f32_field(mat, "a26a90a6", 0xa26a_90a6, 0.0),
+                    f32_field(mat, "ec8428de", 0xec84_28de, 0.0),
+                ];
+                let normal_strength = f32_field(mat, "9c9664f5", 0x9c96_64f5, 0.0);
+                let use_gradient = bool_field(mat, "02e58abf", 0x02e5_8abf, false);
+                let tint = u32_field(mat, "tint", 0x0e01_f30c, 0);
+                let tint_amount = f32_field(mat, "tintAmount", 0x5c36_d2fa, 0.5);
+                let use_threshold = bool_field(la, "useThreshold", 0x76b1_a19d, false);
+
+                let override_inks = bool_field(lref, "f468dd2b", 0xf468_dd2b, false);
+                let (inks, dark_range, bright_range) = if override_inks {
+                    read_inks(lref.get("e6d0ea38").unwrap_or(&Value::Null))
+                } else {
+                    read_inks(mat.get("f052b3d4").unwrap_or(&Value::Null))
+                };
+
+                out_layers.push(OverlayLayer {
+                    mode,
+                    slot,
+                    opacity,
+                    layer_opacity,
+                    mask,
+                    tile,
+                    normal,
+                    scale,
+                    offset,
+                    rotation_deg,
+                    pow_exp,
+                    w_bias,
+                    w_scale,
+                    delta_chromo,
+                    normal_strength,
+                    use_gradient,
+                    tint,
+                    tint_amount,
+                    inks,
+                    dark_range,
+                    bright_range,
+                    use_threshold,
+                });
+            }
+            if !out_layers.is_empty() {
+                self.presets.insert(format!("{:08x}", name as u32), OverlayPreset { zone, layers: out_layers });
+            }
+        }
+
+        // 4. Preset groups (f2cbcb23).
+        for g in of(PRESET_GROUP) {
+            let Some(name) = g["name"].as_u64() else { continue };
+            let mut entries = Vec::new();
+            for it in g.get("af0c4d1c").and_then(Value::as_array).into_iter().flatten() {
+                let Some(p) = it.get("preset").and_then(Value::as_u64) else { continue };
+                let op = it.get("opacity").and_then(Value::as_f64).map_or(1.0, |x| x as f32);
+                entries.push((format!("{:08x}", p as u32), op));
+            }
+            if !entries.is_empty() {
+                self.groups.insert(format!("{:08x}", name as u32), entries);
+            }
+        }
+    }
+
+    /// Resolve a preset or preset-group hash (hex or u32) into `(zone, layers)` pairs.
+    pub fn resolve(&self, hash: u32) -> Vec<(u8, OverlayLayer)> {
+        let key = format!("{hash:08x}");
+        if let Some(p) = self.presets.get(&key) {
+            return p.layers.iter().cloned().map(|l| (p.zone, l)).collect();
+        }
+        if let Some(g) = self.groups.get(&key) {
+            let mut out = Vec::new();
+            for (pk, op) in g {
+                if let Some(p) = self.presets.get(pk) {
+                    for mut l in p.layers.iter().cloned() {
+                        l.opacity *= *op;
+                        out.push((p.zone, l));
+                    }
+                }
+            }
+            return out;
+        }
+        Vec::new()
+    }
+
+    /// Body zone (`0` = head, `1` = body upper/nipples, `2` = body lower/genitals)
+    /// of a preset or preset-group hash, if known.
+    pub fn zones_of(&self, hash: u32) -> Vec<u8> {
+        let mut zs: Vec<u8> = self.resolve(hash).into_iter().map(|(z, _)| z).collect();
+        zs.sort_unstable();
+        zs.dedup();
+        zs
+    }
+
+    /// Chromophore triple `[melanin, melanin_blend, hemoglobin]` for a skin tone hash.
+    pub fn chromophore(&self, skin_tone: Option<u32>) -> [f32; 3] {
+        skin_tone
+            .and_then(|h| self.skin_tones.get(&format!("{h:08x}")).copied())
+            .or_else(|| self.skin_tones.get(&format!("{:08x}", crate::peddeco::DEFAULT_SKIN_TONE)).copied())
+            .unwrap_or(DEFAULT_CHROMOPHORE)
+    }
+
+    /// Load `<work>/index/skin_overlays.json` or build it from `data.rpf` once.
+    pub fn load_or_build(ws: &crate::export::Workspace) -> Result<Table, String> {
+        let p = path(ws);
+        if let Some(t) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Table>(&b).ok()).filter(|t| t.version == VERSION) {
+            return Ok(t);
+        }
+        let a = ws.resolve("data").map_err(|e| format!("{e:#}"))?;
+        let aix = ws.load_index(&a).map_err(|e| format!("data.rpf index: {e:#}; index data.rpf first"))?;
+        let mut t = Table { version: VERSION, ..Default::default() };
+        for e in aix.entries.iter().filter(|e| e.kind == crate::classify::Kind::Pso) {
+            let Ok(b) = crate::scan::read_entry(&a.path, e) else { continue };
+            if let Some(pso) = crate::pso::parse(&b).filter(|p| p.structs.contains_key(&PRESET)) {
+                t.add(&pso.to_json());
+            }
+        }
+        if t.presets.is_empty() {
+            return Err("no skin overlay presets found in data.rpf".into());
+        }
+        if let Ok(b) = serde_json::to_vec(&t) {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = crate::atomic::write(p, b);
+        }
+        Ok(t)
+    }
+}
+
+pub fn path(ws: &crate::export::Workspace) -> PathBuf {
+    ws.work.join("index").join("skin_overlays.json")
+}
+
+/// Process-wide cached skin-overlay table for a game root (errors are not cached).
+pub fn get(game_root: &Path) -> Option<&'static Table> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static Table>>> = OnceLock::new();
+    let map = CACHE.get_or_init(Default::default);
+    if let Some(&t) = map.lock().unwrap().get(game_root) {
+        return Some(t);
+    }
+    let work = crate::names::work_dir()?;
+    let ws = crate::export::Workspace { game: game_root.to_path_buf(), work };
+    let t = Table::load_or_build(&ws).ok()?;
+    let leaked: &'static Table = Box::leak(Box::new(t));
+    map.lock().unwrap().insert(game_root.to_path_buf(), leaked);
+    Some(leaked)
+}
+
+/// Decoded retail `32 × 16 × 16` 3D Skin Chromophore LUT (`skinalbedolut` from
+/// `textures.rpf`): `U` = `saturate(2 * melanin)`, `V` = `saturate(melanin_blend)`,
+/// `W` = `saturate(hemoglobin)`, storing linear RGB reflectance.
+#[derive(Debug, Clone)]
+pub struct SkinAlbedoLut {
+    pub w: usize,
+    pub h: usize,
+    pub d: usize,
+    /// `[z][y][x]` linear RGB triples (`w * h * d` entries).
+    pub data: Vec<[f32; 3]>,
+}
+
+impl SkinAlbedoLut {
+    /// Trilinear lookup at normalized `(u, v, w)` in `[0, 1]^3`, matching GPU
+    /// `LinearClamp` (half-texel centered).
+    pub fn sample(&self, u: f32, v: f32, w_coord: f32) -> [f32; 3] {
+        if self.w == 0 || self.h == 0 || self.d == 0 || self.data.len() < self.w * self.h * self.d {
+            return [0.5, 0.35, 0.25];
+        }
+        let coord = |t: f32, n: usize| -> (usize, usize, f32) {
+            let c = (t.clamp(0.0, 1.0) * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            let i0 = c.floor() as usize;
+            let i1 = (i0 + 1).min(n - 1);
+            (i0, i1, c - i0 as f32)
+        };
+        let (x0, x1, fx) = coord(u, self.w);
+        let (y0, y1, fy) = coord(v, self.h);
+        let (z0, z1, fz) = coord(w_coord, self.d);
+        let at = |x: usize, y: usize, z: usize| self.data[(z * self.h + y) * self.w + x];
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * t);
+        let c00 = lerp3(at(x0, y0, z0), at(x1, y0, z0), fx);
+        let c10 = lerp3(at(x0, y1, z0), at(x1, y1, z0), fx);
+        let c01 = lerp3(at(x0, y0, z1), at(x1, y0, z1), fx);
+        let c11 = lerp3(at(x0, y1, z1), at(x1, y1, z1), fx);
+        lerp3(lerp3(c00, c10, fy), lerp3(c01, c11, fy), fz)
+    }
+
+    /// Relative linear RGB multiplier for shifting chromophores from `base`
+    /// (`[mel, blend, hem]`) to `shifted` (`[mel, blend, hem]`).
+    pub fn ratio(&self, base: [f32; 3], shifted: [f32; 3]) -> [f32; 3] {
+        let b = self.sample(2.0 * base[0], base[1], base[2]);
+        let s = self.sample(2.0 * shifted[0], shifted[1], shifted[2]);
+        [0, 1, 2].map(|c| if b[c] > 1e-5 { (s[c] / b[c]).clamp(0.0, 4.0) } else { 1.0 })
+    }
+}
+
+/// Load and cache the retail 3D Skin Chromophore LUT (`skinalbedolut`) from
+/// `textures.rpf` (with in-memory scan fallback when `textures.rpf` is not
+/// indexed; errors are not cached).
+pub fn skin_albedo_lut(game_root: &Path) -> Result<&'static SkinAlbedoLut, String> {
+    static LUT: Mutex<Option<&'static SkinAlbedoLut>> = Mutex::new(None);
+    let mut guard = LUT.lock().unwrap();
+    if let Some(l) = *guard {
+        return Ok(l);
+    }
+    let arc = game_root.join("textures.rpf");
+    let entries: Vec<crate::scan::Entry> = match crate::names::work_dir()
+        .map(|w| crate::scan::index_path(&w.join("index"), "textures.rpf"))
+        .and_then(|ixp| crate::scan::load_index(&ixp).ok())
+    {
+        Some(ix) => ix.entries.into_iter().filter(|e| e.rtype.as_deref() == Some("txd")).collect(),
+        None if arc.is_file() => crate::scan::scan_entries_in_memory(&arc, "textures.rpf")
+            .map_err(|e| format!("textures.rpf scan: {e}"))?
+            .into_iter()
+            .filter(|e| e.kind == crate::classify::Kind::RageObj)
+            .collect(),
+        None => return Err("textures.rpf not found or indexed".into()),
+    };
+    for e in &entries {
+        let Ok(sys) = crate::resource::Resource::load_sys(&arc, e) else { continue };
+        let infos = crate::texture::find_textures(&sys);
+        if !infos.iter().any(|t| t.name.eq_ignore_ascii_case("skinalbedolut")) {
+            continue;
+        }
+        let Ok(r) = crate::resource::Resource::load(&arc, e) else { continue };
+        let full = crate::texture::find_textures(&r);
+        let Some(td) = full.iter().find(|t| t.name.eq_ignore_ascii_case("skinalbedolut")) else { continue };
+        let Ok(Some((fmt, mips))) = crate::texture::slices_linear(&r, td) else { continue };
+        let Some(slices) = mips.first() else { continue };
+        let (w, h, d) = (td.width as usize, td.height as usize, slices.len());
+        if w == 0 || h == 0 || d == 0 {
+            continue;
+        }
+        let mut data = Vec::with_capacity(w * h * d);
+        for sl in slices {
+            let Some((floats, ch)) = crate::texture::to_floats(fmt, sl, td.width, td.height) else {
+                return Err("skinalbedolut float decode failed".into());
+            };
+            let ch = ch as usize;
+            if ch < 3 || floats.len() < w * h * ch {
+                return Err("skinalbedolut channel layout unexpected".into());
+            }
+            for i in 0..(w * h) {
+                data.push([floats[i * ch], floats[i * ch + 1], floats[i * ch + 2]]);
+            }
+        }
+        let leaked: &'static SkinAlbedoLut = Box::leak(Box::new(SkinAlbedoLut { w, h, d, data }));
+        *guard = Some(leaked);
+        return Ok(leaked);
+    }
+    Err("skinalbedolut not found in textures.rpf".into())
+}
+
+/// Decoded RGBA8 image buffer for [`bake_rgba_with`].
+#[derive(Debug, Clone)]
+pub struct Tex {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+}
+
+impl Tex {
+    /// Bilinear sample with clamp (`wrap = false`) or repeat (`wrap = true`).
+    pub fn sample(&self, u: f32, v: f32, wrap: bool) -> [f32; 4] {
+        if self.w == 0 || self.h == 0 || self.px.len() < self.w * self.h * 4 {
+            return [0.0; 4];
+        }
+        let (wf, hf) = (self.w as f32, self.h as f32);
+        let x = if wrap { u.rem_euclid(1.0) * wf - 0.5 } else { u.clamp(0.0, 1.0) * wf - 0.5 };
+        let y = if wrap { v.rem_euclid(1.0) * hf - 0.5 } else { v.clamp(0.0, 1.0) * hf - 0.5 };
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let idx = |t: f32, n: usize| -> usize {
+            if wrap { (t as isize).rem_euclid(n as isize) as usize } else { (t as isize).clamp(0, n as isize - 1) as usize }
+        };
+        let p = |ix: f32, iy: f32, c: usize| self.px[(idx(iy, self.h) * self.w + idx(ix, self.w)) * 4 + c] as f32 / 255.0;
+        std::array::from_fn(|c| {
+            (p(x0, y0, c) * (1.0 - fx) + p(x0 + 1.0, y0, c) * fx) * (1.0 - fy)
+                + (p(x0, y0 + 1.0, c) * (1.0 - fx) + p(x0 + 1.0, y0 + 1.0, c) * fx) * fy
+        })
+    }
+}
+
+fn srgb_to_lin(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+fn lin_to_srgb(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn hue_ramp(h: f32) -> [f32; 3] {
+    [0.0, 2.0 / 3.0, 1.0 / 3.0].map(|o| ((h + o).fract() * 6.0 - 3.0).abs().clamp(1.0, 2.0) - 1.0)
+}
+
+/// 3-stop linear colour ramp for a `0xAAVVSSHH` HSV ink word using the
+/// overlay's `dark_range` / `bright_range` (generalizing `peddeco::ink_stops`).
+fn ink_stops_range(w: u32, dark_range: f32, bright_range: f32) -> Option<[[f32; 4]; 3]> {
+    if w >> 24 == 0 {
+        return None;
+    }
+    let [h, s, v, a] = w.to_le_bytes().map(|b| b as f32 / 255.0);
+    let ramp = hue_ramp(h);
+    let dr = if dark_range > 0.0 { dark_range } else { 0.10 };
+    let br = if bright_range > 0.0 { bright_range } else { 0.55 };
+    let stop = |val: f32, sat: f32, alpha: f32| -> [f32; 4] {
+        let c = ramp.map(|r| srgb_to_lin((val * (1.0 + (r - 1.0) * sat)).clamp(0.0, 1.0)));
+        [c[0], c[1], c[2], alpha]
+    };
+    Some([stop(dr * v, s, 1.0), stop(v, s, a), stop((1.0 - br) + br * v, br * s, 1.0)])
+}
+
+fn sample_gradient(stops: &[[f32; 4]; 3], g: f32) -> [f32; 3] {
+    let (a, b, t) = if g < 0.5 { (&stops[0], &stops[1], (g * 2.0).clamp(0.0, 1.0)) } else { (&stops[1], &stops[2], ((g - 0.5) * 2.0).clamp(0.0, 1.0)) };
+    [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * t)
+}
+
+fn tile_uv(uv2: [f32; 2], scale: [f32; 2], offset: [f32; 2], rotation_deg: f32) -> [f32; 2] {
+    let rad = rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let ru = c * uv2[0] - s * uv2[1];
+    let rv = s * uv2[0] + c * uv2[1];
+    [ru * scale[0] + offset[0], rv * scale[1] + offset[1]]
+}
+
+fn sat_div(num: f32, denom: f32) -> f32 {
+    if denom <= 1e-5 {
+        if num > 0.0 { 1.0 } else { 0.0 }
+    } else {
+        (num / denom).clamp(0.0, 1.0)
+    }
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint of a list of overlay layers and the
+/// base chromophore triple, used to name baked diffuse/normal PNGs cleanly.
+pub fn fingerprint(layers: &[OverlayLayer], base_chromo: [f32; 3]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for c in base_chromo {
+        mix(&c.to_bits().to_le_bytes());
+    }
+    for l in layers {
+        mix(&[l.mode, l.slot, l.use_gradient as u8, l.use_threshold as u8]);
+        mix(&l.mask.to_le_bytes());
+        mix(&l.tile.to_le_bytes());
+        mix(&l.normal.to_le_bytes());
+        mix(&l.opacity.to_bits().to_le_bytes());
+        mix(&l.layer_opacity.to_bits().to_le_bytes());
+        mix(&l.pow_exp.to_bits().to_le_bytes());
+        mix(&l.normal_strength.to_bits().to_le_bytes());
+        mix(&l.tint.to_le_bytes());
+        mix(&l.tint_amount.to_bits().to_le_bytes());
+        for f in l.delta_chromo.iter().chain(&l.scale).chain(&l.offset) {
+            mix(&f.to_bits().to_le_bytes());
+        }
+        for ink in l.inks {
+            mix(&ink.to_le_bytes());
+        }
+    }
+    h
+}
+
+/// Optional target normal buffer `(px_rgba8, width, height)` for compositing
+/// skin-overlay tangent normals (`ee3ef19c`).
+pub struct NormalTarget<'a> {
+    pub px: &'a mut [u8],
+    pub w: usize,
+    pub h: usize,
+}
+
+/// Bake skin-overlay layers into a part's UV0 diffuse RGBA8 buffer (and
+/// optionally its UV0 tangent-space normal RGBA8 buffer) using `TEXCOORD_2`
+/// (`uv2`) and caller-provided textures + optional 3D `SkinAlbedoLut`.
+/// Returns the number of layers that painted at least one texel.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_rgba_with(
+    px: &mut [u8],
+    mut normal_out: Option<NormalTarget<'_>>,
+    w: usize,
+    h: usize,
+    srgb: bool,
+    uv0: &[[f32; 2]],
+    uv2: &[[f32; 2]],
+    indices: &[u32],
+    layers: &[OverlayLayer],
+    base_chromo: [f32; 3],
+    lut: Option<&SkinAlbedoLut>,
+    mut load: impl FnMut(u64) -> Option<Tex>,
+) -> usize {
+    if layers.is_empty() || w == 0 || h == 0 || px.len() < w * h * 4 || uv0.is_empty() || uv2.len() != uv0.len() {
+        return 0;
+    }
+
+    // Rasterize UV0 triangles once to build a `(uv2)` map per UV0 texel + 4px
+    // gutter dilation into uncovered seam margins (same strategy as hairtone).
+    let mut uv2_map: Vec<Option<[f32; 2]>> = vec![None; w * h];
+    let mut uv0_occupied = vec![false; w * h];
+    for tri in indices.chunks_exact(3) {
+        let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        if v.iter().any(|&i| i >= uv0.len()) {
+            continue;
+        }
+        let a = v.map(|i| [uv0[i][0] * w as f32, uv0[i][1] * h as f32]);
+        let b = v.map(|i| uv2[i]);
+        let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let lo = |c: usize| a.iter().map(|p| p[c]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+        let hi = |c: usize, n: usize| (a.iter().map(|p| p[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n.saturating_sub(1));
+        for py in lo(1)..=hi(1, h) {
+            for pxx in lo(0)..=hi(0, w) {
+                let p = [pxx as f32 + 0.5, py as f32 + 0.5];
+                let e = |i: usize, j: usize| ((a[j][0] - a[i][0]) * (p[1] - a[i][1]) - (a[j][1] - a[i][1]) * (p[0] - a[i][0])) / area;
+                let bw = [e(1, 2), e(2, 0), e(0, 1)];
+                if bw.iter().any(|&x| x < -0.02) {
+                    continue;
+                }
+                let o = py * w + pxx;
+                uv0_occupied[o] = true;
+                if uv2_map[o].is_none() || bw.iter().all(|&x| x >= 0.0) {
+                    uv2_map[o] = Some([
+                        bw[0] * b[0][0] + bw[1] * b[1][0] + bw[2] * b[2][0],
+                        bw[0] * b[0][1] + bw[1] * b[1][1] + bw[2] * b[2][1],
+                    ]);
+                }
+            }
+        }
+    }
+
+    // Dilate uv2_map up to 4 pixels into uncovered UV0 seam gutters.
+    let mut frontier: Vec<usize> = (0..w * h).filter(|&i| uv2_map[i].is_some()).collect();
+    if frontier.is_empty() {
+        return 0;
+    }
+    let mut filled = uv0_occupied;
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for o in frontier {
+            let Some(val) = uv2_map[o] else { continue };
+            let (x, y) = (o % w, o / w);
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < w && ny < h {
+                    let j = ny * w + nx;
+                    if !filled[j] {
+                        filled[j] = true;
+                        uv2_map[j] = Some(val);
+                        next.push(j);
+                    }
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+
+    // Load each unique texture once.
+    let mut tex_cache: HashMap<u64, Option<Tex>> = HashMap::new();
+    let mut preload = |hash: u64| {
+        if hash != 0 && !tex_cache.contains_key(&hash) {
+            let t = load(hash);
+            tex_cache.insert(hash, t);
+        }
+    };
+    for l in layers {
+        preload(l.mask);
+        preload(l.tile);
+        preload(l.normal);
+    }
+
+    // Linear working albedo buffer for covered pixels.
+    let mut albedo_lin: Vec<[f32; 3]> = vec![[0.0; 3]; w * h];
+    for i in 0..w * h {
+        if uv2_map[i].is_some() {
+            albedo_lin[i] = [0, 1, 2].map(|c| {
+                let v = px[i * 4 + c] as f32 / 255.0;
+                if srgb { srgb_to_lin(v) } else { v }
+            });
+        }
+    }
+
+    let mut painted_layers = 0usize;
+    let mut dirty_diffuse = vec![false; w * h];
+
+    // 1. Pre-LUT chromophore modes (Modes 4 & 5: areolae, skin tone shifts, etc.).
+    let mut chromo_layers: Vec<&OverlayLayer> = layers.iter().filter(|l| matches!(l.mode, 4 | 5) && l.opacity > 0.0).collect();
+    if !chromo_layers.is_empty() {
+        if let Some(lut) = lut {
+            let base_rgb = lut.sample(2.0 * base_chromo[0], base_chromo[1], base_chromo[2]);
+            let mut layer_hit = vec![false; chromo_layers.len()];
+            for i in 0..w * h {
+                let Some(u2) = uv2_map[i] else { continue };
+                let mut cur = base_chromo;
+                let mut any = false;
+                for (li, l) in chromo_layers.iter().enumerate() {
+                    let m_raw = if l.mask != 0 {
+                        match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
+                            Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
+                            None => continue,
+                        }
+                    } else {
+                        1.0
+                    };
+                    if m_raw <= 1e-4 {
+                        continue;
+                    }
+                    let weight = if l.mode == 5 {
+                        let t_val = if l.tile != 0 {
+                            match tex_cache.get(&l.tile).and_then(|o| o.as_ref()) {
+                                Some(t) => {
+                                    let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
+                                    t.sample(tuv[0], tuv[1], true)[0].clamp(0.0, 1.0)
+                                }
+                                None => 1.0,
+                            }
+                        } else {
+                            1.0
+                        };
+                        // When layer_opacity < 1 (e.g. areolae with 0.189/0.314 and
+                        // pow_exp 0.413/0.531), it scales the mask erosion threshold so
+                        // `t / (1 - (m * layer_opacity)^pow_exp)` yields a smooth radial
+                        // edge instead of a hard step at m = 1, while preserving full
+                        // chromophore strength at the center (`w = opacity * m * sat(t/denom)`).
+                        let m_erode = (m_raw * l.layer_opacity).clamp(0.0, 1.0);
+                        let denom = (1.0 - m_erode.powf(l.pow_exp.max(0.01))).clamp(0.0, 1.0);
+                        (l.w_scale * l.opacity * m_raw * sat_div(t_val, denom) + l.w_bias).clamp(0.0, 1.0)
+                    } else {
+                        (l.opacity * l.layer_opacity * m_raw).clamp(0.0, 1.0)
+                    };
+                    if weight <= 1e-4 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        cur[c] = (cur[c] + l.delta_chromo[c] * weight).clamp(0.0, 1.0);
+                    }
+                    layer_hit[li] = true;
+                    any = true;
+                }
+                if any {
+                    let sh_rgb = lut.sample(2.0 * cur[0], cur[1], cur[2]);
+                    for c in 0..3 {
+                        let ratio = if base_rgb[c] > 1e-5 { (sh_rgb[c] / base_rgb[c]).clamp(0.0, 4.0) } else { 1.0 };
+                        albedo_lin[i][c] *= ratio;
+                    }
+                    dirty_diffuse[i] = true;
+                }
+            }
+            painted_layers += layer_hit.iter().filter(|&&b| b).count();
+        } else {
+            chromo_layers.clear();
+        }
+    }
+
+    // 2. Post-LUT pigment / gradient / opaque modes (Modes 2, 3, 6, 8).
+    for l in layers.iter().filter(|l| matches!(l.mode, 2 | 3 | 6 | 8) && l.opacity > 0.0) {
+        let mask_tex = (l.mask != 0).then(|| tex_cache.get(&l.mask).and_then(|o| o.as_ref())).flatten();
+        if l.mask != 0 && mask_tex.is_none() {
+            continue;
+        }
+        let tile_tex = (l.tile != 0).then(|| tex_cache.get(&l.tile).and_then(|o| o.as_ref())).flatten();
+        if l.tile != 0 && tile_tex.is_none() && matches!(l.mode, 6 | 8) {
+            continue;
+        }
+        let stops = l.use_gradient.then(|| l.inks.map(|w| ink_stops_range(w, l.dark_range, l.bright_range)));
+        let [tr, tg, tb, ta] = l.tint.to_le_bytes().map(|b| b as f32 / 255.0);
+        let tint_lin = [srgb_to_lin(tr), srgb_to_lin(tg), srgb_to_lin(tb)];
+        let mut hit = false;
+
+        for i in 0..w * h {
+            let Some(u2) = uv2_map[i] else { continue };
+            let m = mask_tex.map_or(1.0, |t| t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0));
+            if m <= 1e-4 {
+                continue;
+            }
+            let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
+            let ts = tile_tex.map(|t| t.sample(tuv[0], tuv[1], true)).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+
+            match l.mode {
+                2 | 3 => {
+                    let denom = (1.0 - m.powf(l.pow_exp.max(0.01))).clamp(0.0, 1.0);
+                    let wt = (l.opacity * l.layer_opacity * m * sat_div(ts[0], denom) * ta).clamp(0.0, 1.0);
+                    if wt <= 1e-4 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        let mult = 1.0 + (albedo_lin[i][c] - 1.0) * l.tint_amount.clamp(0.0, 1.0);
+                        let ov = tint_lin[c] * mult;
+                        albedo_lin[i][c] += (ov - albedo_lin[i][c]) * wt;
+                    }
+                    dirty_diffuse[i] = true;
+                    hit = true;
+                }
+                6 => {
+                    let denom = (1.0 - m.powf(l.pow_exp.max(0.01))).clamp(0.0, 1.0);
+                    let wt = (l.opacity * m * sat_div(ts[3], denom)).clamp(0.0, 1.0);
+                    if wt <= 1e-4 {
+                        continue;
+                    }
+                    let col = if let Some(ref st) = stops {
+                        let any_sec = st[1].is_some() || st[2].is_some();
+                        let mut c = match &st[0] {
+                            Some(s) => sample_gradient(s, ts[1]).map(|x| x * s[1][3]),
+                            None if any_sec => [0.0; 3],
+                            None => [ts[0] * ts[0], ts[1] * ts[1], ts[2] * ts[2]],
+                        };
+                        for (ink, ch) in [(&st[1], ts[0]), (&st[2], ts[2])] {
+                            if let Some(s) = ink {
+                                let iw = (s[1][3] * ch).clamp(0.0, 1.0);
+                                let g = sample_gradient(s, ts[1]);
+                                for k in 0..3 {
+                                    c[k] = g[k] * iw + c[k] * (1.0 - iw);
+                                }
+                            }
+                        }
+                        c
+                    } else {
+                        [ts[0] * ts[0], ts[1] * ts[1], ts[2] * ts[2]]
+                    };
+                    let ta_amt = l.tint_amount.clamp(0.0, 1.0);
+                    for c in 0..3 {
+                        let mult = 1.0 + (albedo_lin[i][c] - 1.0) * ta_amt;
+                        let ov = col[c] * mult;
+                        albedo_lin[i][c] += (ov - albedo_lin[i][c]) * wt;
+                    }
+                    dirty_diffuse[i] = true;
+                    hit = true;
+                }
+                8 => {
+                    let wt = (l.opacity * m * ts[0]).clamp(0.0, 1.0);
+                    if wt <= 1e-4 {
+                        continue;
+                    }
+                    let col = if ta > 0.0 && (tr > 0.0 || tg > 0.0 || tb > 0.0) {
+                        tint_lin
+                    } else {
+                        [ts[0] * ts[0], ts[1] * ts[1], ts[2] * ts[2]]
+                    };
+                    for c in 0..3 {
+                        albedo_lin[i][c] += (col[c] - albedo_lin[i][c]) * wt;
+                    }
+                    dirty_diffuse[i] = true;
+                    hit = true;
+                }
+                _ => {}
+            }
+        }
+        if hit {
+            painted_layers += 1;
+        }
+    }
+
+    // Write back modified diffuse texels (preserving alpha).
+    for i in 0..w * h {
+        if dirty_diffuse[i] {
+            for c in 0..3 {
+                let v = if srgb { lin_to_srgb(albedo_lin[i][c]) } else { albedo_lin[i][c].clamp(0.0, 1.0) };
+                px[i * 4 + c] = (v * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+
+    // 3. Optional tiled tangent normal compositing (Modes 1, 2, 5, 6, 8).
+    if let Some(nt) = normal_out.as_mut() {
+        if nt.w > 0 && nt.h > 0 && nt.px.len() >= nt.w * nt.h * 4 {
+            let norm_layers: Vec<&OverlayLayer> = layers
+                .iter()
+                .filter(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4 && l.opacity > 0.0)
+                .collect();
+            if !norm_layers.is_empty() {
+                for ny in 0..nt.h {
+                    let sy = (ny * h / nt.h).min(h - 1);
+                    for nx in 0..nt.w {
+                        let sx = (nx * w / nt.w).min(w - 1);
+                        let Some(u2) = uv2_map[sy * w + sx] else { continue };
+                        let mut dx = 0.0f32;
+                        let mut dy = 0.0f32;
+                        for l in &norm_layers {
+                            let Some(ntex) = tex_cache.get(&l.normal).and_then(|o| o.as_ref()) else { continue };
+                            let m = if l.mask != 0 {
+                                match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
+                                    Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
+                                    None => continue,
+                                }
+                            } else {
+                                1.0
+                            };
+                            if m <= 1e-4 {
+                                continue;
+                            }
+                            let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
+                            let w_nrm = (l.opacity * m).clamp(0.0, 1.0);
+                            if w_nrm <= 1e-4 {
+                                continue;
+                            }
+                            let ns = ntex.sample(tuv[0], tuv[1], true);
+                            let mut lx = (ns[0] * 2.0 - 1.0) * l.normal_strength * w_nrm;
+                            let mut ly = (ns[1] * 2.0 - 1.0) * l.normal_strength * w_nrm;
+                            if l.scale[0] < 0.0 {
+                                lx = -lx;
+                            }
+                            if l.scale[1] < 0.0 {
+                                ly = -ly;
+                            }
+                            let (sr, cr) = l.rotation_deg.to_radians().sin_cos();
+                            dx += cr * lx - sr * ly;
+                            dy += sr * lx + cr * ly;
+                        }
+                        if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
+                            let o = (ny * nt.w + nx) * 4;
+                            let bx = nt.px[o] as f32 / 255.0 * 2.0 - 1.0;
+                            let by = nt.px[o + 1] as f32 / 255.0 * 2.0 - 1.0;
+                            let bz = (nt.px[o + 2] as f32 / 255.0 * 2.0 - 1.0).max(0.0);
+                            let (nxv, nyv, nzv) = (bx + dx, by + dy, bz);
+                            let len = (nxv * nxv + nyv * nyv + nzv * nzv).sqrt().max(1e-5);
+                            nt.px[o] = ((nxv / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            nt.px[o + 1] = ((nyv / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            nt.px[o + 2] = ((nzv / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    painted_layers
+}
+
+/// Bake skin-overlay layers into a UV0 diffuse RGBA8 buffer (and optional
+/// normal buffer) using the retail `.ttpf` stores and `skinalbedolut` under
+/// `game`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_rgba(
+    px: &mut [u8],
+    normal_out: Option<NormalTarget<'_>>,
+    w: usize,
+    h: usize,
+    srgb: bool,
+    uv0: &[[f32; 2]],
+    uv2: &[[f32; 2]],
+    indices: &[u32],
+    layers: &[OverlayLayer],
+    base_chromo: [f32; 3],
+    game: &Path,
+) -> usize {
+    let lut = skin_albedo_lut(game).ok();
+    bake_rgba_with(px, normal_out, w, h, srgb, uv0, uv2, indices, layers, base_chromo, lut, |hash| {
+        let (store, t) = crate::ttpf::global(game).get(hash)?;
+        let (data, tw, th) = crate::ttpf::decode_rgba(t, &store.data(t).ok()?, 0).ok()?;
+        (tw > 0 && th > 0).then_some(Tex { w: tw as usize, h: th as usize, px: data })
+    })
+}
+
+/// Resolve all enabled [`OverlayLayer`]s for a list of `(preset_hex, opacity)`
+/// entries filtered to `zone` (if `Some(z)`).
+pub fn layers_for_presets(table: &Table, presets: &[(String, f32)], zone: Option<u8>) -> Vec<OverlayLayer> {
+    let mut out = Vec::new();
+    for (s, op) in presets {
+        if *op <= 0.0 {
+            continue;
+        }
+        let Ok(h) = u32::from_str_radix(s, 16) else { continue };
+        for (z, mut l) in table.resolve(h) {
+            if zone.is_none_or(|want| want == z) {
+                l.opacity *= *op;
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_lut() -> SkinAlbedoLut {
+        // Simple monotonic 2x2x2 LUT: higher melanin/hem darkens and reddens.
+        let mut data = Vec::new();
+        for z in 0..2 {
+            let hem = z as f32;
+            for y in 0..2 {
+                let blend = y as f32;
+                for x in 0..2 {
+                    let mel = x as f32;
+                    let r = (0.85 - 0.55 * mel - 0.15 * hem - 0.05 * blend).max(0.05);
+                    let g = (0.60 - 0.42 * mel - 0.35 * hem - 0.05 * blend).max(0.02);
+                    let b = (0.45 - 0.32 * mel - 0.30 * hem - 0.03 * blend).max(0.02);
+                    data.push([r, g, b]);
+                }
+            }
+        }
+        SkinAlbedoLut { w: 2, h: 2, d: 2, data }
+    }
+
+    #[test]
+    fn table_parses_appearance_library_skin_overlays_and_tones() {
+        let pso = serde_json::json!({
+            "objects": {
+                "f0616cf224526cbf": [{
+                    "name": 0xb060_9a70u32,
+                    "d3b0dc1f": { "56e18aa8": 0.202, "ca2645cc": 0.264, "d0f032b0": 0.100 }
+                }],
+                "8a7e7db827a7a4ef": [{
+                    "name": 0xb061_ee76u32,
+                    "ec99182d": 0xb060_9a70u32,
+                    "offsets": { "56e18aa8": -0.065, "ca2645cc": 0.300, "d0f032b0": -0.001 }
+                }],
+                "322dfbfa18a74dd2": [{
+                    "name": 0x3d23_15c0u32,
+                    "e05dc473": 5,
+                    "1b4c7b84": 0.189,
+                    "c4aa266e": 0.025,
+                    "a26a90a6": -2.0,
+                    "ec8428de": 0.300,
+                    "saturation": 0.413,
+                    "9c9664f5": 2.0,
+                    "02e58abf": false,
+                    "tint": 0xff00_0000u32,
+                    "tintAmount": 0.5,
+                    "tile": { "enable": true, "name": "f8598ee2a048fe8b" },
+                    "ee3ef19c": { "enable": true, "name": "79f5c6664324ac1a" },
+                    "f052b3d4": { "368c8ac3": 0xff00_0000u32, "b69e0ae8": 0xff00_0000u32, "ec69767e": 0xff00_0000u32, "brightRange": 0.55, "darkRange": 0.10 },
+                    "upassengerNormals": { "scale": [11.7, 11.7, 11.7, 11.7], "offset": [-0.325, 0.46, -0.325, -0.325], "rotation": 0.0 }
+                }],
+                "5371d339aa690696": [{
+                    "name": 0x6c3a_005au32,
+                    "229ac1bf": 1,
+                    "e05dc473": 5,
+                    "d0d034f7": 0x3d23_15c0u32,
+                    "8ee22d6b": 0.0,
+                    "9a39b1a3": 1.0,
+                    "Mask": { "enable": true, "name": "0471499411ced0b8" },
+                    "upassengerNormals": { "scale": [1.0, 1.0, 1.0, 1.0], "offset": [0.0, 0.0, 0.0, 0.0], "rotation": 0.0 }
+                }],
+                "047633d98a641355": [{
+                    "name": 0x961f_56bdu32,
+                    "229ac1bf": 1,
+                    "LAYERS": [{
+                        "enable": true,
+                        "name": 0x6c3a_005au32,
+                        "d467ec33": 15,
+                        "opacity": 1.0,
+                        "f468dd2b": false,
+                        "a5690cb7": { "enable": false, "name": "0000000000000000" },
+                        "upassengerNormals": { "scale": [1.0, 1.0, 1.0, 1.0], "offset": [0.0, 0.0, 0.0, 0.0], "rotation": 0.0 }
+                    }]
+                }]
+            }
+        });
+        let mut t = Table { version: VERSION, ..Default::default() };
+        t.add(&pso);
+        let c = t.chromophore(Some(0xb061_ee76));
+        assert!((c[0] - 0.137).abs() < 1e-4 && (c[1] - 0.564).abs() < 1e-4 && (c[2] - 0.099).abs() < 1e-4);
+        let res = t.resolve(0x961f_56bd);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].0, 1);
+        assert_eq!(res[0].1.mode, 5);
+        assert_eq!(res[0].1.mask, 0x0471_4994_11ce_d0b8);
+        assert_eq!(res[0].1.tile, 0xf859_8ee2_a048_fe8b);
+        assert_eq!(res[0].1.normal, 0x79f5_c666_4324_ac1a);
+        assert!((res[0].1.delta_chromo[2] - 0.300).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bake_mode5_chromophore_darkens_and_reddens_masked_region() {
+        let lut = synthetic_lut();
+        let (w, h) = (8, 8);
+        let mut px = vec![0u8; w * h * 4];
+        for c in px.chunks_exact_mut(4) {
+            c.copy_from_slice(&[180, 140, 115, 255]);
+        }
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let uv2 = uv0;
+        let idx = [0, 1, 2, 0, 2, 3];
+        // Mask white only on right half (x >= 4).
+        let mut mask_px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 4..w {
+                mask_px[(y * w + x) * 4] = 255;
+            }
+        }
+        let tile_px = vec![200u8; w * h * 4];
+        let layer = OverlayLayer {
+            mode: 5,
+            slot: 15,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            pow_exp: 0.5,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.15, -1.0, 0.5],
+            normal_strength: 0.0,
+            use_gradient: false,
+            tint: 0,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.1,
+            bright_range: 0.55,
+            use_threshold: false,
+        };
+        let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv2, &idx, &[layer], [0.15, 0.5, 0.1], Some(&lut), |hash| match hash {
+            1 => Some(Tex { w, h, px: mask_px.clone() }),
+            2 => Some(Tex { w, h, px: tile_px.clone() }),
+            _ => None,
+        });
+        assert_eq!(n, 1);
+        // Unmasked left half untouched.
+        assert_eq!(&px[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3], &[180, 140, 115]);
+        // Masked right half darkened (especially green/blue due to hemoglobin).
+        let p = &px[(4 * w + 6) * 4..(4 * w + 6) * 4 + 3];
+        assert!(p[1] < 110 && p[2] < 95 && p[0] > p[1], "expected darker/warmer chromophore shift, got {p:?}");
+    }
+
+    #[test]
+    fn bake_mode6_gradient_tints_masked_region() {
+        let (w, h) = (8, 8);
+        let mut px = vec![0u8; w * h * 4];
+        for c in px.chunks_exact_mut(4) {
+            c.copy_from_slice(&[180, 150, 130, 255]);
+        }
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mask_px = vec![255u8; w * h * 4];
+        let mut tile_px = vec![0u8; w * h * 4];
+        for c in tile_px.chunks_exact_mut(4) {
+            c.copy_from_slice(&[255, 128, 0, 255]); // R=1 (ink1), G=0.5, B=0, A=1
+        }
+        let layer = OverlayLayer {
+            mode: 6,
+            slot: 19,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 0.0,
+            use_gradient: true,
+            tint: 0,
+            tint_amount: 1.0,
+            inks: [0xffff_0000, 0xff92_8400, 0],
+            dark_range: 0.1,
+            bright_range: 0.5,
+            use_threshold: false,
+        };
+        let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, |hash| match hash {
+            1 => Some(Tex { w, h, px: mask_px.clone() }),
+            2 => Some(Tex { w, h, px: tile_px.clone() }),
+            _ => None,
+        });
+        assert_eq!(n, 1);
+        let p = &px[(4 * w + 4) * 4..(4 * w + 4) * 4 + 3];
+        assert!(p[1] < 110 && p[0] > p[1], "expected reddish-brown Mode 6 multiply tint, got {p:?}");
+    }
+}

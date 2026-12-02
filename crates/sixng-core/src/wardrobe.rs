@@ -201,10 +201,24 @@ fn tag_words(v: &Value, pre: &HashMap<u32, (String, String)>, out: &mut BTreeMap
                     .or_else(|| (k == 0xc2cf_c00a).then(|| format!("{x:08x}")))
                     // a skin tone name (`peddeco::SKIN_TONE_TAG`) stays a hash
                     .or_else(|| (k == crate::peddeco::SKIN_TONE_TAG as u64).then(|| format!("{x:08x}")))
+                    // a skin overlay preset name (`skinoverlay::TAG`) stays a hash
+                    .or_else(|| (k == crate::skinoverlay::TAG as u64).then(|| format!("{x:08x}")))
             })
             .collect();
         if !words.is_empty() {
             out.insert(format!("{k:08x}"), words);
+        }
+    }
+    // Numeric property table (`9a289423`): record skin-overlay opacity
+    // percentages (`skinoverlay::OPACITY_KEY`, 0..100 per preset in `37192355`)
+    // so leaf items override their template's default 100% weight.
+    let opacity_key = crate::skinoverlay::OPACITY_KEY as u64;
+    for t in v[crate::meta7a::field_name(0x9a28_9423)].as_array().into_iter().flatten() {
+        if t["Key"].as_u64() == Some(opacity_key) {
+            let vals: Vec<String> = t["Item"].as_array().into_iter().flatten().filter_map(|x| x.as_i64().map(|n| n.to_string())).collect();
+            if !vals.is_empty() {
+                out.insert(format!("{opacity_key:08x}"), vals);
+            }
         }
     }
 }
@@ -647,5 +661,28 @@ mod dirt_tests {
         assert_eq!(out.get("2d497cdb"), Some(&vec!["BodyShapePreset".to_string()]));
         assert_eq!(out.get("c2cfc00a"), Some(&vec!["12345678".to_string()]));
         assert_eq!(out.get("6b3fb5a6"), Some(&vec!["1d61da02".to_string()]));
+    }
+
+    #[test]
+    fn tag_words_preserves_skin_overlay_tag_and_opacity_override() {
+        let f = crate::meta7a::field_name;
+        let template = serde_json::json!({
+            f(0x12f8_5293): [
+                {"Key": crate::skinoverlay::TAG as u64, "Item": [0x3239_37a8u64]},
+            ],
+            f(0x9a28_9423): [
+                {"Key": crate::skinoverlay::OPACITY_KEY as u64, "Item": [100]},
+            ]
+        });
+        let leaf = serde_json::json!({
+            f(0x9a28_9423): [
+                {"Key": crate::skinoverlay::OPACITY_KEY as u64, "Item": [20]},
+            ]
+        });
+        let mut out = std::collections::BTreeMap::new();
+        super::tag_words(&template, &std::collections::HashMap::new(), &mut out);
+        super::tag_words(&leaf, &std::collections::HashMap::new(), &mut out);
+        assert_eq!(out.get("37192355"), Some(&vec!["323937a8".to_string()]));
+        assert_eq!(out.get("ae947435"), Some(&vec!["20".to_string()]));
     }
 }

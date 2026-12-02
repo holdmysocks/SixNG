@@ -2011,6 +2011,33 @@ pub fn export_outfit_lod_full(
     rig: RigMode,
     cloth_out: Option<(&Path, &Path)>,
 ) -> Result<serde_json::Value> {
+    export_outfit_lod_complete(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, under, rig, cloth_out, &[])
+}
+
+/// Complete outfit exporter: like [`export_outfit_lod_full`], also baking
+/// retail ped skin overlays (`skin_overlays`: `(zone, OverlayLayer)` pairs
+/// from `skinoverlay`) onto matching skin parts (`0` = head, `1` = upper body
+/// + nipples, `2` = lower body + genitals) and multi-zone hair under-layers
+/// (`under`: head scalp/brows + upper/lower body hair).
+#[allow(clippy::too_many_arguments)]
+pub fn export_outfit_lod_complete(
+    a: &ArchiveInfo,
+    ix: Option<&ArchiveIndex>,
+    parts: &[&Entry],
+    lod: usize,
+    name: &str,
+    out: &Path,
+    o: &ExportOptions,
+    clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)],
+    anim_only: bool,
+    in_place: bool,
+    pose: Option<&crate::pedpose::PedPose>,
+    expr: &[(String, f32)],
+    under: &[crate::hairtone::UnderPaint],
+    rig: RigMode,
+    cloth_out: Option<(&Path, &Path)>,
+    skin_overlays: &[(u8, crate::skinoverlay::OverlayLayer)],
+) -> Result<serde_json::Value> {
     if parts.is_empty() {
         bail!("no parts selected");
     }
@@ -2067,48 +2094,137 @@ pub fn export_outfit_lod_full(
             }
         }
         let off = materials.len();
-        // Bake painted scalp hair & brow under-layers onto head diffuse PNGs (after
-        // `build_drawable` has already baked facial makeup/tattoos) and export both a
-        // standalone UV0 RGBA overlay PNG and the raw mask/direction/detail PNGs.
-        if !under.is_empty() && o.png && !anim_only && crate::headskin::is_head(&pname) {
-            let game = crate::export::game_root(main);
-            let fp = crate::hairtone::under_paint_fingerprint(under) as u32;
-            let raw_meta = crate::hairtone::export_under_layer_textures(&dir, under, &game);
-            for (mi, m) in b.materials.iter_mut().enumerate() {
-                let Some(uri) = m.base_color_uri.clone() else { continue };
-                let Some(stem) = uri.strip_suffix(".png") else { continue };
-                let matching: Vec<&TriPrim> = prims.iter().filter(|p| p.material == Some(mi) && !p.uvs.is_empty()).collect();
-                if matching.is_empty() {
-                    continue;
+        let part_zone = crate::hairtone::part_skin_zone(&pname, "");
+        // Short per-part tag so two parts sharing a base diffuse/normal PNG
+        // (e.g. `feet_*_nude_cull` + `bodygenitalsgen_*`, or `hand_*_nude_cull`
+        // + `bodynipplesgen_*`) never overwrite each other's baked textures.
+        let part_tag = (crate::meta7a::joaat(&pname.to_ascii_lowercase()) & 0xffff) as u16;
+        // Bake retail ped skin overlays (areolae/nipples, genital pigmentation,
+        // freckles, moles, scars) onto matching skin parts in TEXCOORD_2 space.
+        if !skin_overlays.is_empty() && o.png && !anim_only {
+            if let Some(pz) = part_zone {
+                let zone_ovs: Vec<crate::skinoverlay::OverlayLayer> = skin_overlays.iter().filter(|(z, _)| *z == pz).map(|(_, l)| l.clone()).collect();
+                if !zone_ovs.is_empty() {
+                    let game = crate::export::game_root(main);
+                    let base_chromo = crate::skinoverlay::get(&game)
+                        .map(|t| t.chromophore((o.skin_tone != 0).then_some(o.skin_tone)))
+                        .unwrap_or(crate::skinoverlay::DEFAULT_CHROMOPHORE);
+                    let fp = crate::skinoverlay::fingerprint(&zone_ovs, base_chromo) as u32;
+                    let want_normal = zone_ovs.iter().any(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4);
+                    for (mi, m) in b.materials.iter_mut().enumerate() {
+                        let Some(uri) = m.base_color_uri.clone() else { continue };
+                        let Some(stem) = uri.strip_suffix(".png") else { continue };
+                        let matching: Vec<&TriPrim> = prims.iter().filter(|p| p.material == Some(mi) && !p.uvs.is_empty()).collect();
+                        if matching.is_empty() {
+                            continue;
+                        }
+                        let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
+                        let Ok(img) = image::open(dir.join(&uri)) else { continue };
+                        let rgba = img.to_rgba8();
+                        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                        let mut px = rgba.into_raw();
+                        let mut norm_buf = if want_normal && base_uv_idx == 0 {
+                            m.normal_uri.as_deref().and_then(|nu| {
+                                let nimg = image::open(dir.join(nu)).ok()?.to_rgba8();
+                                let (nw, nh) = (nimg.width() as usize, nimg.height() as usize);
+                                let raw = nimg.into_raw();
+                                Some((nu.to_string(), nw, nh, raw.clone(), raw))
+                            })
+                        } else {
+                            None
+                        };
+                        let mut painted = 0usize;
+                        for p in matching {
+                            let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
+                            let Some(uv2) = p.uvs.get(2) else { continue };
+                            let ntarget = norm_buf.as_mut().map(|(_, nw, nh, _, cur)| crate::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
+                            painted += crate::skinoverlay::bake_rgba(&mut px, ntarget, w, h, true, uv_base, uv2, &p.indices, &zone_ovs, base_chromo, &game);
+                        }
+                        if painted > 0 {
+                            let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}.png");
+                            if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
+                                m.base_color_uri = Some(baked_uri.clone());
+                                let mut baked_norm: Option<String> = None;
+                                if let Some((nu, nw, nh, orig_n, cur_n)) = norm_buf {
+                                    if cur_n != orig_n {
+                                        if let Some(nstem) = nu.strip_suffix(".png") {
+                                            let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}.png");
+                                            if crate::texture::save_png(&dir.join(&n_uri), &cur_n, nw as u32, nh as u32).is_ok() {
+                                                m.normal_uri = Some(n_uri.clone());
+                                                baked_norm = Some(n_uri);
+                                            }
+                                        }
+                                    }
+                                }
+                                m.extras["skin_overlays"] = serde_json::json!({
+                                    "zone": pz,
+                                    "baked_diffuse": baked_uri,
+                                    "original_diffuse": uri,
+                                    "baked_normal": baked_norm,
+                                    "layers_baked": painted,
+                                });
+                            }
+                        }
+                    }
                 }
-                let Ok(img) = image::open(dir.join(&uri)) else { continue };
-                let rgba = img.to_rgba8();
-                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                let mut px = rgba.into_raw();
-                let mut overlay = vec![0u8; w * h * 4];
-                let mut painted = 0usize;
-                for p in matching {
-                    let uv0 = &p.uvs[0];
-                    let uv_face = p.uvs.get(2).map(Vec::as_slice).unwrap_or(&[]);
-                    let uv_scalp = p.uvs.get(3).map(Vec::as_slice).unwrap_or(&[]);
-                    painted += crate::hairtone::bake_under_rgba(&mut px, Some(&mut overlay), w, h, true, uv0, uv_face, uv_scalp, &p.indices, under, &game);
-                }
-                if painted > 0 {
-                    let baked_uri = format!("{stem}_hairunder_{fp:08x}.png");
-                    let overlay_uri = format!("{stem}_scalp_overlay_{fp:08x}.png");
-                    if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
-                        let ov_saved = crate::texture::save_png(&dir.join(&overlay_uri), &overlay, w as u32, h as u32).is_ok();
-                        m.base_color_uri = Some(baked_uri.clone());
-                        let meta = serde_json::json!({
-                            "baked_diffuse": baked_uri,
-                            "original_diffuse": uri,
-                            "overlay_png": ov_saved.then_some(overlay_uri),
-                            "layers_baked": painted,
-                            "layers": raw_meta,
-                        });
-                        m.extras["hair_under_layers"] = meta.clone();
-                        if under_report.is_none() {
-                            under_report = Some(meta);
+            }
+        }
+        // Bake painted hair under-layers onto matching skin diffuse PNGs (zone 0
+        // scalp/brows/beard on head, zone 1 chest/armpit hair on upper body,
+        // zone 2 leg/genital hair on lower body + genitals). For the head, also
+        // export a standalone UV0 RGBA overlay PNG and raw mask/direction/detail PNGs.
+        if !under.is_empty() && o.png && !anim_only {
+            if let Some(pz) = part_zone {
+                let zone_under: Vec<crate::hairtone::UnderPaint> = under.iter().filter(|u| u.layer.zone == pz).cloned().collect();
+                if !zone_under.is_empty() {
+                    let game = crate::export::game_root(main);
+                    let fp = crate::hairtone::under_paint_fingerprint(&zone_under) as u32;
+                    let raw_meta = if pz == 0 { crate::hairtone::export_under_layer_textures(&dir, &zone_under, &game) } else { Vec::new() };
+                    for (mi, m) in b.materials.iter_mut().enumerate() {
+                        let Some(uri) = m.base_color_uri.clone() else { continue };
+                        let Some(stem) = uri.strip_suffix(".png") else { continue };
+                        let matching: Vec<&TriPrim> = prims.iter().filter(|p| p.material == Some(mi) && !p.uvs.is_empty()).collect();
+                        if matching.is_empty() {
+                            continue;
+                        }
+                        let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
+                        let Ok(img) = image::open(dir.join(&uri)) else { continue };
+                        let rgba = img.to_rgba8();
+                        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                        let mut px = rgba.into_raw();
+                        let mut overlay = (pz == 0).then(|| vec![0u8; w * h * 4]);
+                        let mut painted = 0usize;
+                        for p in matching {
+                            let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
+                            let uv_face = p.uvs.get(2).map(Vec::as_slice).unwrap_or(&[]);
+                            let uv_scalp = p.uvs.get(3).map(Vec::as_slice).unwrap_or(&[]);
+                            painted += crate::hairtone::bake_under_rgba(&mut px, overlay.as_deref_mut(), w, h, true, uv_base, uv_face, uv_scalp, &p.indices, &zone_under, &game);
+                        }
+                        if painted > 0 {
+                            let baked_uri = if pz == 0 {
+                                format!("{stem}_hairunder_{fp:08x}.png")
+                            } else {
+                                format!("{stem}_hairunder_{fp:08x}_{part_tag:04x}.png")
+                            };
+                            if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
+                                let overlay_uri = overlay.as_ref().and_then(|ov| {
+                                    let u = format!("{stem}_scalp_overlay_{fp:08x}.png");
+                                    crate::texture::save_png(&dir.join(&u), ov, w as u32, h as u32).ok().map(|()| u)
+                                });
+                                m.base_color_uri = Some(baked_uri.clone());
+                                let meta = serde_json::json!({
+                                    "zone": pz,
+                                    "baked_diffuse": baked_uri,
+                                    "original_diffuse": uri,
+                                    "overlay_png": overlay_uri,
+                                    "layers_baked": painted,
+                                    "layers": raw_meta,
+                                });
+                                m.extras["hair_under_layers"] = meta.clone();
+                                if pz == 0 && under_report.is_none() {
+                                    under_report = Some(meta);
+                                }
+                            }
                         }
                     }
                 }

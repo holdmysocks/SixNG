@@ -52,13 +52,16 @@ pub const UNDER: u32 = 0x7fc5_6571;
 /// without `_full`, the item's tag `023e5a2f`). Slot i is coloured by
 /// preset i of the item's colour preset set ([`SET`], tag `f7b14eb8`).
 pub const UNDER_SET: u32 = 0x1e87_5c1c;
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 /// One painted hair layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnderLayer {
     /// Slot of the layer set (0..3).
     pub slot: usize,
+    /// Body zone (`229ac1bf`: 0 = head, 1 = upper body + nipples, 2 = lower body + genitals).
+    #[serde(default)]
+    pub zone: u8,
     /// Mask (green: density), direction map (red, green), detail texture
     /// (red: colour mix, blue: alpha); store hashes.
     pub mask: u64,
@@ -162,7 +165,13 @@ impl Table {
                 let (mask, direction, detail) = (tex(field_name(crate::meta7a::joaat("mask"))), tex(field_name(0x3395_c260)), tex(field_name(0x3804_9c16)));
                 // the game skips a layer without one of the three
                 if mask != 0 && direction != 0 && detail != 0 {
-                    v.push(UnderLayer { slot, mask, direction, detail, lo: num(0x03a9_e780, 0.1), hi: num(0x0a43_bed0, 0.9), strength: num(0xef27_74fe, 1.0), tile: num(0xa025_b3e6, 20.0), detail_scale: num(0x8391_6844, 10.0), opacity: num(0xdc78_6517, 1.0), other_uv: l[field_name(0xe7b3_7fd7)].as_bool().unwrap_or(false), mirror: [0xd709_6b7au32, 0xbc50_3608].map(|h| l[field_name(h)].as_bool().unwrap_or(false)) });
+                    let zone = l
+                        .get(field_name(0x229a_c1bf))
+                        .or_else(|| l.get("229ac1bf"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| s.get(field_name(0x229a_c1bf)).or_else(|| s.get("229ac1bf")).and_then(Value::as_u64))
+                        .unwrap_or(0) as u8;
+                    v.push(UnderLayer { slot, zone, mask, direction, detail, lo: num(0x03a9_e780, 0.1), hi: num(0x0a43_bed0, 0.9), strength: num(0xef27_74fe, 1.0), tile: num(0xa025_b3e6, 20.0), detail_scale: num(0x8391_6844, 10.0), opacity: num(0xdc78_6517, 1.0), other_uv: l[field_name(0xe7b3_7fd7)].as_bool().unwrap_or(false), mirror: [0xd709_6b7au32, 0xbc50_3608].map(|h| l[field_name(h)].as_bool().unwrap_or(false)) });
                 }
             }
             if !v.is_empty() {
@@ -526,11 +535,34 @@ pub fn is_head_hair_slot(slot: &str) -> bool {
     matches!(slot, "hair" | "brows" | "lashes" | "beard" | "chin" | "chops" | "stubble")
 }
 
-/// Resolve all active painted head hair/brow/beard under-layers for an outfit's
-/// parts (excluding body-hair slots such as `chesthairfull` / `leghairfull`).
-pub fn under_paints_for_parts(parts: &[crate::pedlook::LookPart], table: &Table) -> Vec<UnderPaint> {
+/// Body skin zone (`229ac1bf` in the appearance library PSO) of a ped part
+/// drawable / slot:
+/// - `0`: head (`head`)
+/// - `1`: upper body (`body upper`, `nipples`, `hand_*`, `bodynipples*`)
+/// - `2`: lower body (`body lower`, `genitals`, `feet_*`, `bodygenitals*`)
+pub fn part_skin_zone(drawable: &str, slot: &str) -> Option<u8> {
+    if slot == "head" || crate::headskin::is_head(drawable) {
+        return Some(0);
+    }
+    let low = drawable.to_ascii_lowercase();
+    let word = crate::pedlook::item_word(&low);
+    if matches!(slot, "body upper" | "nipples") || word == "hand" || word.starts_with("bodynipples") {
+        return Some(1);
+    }
+    if matches!(slot, "body lower" | "genitals") || word == "feet" || word.starts_with("bodygenitals") {
+        return Some(2);
+    }
+    None
+}
+
+/// Resolve all active painted hair under-layers for an outfit's parts matching
+/// body `zone` (`0` = head, `1` = upper body, `2` = lower body).
+pub fn under_paints_for_zone(parts: &[crate::pedlook::LookPart], table: &Table, zone: u8) -> Vec<UnderPaint> {
     let mut out = Vec::new();
-    for p in parts.iter().filter(|p| p.strands && is_head_hair_slot(&p.slot)) {
+    for p in parts.iter().filter(|p| p.strands) {
+        if zone == 0 && !is_head_hair_slot(&p.slot) {
+            continue;
+        }
         let Some(set) = p.hair_preset.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok()) else { continue };
         let key = p
             .layer_set
@@ -538,6 +570,9 @@ pub fn under_paints_for_parts(parts: &[crate::pedlook::LookPart], table: &Table)
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .unwrap_or_else(|| crate::meta7a::joaat(p.drawable.to_ascii_lowercase().trim_end_matches("_full")));
         for l in table.under_layers(key) {
+            if l.zone != zone {
+                continue;
+            }
             // A preset with its flag set draws the skin's own colour: nothing to paint.
             let Some(pr) = table.slot_preset(set, l.slot).filter(|pr| !pr.flag) else { continue };
             out.push(UnderPaint {
@@ -549,6 +584,21 @@ pub fn under_paints_for_parts(parts: &[crate::pedlook::LookPart], table: &Table)
         }
     }
     out
+}
+
+/// Resolve all active painted hair under-layers across head (`0`), upper body
+/// (`1`), and lower body (`2`) zones.
+pub fn under_paints_for_all_zones(parts: &[crate::pedlook::LookPart], table: &Table) -> Vec<UnderPaint> {
+    let mut out = under_paints_for_zone(parts, table, 0);
+    out.extend(under_paints_for_zone(parts, table, 1));
+    out.extend(under_paints_for_zone(parts, table, 2));
+    out
+}
+
+/// Resolve all active painted head hair/brow/beard under-layers for an outfit's
+/// parts (excluding body-hair slots such as `chesthairfull` / `leghairfull`).
+pub fn under_paints_for_parts(parts: &[crate::pedlook::LookPart], table: &Table) -> Vec<UnderPaint> {
+    under_paints_for_zone(parts, table, 0)
 }
 
 /// Deterministic 64-bit FNV-1a fingerprint of a set of painted hair under-layers,
@@ -1041,6 +1091,7 @@ mod tests {
             slot_name: "hair".into(),
             layer: UnderLayer {
                 slot: 2,
+                zone: 0,
                 mask: 1,
                 direction: 2,
                 detail: 3,
@@ -1135,6 +1186,7 @@ mod tests {
             slot_name: "hair".into(),
             layer: UnderLayer {
                 slot: 2,
+                zone: 0,
                 mask: 1,
                 direction: 2,
                 detail: 3,
@@ -1171,5 +1223,98 @@ mod tests {
         for body in ["leghairfull", "chesthairfull", "genitalhairfull", "armpithairfull", "body hair", "bodyhair"] {
             assert!(!is_head_hair_slot(body), "expected body hair slot {body:?} excluded from head under-layers");
         }
+    }
+
+    #[test]
+    fn part_skin_zone_and_multi_zone_under_layers_route_cleanly() {
+        assert_eq!(part_skin_zone("cs_a_head_fr1_000_m", "head"), Some(0));
+        assert_eq!(part_skin_zone("hand_fr1_000_nude_cull", "body upper"), Some(1));
+        assert_eq!(part_skin_zone("bodynipplesgen_fr1_000_regular_ws00_full", "nipples"), Some(1));
+        assert_eq!(part_skin_zone("feet_fr1_000_nude_cull", "body lower"), Some(2));
+        assert_eq!(part_skin_zone("bodygenitalsgen_fr1_008_regular_ws00_full", "genitals"), Some(2));
+        assert_eq!(part_skin_zone("pantsjeans_fr1_000_full", "bottom"), None);
+
+        let f = field_name;
+        let tex = |n: &str| serde_json::json!({"enable": true, "name": n});
+        let make_layer = |id: u32, zone: u8, mask: &str| {
+            let mut o = serde_json::json!({ "name": id, "229ac1bf": zone });
+            o[f(crate::meta7a::joaat("mask"))] = tex(mask);
+            o[f(0x3395_c260)] = tex("0000000000000002");
+            o[f(0x3804_9c16)] = tex("0000000000000003");
+            o
+        };
+        let make_set = |id: u32, layer_id: u32, zone: u8| {
+            let mut s = serde_json::json!({ "name": id, "229ac1bf": zone });
+            s[f(0xc13c_74b5)] = serde_json::json!({"name": layer_id});
+            s
+        };
+        let doc = serde_json::json!({
+            "objects": {
+                "090e63b51e875c1c": [
+                    make_set(0x100, 0x10, 0),
+                    make_set(0x200, 0x20, 1),
+                    make_set(0x300, 0x30, 2),
+                ],
+                "9598b7e97fc56571": [
+                    make_layer(0x10, 0, "0000000000000010"),
+                    make_layer(0x20, 1, "0000000000000020"),
+                    make_layer(0x30, 2, "0000000000000030"),
+                ],
+                "2c87fd416f03dd54": [{
+                    "name": 0x999u32,
+                    "143a8221": 0xff10_0c0au32,
+                    "88466a37": 0xff05_0403u32,
+                    "e7dff641": false,
+                }]
+            }
+        });
+        let mut t = Table::default();
+        t.add(&doc);
+        assert_eq!(t.under_layers(0x100)[0].zone, 0);
+        assert_eq!(t.under_layers(0x200)[0].zone, 1);
+        assert_eq!(t.under_layers(0x300)[0].zone, 2);
+
+        let mk_part = |slot: &str, ls: &str| crate::pedlook::LookPart {
+            slot: slot.into(),
+            drawable: format!("{slot}_test_full"),
+            item: String::new(),
+            strands: true,
+            guid: None,
+            tint: None,
+            colour: None,
+            colour_tag: None,
+            hair_preset: Some("00000999".into()),
+            layer_set: Some(ls.into()),
+            preset: None,
+            preset_colours: vec![],
+            tex_remap: vec![],
+            skins: vec![],
+            decorations: vec![],
+            skin_tone: None,
+            skin_overlays: vec![],
+            found_by: "test",
+            category: None,
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            hair_state: None,
+            skin_from: None,
+            state_guids: vec![],
+        };
+        let parts = vec![
+            mk_part("hair", "00000100"),
+            mk_part("chesthairfull", "00000200"),
+            mk_part("body hair", "00000300"),
+        ];
+        let z0 = under_paints_for_zone(&parts, &t, 0);
+        let z1 = under_paints_for_zone(&parts, &t, 1);
+        let z2 = under_paints_for_zone(&parts, &t, 2);
+        assert_eq!(z0.len(), 1);
+        assert_eq!(z0[0].layer.mask, 0x10);
+        assert_eq!(z1.len(), 1);
+        assert_eq!(z1[0].layer.mask, 0x20);
+        assert_eq!(z2.len(), 1);
+        assert_eq!(z2[0].layer.mask, 0x30);
+        assert_eq!(under_paints_for_all_zones(&parts, &t).len(), 3);
     }
 }

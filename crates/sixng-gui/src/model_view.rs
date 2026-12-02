@@ -460,8 +460,12 @@ pub struct PartFx {
     /// the outfit bakes into the colour texture (`peddeco` names).
     pub decorations: Vec<u32>,
     /// The outfit's skin tone (`peddeco::SKIN_TONE_TAG` name; 0: none),
-    /// which head makeup starts from.
+    /// which head makeup and Mode 4/5 skin-overlay chromophore shifts start from.
     pub skin_tone: u32,
+    /// Body skin zone (`0` = head, `1` = upper body + nipples, `2` = lower body + genitals).
+    pub skin_zone: Option<u8>,
+    /// Retail ped skin overlays (`skinoverlay`) to bake onto this part's skin.
+    pub skin_overlays: Vec<sixng_core::skinoverlay::OverlayLayer>,
 }
 
 /// The strand count rule of a piece from its hair LOD preset (a record of the parsed presets) and the first
@@ -478,8 +482,9 @@ fn strand_lod(lp: &serde_json::Value, ramp: &sixng_core::hairtone::ParamRamp, co
 
 pub use sixng_core::hairtone::UnderPaint;
 
-/// Paints the hair layers into the head's colour texture using
-/// [`sixng_core::hairtone::bake_under_rgba`]; returns how many were painted.
+/// Paints the hair layers into a skin part's colour texture (head scalp/brows
+/// or upper/lower body hair) using [`sixng_core::hairtone::bake_under_rgba`];
+/// returns how many were painted.
 fn bake_under(m: &mut glb::Model, layers: &[UnderPaint], game: &Path) -> usize {
     if layers.is_empty() {
         return 0;
@@ -487,14 +492,25 @@ fn bake_under(m: &mut glb::Model, layers: &[UnderPaint], game: &Path) -> usize {
     let Ok(sets) = glb::uv_sets(&m.path) else { return 0 };
     let mut done = 0;
     for (k, (uv, idx)) in sets.iter().enumerate() {
-        let Some(ii) = m.meshes.get(k).and_then(|me| me.material).and_then(|mi| m.materials.get(mi)).and_then(|mt| mt.base) else { continue };
+        let Some((ii, base_uv, uv1_vec)) = m.meshes.get(k).and_then(|me| {
+            let mt = m.materials.get(me.material?)?;
+            let uv1 = (mt.base_uv == 1).then(|| me.verts.iter().map(|v| v.uv1).collect::<Vec<[f32; 2]>>());
+            Some((mt.base?, mt.base_uv, uv1))
+        }) else {
+            continue;
+        };
         let img = &mut m.images[ii];
         if img.bc.is_some() || img.mips.is_empty() {
             continue;
         }
+        let uv_base: &[[f32; 2]] = if base_uv == 1 {
+            uv1_vec.as_deref().unwrap_or(&uv[0])
+        } else {
+            &uv[0]
+        };
         let (w, h, srgb) = (img.mips[0].0 as usize, img.mips[0].1 as usize, img.srgb);
         let mut px = std::mem::take(&mut img.mips[0].2);
-        let painted = sixng_core::hairtone::bake_under_rgba(&mut px, None, w, h, srgb, &uv[0], &uv[1], &uv[2], idx, layers, game);
+        let painted = sixng_core::hairtone::bake_under_rgba(&mut px, None, w, h, srgb, uv_base, &uv[1], &uv[2], idx, layers, game);
         if painted > 0 {
             for l in layers {
                 img.key += &format!("#under{:016x}:{:?}:{:?}", l.layer.mask, l.a.map(|c| (c * 255.0) as u8), l.b.map(|c| (c * 255.0) as u8));
@@ -502,6 +518,60 @@ fn bake_under(m: &mut glb::Model, layers: &[UnderPaint], game: &Path) -> usize {
             done += painted;
         }
         img.mips = glb::mip_chain(w as u32, h as u32, px);
+    }
+    done
+}
+
+/// Paints retail ped skin overlays (areolae/nipples, genital pigmentation,
+/// freckles, moles, scars) into a skin part's colour (and optional normal)
+/// texture using [`sixng_core::skinoverlay::bake_rgba`].
+fn bake_skin_overlays(m: &mut glb::Model, layers: &[sixng_core::skinoverlay::OverlayLayer], skin_tone: u32, game: &Path) -> usize {
+    if layers.is_empty() {
+        return 0;
+    }
+    let Ok(sets) = glb::uv_sets(&m.path) else { return 0 };
+    let base_chromo = sixng_core::skinoverlay::get(game)
+        .map(|t| t.chromophore((skin_tone != 0).then_some(skin_tone)))
+        .unwrap_or(sixng_core::skinoverlay::DEFAULT_CHROMOPHORE);
+    let fp = sixng_core::skinoverlay::fingerprint(layers, base_chromo) as u32;
+    let mut done = 0;
+    for (k, (uv, idx)) in sets.iter().enumerate() {
+        let Some((ii, ni, base_uv, uv1_vec)) = m.meshes.get(k).and_then(|me| {
+            let mt = m.materials.get(me.material?)?;
+            let uv1 = (mt.base_uv == 1).then(|| me.verts.iter().map(|v| v.uv1).collect::<Vec<[f32; 2]>>());
+            Some((mt.base?, mt.normal, mt.base_uv, uv1))
+        }) else {
+            continue;
+        };
+        if m.images[ii].bc.is_some() || m.images[ii].mips.is_empty() {
+            continue;
+        }
+        let uv_base: &[[f32; 2]] = if base_uv == 1 {
+            uv1_vec.as_deref().unwrap_or(&uv[0])
+        } else {
+            &uv[0]
+        };
+        let (w, h, srgb) = (m.images[ii].mips[0].0 as usize, m.images[ii].mips[0].1 as usize, m.images[ii].srgb);
+        let mut px = std::mem::take(&mut m.images[ii].mips[0].2);
+        let norm_idx = ni.filter(|&n| base_uv == 0 && n != ii && m.images[n].bc.is_none() && !m.images[n].mips.is_empty());
+        let mut norm_buf = norm_idx.map(|n| {
+            let (nw, nh) = (m.images[n].mips[0].0 as usize, m.images[n].mips[0].1 as usize);
+            let raw = std::mem::take(&mut m.images[n].mips[0].2);
+            (n, nw, nh, raw.clone(), raw)
+        });
+        let ntarget = norm_buf.as_mut().map(|(_, nw, nh, _, cur)| sixng_core::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
+        let painted = sixng_core::skinoverlay::bake_rgba(&mut px, ntarget, w, h, srgb, uv_base, &uv[1], idx, layers, base_chromo, game);
+        if painted > 0 {
+            m.images[ii].key += &format!("#skinov{fp:08x}");
+            done += painted;
+        }
+        m.images[ii].mips = glb::mip_chain(w as u32, h as u32, px);
+        if let Some((n, nw, nh, orig_n, cur_n)) = norm_buf {
+            if cur_n != orig_n {
+                m.images[n].key += &format!("#skinov{fp:08x}");
+            }
+            m.images[n].mips = glb::mip_chain(nw as u32, nh as u32, cur_n);
+        }
     }
     done
 }
@@ -7968,8 +8038,13 @@ fn load_parts(
                     if colour_part(&mut m, f, game, cache) {
                         coloured += 1;
                     }
+                    if !f.skin_overlays.is_empty() {
+                        bake_skin_overlays(&mut m, &f.skin_overlays, f.skin_tone, game);
+                    }
                     if f.head {
                         tone = neck_tone(&m);
+                    }
+                    if !f.under.is_empty() {
                         bake_under(&mut m, &f.under, game);
                     }
                     if !f.head && !f.body && !f.decorations.is_empty() {
@@ -10371,7 +10446,15 @@ fn load_query_sel(
                                 };
                                 info.notes.push(format!("Body skin ({}): approximate. The outfit data read here names no body set for this character, so the skin is {why}.", p.slot));
                             }
-                            fx.insert(e.off, PartFx { tint: p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows[0]))).filter(|t| t.1 != 255), colour: p.colour.map(|c| [c[1], c[2], c[3]]), tag: p.colour_tag, subs: p.preset_colours.clone(), preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()), head: p.slot == "head", body, insert: sixng_core::pedlook::is_skin_insert(&p.slot), skeletal: body || matches!(p.slot.as_str(), "head" | "eyes" | "teeth" | "teeth accessory"), covers: matches!(p.slot.as_str(), "top" | "outer" | "bottom" | "full" | "feet" | "gloves"), layer: match p.slot.as_str() { "outer" => 2, "top" | "bottom" | "full" => 1, _ => 0 }, heel: p.slot == "feet" && p.drawable.split('_').any(|t| matches!(t, "sh" | "mh" | "hh")), region_layer: p.layer.as_deref().and_then(|l| u32::from_str_radix(l, 16).ok()).unwrap_or(match p.slot.as_str() { "body upper" => 0xb4d9_d470, "body lower" => 0xe062_2b84, _ => 0 }), hides: p.hides.iter().filter_map(|(l, m)| Some((u32::from_str_radix(l, 16).ok()?, m.clone()))).collect(), hides_sub: p.hides_sub.iter().filter_map(|(l, k, m)| Some((u32::from_str_radix(l, 16).ok()?, *k, m.clone()))).collect(), under: Vec::new(), decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(), skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0), skins: if p.slot == "head" || body { p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect() } else { Vec::new() } });
+                            let skin_zone = sixng_core::hairtone::part_skin_zone(&p.drawable, &p.slot);
+                            let skin_overlays = if std::env::var("SIXNG_NO_SKIN_OVERLAYS").is_err() && !p.skin_overlays.is_empty() {
+                                sixng_core::skinoverlay::get(&ws.game)
+                                    .map(|ov_tab| sixng_core::skinoverlay::layers_for_presets(ov_tab, &p.skin_overlays, skin_zone))
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            fx.insert(e.off, PartFx { tint: p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows[0]))).filter(|t| t.1 != 255), colour: p.colour.map(|c| [c[1], c[2], c[3]]), tag: p.colour_tag, subs: p.preset_colours.clone(), preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()), head: p.slot == "head", body, insert: sixng_core::pedlook::is_skin_insert(&p.slot), skeletal: body || matches!(p.slot.as_str(), "head" | "eyes" | "teeth" | "teeth accessory"), covers: matches!(p.slot.as_str(), "top" | "outer" | "bottom" | "full" | "feet" | "gloves"), layer: match p.slot.as_str() { "outer" => 2, "top" | "bottom" | "full" => 1, _ => 0 }, heel: p.slot == "feet" && p.drawable.split('_').any(|t| matches!(t, "sh" | "mh" | "hh")), region_layer: p.layer.as_deref().and_then(|l| u32::from_str_radix(l, 16).ok()).unwrap_or(match p.slot.as_str() { "body upper" => 0xb4d9_d470, "body lower" => 0xe062_2b84, _ => 0 }), hides: p.hides.iter().filter_map(|(l, m)| Some((u32::from_str_radix(l, 16).ok()?, m.clone()))).collect(), hides_sub: p.hides_sub.iter().filter_map(|(l, k, m)| Some((u32::from_str_radix(l, 16).ok()?, *k, m.clone()))).collect(), under: Vec::new(), decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(), skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0), skin_zone, skin_overlays, skins: if p.slot == "head" || body { p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect() } else { Vec::new() } });
                         }
                     }
                 }
@@ -10393,6 +10476,7 @@ fn load_query_sel(
                         }
                         fx.entry(e.off).or_insert_with(|| PartFx {
                             head: p.slot == "head",
+                            skin_zone: (p.slot == "head").then_some(0),
                             skeletal: true,
                             skins: if p.slot == "head" {
                                 p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect()
@@ -10403,30 +10487,22 @@ fn load_query_sel(
                         });
                     }
                 }
-                // The painted hair of the head skin: the layers of each hair and brow item's layer set (its tag 023e5a2f
-                // along the item's chain, often but not always the placeholder's name; the name where the tag is
-                // missing), slot i coloured by preset i of the item's colour preset set (its
-                // tag f7b14eb8). That the game's per-character entry is filled from these two tags is read from the data,
-                // not from its code. SIXNG_NO_UNDER=1 leaves the layers out.
+                // The painted hair of the skin (zone 0 head scalp/brows/beard,
+                // zone 1 upper body hair, zone 2 lower body/genital hair):
+                // SIXNG_NO_UNDER=1 leaves the layers out.
                 if std::env::var("SIXNG_NO_UNDER").is_err() {
-                    let table = sixng_core::hairtone::Table::load_or_build(&ws).ok();
-                    let mut under = Vec::new();
-                    for (slot, drawable, _) in &info.strands {
-                        if !sixng_core::hairtone::is_head_hair_slot(slot) {
-                            continue;
+                    if let Ok(t) = sixng_core::hairtone::Table::load_or_build(&ws) {
+                        let all_under = sixng_core::hairtone::under_paints_for_all_zones(&look.outfits[k].parts, &t);
+                        if !all_under.is_empty() {
+                            let head_n = all_under.iter().filter(|u| u.layer.zone == 0).count();
+                            let body_n = all_under.len() - head_n;
+                            info.notes.push(format!("Painted hair on skin: {} head layer(s), {} body layer(s), drawn as the game's skin shader does (density from the mask, colour from the item's two-colour preset).", head_n, body_n));
+                            for f in fx.values_mut() {
+                                if let Some(z) = f.skin_zone {
+                                    f.under = all_under.iter().filter(|u| u.layer.zone == z).cloned().collect();
+                                }
+                            }
                         }
-                        let Some(t) = table.as_ref() else { continue };
-                        let Some(set) = info.strand_presets.iter().find(|p| p.0 == *slot).map(|p| p.1) else { continue };
-                        let key = info.strand_layer_sets.iter().find(|p| p.0 == *slot).map(|p| p.1).unwrap_or_else(|| sixng_core::meta7a::joaat(drawable.to_ascii_lowercase().trim_end_matches("_full")));
-                        for l in t.under_layers(key) {
-                            // a preset with its flag set draws the skin's own colour: nothing to paint
-                            let Some(p) = t.slot_preset(set, l.slot).filter(|p| !p.flag) else { continue };
-                            under.push(UnderPaint { slot_name: slot.clone(), layer: l.clone(), a: p.a.map(|x| x as f32 / 255.0), b: p.b.map(|x| x as f32 / 255.0) });
-                        }
-                    }
-                    if !under.is_empty() {
-                        info.notes.push(format!("Painted hair on the head skin: {} layer(s) of the hair and brow items, drawn as the game's head shader does (density from the mask, colour from the item's two-colour preset). Left out: the layers' normal maps and material values.", under.len()));
-                        fx.values_mut().filter(|f| f.head).for_each(|f| f.under = under.clone());
                     }
                 }
                 if let Some(p) = sixng_core::pedtint::palettes(&ws.game).ok().and_then(|ps| ps.get(&0x1e64_f584)) {

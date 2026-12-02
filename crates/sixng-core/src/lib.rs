@@ -42,6 +42,7 @@ pub mod pedpose;
 pub mod pedskel;
 pub mod bodyshape;
 pub mod headskin;
+pub mod skinoverlay;
 pub mod skinspec;
 pub mod batches;
 pub mod drawable;
