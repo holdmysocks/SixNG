@@ -596,6 +596,401 @@ pub fn parts_grooms(
     Ok(out)
 }
 
+/// Extract the 3-character head rig class (e.g. `"fr1"`, `"mr1"`, `"fb1"`,
+/// `"mb1"`, `"fo1"`, `"mo1"`, `"mi1"`, `"mk1"`, `"fc1"`, `"mc1"`) from a head
+/// drawable name like `cs_char_head_fr1_cau_000_m_full` or
+/// `head_mr1_afr_017_m_full`.
+pub fn head_rig_class(head_name: &str) -> Option<String> {
+    let lo = head_name.to_ascii_lowercase();
+    let rest = if let Some((_, r)) = lo.split_once("_head_") {
+        r
+    } else if let Some(r) = lo.strip_prefix("head_") {
+        r
+    } else {
+        return None;
+    };
+    let rest = rest.strip_prefix("base_").unwrap_or(rest);
+    let tok = rest.split('_').next()?;
+    let b = tok.as_bytes();
+    (b.len() == 3
+        && matches!(b[0], b'f' | b'm')
+        && b[1].is_ascii_alphabetic()
+        && b[2].is_ascii_digit())
+    .then(|| tok.to_string())
+}
+
+/// True when `placeholder` is a shared generic rig groom (e.g.
+/// `browsflat_fr1_000_short_m_full`, `lashescat_fr1_001_full`, generic
+/// `beard*_mr1_*` / `hair*_fr1_*`) authored on the rig's canonical base head
+/// rather than sculpted specifically for `head_name` / `character_prefix`.
+pub fn is_shared_rig_groom(placeholder: &str, head_name: &str, character_prefix: &str) -> bool {
+    let head_lo = head_name.to_ascii_lowercase();
+    if head_lo.contains("_base_000_") || head_lo.contains("_head_base_") {
+        return false;
+    }
+    let Some(class) = head_rig_class(&head_lo) else {
+        return false;
+    };
+    let ph_lo = placeholder.to_ascii_lowercase();
+    if !ph_lo.contains(&format!("_{class}_")) {
+        return false;
+    }
+    // Character-specific or head-owner-specific grooms are already sculpted to their head.
+    if let Some((owner, _)) = head_lo.split_once("_head_") {
+        if !owner.is_empty() && ph_lo.starts_with(&format!("{owner}_")) {
+            return false;
+        }
+    }
+    let cp_lo = character_prefix.to_ascii_lowercase();
+    if !cp_lo.is_empty() && ph_lo.starts_with(&format!("{cp_lo}_")) {
+        return false;
+    }
+    matches!(
+        crate::pedlook::slot_of(&ph_lo).as_str(),
+        "hair" | "brows" | "lashes" | "beard"
+    )
+}
+
+#[derive(Clone, Copy)]
+struct MatchedHeadTri {
+    base: [glam::Vec3; 3],
+    target: [glam::Vec3; 3],
+    rot: glam::Mat3,
+}
+
+/// Base-head -> sculpted-head triangle surface deformer for shared generic
+/// `fr1`/`mr1`/... facial & scalp grooms (`brows*`, `lashes*`, `beard*`, shared
+/// `hair*`). Transports every guide strand from its closest triangle + tangent
+/// frame on the rig's canonical base head (`head_<class>_base_000_*_full` /
+/// `a_head_base_<class>_cau_000_m*`) onto the exact corresponding triangle on
+/// the character's sculpted head (matched via `(UV0, UV2)` vertex
+/// correspondence in RAGE Z-up metres).
+pub struct HeadConform {
+    cell: f32,
+    tris: Vec<MatchedHeadTri>,
+    grid: std::collections::HashMap<(i32, i32, i32), Vec<usize>>,
+}
+
+impl HeadConform {
+    /// Build a deformer directly from decoded RAGE Z-up meshes
+    /// `(positions, indices, uv0, uv2)` of the base head and target head.
+    pub fn from_meshes(
+        base_pos: &[[f32; 3]],
+        base_idx: &[u32],
+        base_uv0: &[[f32; 2]],
+        base_uv2: Option<&[[f32; 2]]>,
+        target_pos: &[[f32; 3]],
+        target_uv0: &[[f32; 2]],
+        target_uv2: Option<&[[f32; 2]]>,
+    ) -> Option<Self> {
+        if base_pos.is_empty() || base_idx.len() < 3 || base_uv0.len() != base_pos.len() || target_uv0.len() != target_pos.len() {
+            return None;
+        }
+        let use_uv2 = base_uv2.is_some_and(|u| u.len() == base_pos.len())
+            && target_uv2.is_some_and(|u| u.len() == target_pos.len());
+        let uv_key = |u0: [f32; 2], u2: [f32; 2], scale: f32| -> (i32, i32, i32, i32) {
+            (
+                (u0[0] * scale).round() as i32,
+                (u0[1] * scale).round() as i32,
+                if use_uv2 { (u2[0] * scale).round() as i32 } else { 0 },
+                if use_uv2 { (u2[1] * scale).round() as i32 } else { 0 },
+            )
+        };
+        let mut tmap_fine: std::collections::HashMap<(i32, i32, i32, i32), Vec<usize>> = Default::default();
+        let mut tmap_coarse: std::collections::HashMap<(i32, i32, i32, i32), Vec<usize>> = Default::default();
+        for ti in 0..target_pos.len() {
+            let u0 = target_uv0[ti];
+            let u2 = target_uv2.map_or([0.0, 0.0], |u| u[ti]);
+            tmap_fine.entry(uv_key(u0, u2, 1e4)).or_default().push(ti);
+            tmap_coarse.entry(uv_key(u0, u2, 1e3)).or_default().push(ti);
+        }
+        let dist2 = |a: [f32; 3], b: [f32; 3]| {
+            (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+        };
+        let mut b_to_t: Vec<Option<usize>> = Vec::with_capacity(base_pos.len());
+        let mut matched = 0usize;
+        for bi in 0..base_pos.len() {
+            let u0 = base_uv0[bi];
+            let u2 = base_uv2.map_or([0.0, 0.0], |u| u[bi]);
+            let cands = tmap_fine
+                .get(&uv_key(u0, u2, 1e4))
+                .or_else(|| tmap_coarse.get(&uv_key(u0, u2, 1e3)));
+            let best = cands.and_then(|cs| {
+                cs.iter()
+                    .copied()
+                    .min_by(|&a, &b| dist2(base_pos[bi], target_pos[a]).total_cmp(&dist2(base_pos[bi], target_pos[b])))
+                    .filter(|&ti| dist2(base_pos[bi], target_pos[ti]) < 0.05 * 0.05)
+            });
+            if best.is_some() {
+                matched += 1;
+            }
+            b_to_t.push(best);
+        }
+        if matched * 20 < base_pos.len() * 19 {
+            // Require >= 95% vertex correspondence so incompatible meshes are never warped.
+            return None;
+        }
+
+        let tri_frame = |a: glam::Vec3, b: glam::Vec3, c: glam::Vec3| -> Option<glam::Mat3> {
+            let e1 = b - a;
+            let e2 = c - a;
+            let n_raw = e1.cross(e2);
+            if e1.length_squared() < 1e-12 || n_raw.length_squared() < 1e-14 {
+                return None;
+            }
+            let t = e1.normalize();
+            let n = n_raw.normalize();
+            let bi = n.cross(t);
+            Some(glam::Mat3::from_cols(t, bi, n))
+        };
+
+        let cell = 0.02f32;
+        let mut tris = Vec::with_capacity(base_idx.len() / 3);
+        let mut grid: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = Default::default();
+        for tri in base_idx.chunks_exact(3) {
+            let (b0, b1, b2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (Some(Some(t0)), Some(Some(t1)), Some(Some(t2))) =
+                (b_to_t.get(b0).copied(), b_to_t.get(b1).copied(), b_to_t.get(b2).copied())
+            else {
+                continue;
+            };
+            let base = [
+                glam::Vec3::from_array(base_pos[b0]),
+                glam::Vec3::from_array(base_pos[b1]),
+                glam::Vec3::from_array(base_pos[b2]),
+            ];
+            let target = [
+                glam::Vec3::from_array(target_pos[t0]),
+                glam::Vec3::from_array(target_pos[t1]),
+                glam::Vec3::from_array(target_pos[t2]),
+            ];
+            let rot = match (tri_frame(base[0], base[1], base[2]), tri_frame(target[0], target[1], target[2])) {
+                (Some(fb), Some(ft)) => {
+                    let r = ft * fb.transpose();
+                    if r.determinant() > 0.5 { r } else { glam::Mat3::IDENTITY }
+                }
+                _ => glam::Mat3::IDENTITY,
+            };
+            let idx = tris.len();
+            tris.push(MatchedHeadTri { base, target, rot });
+            let lo = base[0].min(base[1]).min(base[2]);
+            let hi = base[0].max(base[1]).max(base[2]);
+            let (x0, x1) = ((lo.x / cell).floor() as i32, (hi.x / cell).floor() as i32);
+            let (y0, y1) = ((lo.y / cell).floor() as i32, (hi.y / cell).floor() as i32);
+            let (z0, z1) = ((lo.z / cell).floor() as i32, (hi.z / cell).floor() as i32);
+            for cx in x0..=x1 {
+                for cy in y0..=y1 {
+                    for cz in z0..=z1 {
+                        grid.entry((cx, cy, cz)).or_default().push(idx);
+                    }
+                }
+            }
+        }
+        (!tris.is_empty()).then_some(Self { cell, tris, grid })
+    }
+
+    /// Build a deformer directly from `packs.rpf` by locating the canonical
+    /// base head for `target_head_name`'s rig class (`head_<class>_base_000_*_full`
+    /// or `a_head_base_<class>_cau_000_m*`) and matching it to `target_entry`.
+    pub fn from_archive(
+        a: &crate::game::ArchiveInfo,
+        entries: &[crate::scan::Entry],
+        target_entry: &crate::scan::Entry,
+        target_head_name: &str,
+    ) -> Option<Self> {
+        let head_lo = target_head_name.to_ascii_lowercase();
+        if head_lo.contains("_base_000_") || head_lo.contains("_head_base_") {
+            return None;
+        }
+        let class = head_rig_class(&head_lo)?;
+        let pfx1 = format!("head_{class}_base_000_");
+        let pfx2 = format!("a_head_base_{class}_cau_000_");
+        let pick_lod0 = |pred: &dyn Fn(&str) -> bool| -> Option<&crate::scan::Entry> {
+            entries
+                .iter()
+                .filter(|e| e.rtype.as_deref() == Some("dr"))
+                .filter(|e| {
+                    e.name.as_deref().is_some_and(|n| {
+                        let nl = n.to_ascii_lowercase();
+                        !nl.contains("eye") && !nl.contains("tattoo") && pred(&nl)
+                    })
+                })
+                .max_by_key(|e| e.usize)
+        };
+        let base_entry = pick_lod0(&|nl| nl.starts_with(&pfx1) && nl.ends_with("_full"))
+            .or_else(|| pick_lod0(&|nl| nl.starts_with(&pfx1)))
+            .or_else(|| pick_lod0(&|nl| nl.starts_with(&pfx2)))?;
+        if base_entry.off == target_entry.off {
+            return None;
+        }
+        let decode_primary = |e: &crate::scan::Entry| -> Option<(Vec<[f32; 3]>, Vec<u32>, Vec<[f32; 2]>, Option<Vec<[f32; 2]>>)> {
+            let r = crate::resource::Resource::load(&a.path, e).ok()?;
+            let bufs = crate::drawable::find_buffers(&r);
+            let geoms = crate::drawable::find_geometries(&r, &bufs);
+            let slice = |i: usize| {
+                let b = &bufs[i];
+                let end = (b.gfx_off + b.bytes).min(r.gfx.len() as u64) as usize;
+                &r.gfx[(b.gfx_off as usize).min(end)..end]
+            };
+            geoms
+                .iter()
+                .filter_map(|g| {
+                    let h = bufs[g.vertex_buffer].mesh_blob.as_ref()?;
+                    let m = crate::drawable::decode_mesh(slice(g.vertex_buffer), h, slice(g.index_buffer));
+                    let uv0 = m.uvs.first()?.1.clone();
+                    if uv0.len() != m.positions.len() || m.indices.len() < 3 {
+                        return None;
+                    }
+                    let uv2 = m.uvs.get(2).map(|u| u.1.clone()).filter(|u| u.len() == m.positions.len());
+                    Some((m.positions, m.indices, uv0, uv2))
+                })
+                .max_by_key(|m| m.0.len())
+        };
+        let (bp, bi, bu0, bu2) = decode_primary(base_entry)?;
+        let (tp, _, tu0, tu2) = decode_primary(target_entry)?;
+        Self::from_meshes(&bp, &bi, &bu0, bu2.as_deref(), &tp, &tu0, tu2.as_deref())
+    }
+
+    fn nearest_tri(&self, p: glam::Vec3) -> Option<(usize, [f32; 3], glam::Vec3, f32)> {
+        let cx = (p.x / self.cell).floor() as i32;
+        let cy = (p.y / self.cell).floor() as i32;
+        let cz = (p.z / self.cell).floor() as i32;
+        let mut best: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
+        let consider = |ti: usize, best: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>| {
+            let t = &self.tris[ti];
+            let (bary, q, d2) = closest_point_on_tri(p, t.base[0], t.base[1], t.base[2]);
+            if best.is_none_or(|b| d2 < b.3) {
+                *best = Some((ti, bary, q, d2));
+            }
+        };
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = self.grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &ti in list {
+                            consider(ti, &mut best);
+                        }
+                    }
+                }
+            }
+        }
+        if best.is_none() {
+            for ti in 0..self.tris.len() {
+                consider(ti, &mut best);
+            }
+        }
+        best
+    }
+
+    /// Deform all guide strands of `g` from the canonical base head onto the
+    /// sculpted target head. Returns `true` if applied, or `false` if the
+    /// groom's guide roots are too far from the base head (> 15 mm median).
+    pub fn conform_groom(&self, g: &mut Groom) -> bool {
+        let k = g.points_per_strand;
+        if k == 0 || g.strands == 0 || g.points.len() < g.strands * k {
+            return false;
+        }
+        let mut hits: Vec<(usize, [f32; 3], glam::Vec3, f32)> = Vec::with_capacity(g.strands);
+        let mut dists_sq: Vec<f32> = Vec::with_capacity(g.strands);
+        for s in 0..g.strands {
+            let r = glam::Vec3::from_array(g.points[s * k]);
+            let Some(h) = self.nearest_tri(r) else {
+                return false;
+            };
+            dists_sq.push(h.3);
+            hits.push(h);
+        }
+        dists_sq.sort_by(|a, b| a.total_cmp(b));
+        let med_d2 = dists_sq[dists_sq.len() / 2];
+        if med_d2 > 0.015 * 0.015 {
+            return false;
+        }
+
+        let mut rmin = [f32::INFINITY; 3];
+        let mut rmax = [f32::NEG_INFINITY; 3];
+        let mut shift_sum = glam::Vec3::ZERO;
+        for (s, &(ti, bary, p_base, _)) in hits.iter().enumerate() {
+            let tri = &self.tris[ti];
+            let p_target = tri.target[0] * bary[0] + tri.target[1] * bary[1] + tri.target[2] * bary[2];
+            let rot = tri.rot;
+            let base_i = s * k;
+            let r_old = glam::Vec3::from_array(g.points[base_i]);
+            let r_new = p_target + rot * (r_old - p_base);
+            shift_sum += r_new - r_old;
+            for j in 0..k {
+                let q = glam::Vec3::from_array(g.points[base_i + j]);
+                g.points[base_i + j] = (p_target + rot * (q - p_base)).to_array();
+            }
+            let rn = g.points[base_i];
+            for axis in 0..3 {
+                rmin[axis] = rmin[axis].min(rn[axis]);
+                rmax[axis] = rmax[axis].max(rn[axis]);
+            }
+        }
+        if rmin[0].is_finite() {
+            g.root_box = [rmin, rmax];
+            if let Some(gb) = g.group_box.as_mut() {
+                let avg = (shift_sum / g.strands as f32).to_array();
+                for corner in gb.iter_mut() {
+                    for axis in 0..3 {
+                        corner[axis] += avg[axis];
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Closest point on triangle `(a, b, c)` to `p` (Ericson §5.1.5), returning
+/// `(barycentric [u, v, w], closest_point, squared_distance)`.
+fn closest_point_on_tri(p: glam::Vec3, a: glam::Vec3, b: glam::Vec3, c: glam::Vec3) -> ([f32; 3], glam::Vec3, f32) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ([1.0, 0.0, 0.0], a, (p - a).length_squared());
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return ([0.0, 1.0, 0.0], b, (p - b).length_squared());
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let q = a + ab * v;
+        return ([1.0 - v, v, 0.0], q, (p - q).length_squared());
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return ([0.0, 0.0, 1.0], c, (p - c).length_squared());
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let q = a + ac * w;
+        return ([1.0 - w, 0.0, w], q, (p - q).length_squared());
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let q = b + (c - b) * w;
+        return ([0.0, 1.0 - w, w], q, (p - q).length_squared());
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = 1.0 - v - w;
+    let q = a + ab * v + ac * w;
+    ([u, v, w], q, (p - q).length_squared())
+}
+
 /// Replace any pieces in `base` whose slot (case-insensitive) appears in
 /// `overrides`, then append `overrides`. Keeps non-overridden slots (such as
 /// `brows` and `lashes`) intact when overriding `hair` or `beard`.
@@ -1468,5 +1863,73 @@ mod tests {
         let head_ue = glb_origin_offset_cm(&glb, "head", AbcSpace::Ue).unwrap();
         assert!((head_ue[0]).abs() < 1e-4 && (head_ue[1] + 2.0).abs() < 1e-3 && (head_ue[2] + 66.0).abs() < 1e-3, "{head_ue:?}");
         assert!(glb_origin_offset_cm(&glb, "bogus", AbcSpace::Ue).is_err());
+    }
+
+    #[test]
+    fn head_conform_warps_shared_rig_grooms_and_skips_character_specific_ones() {
+        assert_eq!(head_rig_class("cs_char_head_fr1_cau_000_m_full").as_deref(), Some("fr1"));
+        assert_eq!(head_rig_class("head_mr1_afr_017_m_full").as_deref(), Some("mr1"));
+        assert_eq!(head_rig_class("a_head_base_fb1_cau_000_m_full").as_deref(), Some("fb1"));
+        assert_eq!(head_rig_class("crm_bear_head_00"), None);
+
+        assert!(is_shared_rig_groom("browsflat_fr1_000_short_m_full", "cs_char_head_fr1_cau_000_m_full", "cs_char"));
+        assert!(is_shared_rig_groom("lashescat_fr1_001_full", "cs_char_head_fr1_cau_000_m_full", "cs_char"));
+        assert!(!is_shared_rig_groom("cs_char_hairbun_fr1_000_straight_l06_non_sm_m_full", "cs_char_head_fr1_cau_000_m_full", "cs_char"));
+        assert!(!is_shared_rig_groom("player_story000_01_browsflat_mr1_000_medium_m_full", "player_story000_01_head_mr1_cau_000_m", "cs_story"));
+        assert!(!is_shared_rig_groom("browsflat_fr1_000_short_m_full", "head_fr1_base_000_m_full", "head_fr1"));
+
+        // Base brow quad shifted +4 mm in X and -2 mm in Z on target head (with permuted vertex order!)
+        let base_pos = [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.02, 0.0, 0.02], [0.0, 0.0, 0.02]];
+        let base_idx = [0u32, 1, 2, 0, 2, 3];
+        let base_uv0 = [[0.1, 0.1], [0.2, 0.1], [0.2, 0.2], [0.1, 0.2]];
+        let base_uv2 = [[0.3, 0.3], [0.4, 0.3], [0.4, 0.4], [0.3, 0.4]];
+        let shift = [0.004f32, -0.001, -0.002];
+        // Permute target vertex order to prove (UV0, UV2) correspondence works across reordered buffers.
+        let perm = [2usize, 0, 3, 1];
+        let target_pos: Vec<[f32; 3]> = perm.iter().map(|&i| [base_pos[i][0] + shift[0], base_pos[i][1] + shift[1], base_pos[i][2] + shift[2]]).collect();
+        let target_uv0: Vec<[f32; 2]> = perm.iter().map(|&i| base_uv0[i]).collect();
+        let target_uv2: Vec<[f32; 2]> = perm.iter().map(|&i| base_uv2[i]).collect();
+
+        let hc = HeadConform::from_meshes(&base_pos, &base_idx, &base_uv0, Some(&base_uv2), &target_pos, &target_uv0, Some(&target_uv2)).unwrap();
+        let mut g = Groom {
+            tint_weight: 1.0,
+            strands: 1,
+            points_per_strand: 2,
+            points: vec![[0.01, -0.0005, 0.01], [0.01, -0.0055, 0.01]],
+            w: vec![0.0; 2],
+            roots: vec![],
+            lengths: vec![],
+            root_uv: vec![[0.35, 0.35]],
+            bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
+            root_box: [[0.01, -0.0005, 0.01]; 2],
+            group_box: None,
+            tri_counts: vec![],
+            width: 0.0002,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 0,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 0,
+            guide_tri: vec![],
+            twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        assert!(hc.conform_groom(&mut g));
+        assert!((g.points[0][0] - (0.01 + shift[0])).abs() < 1e-5);
+        assert!((g.points[0][1] - (-0.0005 + shift[1])).abs() < 1e-5);
+        assert!((g.points[0][2] - (0.01 + shift[2])).abs() < 1e-5);
+        assert!((g.points[1][1] - (-0.0055 + shift[1])).abs() < 1e-5);
     }
 }

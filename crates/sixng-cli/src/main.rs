@@ -2992,9 +2992,26 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     let hat = model.as_deref().and_then(|b| sixng_core::hairexport::hat_shell(b, &hats));
                     // the body's colliders (human body/garment bounds or animal root fragment bounds)
                     let colliders = model.as_deref().filter(|_| o.settle).and_then(|b| sixng_core::hairexport::character_colliders(&a, &ix.entries, b, &hats));
+                    // Base-head -> sculpted-head deformer for shared generic rig grooms (brows, lashes, beard, shared hair)
+                    let head_conform: Option<(String, sixng_core::hairexport::HeadConform)> = if animal {
+                        None
+                    } else {
+                        sel.iter()
+                            .copied()
+                            .find(|e| e.name.as_deref().is_some_and(sixng_core::headskin::is_head))
+                            .and_then(|e| {
+                                let hn = e.name.clone()?;
+                                let hc = sixng_core::hairexport::HeadConform::from_archive(&a, &ix.entries, e, &hn)?;
+                                Some((hn, hc))
+                            })
+                    };
                     for (slot, placeholder, grooms, confidence) in &pieces {
                         for off in grooms {
-                            let g = sixng_core::groom::load(&a, &ix.entries, *off)?;
+                            let mut g = sixng_core::groom::load(&a, &ix.entries, *off)?;
+                            let conformed = head_conform
+                                .as_ref()
+                                .filter(|(hn, _)| sixng_core::hairexport::is_shared_rig_groom(placeholder, hn, &prefix))
+                                .is_some_and(|(_, hc)| hc.conform_groom(&mut g));
                             let mut bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
                             let is_head_hair = matches!(slot.to_ascii_lowercase().as_str(), "hair" | "brows" | "lashes" | "beard")
                                 || bones.iter().any(|b| b.to_ascii_lowercase().ends_with("_head"));
@@ -3005,6 +3022,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             }
                             let name = format!("{}_{off:x}", slot.replace(' ', "_"));
                             let mut ex = json!({"slot": slot, "placeholder": placeholder, "groom": format!("{off:x}"), "bones": bones});
+                            if conformed {
+                                ex["head_conformed"] = json!(true);
+                            }
                             let uv_set = sixng_core::hairexport::tag_uv_set(&g, head.as_ref(), &mut ex);
                             let (colour, pset, params) = if animal {
                                 sixng_core::hairexport::animal_fur_sets(asset_sets, placeholder, tables.as_ref())
@@ -3058,6 +3078,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             sum["slot"] = json!(slot);
                             sum["placeholder"] = json!(placeholder);
                             sum["confidence"] = json!(confidence);
+                            if conformed {
+                                sum["head_conformed"] = json!(true);
+                            }
                             rows.push(sum);
                             prims.extend(p);
                         }

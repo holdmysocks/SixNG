@@ -2282,6 +2282,27 @@ pub fn export_grooms_with_abc_opts(
     abc: Option<crate::alembic::AbcOptions>,
     progress: crate::export::Progress,
 ) -> Result<(usize, usize)> {
+    export_grooms_with_conform(a, all, only, out, roots, ribbons, full, head, abc, None, progress)
+}
+
+/// Like [`export_grooms_with_abc_opts`], with an optional per-groom hook
+/// (`conform(entry_offset, &mut groom) -> bool`) applied immediately after
+/// decoding (used to conform shared generic rig grooms onto sculpted character
+/// heads before growing strands or exporting `.glb` / `.abc`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn export_grooms_with_conform(
+    a: &crate::game::ArchiveInfo,
+    all: &[crate::scan::Entry],
+    only: &[u64],
+    out: &std::path::Path,
+    roots: bool,
+    ribbons: Option<f32>,
+    full: Option<f32>,
+    head: Option<&crate::hairexport::HeadUvs>,
+    abc: Option<crate::alembic::AbcOptions>,
+    conform: Option<&(dyn Fn(u64, &mut Groom) -> bool + Sync)>,
+    progress: crate::export::Progress,
+) -> Result<(usize, usize)> {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     // the cached list when there is a work folder (reading it anew takes minutes)
@@ -2302,19 +2323,22 @@ pub fn export_grooms_with_abc_opts(
             let d = done.fetch_add(1, Ordering::Relaxed) + 1;
             progress(&info.id, d, total);
             let e = by_off.get(&info.off)?;
-            let g = match Resource::load(&a.path, e).map_err(|x| x.to_string()).and_then(|r| parse(&r).map_err(|x| x.to_string())) {
+            let mut g = match Resource::load(&a.path, e).map_err(|x| x.to_string()).and_then(|r| parse(&r).map_err(|x| x.to_string())) {
                 Ok(g) => g,
                 Err(msg) => {
                     errors.fetch_add(1, Ordering::Relaxed);
                     return Some((e.off, serde_json::json!({"id": info.id, "error": msg}).to_string(), false));
                 }
             };
+            let conformed = conform.is_some_and(|f| f(e.off, &mut g));
             let name = format!("groom_{:x}", e.off);
-            let extras = serde_json::json!({"source": e.id, "strands": g.strands, "points_per_strand": g.points_per_strand, "bones": info.bones, "category": info.category, "chain": info.chain, "lod": info.lod,
+            let mut extras = serde_json::json!({"source": e.id, "strands": g.strands, "points_per_strand": g.points_per_strand, "bones": info.bones, "category": info.category, "chain": info.chain, "lod": info.lod,
                 "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y)"});
+            if conformed {
+                extras["head_conformed"] = serde_json::json!(true);
+            }
             // the full strand set, where the groom stores what to grow
             let coat = full.filter(|_| g.stored_strands() > 0).map(|share| g.coat(share));
-            let mut extras = extras;
             if let Some(c) = &coat {
                 extras["full_strands"] = serde_json::json!({"written": c.guides.len(), "stored": c.stored,
                     "note": "strands grown between the guides from the stored per-triangle counts (barycentric blend of three guides); noise and curl follow the first style group; clumping is not decoded"});

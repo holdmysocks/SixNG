@@ -1880,6 +1880,27 @@ impl ModelView {
                 }
             }
         }
+        // Active character head drawable + per-groom placeholder map so shared generic
+        // rig grooms (brows, lashes, beard, shared hair) conform from the rig's canonical
+        // base head onto the character's sculpted head mesh in the live viewer too.
+        let head_target: Option<(u64, String, String)> = self.loaded.as_ref().and_then(|l| {
+            let head_opt = l.parts.iter().find(|o| l.selected.contains(&o.off) && sixng_core::headskin::is_head(&o.name))?;
+            let prefix = l
+                .base
+                .split_once("#outfit:")
+                .map(|(_, r)| r.split('#').next().unwrap_or(r))
+                .unwrap_or("")
+                .to_string();
+            Some((head_opt.off, head_opt.name.clone(), prefix))
+        });
+        let mut groom_placeholder: HashMap<u64, String> = HashMap::new();
+        if let Some(lk) = self.loaded.as_ref().and_then(|l| l.look.as_ref()) {
+            for h in &lk.hair {
+                for &g in &h.grooms {
+                    groom_placeholder.entry(g).or_insert_with(|| h.placeholder.clone());
+                }
+            }
+        }
         // the coat: automatic fur (coloured from the skin) and hand-picked
         // grooms (one colour)
         let coat_on = self.hair.full_coat;
@@ -1952,11 +1973,21 @@ impl ModelView {
                 if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("strand tables: {:?}, LOD presets {}", strand_data.as_ref().map(|d| d.counts()), lod_presets.as_ref().and_then(|v| v.as_object()).map_or(0, |m| m.len())); }
                 // research: SIXNG_NO_STRANDS=1 draws no strand pieces (to see the skin under them)
                 let grooms: Vec<(u64, sixng_core::groom::Groom)> = sel.iter().filter(|_| std::env::var("SIXNG_NO_STRANDS").is_err()).map(|&off| sixng_core::groom::load(&a, &ix.entries, off).map(|g| (off, g))).collect::<anyhow::Result<_>>()?;
+                let head_conform: Option<(String, String, sixng_core::hairexport::HeadConform)> = head_target.as_ref().and_then(|(hoff, hname, pfx)| {
+                    let e = ix.entries.iter().find(|e| e.off == *hoff)?;
+                    let hc = sixng_core::hairexport::HeadConform::from_archive(&a, &ix.entries, e, hname)?;
+                    Some((hname.clone(), pfx.clone(), hc))
+                });
                 let stored: usize = grooms.iter().map(|g| g.1.stored_strands()).sum();
                 let share = density * (COAT_STRANDS as f32 / stored.max(1) as f32).min(1.0);
                 let mut drawn = 0;
                 let mut out = Vec::new();
                 for (off, mut g) in grooms {
+                    if let (Some((hname, pfx, hc)), Some(ph)) = (&head_conform, groom_placeholder.get(&off)) {
+                        if sixng_core::hairexport::is_shared_rig_groom(ph, hname, pfx) {
+                            hc.conform_groom(&mut g);
+                        }
+                    }
                     // Capture stored bind-pose guides before static settling so live XPBD
                     // physics keeps exact rest targets while starting from the settled pose.
                     let rest_pts = g.points.clone();
@@ -2301,6 +2332,29 @@ impl ModelView {
         let full = self.hair.export_full.then_some(self.hair.density.clamp(0.05, 1.0));
         let abc = self.hair.export_abc;
         let (shown, cache): (Vec<u64>, PathBuf) = (self.loaded.as_ref().map_or_else(Vec::new, |l| l.selected.clone()), self.cache_dir());
+        let head_target: Option<(u64, String, String)> = self.loaded.as_ref().and_then(|l| {
+            let head_off = l.selected.iter().copied().find(|off| {
+                l.parts.iter().any(|p| p.off == *off && sixng_core::headskin::is_head(&p.name))
+            })?;
+            let head_name = l.parts.iter().find(|p| p.off == head_off)?.name.clone();
+            let char_prefix = l.source.split_whitespace().next().unwrap_or("")
+                .rsplit([':', '#', '/'])
+                .find(|s| !s.is_empty() && !s.starts_with("look="))
+                .unwrap_or("")
+                .to_string();
+            Some((head_off, head_name, char_prefix))
+        });
+        let groom_placeholder: std::collections::HashMap<u64, String> = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.look.as_ref())
+            .map(|look| {
+                look.hair
+                    .iter()
+                    .flat_map(|h| h.grooms.iter().map(|&off| (off, h.placeholder.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
         // a folder per model, so an earlier `sixng grooms` export and its index stay as they are
         let model: String = self.loaded.as_ref().map_or("grooms", |l| l.source.split_whitespace().next().unwrap_or("").rsplit([':', '#', '/']).find(|s| !s.is_empty() && !s.starts_with("look=")).unwrap_or("grooms")).chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let out = self.hair_export_dir(&model);
@@ -2315,7 +2369,33 @@ impl ModelView {
                     .filter(|e| e.name.as_deref().is_some_and(sixng_core::headskin::is_head))
                     .find_map(|e| std::fs::read(cache.join("models").join(sixng_core::game::index_stem(&a.id)).join(export::export_base_name(e)).join("model.glb")).ok())
                     .and_then(|b| sixng_core::hairexport::head_from_glb(&b));
-                let (written, errors) = sixng_core::groom::export_grooms_with_abc(&a, &ix.entries, &sel, &out, false, None, full, head.as_ref(), abc, sixng_core::export::no_progress())?;
+                let head_conform: Option<(String, String, sixng_core::hairexport::HeadConform)> =
+                    head_target.as_ref().and_then(|(hoff, hname, pfx)| {
+                        let e = ix.entries.iter().find(|e| e.off == *hoff)?;
+                        let hc = sixng_core::hairexport::HeadConform::from_archive(&a, &ix.entries, e, hname)?;
+                        Some((hname.clone(), pfx.clone(), hc))
+                    });
+                let conform_hook = |off: u64, g: &mut sixng_core::groom::Groom| -> bool {
+                    if let (Some((hname, pfx, hc)), Some(ph)) = (&head_conform, groom_placeholder.get(&off)) {
+                        if sixng_core::hairexport::is_shared_rig_groom(ph, hname, pfx) {
+                            return hc.conform_groom(g);
+                        }
+                    }
+                    false
+                };
+                let (written, errors) = sixng_core::groom::export_grooms_with_conform(
+                    &a,
+                    &ix.entries,
+                    &sel,
+                    &out,
+                    false,
+                    None,
+                    full,
+                    head.as_ref(),
+                    abc.then(sixng_core::alembic::AbcOptions::default),
+                    head_conform.as_ref().map(|_| &conform_hook as &(dyn Fn(u64, &mut sixng_core::groom::Groom) -> bool + Sync)),
+                    sixng_core::export::no_progress(),
+                )?;
                 let dir = out.join("grooms").join("packs");
                 Ok(format!("{written} groom(s) written to {}{}{}{}", dir.display(), if full.is_some() { " with the full strand set and a growth.json each" } else { " (guide strands)" }, if abc { " + UE5 Groom .abc" } else { "" }, if errors > 0 { format!("; {errors} failed") } else { String::new() }))
             })()
