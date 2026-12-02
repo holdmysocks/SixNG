@@ -23,14 +23,23 @@ class TestBlenderHairCurvesHelpers(unittest.TestCase):
         self.assertFalse(bhc.is_skin_mesh_name("cs_vicki_head_fr1_cau_000_m_eyes_full/geom00_0"))
         self.assertFalse(bhc.is_skin_mesh_name("Icosphere"))
 
-    def test_human_head_hair_stays_bone_parented_native_and_simple(self):
+    def test_scalp_hair_stays_bone_parented_while_facial_hair_uses_surface_deform(self):
         native_arm = {"SKEL_Spine3", "SKEL_Head", "BM_Head", "EarRig_L_Top"}
         simple_arm = {"SKEL_Spine3", "SKEL_Head"}
-        for slot in ("hair", "brows", "lashes", "beard"):
-            ex = {"slot": slot, "bones": ["EarRig_L_Top", "SKEL_Head"]}
-            self.assertFalse(bhc.is_surface_deform_piece(ex, ["EarRig_L_Top", "SKEL_Head"], native_arm))
-            self.assertEqual(bhc.pick_bone_name(ex, native_arm), "BM_Head")
-            self.assertEqual(bhc.pick_bone_name(ex, simple_arm), "SKEL_Head")
+        # Scalp hair stays rigidly parented to BM_Head / SKEL_Head
+        scalp = {"slot": "hair", "bones": ["EarRig_L_Top", "SKEL_Head"]}
+        self.assertFalse(bhc.is_surface_deform_piece(scalp, ["EarRig_L_Top", "SKEL_Head"], native_arm))
+        self.assertEqual(bhc.pick_bone_name(scalp, native_arm), "BM_Head")
+        self.assertEqual(bhc.pick_bone_name(scalp, simple_arm), "SKEL_Head")
+
+        # Facial hair (brows, lashes, beard) uses Deform Curves on Surface so
+        # head shape keys (blinking, brow expressions, jaw open) deform strands.
+        for slot in ("brows", "lashes", "beard"):
+            ex = {"slot": slot, "bones": ["BM_Head"]}
+            self.assertTrue(bhc.is_surface_deform_piece(ex, ["BM_Head"], native_arm))
+            self.assertTrue(bhc.is_surface_deform_piece(ex, [], set()))
+            self.assertIsNone(bhc.pick_bone_name(ex, native_arm))
+            self.assertIsNone(bhc.pick_bone_name(ex, simple_arm))
 
     def test_animal_fur_and_human_body_hair_use_surface_deform(self):
         bear_arm = {"SKEL_Pelvis", "SKEL_Spine2", "SKEL_Head", "SKEL_L_UpperArm_REV", "SKEL_L_Thigh"}

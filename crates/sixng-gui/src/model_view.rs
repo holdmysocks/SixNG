@@ -1338,7 +1338,252 @@ impl LiveHairPiece {
     }
 }
 
-type HairBuildResult = Result<(Vec<(glb::Model, Option<LiveHairPiece>)>, Option<Arc<serde_json::Value>>), String>;
+/// Orthonormal tangent frame `[e1, n x e1, n]` for a triangle `(a, b, c)`, or
+/// `None` if the triangle is degenerate.
+fn facial_tri_frame(a: glam::Vec3, b: glam::Vec3, c: glam::Vec3) -> Option<(glam::Mat3, glam::Vec3)> {
+    let e1 = b - a;
+    let e2 = c - a;
+    let n = e1.cross(e2);
+    let nl = n.length();
+    let e1l = e1.length();
+    if nl <= 1e-12 || e1l <= 1e-12 {
+        return None;
+    }
+    let u = e1 / e1l;
+    let n_hat = n / nl;
+    let v = n_hat.cross(u);
+    Some((glam::Mat3::from_cols(u, v, n_hat), n_hat))
+}
+
+/// Closest point on triangle `(a, b, c)` to `p` (Ericson §5.1.5), returning
+/// `(barycentric [u, v, w], closest_point, squared_distance)`.
+fn facial_closest_tri(p: glam::Vec3, a: glam::Vec3, b: glam::Vec3, c: glam::Vec3) -> ([f32; 3], glam::Vec3, f32) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ([1.0, 0.0, 0.0], a, (p - a).length_squared());
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return ([0.0, 1.0, 0.0], b, (p - b).length_squared());
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let q = a + ab * v;
+        return ([1.0 - v, v, 0.0], q, (p - q).length_squared());
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return ([0.0, 0.0, 1.0], c, (p - c).length_squared());
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let q = a + ac * w;
+        return ([1.0 - w, 0.0, w], q, (p - q).length_squared());
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let q = b + (c - b) * w;
+        return ([0.0, 1.0 - w, w], q, (p - q).length_squared());
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = 1.0 - v - w;
+    let q = a * u + b * v + c * w;
+    ([u, v, w], q, (p - q).length_squared())
+}
+
+/// Per-strand surface binding of a facial groom piece (`brows`, `lashes`, `beard`)
+/// to the morphable head mesh so live expression shape keys (`face_*`) and animated
+/// facial clips deform facial strands cleanly with the eyelids, brow ridge, cheeks,
+/// and jaw.
+struct FacialHairBind {
+    head_mesh: usize,
+    head_shape_inv: glam::Mat4,
+    verts_per_strand: usize,
+    base_verts: Vec<glb::Vertex>,
+    out_verts: Vec<glb::Vertex>,
+    /// Per strand: `(tri_indices, bary, p_rest, base_frame_transpose)`.
+    strands: Vec<([u32; 3], [f32; 3], glam::Vec3, glam::Mat3)>,
+    dirty: bool,
+}
+
+impl FacialHairBind {
+    fn build(
+        head_mesh: usize,
+        me: &glb::Mesh,
+        head_shape_inv: glam::Mat4,
+        base_verts: Vec<glb::Vertex>,
+        verts_per_strand: usize,
+    ) -> Option<Self> {
+        if verts_per_strand < 4 || base_verts.len() < verts_per_strand || base_verts.len() % verts_per_strand != 0 || me.indices.len() < 3 {
+            return None;
+        }
+        let rest_pos: Vec<glam::Vec3> = me
+            .verts
+            .iter()
+            .map(|v| head_shape_inv.transform_point3(glam::Vec3::from_array(v.pos)))
+            .collect();
+        let cell = 0.012f32;
+        let mut tris: Vec<([u32; 3], [glam::Vec3; 3], glam::Vec3, glam::Mat3)> = Vec::with_capacity(me.indices.len() / 3);
+        let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        for c in me.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (c[0] as usize, c[1] as usize, c[2] as usize);
+            if i0 >= rest_pos.len() || i1 >= rest_pos.len() || i2 >= rest_pos.len() {
+                continue;
+            }
+            let (a, b, d) = (rest_pos[i0], rest_pos[i1], rest_pos[i2]);
+            let Some((frame, n_hat)) = facial_tri_frame(a, b, d) else {
+                continue;
+            };
+            let idx = tris.len();
+            tris.push(([c[0], c[1], c[2]], [a, b, d], n_hat, frame.transpose()));
+            let lo = a.min(b).min(d);
+            let hi = a.max(b).max(d);
+            let (x0, x1) = ((lo.x / cell).floor() as i32, (hi.x / cell).floor() as i32);
+            let (y0, y1) = ((lo.y / cell).floor() as i32, (hi.y / cell).floor() as i32);
+            let (z0, z1) = ((lo.z / cell).floor() as i32, (hi.z / cell).floor() as i32);
+            for cx in x0..=x1 {
+                for cy in y0..=y1 {
+                    for cz in z0..=z1 {
+                        grid.entry((cx, cy, cz)).or_default().push(idx);
+                    }
+                }
+            }
+        }
+        if tris.is_empty() {
+            return None;
+        }
+        let n_strands = base_verts.len() / verts_per_strand;
+        let mut strands = Vec::with_capacity(n_strands);
+        let mut dists_sq = Vec::with_capacity(n_strands);
+        for s in 0..n_strands {
+            let b0 = s * verts_per_strand;
+            let p0 = (glam::Vec3::from_array(base_verts[b0].pos) + glam::Vec3::from_array(base_verts[b0 + 1].pos)) * 0.5;
+            let p1 = (glam::Vec3::from_array(base_verts[b0 + 2].pos) + glam::Vec3::from_array(base_verts[b0 + 3].pos)) * 0.5;
+            let dir = {
+                let d = p1 - p0;
+                if d.length_squared() > 1e-10 {
+                    Some(d.normalize())
+                } else {
+                    let t = glam::Vec3::new(base_verts[b0].tan[0], base_verts[b0].tan[1], base_verts[b0].tan[2]);
+                    (t.length_squared() > 1e-10).then(|| t.normalize())
+                }
+            };
+            let cx = (p0.x / cell).floor() as i32;
+            let cy = (p0.y / cell).floor() as i32;
+            let cz = (p0.z / cell).floor() as i32;
+            let mut best_any: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
+            let mut best_fwd: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
+            let consider = |ti: usize,
+                            best_any: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>,
+                            best_fwd: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>| {
+                let (_, pts, n_hat, _) = tris[ti];
+                let (bary, q, d2) = facial_closest_tri(p0, pts[0], pts[1], pts[2]);
+                if best_any.is_none_or(|b| d2 < b.3) {
+                    *best_any = Some((ti, bary, q, d2));
+                }
+                if let Some(d_hat) = dir {
+                    if n_hat.dot(d_hat) >= -0.25 && best_fwd.is_none_or(|b| d2 < b.3) {
+                        *best_fwd = Some((ti, bary, q, d2));
+                    }
+                }
+            };
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            for &ti in list {
+                                consider(ti, &mut best_any, &mut best_fwd);
+                            }
+                        }
+                    }
+                }
+            }
+            if best_any.is_none() {
+                for ti in 0..tris.len() {
+                    consider(ti, &mut best_any, &mut best_fwd);
+                }
+            }
+            // Outward-normal eyelid tiebreak: prefer a front-facing triangle consistent
+            // with strand growth direction when within 5 mm of the root and 2 mm of the
+            // unconstrained hit so eyelashes do not snap to interior eyelid sockets.
+            let hit = match (best_fwd, best_any) {
+                (Some(f), Some(a)) if f.3 <= 0.005 * 0.005 && f.3.sqrt() <= a.3.sqrt() + 0.002 => f,
+                (_, Some(a)) => a,
+                _ => return None,
+            };
+            let (tri_v, _, _, frame_t) = tris[hit.0];
+            dists_sq.push(hit.3);
+            strands.push((tri_v, hit.1, hit.2, frame_t));
+        }
+        dists_sq.sort_by(|a, b| a.total_cmp(b));
+        if dists_sq[dists_sq.len() / 2] > 0.015 * 0.015 {
+            return None;
+        }
+        let out_verts = base_verts.clone();
+        Some(Self { head_mesh, head_shape_inv, verts_per_strand, base_verts, out_verts, strands, dirty: false })
+    }
+
+    fn apply(&mut self, morphed_head: &[glb::Vertex]) -> &[glb::Vertex] {
+        let hs = self.head_shape_inv;
+        let vps = self.verts_per_strand;
+        for (s, &(tri_v, bary, p_rest, base_frame_t)) in self.strands.iter().enumerate() {
+            let (i0, i1, i2) = (tri_v[0] as usize, tri_v[1] as usize, tri_v[2] as usize);
+            if i0 >= morphed_head.len() || i1 >= morphed_head.len() || i2 >= morphed_head.len() {
+                continue;
+            }
+            let a = hs.transform_point3(glam::Vec3::from_array(morphed_head[i0].pos));
+            let b = hs.transform_point3(glam::Vec3::from_array(morphed_head[i1].pos));
+            let c = hs.transform_point3(glam::Vec3::from_array(morphed_head[i2].pos));
+            let p_target = a * bary[0] + b * bary[1] + c * bary[2];
+            let rot = facial_tri_frame(a, b, c)
+                .map(|(f_t, _)| f_t * base_frame_t)
+                .unwrap_or(glam::Mat3::IDENTITY);
+            let start = s * vps;
+            for j in start..start + vps {
+                let bv = &self.base_verts[j];
+                let dv = &mut self.out_verts[j];
+                let q = glam::Vec3::from_array(bv.pos);
+                dv.pos = (p_target + rot * (q - p_rest)).to_array();
+                let n = rot * glam::Vec3::from_array(bv.nrm);
+                let nl = n.length();
+                dv.nrm = if nl > 1e-6 { (n / nl).to_array() } else { bv.nrm };
+                let t = rot * glam::Vec3::new(bv.tan[0], bv.tan[1], bv.tan[2]);
+                let tl = t.length();
+                let tn = if tl > 1e-6 { t / tl } else { glam::Vec3::new(bv.tan[0], bv.tan[1], bv.tan[2]) };
+                dv.tan = [tn.x, tn.y, tn.z, bv.tan[3]];
+            }
+        }
+        &self.out_verts
+    }
+}
+
+/// Primary morphable head skin mesh index in `model.meshes` (prefers meshes with
+/// `face_*` shape keys, skipping teeth and picking the largest head skin mesh).
+fn primary_morphed_head_mesh(model: &glb::Model) -> Option<usize> {
+    let has_face = |me: &glb::Mesh| me.morphs.iter().any(|x| x.0.starts_with("face_"));
+    model
+        .meshes
+        .iter()
+        .enumerate()
+        .filter(|(_, me)| has_face(me) && !me.name.to_ascii_lowercase().contains("teeth"))
+        .max_by_key(|(_, me)| (sixng_core::headskin::is_head(&me.name), me.verts.len()))
+        .map(|(i, _)| i)
+}
+
+type HairBuildResult = Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usize)>, Option<Arc<serde_json::Value>>), String>;
 
 /// Strand hair / fur shown with the model: grooms picked from the packs
 /// catalog (no groom-to-ped link is stored), drawn as crossed ribbons.
@@ -1379,6 +1624,8 @@ pub struct Hair {
     loading: bool,
     gpu: Vec<GpuModel>,
     sims: Vec<Option<LiveHairPiece>>,
+    facial_binds: Vec<Option<FacialHairBind>>,
+    facial_expr_dirty: bool,
     pub status: String,
     /// Real-time hair & fur physics controls.
     pub physics_on: bool,
@@ -1456,6 +1703,8 @@ impl Default for Hair {
             loading: false,
             gpu: Vec::new(),
             sims: Vec::new(),
+            facial_binds: Vec::new(),
+            facial_expr_dirty: false,
             status: String::new(),
             physics_on: false,
             physics_context: sixng_core::hairsim::HairContextKind::Dry,
@@ -1810,15 +2059,44 @@ impl ModelView {
                     if let Some(note) = ren.load_hair_luts(rs, std::path::Path::new(&self.game)) {
                         eprintln!("[hair] {note}");
                     }
-                    let total_tris: usize = built.iter().map(|(m, _)| m.triangles).sum();
+                    let total_tris: usize = built.iter().map(|(m, _, _, _)| m.triangles).sum();
+                    let head_bind_target: Option<(usize, &glb::Mesh, glam::Mat4)> = self.loaded.as_ref().and_then(|l| {
+                        let hi = primary_morphed_head_mesh(&l.model)?;
+                        let head_shape = l.model.extras["head_shape"]
+                            .as_array()
+                            .filter(|a| a.len() == 16)
+                            .map(|a| {
+                                let mut c = [0f32; 16];
+                                c.iter_mut().zip(a).for_each(|(c, v)| *c = v.as_f64().unwrap_or(0.0) as f32);
+                                glam::Mat4::from_cols_array(&c)
+                            })
+                            .unwrap_or(glam::Mat4::IDENTITY);
+                        Some((hi, &l.model.meshes[hi], head_shape.inverse()))
+                    });
                     let mut gpus = Vec::with_capacity(built.len());
                     let mut sims = Vec::with_capacity(built.len());
-                    for (m, sim) in built {
+                    let mut facial_binds = Vec::with_capacity(built.len());
+                    for (m, sim, off, verts_per_strand) in built {
+                        let bind = head_bind_target.and_then(|(hi, hme, hs_inv)| {
+                            if m.meshes.len() != 1 || verts_per_strand == 0 {
+                                return None;
+                            }
+                            let slot = self.hair.slot_of.get(&off).map(|s| s.as_str()).unwrap_or("");
+                            let is_facial = matches!(slot, "brows" | "lashes" | "beard")
+                                || (slot.is_empty() && m.meshes[0].verts.len() / verts_per_strand <= 4_000);
+                            if !is_facial {
+                                return None;
+                            }
+                            FacialHairBind::build(hi, hme, hs_inv, m.meshes[0].verts.clone(), verts_per_strand)
+                        });
                         gpus.push(ren.upload(rs, &m, &[]));
                         sims.push(sim);
+                        facial_binds.push(bind);
                     }
                     self.hair.gpu = gpus;
                     self.hair.sims = sims;
+                    self.hair.facial_binds = facial_binds;
+                    self.hair.facial_expr_dirty = true;
                     if tables.is_some() {
                         self.hair.tables = tables;
                     }
@@ -1839,6 +2117,8 @@ impl ModelView {
                     eprintln!("[hair] {e}");
                     self.hair.gpu.clear();
                     self.hair.sims.clear();
+                    self.hair.facial_binds.clear();
+                    self.hair.facial_expr_dirty = false;
                     self.hair.sim_steps_done = 0;
                     self.hair.physics_was_on = false;
                     self.hair_head.invalidate();
@@ -1854,6 +2134,8 @@ impl ModelView {
         if self.hair.selected.is_empty() {
             self.hair.gpu.clear();
             self.hair.sims.clear();
+            self.hair.facial_binds.clear();
+            self.hair.facial_expr_dirty = false;
             self.hair.sim_steps_done = 0;
             self.hair.physics_was_on = false;
             self.hair_head.invalidate();
@@ -1950,7 +2232,7 @@ impl ModelView {
         let fur_sets: Option<(u32, u32)> = std::env::var("SIXNG_FUR_SETS").ok().and_then(|s| s.split_once(',').map(|(c, p)| (joaat(&c.to_ascii_lowercase()), joaat(&p.to_ascii_lowercase()))));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<(Vec<(glb::Model, Option<LiveHairPiece>)>, Option<Arc<serde_json::Value>>)> {
+            let r = (|| -> anyhow::Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usize)>, Option<Arc<serde_json::Value>>)> {
                 let (a, ix) = index_for(&ws, "packs", &idx)?;
                 std::fs::create_dir_all(&dir)?;
                 // the game's tables (unless given by file); without them the hair keeps its stored preset colours
@@ -2230,7 +2512,12 @@ impl ModelView {
                     } else {
                         None
                     };
-                    out.push((gm, live_piece));
+                    let verts_per_strand = if let Some(coat) = built_coat.as_ref() {
+                        coat.k * 2
+                    } else {
+                        g.points_per_strand * 4
+                    };
+                    out.push((gm, live_piece, off, verts_per_strand));
                 }
                 *note.lock().unwrap() = if coat_on && stored > 0 { format!("coat: {drawn} of the {stored} stored strands drawn") } else { String::new() };
                 Ok((out, game_tables.map(Arc::new)))
@@ -4417,6 +4704,8 @@ impl ModelView {
                     }
                 }
                 // the morph targets of the new meshes, all at 0 (as uploaded)
+                self.hair.facial_binds.clear();
+                self.hair.facial_expr_dirty = false;
                 self.expr.clear();
                 for me in &l.model.meshes {
                     for (n, _) in &me.morphs {
@@ -6669,7 +6958,8 @@ impl ModelView {
             }
         }
         let weights: Vec<f32> = effective_expr.iter().map(|e| e.1).collect();
-        if weights != self.expr_shown {
+        let expr_changed = weights != self.expr_shown;
+        if expr_changed {
             if let (Some(l), Some(g)) = (&self.loaded, &self.gpu) {
                 for (k, me) in l.model.meshes.iter().enumerate().filter(|m| !m.1.morphs.is_empty()) {
                     ren.write_vertices(rs, g, k, &morph_vertices(me, &effective_expr));
@@ -6695,6 +6985,35 @@ impl ModelView {
             && self.hair.show
             && !self.hair.gpu.is_empty()
             && self.hair.sims.iter().any(|s| s.is_some());
+        if (expr_changed || self.hair.facial_expr_dirty) && !self.hair.facial_binds.is_empty() {
+            let any_nonzero = effective_expr.iter().any(|(_, w)| w.abs() > 1e-6);
+            if !any_nonzero {
+                for (i, bind_opt) in self.hair.facial_binds.iter_mut().enumerate() {
+                    if let (Some(bind), Some(g)) = (bind_opt.as_mut(), self.hair.gpu.get(i)) {
+                        if bind.dirty && !(has_live_sims && self.hair.sims.get(i).is_some_and(|s| s.is_some())) {
+                            ren.write_vertices(rs, g, 0, &bind.base_verts);
+                            bind.dirty = false;
+                        }
+                    }
+                }
+            } else if let Some(l) = &self.loaded {
+                let mut morphed_cache: HashMap<usize, Vec<glb::Vertex>> = HashMap::new();
+                for (i, bind_opt) in self.hair.facial_binds.iter_mut().enumerate() {
+                    if has_live_sims && self.hair.sims.get(i).is_some_and(|s| s.is_some()) {
+                        continue;
+                    }
+                    let (Some(bind), Some(g)) = (bind_opt.as_mut(), self.hair.gpu.get(i)) else { continue };
+                    let Some(head_me) = l.model.meshes.get(bind.head_mesh) else { continue };
+                    let morphed = morphed_cache
+                        .entry(bind.head_mesh)
+                        .or_insert_with(|| morph_vertices(head_me, &effective_expr));
+                    let verts = bind.apply(morphed);
+                    ren.write_vertices(rs, g, 0, verts);
+                    bind.dirty = true;
+                }
+            }
+            self.hair.facial_expr_dirty = false;
+        }
         if has_live_sims {
             let n_joints = self.loaded.as_ref().map_or(skin.len(), |l| l.model.joints.len()).max(skin.len()).max(1);
             let mut skin_for_hair: Vec<Mat4> = if skin.is_empty() {
@@ -6805,6 +7124,7 @@ impl ModelView {
                 }
                 self.hair.physics_was_on = false;
                 self.hair.last_step = None;
+                self.hair.facial_expr_dirty = true;
                 self.hair_head.invalidate();
             }
             // an animal's fur is bound to its skin and takes the same joint
@@ -14289,5 +14609,79 @@ mod vehicle_lamp_tests {
         assert!(mv.weather.is_empty());
         assert!(!mv.game_sky);
         assert!((mv.look.bloom - 0.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn facial_hair_bind_tracks_morphed_eyelid_and_prefers_outward_surface() {
+        use super::{morph_vertices, FacialHairBind};
+        let mk_v = |pos: [f32; 3], nrm: [f32; 3], tan: [f32; 4]| crate::glb::Vertex {
+            pos,
+            nrm,
+            tan,
+            uv0: [0.0, 0.0],
+            uv1: [0.0, 0.0],
+            col: [255; 4],
+            joints: [0; 4],
+            weights: [0; 4],
+            tint: [255; 4],
+            zone: [0; 4],
+            uv23: [0; 4],
+        };
+        // Two triangles stacked 1.5 mm apart at Z = 0:
+        // tri 0 (outer eyelid): normal +Z, at Z = 0.0015; moves -0.01 in Y and pitches downward when closed.
+        // tri 1 (inner socket): normal -Z, at Z = 0.0000 (closer to root at Z = 0.0005, but back-facing!).
+        let verts = vec![
+            // outer eyelid (CCW from +Z)
+            mk_v([0.0, 0.0, 0.0015], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
+            mk_v([0.02, 0.0, 0.0015], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
+            mk_v([0.0, 0.02, 0.0015], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]),
+            // inner eyelid socket (CW from +Z -> normal -Z), static
+            mk_v([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0, 1.0]),
+            mk_v([0.0, 0.02, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0, 1.0]),
+            mk_v([0.02, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0, 1.0]),
+        ];
+        // Eyelid close: shift outer triangle down -10 mm in Y and tilt top edge forward (+Z) by +10 mm
+        // (rotating the triangle's normal downward around +X).
+        let delta = vec![
+            [0.0, -0.01, 0.0],
+            [0.0, -0.01, 0.0],
+            [0.0, -0.01 - 0.02 + 0.0, 0.02], // top vertex rotates 90 deg forward: (0,0.02,0.0015) -> (0,-0.01,0.0215)
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let head = crate::glb::Mesh {
+            name: "head_test_full".into(),
+            verts,
+            indices: vec![0, 1, 2, 3, 4, 5],
+            material: Some(0),
+            skinned: false,
+            has_tangents: true,
+            uv_sets: 1,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: vec![("face_020_l_eyelid_close".into(), delta)],
+        };
+        // One eyelash strand (k=2 points, 4 ribbon vertices) rooted at (0.005, 0.005, 0.0005),
+        // growing outward in +Z to (0.005, 0.005, 0.0105) with ribbon width encoded in tan[3] = 2.5.
+        let strand = vec![
+            mk_v([0.005, 0.005, 0.0005], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 2.5]),
+            mk_v([0.005, 0.005, 0.0005], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0, -2.5]),
+            mk_v([0.005, 0.005, 0.0105], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 2.5]),
+            mk_v([0.005, 0.005, 0.0105], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0, -2.5]),
+        ];
+        let mut bind = FacialHairBind::build(0, &head, glam::Mat4::IDENTITY, strand, 4).expect("bind built");
+        // Must pick outward-facing outer eyelid (tri 0) rather than closer back-facing socket (tri 1).
+        assert_eq!(bind.strands[0].0, [0, 1, 2]);
+
+        let morphed = morph_vertices(&head, &[("face_020_l_eyelid_close".into(), 1.0)]);
+        let out = bind.apply(&morphed);
+        // Root must follow outer eyelid downward by ~10 mm, and tip (+Z) must pitch downward (-Y)!
+        assert!(out[0].pos[1] < -0.004, "eyelash root should move down with eyelid, got {:?}", out[0].pos);
+        assert!(out[2].pos[1] < out[0].pos[1] - 0.008, "eyelash tip should rotate downward with eyelid, got root={:?} tip={:?}", out[0].pos, out[2].pos);
+        // Ribbon width encoding in tan.w must be preserved verbatim.
+        assert_eq!(out[0].tan[3], 2.5);
+        assert_eq!(out[1].tan[3], -2.5);
     }
 }
