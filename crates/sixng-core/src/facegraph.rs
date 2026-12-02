@@ -471,6 +471,234 @@ pub fn morph_targets_named(
         .collect()
 }
 
+/// Whether `head_name` is a human face head drawable (not eyes, eyecap, hair,
+/// teeth, tongue, brows, lashes, beard, or head accessory) whose rig gender can
+/// be resolved to the shared female (`fr1`) or male (`mr1`) base head.
+fn base_head_face_gender(head_name: &str) -> Option<bool> {
+    let lo = head_name.to_ascii_lowercase();
+    if [
+        "_eyes",
+        "_eyecap",
+        "_eyelash",
+        "_hair",
+        "_beard",
+        "_brow",
+        "_lash",
+        "_teeth",
+        "_tongue",
+        "_hat",
+        "_glass",
+        "_mask",
+        "_stubble",
+        "_sideburn",
+        "_goatee",
+        "_mustache",
+        "_tattooprojection",
+    ]
+    .iter()
+    .any(|bad| lo.contains(bad))
+    {
+        return None;
+    }
+    base_head_gender(&lo)
+}
+
+#[derive(Clone)]
+struct BaseHeadLod {
+    positions: Vec<[f32; 3]>,
+    vmap: Vec<Option<u32>>,
+    has_uv2: bool,
+    by_uv: HashMap<(i32, i32, i32, i32), Vec<usize>>,
+}
+
+impl BaseHeadLod {
+    fn from_mesh(m: &crate::drawable::Mesh, vmap: Vec<Option<u32>>) -> Option<Self> {
+        let uv0 = m.uvs.iter().find(|(s, _)| *s == 3).map(|(_, u)| u.as_slice())?;
+        if uv0.len() != m.positions.len() || vmap.len() != m.positions.len() {
+            return None;
+        }
+        let uv2 = m.uvs.iter().find(|(s, _)| *s == 14).map(|(_, u)| u.as_slice()).filter(|u| u.len() == m.positions.len());
+        let mut by_uv: HashMap<(i32, i32, i32, i32), Vec<usize>> = HashMap::with_capacity(m.positions.len());
+        for i in 0..m.positions.len() {
+            let key = uv_pair_key(uv0[i], uv2.map(|u| u[i]));
+            by_uv.entry(key).or_default().push(i);
+        }
+        Some(Self {
+            positions: m.positions.clone(),
+            vmap,
+            has_uv2: uv2.is_some(),
+            by_uv,
+        })
+    }
+
+    /// Transfer the base head's stream-8 `FaceNet` vertex map onto a sculpted
+    /// head mesh sharing the canonical `(UV0, UV2)` vertex layout.
+    ///
+    /// Returns `None` if the vertex count differs by >15%, if fewer than 90%
+    /// of target vertices match a canonical UV key, or if fewer than 50% of
+    /// matched vertices map onto valid `FaceNet` graph slots (preventing
+    /// transfer onto non-canonical crowd meshes or sub-geometries).
+    fn transfer_vertex_map(&self, m: &crate::drawable::Mesh) -> Option<Vec<Option<u32>>> {
+        let n = m.positions.len();
+        let bn = self.positions.len();
+        if n == 0 || bn == 0 || n * 100 < bn * 85 || n * 100 > bn * 115 {
+            return None;
+        }
+        let uv0 = m.uvs.iter().find(|(s, _)| *s == 3).map(|(_, u)| u.as_slice())?;
+        if uv0.len() != n {
+            return None;
+        }
+        let uv2 = if self.has_uv2 {
+            let u = m.uvs.iter().find(|(s, _)| *s == 14).map(|(_, u)| u.as_slice())?;
+            if u.len() != n {
+                return None;
+            }
+            Some(u)
+        } else {
+            None
+        };
+        let mut out = vec![None; n];
+        let mut matched = 0usize;
+        let mut mapped = 0usize;
+        for i in 0..n {
+            let key = uv_pair_key(uv0[i], uv2.map(|u| u[i]));
+            let Some(cands) = self.by_uv.get(&key) else { continue };
+            let hp = m.positions[i];
+            let &bi = if cands.len() == 1 {
+                &cands[0]
+            } else {
+                cands.iter().min_by(|&&a, &&b| {
+                    let da = (0..3).map(|k| (self.positions[a][k] - hp[k]).powi(2)).sum::<f32>();
+                    let db = (0..3).map(|k| (self.positions[b][k] - hp[k]).powi(2)).sum::<f32>();
+                    da.total_cmp(&db)
+                })?
+            };
+            matched += 1;
+            if let Some(g) = self.vmap[bi] {
+                out[i] = Some(g);
+                mapped += 1;
+            }
+        }
+        if matched * 100 < n * 90 || mapped * 2 < matched {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+fn uv_pair_key(uv0: [f32; 2], uv2: Option<[f32; 2]>) -> (i32, i32, i32, i32) {
+    let q = |u: [f32; 2]| ((u[0] * 1e4).round() as i32, (u[1] * 1e4).round() as i32);
+    let (a0, a1) = q(uv0);
+    let (b0, b1) = uv2.map_or((0, 0), q);
+    (a0, a1, b0, b1)
+}
+
+struct BaseHeadTemplate {
+    lods: Vec<BaseHeadLod>,
+    nets: Vec<std::sync::Arc<FaceNet>>,
+    names: Vec<String>,
+}
+
+fn base_head_template(a: &crate::game::ArchiveInfo, female: bool) -> Option<std::sync::Arc<BaseHeadTemplate>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(String, bool), Option<Arc<BaseHeadTemplate>>>>> = OnceLock::new();
+    let mut guard = CACHE.get_or_init(Default::default).lock().ok()?;
+    guard
+        .entry((a.id.clone(), female))
+        .or_insert_with(|| {
+            let base_name = if female { "head_fr1_base_000_m_full" } else { "head_mr1_base_000_m_full" };
+            let nets = nets_for_head(a, base_name);
+            if nets.is_empty() {
+                return None;
+            }
+            let names = solver_for_head(a, base_name, false)
+                .or_else(|| solver_for_head(a, base_name, true))
+                .map(|s| s.morph_names())
+                .unwrap_or_default();
+            let game = crate::export::game_root(a);
+            let work = crate::names::work_dir()?;
+            let ws = crate::export::Workspace::new(game, work);
+            let ix = ws.load_index(a).ok()?;
+            let mut lods: Vec<BaseHeadLod> = Vec::new();
+            for e in ix
+                .entries
+                .iter()
+                .filter(|e| e.rtype.as_deref() == Some("dr") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(base_name)))
+            {
+                let Ok(r) = crate::resource::Resource::load(&a.path, e) else { continue };
+                let bufs = crate::drawable::find_buffers(&r);
+                let geoms = crate::drawable::find_geometries(&r, &bufs);
+                for g in &geoms {
+                    let Some(h) = bufs[g.vertex_buffer].mesh_blob.as_ref() else { continue };
+                    let b = &bufs[g.vertex_buffer];
+                    let end = (b.gfx_off + b.bytes).min(r.gfx.len() as u64) as usize;
+                    let vslice = &r.gfx[(b.gfx_off as usize).min(end)..end];
+                    let ib = &bufs[g.index_buffer];
+                    let iend = (ib.gfx_off + ib.bytes).min(r.gfx.len() as u64) as usize;
+                    let islice = &r.gfx[(ib.gfx_off as usize).min(iend)..iend];
+                    let m = crate::drawable::decode_mesh(vslice, h, islice);
+                    let Some(s8) = h
+                        .sections
+                        .iter()
+                        .find(|s| s.0 == 8 && s.2 == 0x8c)
+                        .and_then(|s| vslice.get(s.1 as usize..))
+                        .and_then(|raw| vertex_map(raw, m.positions.len()))
+                    else {
+                        continue;
+                    };
+                    if let Some(lod) = BaseHeadLod::from_mesh(&m, s8) {
+                        if !lods.iter().any(|l| l.positions.len() == lod.positions.len()) {
+                            lods.push(lod);
+                        }
+                    }
+                }
+            }
+            if lods.is_empty() {
+                return None;
+            }
+            lods.sort_by_key(|l| std::cmp::Reverse(l.positions.len()));
+            Some(Arc::new(BaseHeadTemplate { lods, nets, names }))
+        })
+        .clone()
+}
+
+/// Transfer the canonical rig base head's 437 named [`FaceNet`] shape keys
+/// onto a bone-only / ambient NPC head drawable that has no native `FaceNet`
+/// or stream-8 vertex map, matching vertices by their canonical `(UV0, UV2)`
+/// topology.
+///
+/// Returns an empty vector for non-human heads, sub-geometries (eyes, hair,
+/// teeth), or non-canonical head topologies (<90% UV correspondence).
+pub fn base_head_morph_targets(
+    a: &crate::game::ArchiveInfo,
+    head_name: &str,
+    m: &crate::drawable::Mesh,
+) -> Vec<(String, Vec<[f32; 3]>)> {
+    let Some(female) = base_head_face_gender(head_name) else {
+        return Vec::new();
+    };
+    let Some(tpl) = base_head_template(a, female) else {
+        return Vec::new();
+    };
+    let Some(vmap) = tpl.lods.iter().find_map(|lod| lod.transfer_vertex_map(m)) else {
+        return Vec::new();
+    };
+    let names = (!tpl.names.is_empty()).then_some(tpl.names.as_slice());
+    morph_targets_named(&tpl.nets, &vmap, names)
+}
+
+/// Canonical female/male base-head [`FaceSolver`] fallback for ambient / NPC
+/// heads whose morph targets were transferred via [`base_head_morph_targets`].
+pub fn base_solver_for_head(
+    a: &crate::game::ArchiveInfo,
+    head_name: &str,
+    lod1: bool,
+) -> Option<std::sync::Arc<FaceSolver>> {
+    let female = base_head_face_gender(head_name)?;
+    let base_name = if female { "head_fr1_base_000_m_full" } else { "head_mr1_base_000_m_full" };
+    solver_for_head(a, base_name, lod1)
+}
+
 /// Pose correctives: besides its face networks, a character has one network
 /// stored under its ped model's name (`player_story000_00`: 294 inputs in 8
 /// groups of 36 x 7 + 42, 4,675 points). It is a body surface that bends
@@ -3555,9 +3783,104 @@ mod tests {
             assert_eq!(mlp.scheme.id, expected_mlp);
         }
 
-        // Lightweight ambient crowd head without a 051c6b17 PSO stays empty.
+        // Lightweight ambient crowd head without a 051c6b17 PSO keeps native lookup empty,
+        // while base_head_morph_targets transfers the canonical base head's 437 named keys.
         assert!(nets_for_head(&a, "head_fr1_cau_000_m_full").is_empty());
         assert!(solver_for_head(&a, "head_fr1_cau_000_m_full", false).is_none());
+        assert!(base_solver_for_head(&a, "head_fr1_cau_000_m_full", false).is_some());
+        let ix = ws.load_index(&a).unwrap();
+        for head in [
+            "head_fr1_cau_000_m_full",
+            "head_fb1_cau_002_y_full",
+            "head_mr1_cau_000_m_full",
+            "head_mo1_cau_000_m_full",
+        ] {
+            let e = ix
+                .entries
+                .iter()
+                .filter(|e| e.rtype.as_deref() == Some("dr") && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(head)))
+                .max_by_key(|e| e.usize)
+                .unwrap_or_else(|| panic!("missing drawable {head}"));
+            let r = crate::resource::Resource::load(&a.path, e).unwrap();
+            let bufs = crate::drawable::find_buffers(&r);
+            let geoms = crate::drawable::find_geometries(&r, &bufs);
+            let g = &geoms[0];
+            let h = bufs[g.vertex_buffer].mesh_blob.as_ref().unwrap();
+            let vb = &bufs[g.vertex_buffer];
+            let vslice = &r.gfx[vb.gfx_off as usize..(vb.gfx_off + vb.bytes).min(r.gfx.len() as u64) as usize];
+            let ib = &bufs[g.index_buffer];
+            let islice = &r.gfx[ib.gfx_off as usize..(ib.gfx_off + ib.bytes).min(r.gfx.len() as u64) as usize];
+            let m = crate::drawable::decode_mesh(vslice, h, islice);
+            let morphs = base_head_morph_targets(&a, head, &m);
+            assert!(morphs.len() > 400, "{head}: expected >400 transferred shape keys, got {}", morphs.len());
+            assert!(morphs.iter().any(|(n, _)| n == "face_020_l_eyelid_close"), "{head}: missing blink key");
+            assert!(morphs.iter().any(|(n, _)| n == "face_039_jaw_open"), "{head}: missing jaw_open key");
+            assert!(morphs.iter().any(|(n, _)| n == "face_079_l_lipcorner_puller"), "{head}: missing smile key");
+            assert!(morphs.iter().all(|(n, d)| n.len() <= 63 && d.len() == m.positions.len()));
+        }
+    }
+
+    #[test]
+    fn base_head_uv_transfer_maps_and_rejects_mismatched_meshes() {
+        assert_eq!(base_head_face_gender("head_fr1_cau_000_m_full"), Some(true));
+        assert_eq!(base_head_face_gender("head_fb1_cau_002_y_full"), Some(true));
+        assert_eq!(base_head_face_gender("head_mo1_cau_000_m_full"), Some(false));
+        assert_eq!(base_head_face_gender("head_fr1_cau_000_m_eyes_full"), None);
+        assert_eq!(base_head_face_gender("head_mr1_cau_000_m_eyecap_full"), None);
+        assert_eq!(base_head_face_gender("crm_bear_head_00"), None);
+
+        let mk_mesh = |positions: Vec<[f32; 3]>, uv0: Vec<[f32; 2]>, uv2: Option<Vec<[f32; 2]>>| {
+            let mut uvs = vec![(3u32, uv0)];
+            if let Some(u2) = uv2 {
+                uvs.push((14u32, u2));
+            }
+            crate::drawable::Mesh {
+                positions,
+                normals: None,
+                tangents: None,
+                uvs,
+                colors: None,
+                colors1: None,
+                regions: None,
+                indices: vec![0, 1, 2],
+                flipped: 0,
+                dropped: 0,
+                rebuilt_normals: 0,
+                axis_order: [0, 1, 2],
+                joints: None,
+                weights: None,
+                joints1: None,
+                weights1: None,
+                joint_format: None,
+            }
+        };
+        // 4 base verts (2 share UV0/UV2 seam and are separated by position)
+        let base_m = mk_mesh(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![[0.1, 0.2], [0.1, 0.2], [0.5, 0.5], [0.8, 0.9]],
+            Some(vec![[0.2, 0.3], [0.2, 0.3], [0.6, 0.6], [0.7, 0.8]]),
+        );
+        let lod = BaseHeadLod::from_mesh(&base_m, vec![Some(10), Some(20), Some(30), None]).unwrap();
+
+        // Sculpted + reordered target mesh with slight offsets recovers exact graph ids
+        let target_m = mk_mesh(
+            vec![[0.01, 1.02, 0.0], [1.01, 0.02, 0.0], [-0.01, 0.01, 0.0], [0.0, 0.0, 1.01]],
+            vec![[0.5, 0.5], [0.1, 0.2], [0.1, 0.2], [0.8, 0.9]],
+            Some(vec![[0.6, 0.6], [0.2, 0.3], [0.2, 0.3], [0.7, 0.8]]),
+        );
+        assert_eq!(lod.transfer_vertex_map(&target_m), Some(vec![Some(30), Some(20), Some(10), None]));
+
+        // Non-matching UVs are cleanly rejected
+        let bad_uv = mk_mesh(
+            vec![[0.0, 0.0, 0.0]; 4],
+            vec![[0.99, 0.99]; 4],
+            Some(vec![[0.99, 0.99]; 4]),
+        );
+        assert_eq!(lod.transfer_vertex_map(&bad_uv), None);
+
+        // Non-matching vertex count (>15% diff) is cleanly rejected
+        let bad_cnt = mk_mesh(vec![[0.0, 0.0, 0.0]; 2], vec![[0.1, 0.2]; 2], Some(vec![[0.2, 0.3]; 2]));
+        assert_eq!(lod.transfer_vertex_map(&bad_cnt), None);
     }
 
     #[test]

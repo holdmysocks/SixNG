@@ -2452,6 +2452,8 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 .unwrap_or_default()
         } else if let Some(map) = (skin.geometry_map.contains_key(&gi) || m.joints.is_some()).then(stream8).flatten().and_then(|b| crate::facegraph::surface_map(b, m.positions.len())) {
             crate::facegraph::pose_targets(pose_nets_of(), &map)
+        } else if let Some(head_name) = e.name.as_deref().filter(|n| n.to_ascii_lowercase().contains("head")) {
+            crate::facegraph::base_head_morph_targets(a, head_name, &m)
         } else {
             Vec::new()
         };

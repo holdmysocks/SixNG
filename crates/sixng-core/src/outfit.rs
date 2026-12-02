@@ -2327,6 +2327,12 @@ pub fn export_outfit_lod_complete(
                     .iter()
                     .filter_map(|e| e.name.as_deref())
                     .find_map(|nm| crate::facegraph::solver_for_head(a, nm, lod > 0))
+                    .or_else(|| {
+                        parts
+                            .iter()
+                            .filter_map(|e| e.name.as_deref())
+                            .find_map(|nm| crate::facegraph::base_solver_for_head(a, nm, lod > 0))
+                    })
             });
             if let Some(solver) = solver.as_deref() {
                 let jaw_animated = jaw_joint.is_some_and(|ji| channels.iter().any(|ch| ch.joint == ji));
