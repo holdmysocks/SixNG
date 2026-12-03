@@ -1650,9 +1650,16 @@ enum Cmd {
         obj: bool,
         /// Body shape, as for extract (e.g. "gcweightbelly=0.5"). Without it a
         /// --look outfit is posed in its own body-shape preset (from
-        /// common.rpf's body-type XML; "gcweightback=0" for neutral).
+        /// common.rpf's body-type XML; "gcweightback=0" for neutral). When
+        /// combined with --body-shape-preset, overrides controls on top of the
+        /// chosen preset.
         #[arg(long)]
         body_shape: Option<String>,
+        /// Named retail body-shape preset from common.rpf's body-type XML
+        /// (`CPedVariationBodyTypeManager`, case-insensitive; pass `list` to
+        /// print all available presets from your install).
+        #[arg(long)]
+        body_shape_preset: Option<String>,
         /// Manual skeleton pose: a preset (`rest`, `arms down`, `walk`, `sit`,
         /// `wave`) or comma-separated bone angles matching the viewer's Pose
         /// panel (e.g. `arm_l=-52/-12,elbow_l=8,head=0/15/0`). Composed on top
@@ -2484,7 +2491,22 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth } => {
+            if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
+                let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let items: Vec<_> = presets
+                    .iter()
+                    .map(|(k, c)| {
+                        json!({
+                            "name": k,
+                            "label": sixng_core::bodyshape::preset_display_name(k),
+                            "controls": c.iter().filter(|(_, v)| *v != 0.0).map(|(n, v)| json!([n, v])).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                out.print(&json!({"ok": true, "presets": items}));
+                return Ok(());
+            }
             let rig_mode = sixng_core::outfit::RigMode::parse(rig)?;
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
@@ -2681,10 +2703,30 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 })
                 .collect();
             let glb = glb.clone().unwrap_or_else(|| PathBuf::from(format!("{prefix}.glb")));
-            // without --body-shape a --look outfit is posed in its own preset
-            let body_shape = match (body_shape, &look_preset) {
-                (Some(s), _) => Some(s.clone()),
-                (None, Some((tag, items))) => match sixng_core::bodyshape::outfit_preset(&ws.game, tag.as_deref(), items) {
+            // without --body-shape / --body-shape-preset a --look outfit is posed in its own preset
+            let body_shape = match (body_shape_preset, body_shape, &look_preset) {
+                (Some(preset), over, _) => {
+                    let base = sixng_core::bodyshape::preset_controls(&ws.game, preset).map_err(|e| {
+                        let avail = sixng_core::bodyshape::list_presets(&ws.game)
+                            .map(|ps| ps.into_iter().map(|(k, _)| k).collect::<Vec<_>>().join(", "))
+                            .unwrap_or_default();
+                        if avail.is_empty() {
+                            anyhow::anyhow!("{e}")
+                        } else {
+                            anyhow::anyhow!("{e} (available presets: {avail})")
+                        }
+                    })?;
+                    let merged = match over {
+                        Some(s) => {
+                            let ov = sixng_core::bodyshape::parse_spec(s).map_err(|e| anyhow::anyhow!("{e}"))?;
+                            sixng_core::bodyshape::merge_controls(base, &ov)
+                        }
+                        None => base,
+                    };
+                    Some(merged.iter().filter(|(_, v)| *v != 0.0).map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(",")).filter(|s| !s.is_empty())
+                }
+                (None, Some(s), _) => Some(s.clone()),
+                (None, None, Some((tag, items))) => match sixng_core::bodyshape::outfit_preset(&ws.game, tag.as_deref(), items) {
                     None => None,
                     Some(Ok(c)) => Some(c.iter().filter(|(_, v)| *v != 0.0).map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(",")).filter(|s| !s.is_empty()),
                     Some(Err(e)) => {
@@ -2692,7 +2734,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         None
                     }
                 },
-                (None, None) => None,
+                (None, None, None) => None,
             };
             let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj };
             if *anim_only && clip.is_empty() {

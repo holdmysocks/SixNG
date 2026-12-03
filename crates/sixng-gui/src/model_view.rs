@@ -307,6 +307,9 @@ pub struct LookInfo {
     pub body_shape: Option<String>,
     /// That preset's control values (`None` when it could not be read).
     pub body_preset: Option<BodyShape>,
+    /// Named retail body-shape presets dynamically loaded from `common.rpf`'s
+    /// body-type XML (`CPedVariationBodyTypeManager`): `(display_label, shape)`.
+    pub body_presets: Vec<(String, BodyShape)>,
     /// The body shape the outfit was loaded with.
     pub body_used: Option<BodyShape>,
     /// Strand-hair assets of the outfit shown: (slot, placeholder name, asset GUID).
@@ -902,6 +905,36 @@ fn preset_shape(game: &Path, tag: Option<&str>, items: &[String]) -> Option<Body
         None => Some(NEUTRAL_BODY),
         Some(r) => r.ok().map(|c| body_from(&c)),
     }
+}
+
+/// All named retail body-shape presets dynamically loaded from `common.rpf`'s
+/// body-type XML, formatted for the Character panel dropdown.
+fn retail_body_presets(game: &Path) -> Vec<(String, BodyShape)> {
+    sixng_core::bodyshape::list_presets(game)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, c)| (sixng_core::bodyshape::preset_display_name(&k), body_from(&c)))
+        .collect()
+}
+
+fn body_shape_approx_eq(a: &BodyShape, b: &BodyShape) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+}
+
+/// Label for the Character panel's body-shape Preset dropdown matching `shape`.
+pub(crate) fn active_body_preset_label(shape: &BodyShape, game_preset: Option<&BodyShape>, presets: &[(String, BodyShape)]) -> String {
+    if let Some(gp) = game_preset {
+        if body_shape_approx_eq(shape, gp) {
+            return "Game preset".to_string();
+        }
+    }
+    if body_shape_approx_eq(shape, &NEUTRAL_BODY) {
+        return "Neutral (0)".to_string();
+    }
+    if let Some((label, _)) = presets.iter().find(|(_, s)| body_shape_approx_eq(shape, s)) {
+        return label.clone();
+    }
+    "Custom".to_string()
 }
 /// Last head exported for the viewer: (variant, variant count, source).
 static HEAD_SKIN_SEEN: Mutex<Option<(usize, usize, String)>> = Mutex::new(None);
@@ -4037,6 +4070,32 @@ impl ModelView {
         });
         ui.horizontal(|ui| {
             let preset = look.body_preset;
+            ui.label("Preset");
+            let selected = active_body_preset_label(&shape, preset.as_ref(), &look.body_presets);
+            egui::ComboBox::from_id_salt("body_shape_preset")
+                .selected_text(selected)
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    if let Some(gp) = preset {
+                        if ui.selectable_label(body_shape_approx_eq(&shape, &gp), "Game preset").clicked() {
+                            shape = gp;
+                            released = true;
+                        }
+                    }
+                    if ui.selectable_label(body_shape_approx_eq(&shape, &NEUTRAL_BODY), "Neutral (0)").clicked() {
+                        shape = NEUTRAL_BODY;
+                        released = true;
+                    }
+                    if !look.body_presets.is_empty() {
+                        ui.separator();
+                        for (label, ps) in &look.body_presets {
+                            if ui.selectable_label(body_shape_approx_eq(&shape, ps), label).clicked() {
+                                shape = *ps;
+                                released = true;
+                            }
+                        }
+                    }
+                });
             if ui.add_enabled(preset.is_some(), egui::Button::new("Game preset")).on_hover_text("Back to this outfit's in-game body-shape preset.").clicked() {
                 shape = preset.unwrap_or(NEUTRAL_BODY);
                 released = true;
@@ -11144,6 +11203,7 @@ fn load_query_sel(
                 // the outfit's own body shape, when it is opened (a reload of
                 // the same outfit keeps the sliders; `--body` keeps its shape)
                 info.body_preset = preset_shape(&ws.game, o.body_shape.as_deref(), &o.body_preset_items);
+                info.body_presets = retail_body_presets(&ws.game);
                 let key = format!("{archive}#outfit:{prefix}#look={k}");
                 let has_preset = info.body_preset.is_some();
                 let mut last = BODY_PRESET_FOR.lock().unwrap();
@@ -11168,7 +11228,7 @@ fn load_query_sel(
                 if let Ok(t) = sixng_core::hairlink::get(&ws.work, &a, &ix.entries) {
                     let missing_tu = e.contains("texture-users") || e.contains("texture_users");
                     let label = if missing_tu { "own parts (build texture-users index for full outfits)" } else { "own parts (not in the game's outfit list)" };
-                    let mut info = LookInfo { model: prefix.to_string(), labels: vec![label.into()], ..Default::default() };
+                    let mut info = LookInfo { model: prefix.to_string(), labels: vec![label.into()], body_presets: retail_body_presets(&ws.game), ..Default::default() };
                     for o in opts.iter().filter(|o| o.default) {
                         let Some(l) = t.by_placeholder(&o.name.to_ascii_lowercase()) else { continue };
                         let slot = sixng_core::pedlook::slot_of(&l.placeholder);
@@ -13528,6 +13588,21 @@ mod tests {
         for ((name, v), (c, want)) in parsed.iter().zip(sixng_core::bodyshape::CONTROLS.iter().zip(shape)) {
             assert_eq!((name.as_str(), *v), (c.0, want));
         }
+    }
+
+    #[test]
+    fn active_body_preset_label_matches_game_neutral_retail_and_custom() {
+        let mut gp = super::NEUTRAL_BODY;
+        gp[1] = 0.25;
+        let mut retail = super::NEUTRAL_BODY;
+        retail[0] = 1.0;
+        let presets = vec![("Alpha".to_string(), retail)];
+        assert_eq!(super::active_body_preset_label(&gp, Some(&gp), &presets), "Game preset");
+        assert_eq!(super::active_body_preset_label(&super::NEUTRAL_BODY, Some(&gp), &presets), "Neutral (0)");
+        assert_eq!(super::active_body_preset_label(&retail, Some(&gp), &presets), "Alpha");
+        let mut custom = super::NEUTRAL_BODY;
+        custom[3] = 0.42;
+        assert_eq!(super::active_body_preset_label(&custom, Some(&gp), &presets), "Custom");
     }
 
     #[test]

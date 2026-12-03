@@ -559,9 +559,13 @@ pub fn preset_controls(game_root: &Path, tag: &str) -> Result<Vec<(String, f32)>
     preset_from_xml(body_type_xml(game_root)?, tag)
 }
 
-/// `preset_controls` on the XML text.
+/// `preset_controls` on the XML text. Accepts a full `PED_BODYSHAPE_*` key,
+/// a `BODYSHAPE_*` profile word (or its 8-hex-digit joaat), or the stripped
+/// suffix of either (case-insensitive, treating spaces/hyphens like underscores
+/// or ignoring separators when matching).
 pub fn preset_from_xml(xml: &str, tag: &str) -> Result<Vec<(String, f32)>, String> {
-    let tag = tag.trim().to_ascii_uppercase();
+    let raw = tag.trim().to_ascii_uppercase();
+    let norm = raw.replace([' ', '-'], "_");
     let key = |k: &str| format!("<Item key=\"{k}\">");
     // the item's text up to the next item key of the same kind
     let block = |k: &str, next: &str| -> Option<&str> {
@@ -569,24 +573,44 @@ pub fn preset_from_xml(xml: &str, tag: &str) -> Result<Vec<(String, f32)>, Strin
         let rest = &xml[at..];
         Some(&rest[..rest.find(next).unwrap_or(rest.len())])
     };
+    let compact = |s: &str| s.bytes().filter(|b| b.is_ascii_alphanumeric()).map(|b| b.to_ascii_uppercase()).collect::<Vec<u8>>();
     // an unnamed profile word comes as its joaat (8 hex digits): name it
     // from the profile keys of the XML
-    let tag = match u32::from_str_radix(&tag, 16) {
-        Ok(h) if tag.len() == 8 => xml
+    let resolved_tag = match u32::from_str_radix(&norm, 16) {
+        Ok(h) if norm.len() == 8 => xml
             .split("<Item key=\"BODYSHAPE_")
             .skip(1)
             .filter_map(|r| r.split('"').next())
             .find(|n| crate::meta7a::joaat(n) == h)
             .map(str::to_string)
-            .ok_or_else(|| format!("body-shape profile word {tag} is not a profile of the body-type XML"))?,
-        _ => tag,
+            .ok_or_else(|| format!("body-shape profile word {norm} is not a profile of the body-type XML"))?,
+        _ => norm.clone(),
     };
-    let preset = if tag.starts_with("PED_BODYSHAPE_") {
-        tag.clone()
+    let direct_preset = |name: &str| -> Option<String> {
+        let bare = name.strip_prefix("PED_BODYSHAPE_").unwrap_or(name);
+        let exact = format!("PED_BODYSHAPE_{bare}");
+        if xml.contains(&key(&exact)) {
+            return Some(exact);
+        }
+        let want = compact(bare);
+        xml.split("<Item key=\"PED_BODYSHAPE_")
+            .skip(1)
+            .filter_map(|r| r.split('"').next())
+            .find(|k| compact(k) == want)
+            .map(|k| format!("PED_BODYSHAPE_{k}"))
+    };
+    let preset = if resolved_tag.starts_with("PED_BODYSHAPE_") {
+        direct_preset(&resolved_tag).unwrap_or(resolved_tag)
     } else {
-        let p = block(&format!("BODYSHAPE_{tag}"), "<Item key=\"BODYSHAPE_").ok_or_else(|| format!("body-shape profile BODYSHAPE_{tag} is not in the body-type XML"))?;
-        let a = p.find("<BodyShapePreset>").ok_or_else(|| format!("body-shape profile BODYSHAPE_{tag} names no preset"))? + "<BodyShapePreset>".len();
-        p[a..p[a..].find('<').map_or(p.len(), |e| a + e)].trim().to_string()
+        let prof_name = resolved_tag.strip_prefix("BODYSHAPE_").unwrap_or(&resolved_tag);
+        if let Some(p) = block(&format!("BODYSHAPE_{prof_name}"), "<Item key=\"BODYSHAPE_") {
+            let a = p.find("<BodyShapePreset>").ok_or_else(|| format!("body-shape profile BODYSHAPE_{prof_name} names no preset"))? + "<BodyShapePreset>".len();
+            p[a..p[a..].find('<').map_or(p.len(), |e| a + e)].trim().to_string()
+        } else if let Some(dp) = direct_preset(prof_name) {
+            dp
+        } else {
+            return Err(format!("body-shape preset or profile `{}` is not in the body-type XML", tag.trim()));
+        }
     };
     let b = block(&preset, "</Expressions>").ok_or_else(|| format!("body-shape preset {preset} is not in the body-type XML"))?;
     let mut spec = Vec::new();
@@ -599,6 +623,67 @@ pub fn preset_from_xml(xml: &str, tag: &str) -> Result<Vec<(String, f32)>, Strin
         }
     }
     parse_spec(&spec.join(","))
+}
+
+/// Format a raw XML body-shape preset key (e.g. `PED_BODYSHAPE_EXAMPLE_MAX`
+/// or `EXAMPLE_MAX`) as a clean title-cased display label (`Example Max`).
+pub fn preset_display_name(raw_key: &str) -> String {
+    let bare = raw_key
+        .trim()
+        .strip_prefix("PED_BODYSHAPE_")
+        .or_else(|| raw_key.trim().strip_prefix("BODYSHAPE_"))
+        .unwrap_or(raw_key.trim());
+    bare.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut cs = w.chars();
+            match cs.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), cs.as_str().to_ascii_lowercase()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Every `PED_BODYSHAPE_*` preset defined in `<BodyShapePresets>` of the
+/// body-type XML, in stored order: `(key_without_prefix, controls)`.
+pub fn list_presets_from_xml(xml: &str) -> Vec<(String, Vec<(String, f32)>)> {
+    let section = match xml.find("<BodyShapePresets>") {
+        Some(a) => {
+            let rest = &xml[a..];
+            &rest[..rest.find("</BodyShapePresets>").unwrap_or(rest.len())]
+        }
+        None => xml,
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for chunk in section.split("<Item key=\"PED_BODYSHAPE_").skip(1) {
+        let Some(k) = chunk.split('"').next() else { continue };
+        if !seen.insert(k.to_string()) {
+            continue;
+        }
+        if let Ok(controls) = preset_from_xml(xml, &format!("PED_BODYSHAPE_{k}")) {
+            out.push((k.to_string(), controls));
+        }
+    }
+    out
+}
+
+/// All named `PED_BODYSHAPE_*` presets from `common.rpf`'s body-type XML
+/// (`CPedVariationBodyTypeManager`), dynamically loaded in stored order.
+pub fn list_presets(game_root: &Path) -> Result<Vec<(String, Vec<(String, f32)>)>, String> {
+    Ok(list_presets_from_xml(body_type_xml(game_root)?))
+}
+
+/// Overlay `overrides` onto `base`, replacing any matching control names while
+/// preserving order for untouched controls.
+pub fn merge_controls(mut base: Vec<(String, f32)>, overrides: &[(String, f32)]) -> Vec<(String, f32)> {
+    for (k, v) in overrides {
+        base.retain(|(ek, _)| ek != k);
+        base.push((k.clone(), *v));
+    }
+    base
 }
 
 /// Tag keys of a body-shape kit (wardrobe kits tagged `bodyshape`, included
@@ -2350,5 +2435,32 @@ mod tests {
         let r2 = make_shift(2, 0.02);
         let posed = pose_chain(&bones, &[&r1, &r2], &HashMap::from([(1, 1.0), (2, 1.0)])).unwrap();
         assert!((posed.matrices[1][13] - 0.03).abs() < 1e-5);
+    }
+
+    #[test]
+    fn list_presets_and_direct_lookup_and_merge() {
+        let xml = r#"<BodyShapePresets>
+    <Item key="PED_BODYSHAPE_ALPHA_ONE"><Expressions><Item><Id>gcweightback</Id><Values content="float_array">-1.0</Values></Item></Expressions></Item>
+    <Item key="PED_BODYSHAPE_BETA_MAX"><Expressions><Item><Id>gcmusclechest</Id><Values content="float_array">1.0</Values></Item><Item><Id>gcweightbelly</Id><Values content="float_array">0.5</Values></Item></Expressions></Item>
+  </BodyShapePresets>
+  <BodyShapeVariationProfiles>
+    <Item key="BODYSHAPE_SAMPLE"><BodyShapeVariations><Item><BodyShapePreset>PED_BODYSHAPE_ALPHA_ONE</BodyShapePreset></Item></BodyShapeVariations></Item>
+  </BodyShapeVariationProfiles>"#;
+        let listed = list_presets_from_xml(xml);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].0, "ALPHA_ONE");
+        assert_eq!(listed[1].0, "BETA_MAX");
+        assert_eq!(preset_display_name("PED_BODYSHAPE_ALPHA_ONE"), "Alpha One");
+        assert_eq!(preset_display_name("BETA_MAX"), "Beta Max");
+        // Direct lookup accepts stripped name, spaces, hyphens, or compact form.
+        let expected = vec![("gcmusclechest".to_string(), 1.0), ("gcweightbelly".to_string(), 0.5)];
+        assert_eq!(preset_from_xml(xml, "beta_max").unwrap(), expected);
+        assert_eq!(preset_from_xml(xml, "Beta Max").unwrap(), expected);
+        assert_eq!(preset_from_xml(xml, "beta-max").unwrap(), expected);
+        assert_eq!(preset_from_xml(xml, "betamax").unwrap(), expected);
+        assert_eq!(preset_from_xml(xml, "PED_BODYSHAPE_BETA_MAX").unwrap(), expected);
+        // Merge overlays explicit overrides on top of a preset.
+        let merged = merge_controls(expected, &[("gcweightbelly".into(), -0.25), ("gcheadscale".into(), 0.1)]);
+        assert_eq!(merged, vec![("gcmusclechest".into(), 1.0), ("gcweightbelly".into(), -0.25), ("gcheadscale".into(), 0.1)]);
     }
 }
