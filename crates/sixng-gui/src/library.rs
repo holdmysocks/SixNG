@@ -254,8 +254,43 @@ fn archive_of(id: &str) -> &str {
     id.split('@').next().unwrap_or(id)
 }
 
+fn dir_has_prefix_file(dir: &Path, prefix: &str) -> bool {
+    let want = prefix.to_ascii_lowercase();
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low == format!("{want}.glb")
+                            || low.starts_with(&format!("{want}_"))
+                            || low.starts_with(&format!("{want}."))
+                    })
+        })
+}
+
 /// Export folder of a model under an output root, if it was exported.
 pub fn export_dir(out: &Path, id: &str) -> Option<PathBuf> {
+    if let Some((_, rest)) = id.split_once("#outfit:") {
+        let prefix = rest.split('#').next().unwrap_or(rest);
+        let sub = out
+            .join("characters")
+            .join(crate::model_view::export_sanitize(prefix));
+        if sub.is_dir() {
+            return Some(sub);
+        }
+        let legacy = out.join("characters");
+        if dir_has_prefix_file(&legacy, prefix) {
+            return Some(legacy);
+        }
+        return None;
+    }
     let (id, member) = id
         .split_once('#')
         .map_or((id, None), |(id, member)| (id, Some(member)));
@@ -279,6 +314,56 @@ pub fn export_dir(out: &Path, id: &str) -> Option<PathBuf> {
                 && p.file_name()
                     .map_or(false, |f| f.to_string_lossy().ends_with(&suffix))
         })
+}
+
+/// Resolve the exported folder for an item in Library (checks category
+/// per-model subfolders first, then legacy flat folders, then `models/`).
+pub(crate) fn item_export_dir(out: &Path, id: &str, name: &str, cat: Option<Cat>) -> Option<PathBuf> {
+    if id.contains("#outfit:") {
+        return export_dir(out, id);
+    }
+    match cat {
+        Some(Cat::Vehicles) => {
+            let model = crate::vehicle_db::model_key(name);
+            if !model.is_empty() {
+                let sub = out
+                    .join("vehicles")
+                    .join(crate::model_view::export_sanitize(&model));
+                if sub.is_dir() {
+                    return Some(sub);
+                }
+                let legacy = out.join("vehicles");
+                if dir_has_prefix_file(&legacy, &model) {
+                    return Some(legacy);
+                }
+            }
+        }
+        Some(Cat::Weapons) => {
+            let stem = sixng_core::weaponexport::strip_lod_stem(name);
+            if !stem.is_empty() {
+                let sub = out
+                    .join("weapons")
+                    .join(crate::model_view::export_sanitize(&stem));
+                if sub.is_dir() {
+                    return Some(sub);
+                }
+                let legacy = out.join("weapons");
+                if dir_has_prefix_file(&legacy, &stem) {
+                    return Some(legacy);
+                }
+            }
+        }
+        Some(Cat::Interiors) => {
+            let sub = out
+                .join("interiors")
+                .join(crate::model_view::export_sanitize(name));
+            if sub.is_dir() {
+                return Some(sub);
+            }
+        }
+        _ => {}
+    }
+    export_dir(out, id)
 }
 
 impl Library {
@@ -768,9 +853,9 @@ impl Library {
                 if id.contains("#outfit:") {
                     ui.horizontal(|ui| {
                         let hover = if mv.shows_look_of(id) {
-                            format!("Queues a job: the outfit, body shape, face variant, pose, facial expressions, animation clip and active strand hair shown in the 3D viewer as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level")
+                            format!("Queues a job: the outfit, body shape, face variant, pose, facial expressions, animation clip and active strand hair shown in the 3D viewer as a rigged GLB (glTF + textures) in {out_root}/characters/<character>/ at the selected LOD level")
                         } else {
-                            format!("Queues a job: the character's first outfit in its own body-shape preset as a rigged GLB (glTF + textures) in {out_root}/characters at the selected LOD level. Open it in the 3D viewer to pick another outfit, body shape, pose, expression, clip or hair first.")
+                            format!("Queues a job: the character's first outfit in its own body-shape preset as a rigged GLB (glTF + textures) in {out_root}/characters/<character>/ at the selected LOD level. Open it in the 3D viewer to pick another outfit, body shape, pose, expression, clip or hair first.")
                         };
                         if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
                             if let Some((file, args)) = mv.outfit_export(id, out_root, self.character_export_lod.as_option(), self.export_obj) {
@@ -789,6 +874,8 @@ impl Library {
                             .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs writes one GLB per available level).");
                         ui.checkbox(&mut self.export_obj, "+ OBJ")
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
+                        ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
+                            .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                     });
                 } else if it.is_some_and(|i| i.cat == Cat::Vehicles) && {
                     let _ = mv.vehicles.get(&mv.game, &mv.work, ui.ctx());
@@ -796,9 +883,9 @@ impl Library {
                 } {
                     ui.horizontal(|ui| {
                         let hover = if mv.shows_vehicle(&name) {
-                            format!("Queues a job: the assembled vehicle as shown in the 3D viewer (configuration, parts, paint, wheels, brakes and livery) as a rigged GLB (glTF + textures) in {out_root}/vehicles at the selected LOD level")
+                            format!("Queues a job: the assembled vehicle as shown in the 3D viewer (configuration, parts, paint, wheels, brakes and livery) as a rigged GLB (glTF + textures) in {out_root}/vehicles/<vehicle>/ at the selected LOD level")
                         } else {
-                            format!("Queues a job: the assembled vehicle (configuration 1 with its parts, wheels, brakes and paint) as a rigged GLB (glTF + textures) in {out_root}/vehicles at the selected LOD level. Open it in the 3D viewer to pick another configuration, parts, paint, wheels or livery first.")
+                            format!("Queues a job: the assembled vehicle (configuration 1 with its parts, wheels, brakes and paint) as a rigged GLB (glTF + textures) in {out_root}/vehicles/<vehicle>/ at the selected LOD level. Open it in the 3D viewer to pick another configuration, parts, paint, wheels or livery first.")
                         };
                         if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
                             if let Some((file, args)) = mv.vehicle_export(id, &name, out_root, self.model_export_lod.as_option(), self.export_obj) {
@@ -817,6 +904,8 @@ impl Library {
                             .on_hover_text("LOD level to export (0 = highest detail / _hi, 3 = lowest poly; All LODs writes one GLB per available level).");
                         ui.checkbox(&mut self.export_obj, "+ OBJ")
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
+                        ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
+                            .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                     });
                 } else {
                 if it.is_some_and(|i| i.cat == Cat::Interiors) {
@@ -865,6 +954,9 @@ impl Library {
                         if self.export_obj {
                             args.push("--obj".into());
                         }
+                        if mv.export_raw_textures {
+                            args.push("--raw-textures".into());
+                        }
                         *act = Some(Action::Job(format!("export {name}"), args));
                     }
                     egui::ComboBox::from_id_salt("model_export_lod")
@@ -879,13 +971,30 @@ impl Library {
                         .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs exports every available LOD).");
                     ui.checkbox(&mut self.export_obj, "+ OBJ")
                         .on_hover_text("Also write Wavefront .obj + .mtl beside each exported .glb (mesh and materials only).");
+                    ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
+                        .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                 });
                 }
             });
         });
         ui.separator();
         ui.heading("Files");
+        let direct_dir = item_export_dir(Path::new(out_root), id, &name, it.map(|i| i.cat));
         if let Some(p) = &parts {
+            if let Some(dir) = &direct_dir {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(dir.display().to_string()).monospace());
+                    if ui
+                        .small_button(format!("Show in {}", crate::FILE_MANAGER))
+                        .clicked()
+                    {
+                        crate::open_path(dir);
+                    }
+                    if ui.small_button("Copy path").clicked() {
+                        ui.ctx().copy_text(dir.display().to_string());
+                    }
+                });
+            }
             ui.label(format!("Put together from {} parts:", p.len()));
             egui::ScrollArea::vertical()
                 .max_height(320.0)
@@ -927,7 +1036,7 @@ impl Library {
                 });
             return;
         }
-        match export_dir(Path::new(out_root), id) {
+        match direct_dir {
             None => {
                 ui.label(format!("Not exported yet to {out_root}. Use Export above; the files appear here when the job finishes."));
             }
@@ -1057,5 +1166,47 @@ mod query_tests {
     fn item_preview_placeholder_explains_pending_and_missing_states() {
         assert!(item_preview_placeholder(true).contains("Rendering"));
         assert!(item_preview_placeholder(false).contains("Open in 3D viewer"));
+    }
+
+    #[test]
+    fn item_export_dir_prefers_per_model_subfolders_with_legacy_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "sixng_lib_export_dir_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let chars_flat = root.join("characters");
+        std::fs::create_dir_all(&chars_flat).unwrap();
+        std::fs::write(chars_flat.join("cs_sample_outfit1.glb"), b"glb").unwrap();
+        assert_eq!(
+            item_export_dir(&root, "packs.rpf#outfit:cs_sample", "cs_sample", Some(Cat::People)),
+            Some(chars_flat.clone())
+        );
+
+        let chars_sub = chars_flat.join("cs_sample");
+        std::fs::create_dir_all(&chars_sub).unwrap();
+        assert_eq!(
+            item_export_dir(&root, "packs.rpf#outfit:cs_sample", "cs_sample", Some(Cat::People)),
+            Some(chars_sub)
+        );
+
+        let veh_sub = root.join("vehicles").join("phoenix");
+        std::fs::create_dir_all(&veh_sub).unwrap();
+        assert_eq!(
+            item_export_dir(&root, "levels.rpf@1234", "phoenix_hi", Some(Cat::Vehicles)),
+            Some(veh_sub)
+        );
+
+        let wpn_sub = root.join("weapons").join("w_pi_duke_01");
+        std::fs::create_dir_all(&wpn_sub).unwrap();
+        assert_eq!(
+            item_export_dir(&root, "data.rpf@5678", "w_pi_duke_01_hi", Some(Cat::Weapons)),
+            Some(wpn_sub)
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

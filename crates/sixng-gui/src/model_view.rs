@@ -1174,6 +1174,9 @@ pub struct ModelView {
     pub out: String,
     /// Include Wavefront `.obj` + `.mtl` when clicking Export in Model Viewer.
     pub export_obj: bool,
+    /// Also save original unbaked mip-0 source textures into `raw_textures/`
+    /// beside the exported model (`--raw-textures`).
+    pub export_raw_textures: bool,
     /// Export character outfits with `--rig simple` (clean ~68-bone `SKEL_*`
     /// humanoid skeleton with body-shape baked into rest geometry).
     pub export_simple_rig: bool,
@@ -1976,6 +1979,7 @@ impl ModelView {
             work: work.into(),
             out: Path::new(work).join("out").display().to_string(),
             export_obj: false,
+            export_raw_textures: false,
             export_simple_rig: false,
             export_cloth: false,
             export_hair_abc: false,
@@ -3308,7 +3312,10 @@ impl ModelView {
             Some(n) if n > 0 => format!("{stem}_lod{n}.glb"),
             _ => format!("{stem}.glb"),
         };
-        let out = Path::new(out_root).join("characters").join(&file);
+        let out = Path::new(out_root)
+            .join("characters")
+            .join(export_sanitize(prefix))
+            .join(&file);
         let mut args: Vec<String> = vec!["outfit".into(), prefix.into(), "--archive".into(), archive.into(), "-o".into(), out.display().to_string(), "--tex".into(), "both".into()];
         match lod {
             None => args.extend(["--lod".into(), "all".into()]),
@@ -3317,6 +3324,9 @@ impl ModelView {
         }
         if obj {
             args.push("--obj".into());
+        }
+        if self.export_raw_textures {
+            args.push("--raw-textures".into());
         }
         if self.export_simple_rig {
             args.extend(["--rig".into(), "simple".into()]);
@@ -3598,7 +3608,10 @@ impl ModelView {
             }
         };
         let livery_file = if shown && !self.livery.livery.stickers.is_empty() {
-            let tmp = Path::new(out_root).join("vehicles").join(format!("{model}.livery.json"));
+            let tmp = Path::new(out_root)
+                .join("vehicles")
+                .join(export_sanitize(&model))
+                .join(format!("{model}.livery.json"));
             let _ = tmp.parent().map(std::fs::create_dir_all);
             crate::livery::save(&tmp, &self.livery.livery).ok().map(|()| tmp)
         } else {
@@ -3607,7 +3620,7 @@ impl ModelView {
         };
         let data = crate::vehicle_db::VehicleDb::path(&self.work);
         let data = data.is_file().then_some(data);
-        Some(build_vehicle_export_args(&model, archive, out_root, &choice, data.as_deref(), livery_file.as_deref(), lod, obj))
+        Some(build_vehicle_export_args(&model, archive, out_root, &choice, data.as_deref(), livery_file.as_deref(), lod, obj, self.export_raw_textures))
     }
 
     /// Build a `sixng weapon` export command for the modular weapon currently
@@ -3655,7 +3668,10 @@ impl ModelView {
             Some(n) if n > 0 => format!("{stem}_lod{n}.glb"),
             _ => format!("{stem}.glb"),
         };
-        let out = Path::new(out_root).join("weapons").join(&file);
+        let out = Path::new(out_root)
+            .join("weapons")
+            .join(export_sanitize(&stem))
+            .join(&file);
         let mut args: Vec<String> = vec![
             "weapon".into(),
             stem.clone(),
@@ -3685,6 +3701,9 @@ impl ModelView {
         }
         if obj {
             args.push("--obj".into());
+        }
+        if self.export_raw_textures {
+            args.push("--raw-textures".into());
         }
         Some((stem, args))
     }
@@ -3793,6 +3812,9 @@ impl ModelView {
         if obj {
             args.push("--obj".into());
         }
+        if self.export_raw_textures {
+            args.push("--raw-textures".into());
+        }
         Some((name_tok.to_string(), args))
     }
 
@@ -3860,13 +3882,17 @@ fn build_vehicle_export_args(
     livery: Option<&Path>,
     lod: Option<usize>,
     obj: bool,
+    raw_textures: bool,
 ) -> (String, Vec<String>) {
     let stem = if choice.config > 0 { format!("{model}_cfg{}", choice.config + 1) } else { model.to_string() };
     let file = match lod {
         Some(n) if n > 0 => format!("{stem}_lod{n}.glb"),
         _ => format!("{stem}.glb"),
     };
-    let out = Path::new(out_root).join("vehicles").join(&file);
+    let out = Path::new(out_root)
+        .join("vehicles")
+        .join(export_sanitize(model))
+        .join(&file);
     let mut args: Vec<String> = vec![
         "vehicle".into(),
         model.into(),
@@ -3936,6 +3962,9 @@ fn build_vehicle_export_args(
     }
     if obj {
         args.push("--obj".into());
+    }
+    if raw_textures {
+        args.push("--raw-textures".into());
     }
     (file, args)
 }
@@ -6675,6 +6704,8 @@ impl ModelView {
             }
             ui.checkbox(&mut self.export_obj, "+OBJ")
                 .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
+            ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
+                .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
             if self.loaded.as_ref().is_some_and(|l| l.source.contains("#outfit:")) {
                 ui.checkbox(&mut self.export_simple_rig, "Simple rig")
                     .on_hover_text("Export with `--rig simple`: bakes body-shape / BM_* / GM_* into rest-pose geometry and merges helper bone weights onto a clean ~68-bone SKEL_* humanoid skeleton (for Blender Rigify, Mixamo, Unity, Unreal)");
@@ -13667,6 +13698,15 @@ mod tests {
         assert_eq!(f0, "cs_ali.glb");
         assert!(!a0.iter().any(|x| x == "--lod"));
         assert!(!a0.iter().any(|x| x == "--obj"));
+        assert!(!a0.iter().any(|x| x == "--raw-textures"));
+        let out_idx = a0.iter().position(|x| x == "-o").unwrap();
+        let expected_out = std::path::Path::new("/tmp/out")
+            .join("characters")
+            .join("cs_ali")
+            .join("cs_ali.glb")
+            .display()
+            .to_string();
+        assert_eq!(a0[out_idx + 1], expected_out);
 
         let (f2, a2) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(2), true).unwrap();
         assert_eq!(f2, "cs_ali_lod2.glb");
@@ -13685,11 +13725,13 @@ mod tests {
         mv_simple.export_simple_rig = true;
         mv_simple.export_cloth = true;
         mv_simple.export_hair_abc = true;
+        mv_simple.export_raw_textures = true;
         let (_, asimple) = mv_simple.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
         let ridx = asimple.iter().position(|x| x == "--rig").unwrap();
         assert_eq!(asimple[ridx + 1], "simple");
         assert!(asimple.iter().any(|x| x == "--cloth"));
         assert!(asimple.iter().any(|x| x == "--hair-abc"));
+        assert!(asimple.iter().any(|x| x == "--raw-textures"));
         assert!(!aall.iter().any(|x| x == "--cloth"));
         assert!(!aall.iter().any(|x| x == "--hair-abc"));
     }
@@ -13729,14 +13771,22 @@ mod tests {
             "/tmp/out",
             &choice,
             Some(std::path::Path::new("/tmp/work/out/vehicles/vehicles.json")),
-            Some(std::path::Path::new("/tmp/out/vehicles/buffalo.livery.json")),
+            Some(std::path::Path::new("/tmp/out/vehicles/buffalo/buffalo.livery.json")),
             Some(1),
+            true,
             true,
         );
         assert_eq!(file, "buffalo_cfg3_lod1.glb");
         let val = |flag: &str| args.iter().position(|x| x == flag).map(|i| args[i + 1].as_str());
         assert_eq!(args[0], "vehicle");
         assert_eq!(args[1], "buffalo");
+        let expected_vout = std::path::Path::new("/tmp/out")
+            .join("vehicles")
+            .join("buffalo")
+            .join("buffalo_cfg3_lod1.glb")
+            .display()
+            .to_string();
+        assert_eq!(val("-o"), Some(expected_vout.as_str()));
         assert_eq!(val("--config"), Some("2"));
         assert_eq!(val("--with"), Some("deadbeef,01234567"));
         assert_eq!(val("--without"), Some("89abcdef"));
@@ -13754,13 +13804,15 @@ mod tests {
         assert_eq!(val("--window-tint"), Some("3"));
         assert_eq!(val("--lod"), Some("1"));
         assert!(args.iter().any(|x| x == "--obj"));
+        assert!(args.iter().any(|x| x == "--raw-textures"));
         assert!(!args.iter().any(|x| x == "--no-wheels"));
         assert!(val("--livery").unwrap().ends_with("buffalo.livery.json"));
 
         let no_w = crate::livery_ui::VehicleExportChoice { wheels: false, ..Default::default() };
-        let (f0, a0) = super::build_vehicle_export_args("dinghy", "levels", "/tmp/out", &no_w, None, None, None, false);
+        let (f0, a0) = super::build_vehicle_export_args("dinghy", "levels", "/tmp/out", &no_w, None, None, None, false, false);
         assert_eq!(f0, "dinghy.glb");
         assert!(a0.iter().any(|x| x == "--no-wheels"));
+        assert!(!a0.iter().any(|x| x == "--raw-textures"));
         assert_eq!(a0.iter().position(|x| x == "--lod").map(|i| a0[i + 1].as_str()), Some("all"));
     }
 

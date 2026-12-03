@@ -1296,6 +1296,31 @@ pub fn export_vehicle_with<'x>(
         bail!("nothing to export for {model}");
     }
     let stickers = crate::vehlivery::add(&mut groups, &mut materials, livery);
+    if let Some(sink) = crate::rawtex::current() {
+        for (i, d) in livery.iter().enumerate() {
+            let src = dir.join(&d.uri);
+            if src.is_file() {
+                let fname = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("sticker_{i}.png"));
+                let _ = sink.copy_png(
+                    "livery",
+                    &fname,
+                    &src,
+                    None,
+                    None,
+                    crate::rawtex::RawTexMeta {
+                        part: (!d.model.is_empty()).then(|| d.model.clone()),
+                        material: Some(d.name.clone()),
+                        slot: Some("livery_decal".into()),
+                        hash: None,
+                        note: Some("unbaked livery sticker".into()),
+                    },
+                );
+            }
+        }
+    }
     let plate_materials = match overrides.plate {
         Some(plate) => apply_plate_materials(&mut groups, &mut materials, plate, &dir)?,
         None => 0,

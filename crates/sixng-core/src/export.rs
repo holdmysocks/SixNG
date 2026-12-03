@@ -988,6 +988,28 @@ fn link_textures(
                                         let w = (p.exists() && !(o.force && crate::ttpf::first_write_this_run(&p))) || fs::create_dir_all(model_dir.join("textures")).map_err(anyhow::Error::from).and_then(|_| texture::save_png(&p, &rgba, et.width, et.height)).is_ok();
                                         if w {
                                             e["png"] = rel(&o.out, &p).into();
+                                            if let Some(sink) = crate::rawtex::current() {
+                                                let slot = crate::names::param(&t.param_hash)
+                                                    .unwrap_or_else(|| t.param_hash.clone());
+                                                let note = match crate::material::slot_role_in(&s.name_hash, &t.param_hash) {
+                                                    Some(sr) => format!("embedded; {sr}"),
+                                                    None => "embedded".into(),
+                                                };
+                                                let _ = sink.copy_png(
+                                                    "base",
+                                                    &format!("{}.png", t.hash64),
+                                                    &p,
+                                                    Some(et.width),
+                                                    Some(et.height),
+                                                    crate::rawtex::RawTexMeta {
+                                                        part: part.map(str::to_string),
+                                                        material: Some(format!("shader_{si}_{}", s.name_hash)),
+                                                        slot: Some(slot),
+                                                        hash: Some(t.hash64.clone()),
+                                                        note: Some(note),
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1044,6 +1066,31 @@ fn link_textures(
                     Ok((p, stt)) => {
                         let u = uri_of(&p);
                         e["png"] = rel(&o.out, &p).into();
+                        if let Some(sink) = crate::rawtex::current() {
+                            let slot = crate::names::param(&t.param_hash)
+                                .unwrap_or_else(|| role.to_string());
+                            let role_note = crate::material::slot_role_in(&s.name_hash, &t.param_hash);
+                            let note = match (stt.mip > 0, role_note) {
+                                (true, Some(sr)) => Some(format!("mip_{}; {sr}", stt.mip)),
+                                (true, None) => Some(format!("mip_{}", stt.mip)),
+                                (false, Some(sr)) => Some(sr.to_string()),
+                                (false, None) => None,
+                            };
+                            let _ = sink.copy_png(
+                                "base",
+                                &format!("{:016x}.png", tx.hash),
+                                &p,
+                                Some(tx.width),
+                                Some(tx.height),
+                                crate::rawtex::RawTexMeta {
+                                    part: part.map(str::to_string),
+                                    material: Some(format!("shader_{si}_{}", s.name_hash)),
+                                    slot: Some(slot),
+                                    hash: Some(format!("{:016x}", tx.hash)),
+                                    note,
+                                },
+                            );
+                        }
                         e["status"] = "ok".into();
                         if stt.mip > 0 {
                             e["status"] = format!("ok (mip {} of {}x{}: top mips are BCPack)", stt.mip, tx.width, tx.height).into();

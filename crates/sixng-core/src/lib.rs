@@ -76,6 +76,7 @@ pub mod material;
 pub mod matlib;
 pub mod gfx10;
 pub mod resource;
+pub mod rawtex;
 pub mod texture;
 pub mod ttpf;
 pub mod bc1pack;

@@ -146,6 +146,11 @@ struct OutArgs {
     /// materials only; OBJ has no skeleton, skin weights, or animation).
     #[arg(long)]
     obj: bool,
+    /// Also save original unbaked mip-0 source textures (base maps, decals,
+    /// overlays, under-layers, and fabric sources) into a `raw_textures/`
+    /// subfolder with `manifest.json`.
+    #[arg(long)]
+    raw_textures: bool,
 }
 
 impl OutArgs {
@@ -894,6 +899,10 @@ enum Cmd {
         /// (comma-separated: head,high,day,fog,tail,brake,reverse,left,right,hazard,interior,nav,siren,all).
         #[arg(long)]
         lamps: Option<String>,
+        /// Also save original unbaked mip-0 source textures (base maps & livery
+        /// decals) into a `raw_textures/` subfolder beside the exported GLB.
+        #[arg(long)]
+        raw_textures: bool,
     },
     /// Assemble and export a complete modular weapon as ONE GLB (and optional
     /// OBJ+MTL): base weapon skeleton with all fitted parts (receiver, barrel,
@@ -944,6 +953,10 @@ enum Cmd {
         /// pass `-o <file.obj>` to write OBJ + MTL only).
         #[arg(long)]
         obj: bool,
+        /// Also save original unbaked mip-0 source textures into a
+        /// `raw_textures/` subfolder beside the exported GLB.
+        #[arg(long)]
+        raw_textures: bool,
     },
     /// Retail license plate designs (95 plates) and window tints (5 tints):
     /// writes <out>/vehicles/plates.json, and with --plate or --all composites
@@ -1785,6 +1798,11 @@ enum Cmd {
         /// collision capsules as `<out>.cloth.glb`.
         #[arg(long)]
         cloth: bool,
+        /// Also save original unbaked mip-0 source textures (base maps,
+        /// tattoos/decals, scalp/body hair under-layers, skin overlays, and
+        /// fabric sources) into a `raw_textures/` subfolder beside the exported GLB.
+        #[arg(long)]
+        raw_textures: bool,
     },
     /// The outfits of a character model, from the game's outfit list and the
     /// model's wardrobe resource (needs the `texture-users` index): per
@@ -2491,7 +2509,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures } => {
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let items: Vec<_> = presets
@@ -2736,7 +2754,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 },
                 (None, None, None) => None,
             };
-            let oa = OutArgs { out: glb.parent().map(|p| p.to_path_buf()).unwrap_or_default(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj };
+            let out_dir = glb
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures };
+            let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
             }
@@ -3213,10 +3237,17 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     hair_report = rep;
                 }
             }
+            let raw_report = match raw_guard {
+                Some(g) => g.finish()?,
+                None => None,
+            };
             if results.len() == 1 {
                 let mut r = results.pop().unwrap();
                 if !hair_report.is_null() {
                     r["hair"] = hair_report;
+                }
+                if let Some(rr) = raw_report {
+                    r["raw_textures"] = rr;
                 }
                 r["seconds"] = t.elapsed().as_secs_f64().into();
                 out.print(&json!({"ok": true, "result": r}));
@@ -3224,6 +3255,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 let mut resp = json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()});
                 if !hair_report.is_null() {
                     resp["hair"] = hair_report;
+                }
+                if let Some(rr) = raw_report {
+                    resp["raw_textures"] = rr;
                 }
                 out.print(&resp);
             }
@@ -4607,7 +4641,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps, raw_textures } => {
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -4636,7 +4670,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures };
+            let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left) = match livery {
                 Some(f) => {
                     let f = if f.as_os_str().is_empty() { sixng_core::vehlivery::saved_file(&ws.work, &want) } else { f.clone() };
@@ -4721,15 +4756,26 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 results.push(r);
             }
+            let raw_report = match raw_guard {
+                Some(g) => g.finish()?,
+                None => None,
+            };
             if results.len() == 1 {
                 let mut r = results.pop().unwrap();
+                if let Some(rr) = raw_report {
+                    r["raw_textures"] = rr;
+                }
                 r["seconds"] = t.elapsed().as_secs_f64().into();
                 out.print(&json!({"ok": true, "result": r}));
             } else {
-                out.print(&json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()}));
+                let mut resp = json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()});
+                if let Some(rr) = raw_report {
+                    resp["raw_textures"] = rr;
+                }
+                out.print(&resp);
             }
         }
-        Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj } => {
+        Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj, raw_textures } => {
             let t = Instant::now();
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
@@ -4763,6 +4809,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .map(|p| p.to_path_buf())
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| PathBuf::from("."));
+            let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let oa = OutArgs {
                 out: dir,
                 tex: tex.clone(),
@@ -4776,6 +4823,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 paint: None,
                 lod: lod.clone(),
                 obj: *obj,
+                raw_textures: *raw_textures,
             };
             let presets = sixng_core::matlib::Index::load_or_build(&ws).ok();
             let eo = oa.opts();
@@ -4807,12 +4855,23 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 )?;
                 results.push(r);
             }
+            let raw_report = match raw_guard {
+                Some(g) => g.finish()?,
+                None => None,
+            };
             if results.len() == 1 {
                 let mut r = results.pop().unwrap();
+                if let Some(rr) = raw_report {
+                    r["raw_textures"] = rr;
+                }
                 r["seconds"] = t.elapsed().as_secs_f64().into();
                 out.print(&json!({"ok": true, "result": r}));
             } else {
-                out.print(&json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()}));
+                let mut resp = json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()});
+                if let Some(rr) = raw_report {
+                    resp["raw_textures"] = rr;
+                }
+                out.print(&resp);
             }
         }
         Cmd::Plates { out: po, plate, text, all } => {
@@ -6020,7 +6079,21 @@ fn do_export_collect(
             "ids": sel.iter().take(50).map(|e| &e.id).collect::<Vec<_>>()}));
     }
     let t = Instant::now();
+    let raw_dir = if sel.len() == 1 {
+        oa.out
+            .join("models")
+            .join(sixng_core::game::index_stem(&a.id))
+            .join(export::export_base_name(sel[0]))
+            .join("raw_textures")
+    } else {
+        oa.out.join("raw_textures")
+    };
+    let raw_guard = oa.raw_textures.then(|| sixng_core::rawtex::enter(raw_dir));
     let items = export::export_many_in_index(a, ix, sel, &oa.opts(), pr)?;
+    let raw_report = match raw_guard {
+        Some(g) => g.finish()?,
+        None => None,
+    };
     let ok = items.iter().filter(|i| i.status == "ok").count();
     let skipped = items.iter().filter(|i| i.status == "skipped").count();
     // Keep the summary short: id + message only (full detail is in manifest.jsonl).
@@ -6029,9 +6102,13 @@ fn do_export_collect(
         .map(|i| json!({"id": i.id, "name": i.name, "error": i.error})).collect();
     let n_warn: usize = items.iter().map(|i| i.warnings.len()).sum();
     let warnings: Vec<_> = items.iter().flat_map(|i| i.warnings.iter().map(move |w| json!({"id": i.id, "warning": w}))).take(50).collect();
-    Ok(json!({"archive": a.id, "selected": sel.len(), "exported": ok, "skipped": skipped,
+    let mut summary = json!({"archive": a.id, "selected": sel.len(), "exported": ok, "skipped": skipped,
         "error_count": n_err, "errors": errors, "warning_count": n_warn, "warnings": warnings, "seconds": t.elapsed().as_secs_f64(), "out": oa.out,
-        "manifest": oa.out.join("manifest.jsonl")}))
+        "manifest": oa.out.join("manifest.jsonl")});
+    if let Some(rr) = raw_report {
+        summary["raw_textures"] = rr;
+    }
+    Ok(summary)
 }
 
 fn do_export(a: &sixng_core::game::ArchiveInfo, ix: &sixng_core::scan::ArchiveIndex, sel: &[&sixng_core::scan::Entry], oa: &OutArgs, pr: Progress, out: &Out) -> Result<()> {
