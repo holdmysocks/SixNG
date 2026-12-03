@@ -2045,6 +2045,15 @@ pub fn export_outfit_lod_complete(
     std::fs::create_dir_all(&dir)?;
     let mut o = o.clone();
     o.out = dir.clone();
+    // Apply per-character mouth/teeth shape presets (`Mouth_Shapes_*` + `Teeth_Shapes_Male`)
+    // from the outfit's head / eyes `20e0f6ed` asset-registry `179c8d5c` tags so shared
+    // `teethmodular_*` meshes fit inside sculpted heads even on neutral bodies or custom `--body-shape`.
+    let part_names: Vec<&str> = parts.iter().filter_map(|e| e.name.as_deref()).collect();
+    for (k, v) in crate::bodyshape::head_mouth_teeth_controls(&crate::export::game_root(a), &part_names) {
+        if !o.body_shape.iter().any(|(ek, _)| ek == &k) {
+            o.body_shape.push((k, v));
+        }
+    }
     if anim_only {
         o.png = false;
         o.dds = false;

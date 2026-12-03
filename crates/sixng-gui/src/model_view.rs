@@ -8466,6 +8466,12 @@ fn load_parts(
     // body-shape and garment rigs (`rig_sets.zmt` + `anim.rigdict`);
     // unskinned accessories fall back to following the skin under them (`Wrap`).
     let shape = if fx.is_empty() { NEUTRAL_BODY } else { *BODY_SHAPE.lock().unwrap() };
+    let mouth_teeth = if fx.is_empty() {
+        Vec::new()
+    } else {
+        let names: Vec<&str> = parts.iter().filter_map(|e| e.name.as_deref()).collect();
+        sixng_core::bodyshape::head_mouth_teeth_controls(&sixng_core::export::game_root(a), &names)
+    };
     let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
     let mut field: Vec<([f32; 3], [f32; 3])> = Vec::new();
     // how the shape moves BM_Head (head scale): head accessories without
@@ -8475,7 +8481,7 @@ fn load_parts(
         for e in parts {
             let Some(f) = fx.get(&e.off) else { continue };
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape);
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &mouth_teeth);
             if f.skeletal {
                 if let Ok((m, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
@@ -8496,6 +8502,27 @@ fn load_parts(
             notes.push("Body shape: no skin mesh to shape in this outfit, so it is shown neutral.".to_string());
         } else {
             notes.push("Body shape: the skin, head and clothes follow the game's body-shape and garment rigs (rig_sets.zmt + anim.rigdict). Unskinned accessories fall back to following the nearest skin.".to_string());
+        }
+    } else if !mouth_teeth.is_empty() {
+        // Neutral body shape, but the character's head/eyes carry per-head
+        // Mouth_Shapes_* / Teeth_Shapes_Male presets: pose teeth/mouth parts
+        // without forcing a full body/garment re-export.
+        for e in parts {
+            let is_teeth = e.name.as_deref().is_some_and(|n| {
+                let l = n.to_ascii_lowercase();
+                l.contains("teeth") || l.contains("mouth") || l.contains("tongue")
+            });
+            if !is_teeth {
+                continue;
+            }
+            let Some(f) = fx.get(&e.off) else { continue };
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &mouth_teeth);
+            if f.skeletal {
+                if let Ok((m, _, _)) = &mut r {
+                    apply_pose(m);
+                }
+            }
+            posed.insert(e.off, r);
         }
     }
     let wrap = (!field.is_empty()).then(|| Wrap::new(field));
@@ -13158,11 +13185,13 @@ fn export_load_skin(
     skins: &[(u64, u64)],
     decorations: (&[u32], u32),
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
-    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY)
+    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[])
 }
 
-/// `export_load_skin` with a body shape (`BodyShape`). Shaped exports go
-/// to their own folder, so the cached neutral models stay neutral.
+/// `export_load_skin` with a body shape (`BodyShape`) and optional direct rig
+/// float inputs (e.g. per-head `Mouth_Shapes_*` / `Teeth_Shapes_Male` presets).
+/// Shaped exports go to their own folder, so the cached neutral models stay neutral.
+#[allow(clippy::too_many_arguments)]
 fn export_load_shaped(
     a: &sixng_core::game::ArchiveInfo,
     e: &sixng_core::scan::Entry,
@@ -13171,10 +13200,11 @@ fn export_load_shaped(
     skins: &[(u64, u64)],
     (decorations, skin_tone): (&[u32], u32),
     shape: BodyShape,
+    extra_rig: &[(String, f32)],
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
     // a content-pack part of an outfit is read from its own archive
     let a = &*sixng_core::packparts::archive_of(a, e);
-    let shaped = shape != NEUTRAL_BODY;
+    let shaped = shape != NEUTRAL_BODY || !extra_rig.is_empty();
     let is_animal = e.name.as_deref().is_some_and(|n| sixng_core::partskin::animal_root(n).is_some());
     let animal_coat = if is_animal { ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
     let shaped_dir = cache.join("shaped");
@@ -13186,7 +13216,8 @@ fn export_load_shaped(
     } else {
         cache
     };
-    let body_shape = if shaped { sixng_core::bodyshape::parse_spec(&body_spec(&shape)).unwrap_or_default() } else { Vec::new() };
+    let mut body_shape = if shape != NEUTRAL_BODY { sixng_core::bodyshape::parse_spec(&body_spec(&shape)).unwrap_or_default() } else { Vec::new() };
+    body_shape.extend(extra_rig.iter().cloned());
     // Heads are exported again each time (small), so the chosen face variant applies.
     let head = sixng_core::headskin::is_head(e.name.as_deref().unwrap_or(""));
     let dir = cache

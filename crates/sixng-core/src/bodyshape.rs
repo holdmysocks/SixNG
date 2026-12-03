@@ -515,13 +515,25 @@ pub fn control_min(name: &str) -> f32 {
 
 /// Parse "gcweightbelly=1,gcmusclechest=0.5" into control values. Names are
 /// case-insensitive; `allweight=v` / `allmuscle=v` set every weight / muscle
-/// control. Values are clamped to `control_min`..1.
+/// control. Named body controls are clamped to `control_min`..1; direct rig
+/// float inputs (`rig:<8-hex>=<f32>`, e.g. mouth/teeth presets from `890b5009`)
+/// pass through unclamped as finite floats.
 pub fn parse_spec(spec: &str) -> Result<Vec<(String, f32)>, String> {
     let mut out: Vec<(String, f32)> = Vec::new();
     for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("body shape: expected name=value, got `{kv}`"))?;
         let k = k.trim().to_ascii_lowercase();
         let v: f32 = v.trim().parse().map_err(|_| format!("body shape: bad value in `{kv}`"))?;
+        if !v.is_finite() {
+            return Err(format!("body shape: non-finite value in `{kv}`"));
+        }
+        if let Some(hex) = k.strip_prefix("rig:") {
+            if hex.len() == 8 && u32::from_str_radix(hex, 16).is_ok() {
+                out.retain(|x| x.0 != k);
+                out.push((k, v));
+                continue;
+            }
+        }
         let names: Vec<&str> = match k.as_str() {
             "allweight" => CONTROLS.iter().map(|c| c.0).filter(|n| n.starts_with("gcweight")).collect(),
             // the twelve regions; biceps and triceps are separate in the presets
@@ -691,10 +703,24 @@ pub fn preset_from_items(table: &HashMap<u32, Vec<(u32, f32)>>, items: &[String]
     parse_spec(&vals.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(","))
 }
 
-/// Preset items of the body-shape preset PSO in `anim.rpf` (the PSO holding
-/// struct 890b5009; read once on success): item hash -> (control hash, value).
-fn preset_item_table(game_root: &Path) -> Result<&'static HashMap<u32, Vec<(u32, f32)>>, String> {
-    static T: RetryOnce<HashMap<u32, Vec<(u32, f32)>>> = RetryOnce::new();
+/// Direct rig float-input type hash (`ef3665c9` in struct `e498d0f4` inside
+/// `890b5009`'s `f8586c9e` array).
+const RIG_INPUT_TYPE_FLOAT: u32 = 0x1856_a200;
+/// Field hash of `890b5009`'s direct rig-input array (`e498d0f4` elements).
+const FIELD_RIG_INPUTS: u32 = 0xf858_6c9e;
+/// Field hash of `e498d0f4`'s value-type tag (`RIG_INPUT_TYPE_FLOAT` for floats).
+const FIELD_RIG_INPUT_TYPE: u32 = 0xef36_65c9;
+
+struct PresetTables {
+    /// Preset item hash -> high-level slider controls (`Values`, e.g. `gcweight*`).
+    controls: HashMap<u32, Vec<(u32, f32)>>,
+    /// Preset item hash -> direct float rig inputs (`f8586c9e`, e.g. `Mouth_Shapes_*`, `Teeth_Shapes_Male`).
+    rig_floats: HashMap<u32, Vec<(u32, f32)>>,
+}
+
+/// Both tables from the `890b5009` preset PSOs in `anim.rpf` (read once on success).
+fn preset_tables(game_root: &Path) -> Result<&'static PresetTables, String> {
+    static T: RetryOnce<PresetTables> = RetryOnce::new();
     T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
         let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
@@ -703,21 +729,34 @@ fn preset_item_table(game_root: &Path) -> Result<&'static HashMap<u32, Vec<(u32,
         // more than one PSO holds the struct (a small one comes first in the
         // index): items of all of them
         let tag = 0x890b_5009u32;
-        let mut t = HashMap::new();
+        let mut controls = HashMap::new();
+        let mut rig_floats = HashMap::new();
         for e in ix.entries.iter().filter(|e| e.kind == crate::classify::Kind::Pso) {
             let Ok(b) = crate::scan::read_entry(&arch, e) else { continue };
             if !b.windows(4).any(|w| w == tag.to_le_bytes() || w == tag.to_be_bytes()) {
                 continue;
             }
             if let Some(p) = crate::pso::parse(&b) {
-                preset_items_of(&p.to_json(), &mut t);
+                preset_items_into(&p.to_json(), &mut controls, &mut rig_floats);
             }
         }
-        if t.is_empty() {
+        if controls.is_empty() && rig_floats.is_empty() {
             return Err("body-shape preset PSO (struct 890b5009) not found in anim.rpf".into());
         }
-        Ok(t)
+        Ok(PresetTables { controls, rig_floats })
     })
+}
+
+/// Preset items of the body-shape preset PSO in `anim.rpf` (the PSO holding
+/// struct 890b5009; read once on success): item hash -> (control hash, value).
+fn preset_item_table(game_root: &Path) -> Result<&'static HashMap<u32, Vec<(u32, f32)>>, String> {
+    Ok(&preset_tables(game_root)?.controls)
+}
+
+/// Direct float rig inputs of the `890b5009` preset PSOs in `anim.rpf`:
+/// item hash -> (rig float input hash, value).
+fn preset_rig_floats_table(game_root: &Path) -> Result<&'static HashMap<u32, Vec<(u32, f32)>>, String> {
+    Ok(&preset_tables(game_root)?.rig_floats)
 }
 
 /// Read a field of a PSO JSON object by its PascalCase name or its case-sensitive
@@ -729,8 +768,19 @@ fn pso_field<'a>(v: &'a serde_json::Value, name: &str) -> Option<&'a serde_json:
         .or_else(|| v.get(format!("{h:08x}")))
 }
 
-/// Map entries (struct 00000100) whose item is a preset (struct 890b5009).
-fn preset_items_of(v: &serde_json::Value, out: &mut HashMap<u32, Vec<(u32, f32)>>) {
+/// Read a field of a PSO JSON object by its raw 32-bit field hash.
+fn pso_field_hash<'a>(v: &'a serde_json::Value, hash: u32) -> Option<&'a serde_json::Value> {
+    v.get(crate::meta7a::field_name(hash))
+        .or_else(|| v.get(format!("{hash:08x}")))
+}
+
+/// Map entries (struct 00000100) whose item is a preset (struct 890b5009):
+/// collects both high-level slider `Values` and direct float rig inputs (`f8586c9e`).
+fn preset_items_into(
+    v: &serde_json::Value,
+    controls: &mut HashMap<u32, Vec<(u32, f32)>>,
+    rig_floats: &mut HashMap<u32, Vec<(u32, f32)>>,
+) {
     match v {
         serde_json::Value::Object(o) => {
             if let Some(it) = pso_field(v, "Item") {
@@ -742,15 +792,41 @@ fn preset_items_of(v: &serde_json::Value, out: &mut HashMap<u32, Vec<(u32, f32)>
                             .flatten()
                             .filter_map(|x| Some((pso_field(x, "Name")?.as_u64()? as u32, pso_field(x, "Value")?.as_f64()? as f32)))
                             .collect();
-                        out.entry(k as u32).or_insert(vals);
+                        controls.entry(k as u32).or_insert(vals);
+                        let rfs: Vec<(u32, f32)> = pso_field_hash(it, FIELD_RIG_INPUTS)
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| {
+                                let ty = pso_field_hash(x, FIELD_RIG_INPUT_TYPE)?.as_u64()? as u32;
+                                if ty != RIG_INPUT_TYPE_FLOAT {
+                                    return None;
+                                }
+                                let n = pso_field(x, "Name")?.as_u64()? as u32;
+                                let val_v = pso_field(x, "Value")?;
+                                let f = val_v
+                                    .as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(serde_json::Value::as_f64)
+                                    .or_else(|| val_v.as_f64())? as f32;
+                                f.is_finite().then_some((n, f))
+                            })
+                            .collect();
+                        rig_floats.entry(k as u32).or_insert(rfs);
                     }
                 }
             }
-            o.values().for_each(|x| preset_items_of(x, out));
+            o.values().for_each(|x| preset_items_into(x, controls, rig_floats));
         }
-        serde_json::Value::Array(a) => a.iter().for_each(|x| preset_items_of(x, out)),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| preset_items_into(x, controls, rig_floats)),
         _ => {}
     }
+}
+
+#[cfg(test)]
+fn preset_items_of(v: &serde_json::Value, out: &mut HashMap<u32, Vec<(u32, f32)>>) {
+    let mut ignored = HashMap::new();
+    preset_items_into(v, out, &mut ignored);
 }
 
 /// The body-type XML of `common.rpf` (read once on success).
@@ -774,10 +850,19 @@ fn body_type_xml(game_root: &Path) -> Result<&'static str, String> {
     .map(String::as_str)
 }
 
-/// Rig input values (hash -> value) for control values.
+/// Rig input values (hash -> value) for control values (named `CONTROLS` and
+/// direct `rig:<8-hex>` float inputs from `890b5009` presets).
 pub fn input_values(controls: &[(String, f32)]) -> HashMap<u32, f32> {
     let mut m = HashMap::new();
     for (name, v) in controls {
+        if let Some(hex) = name.strip_prefix("rig:") {
+            if hex.len() == 8 {
+                if let Ok(h) = u32::from_str_radix(hex, 16) {
+                    m.insert(h, *v);
+                    continue;
+                }
+            }
+        }
         if let Some(&(_, pos, neg)) = CONTROLS.iter().find(|c| c.0 == name) {
             match (*v >= 0.0, neg) {
                 (true, _) => *m.entry(pos).or_insert(0.0) += v,
@@ -920,9 +1005,18 @@ fn apply(trs: &mut Trs, c: &Channel, v: &[f32; 4]) -> bool {
     moved
 }
 
-/// Shaped pose of a skeleton by a body-shape rig. `None` if a bone has no
+/// Shaped pose of a skeleton by a single body-shape rig. `None` if a bone has no
 /// bind matrix.
 pub fn pose(bones: &[Bone], rig: &Rig, inputs: &HashMap<u32, f32>) -> Option<Posed> {
+    pose_chain(bones, &[rig], inputs)
+}
+
+/// Shaped pose of a skeleton by a priority-ordered chain of rigs (e.g.
+/// `LOD0_Body_Shapes_*` -> `Mouth_Shapes_*` -> `Teeth_Shapes_Male`). Each rig
+/// reads the current bone local TRS map and writes its outputs back into it
+/// before model matrices are propagated down the hierarchy. `None` if any bone
+/// has no bind matrix.
+pub fn pose_chain(bones: &[Bone], rigs: &[&Rig], inputs: &HashMap<u32, f32>) -> Option<Posed> {
     let binds: Vec<[f32; 16]> = bones.iter().map(|b| b.bind_matrix).collect::<Option<_>>()?;
     let by_hash: HashMap<u32, usize> = bones.iter().enumerate().map(|(i, b)| (joaat(&b.name), i)).collect();
     let mut locals: Vec<Trs> = bones
@@ -936,14 +1030,17 @@ pub fn pose(bones: &[Bone], rig: &Rig, inputs: &HashMap<u32, f32>) -> Option<Pos
             to_trs(&local)
         })
         .collect();
-    let input: HashMap<u32, Trs> = by_hash.iter().map(|(&h, &i)| (h, locals[i])).collect();
+    let mut input: HashMap<u32, Trs> = by_hash.iter().map(|(&h, &i)| (h, locals[i])).collect();
     let mut touched = vec![false; bones.len()];
     let mut moved = 0;
-    for (c, v) in rig.run(&input, inputs) {
-        let Some(&bi) = by_hash.get(&c.hash) else { continue };
-        if apply(&mut locals[bi], &c, &v) {
-            touched[bi] = true;
-            moved += 1;
+    for rig in rigs {
+        for (c, v) in rig.run(&input, inputs) {
+            let Some(&bi) = by_hash.get(&c.hash) else { continue };
+            if apply(&mut locals[bi], &c, &v) {
+                touched[bi] = true;
+                moved += 1;
+            }
+            input.insert(c.hash, locals[bi]);
         }
     }
     // The default earring roots hang from SKEL_Head, outside BM_Head, which
@@ -1161,11 +1258,30 @@ pub fn get_garment(game_root: &Path, female: bool) -> Result<&'static Rig, Strin
 }
 
 /// Rig path of the canonical human mouth rig (`Mouth_Shapes_Male`), which
-/// drives tongue (`FB_Tongue_*`) and ear-canal (`EarRig_*_Canal`) bones from
-/// `FACIAL_TRANSLATION` controls (channels 4 and 5) on both male and female
-/// adult ped skeletons.
+/// drives upper/lower teeth (`FB_Teeth_Main_Top`, `FB_Teeth_Main_Bot`,
+/// `FB_Teeth_Additive_Bot`) and tongue (`FB_Tongue_*`) from 14 per-character
+/// preset float inputs (`890b5009`) plus tongue/ear-canal `FACIAL_TRANSLATION`
+/// controls (channels 4 and 5) on both male and female adult ped skeletons.
 pub fn mouth_rig_path() -> &'static str {
     "anim/rig/canonical/source/ped/human/male/body/Mouth_Shapes_Male"
+}
+
+/// Rig path of the canonical kid mouth rig (`Mouth_Shapes_Kid`).
+pub fn mouth_kid_rig_path() -> &'static str {
+    "anim/rig/canonical/source/ped/human/Kid/body/Mouth_Shapes_Kid"
+}
+
+/// Rig path of the canonical infant mouth rig (`Mouth_Shapes_Infant`).
+pub fn mouth_infant_rig_path() -> &'static str {
+    "anim/rig/canonical/source/ped/human/Infant/body/Mouth_Shapes_Infant"
+}
+
+/// Rig path of the canonical individual-tooth shaping rig (`Teeth_Shapes_Male`),
+/// which drives rotation and scale of all 12 individual front teeth
+/// (`FB_Teeth_{L,R}_{Incisor00..11,Canine00..01}_{Top,Bot}`) from 48 float
+/// inputs on both male and female adult ped skeletons.
+pub fn teeth_rig_path() -> &'static str {
+    "anim/rig/canonical/source/ped/human/male/body/Teeth_Shapes_Male"
 }
 
 /// Rig path of the canonical LOD0 face-shapes rig, which drives the
@@ -1224,6 +1340,24 @@ pub fn get_mouth(game_root: &Path) -> Result<&'static Rig, String> {
     R.get_or_try_init(|| load_face(game_root, mouth_rig_path()))
 }
 
+/// The canonical human mouth rig for a ped drawable name (`Mouth_Shapes_Kid`
+/// for kids, `Mouth_Shapes_Infant` for infants, `Mouth_Shapes_Male` for adults).
+pub fn get_mouth_for(game_root: &Path, name: &str) -> Result<&'static Rig, String> {
+    static K: RetryOnce<Rig> = RetryOnce::new();
+    static I: RetryOnce<Rig> = RetryOnce::new();
+    match crate::pedskel::source_for(name) {
+        "ambient_kidbody" => K.get_or_try_init(|| load_face(game_root, mouth_kid_rig_path())),
+        "ambient_infantbody" => I.get_or_try_init(|| load_face(game_root, mouth_infant_rig_path())),
+        _ => get_mouth(game_root),
+    }
+}
+
+/// The canonical individual-tooth shaping rig (`Teeth_Shapes_Male`, cached on success).
+pub fn get_teeth(game_root: &Path) -> Result<&'static Rig, String> {
+    static R: RetryOnce<Rig> = RetryOnce::new();
+    R.get_or_try_init(|| load_face(game_root, teeth_rig_path()))
+}
+
 /// The canonical LOD0 face-shapes rig for a male or female ped (cached on success).
 pub fn get_face_shapes(game_root: &Path, female: bool) -> Result<&'static Rig, String> {
     static F: RetryOnce<Rig> = RetryOnce::new();
@@ -1236,6 +1370,12 @@ pub fn get_face_shapes(game_root: &Path, female: bool) -> Result<&'static Rig, S
 /// `joaat("rigsets")` = list of `joaat("anim/rigset/...")` rig-set keys owned
 /// by a garment or accessory asset.
 pub const PROP_RIGSETS: u32 = 0xa2c6_e7b9;
+
+/// Asset-registry property (`20e0f6ed`, same key as `PRESET_ITEM_KEYS[3]`):
+/// list of `890b5009` rig-preset item hashes attached to an asset (on ped
+/// `*_eyes_full` and `*_head_*_full` assets, this carries each sculpted head's
+/// `Mouth_Shapes_*` and `Teeth_Shapes_Male` float inputs).
+pub const PROP_RIG_PRESETS: u32 = 0x179c_8d5c;
 
 /// One rig entry inside a `RigSet` of `anim/rig_sets/rig_sets.zmt`
 /// (`rage__crRigSetManager`, RBF0 in `anim.rpf`).
@@ -1497,6 +1637,140 @@ pub fn garment_rigs_for(game_root: &Path, drawable_name: &str) -> Result<Vec<(St
         }
     }
     Ok(out)
+}
+
+const RIG_PRESETS_CACHE_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AssetRigPresetsCache {
+    version: u32,
+    /// Asset GUID (16 hex digits) -> `PROP_RIG_PRESETS` (`0x179c8d5c`) preset item hashes.
+    presets: BTreeMap<String, Vec<u32>>,
+}
+
+/// Asset GUID -> `PROP_RIG_PRESETS` (`0x179c8d5c`) `890b5009` preset hashes
+/// from `packs.rpf`'s `20e0f6ed` asset registries (built once and cached in
+/// `<work>/index/asset_rig_presets.json`).
+fn asset_rig_presets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, String> {
+    static T: RetryOnce<HashMap<u64, Vec<u32>>> = RetryOnce::new();
+    T.get_or_try_init(|| {
+        let work = crate::names::work_dir().ok_or("no work directory")?;
+        let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
+        let cache = work.join("index").join("asset_rig_presets.json");
+        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Ok(b) = std::fs::read(&cache) {
+            if let Ok(c) = serde_json::from_slice::<AssetRigPresetsCache>(&b) {
+                if c.version == RIG_PRESETS_CACHE_VERSION && stamp(&cache) >= stamp(&ixp) {
+                    let m = c.presets.into_iter().filter_map(|(k, v)| Some((u64::from_str_radix(&k, 16).ok()?, v))).collect();
+                    return Ok(m);
+                }
+            }
+        }
+        let ix = crate::scan::load_index(&ixp).map_err(|e| format!("packs.rpf index ({}): {e}; index packs.rpf first", ixp.display()))?;
+        let arch = game_root.join("packs.rpf");
+        let props = crate::hairlink::registry_props_any(&arch, &ix.entries, &[PROP_RIG_PRESETS]);
+        let mut out: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut saved: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for (g, mut p) in props {
+            if let Some(mut v) = p.remove(&PROP_RIG_PRESETS) {
+                let mut seen = HashSet::new();
+                v.retain(|x| seen.insert(*x));
+                if !v.is_empty() {
+                    saved.insert(format!("{g:016x}"), v.clone());
+                    out.insert(g, v);
+                }
+            }
+        }
+        if !saved.is_empty() {
+            let c = AssetRigPresetsCache { version: RIG_PRESETS_CACHE_VERSION, presets: saved };
+            if let Ok(b) = serde_json::to_vec(&c) {
+                let _ = crate::atomic::write(&cache, b);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Pure resolver for `head_mouth_teeth_controls`: given an outfit's drawable
+/// names, the `20e0f6ed` `PROP_RIG_PRESETS` map, the `890b5009` direct float
+/// rig-input table, and the set of accepted `Mouth_Shapes_*` / `Teeth_Shapes_*`
+/// float input hashes, returns deterministic `("rig:<8-hex>", value)` controls.
+///
+/// Head presets are applied first and `*_eyes_full` presets second, so sculpted
+/// per-head eye-asset mouth/teeth presets override generic head defaults while
+/// head-only assets (which carry no eye-asset preset) keep their full preset.
+/// If a head drawable is listed without its `*_eyes_full` twin (e.g. partial
+/// `--parts head,teeth` exports), the paired `*_eyes_full` asset id is probed
+/// automatically as well.
+pub(crate) fn head_mouth_teeth_controls_from(
+    drawable_names: &[&str],
+    asset_presets: &HashMap<u64, Vec<u32>>,
+    rig_floats: &HashMap<u32, Vec<(u32, f32)>>,
+    allowed_inputs: &HashSet<u32>,
+) -> Vec<(String, f32)> {
+    let mut head_guids: Vec<u64> = Vec::new();
+    let mut eye_guids: Vec<u64> = Vec::new();
+    let push_uniq = |dst: &mut Vec<u64>, g: u64| {
+        if !dst.contains(&g) {
+            dst.push(g);
+        }
+    };
+    for &raw in drawable_names {
+        let low = raw.to_ascii_lowercase();
+        let is_eyes = low.contains("_eyes_") || low.ends_with("_eyes") || low.ends_with("_eyes_full");
+        if is_eyes {
+            push_uniq(&mut eye_guids, asset_id(&low));
+        } else if crate::headskin::is_head(&low) || low.contains("head_") {
+            push_uniq(&mut head_guids, asset_id(&low));
+            if let Some(stem) = low.strip_suffix("_full") {
+                push_uniq(&mut eye_guids, asset_id(&format!("{stem}_eyes_full")));
+            } else {
+                push_uniq(&mut eye_guids, asset_id(&format!("{low}_eyes")));
+                push_uniq(&mut eye_guids, asset_id(&format!("{low}_eyes_full")));
+            }
+        }
+    }
+    let mut resolved: BTreeMap<u32, f32> = BTreeMap::new();
+    for g in head_guids.into_iter().chain(eye_guids) {
+        let Some(preset_ids) = asset_presets.get(&g) else { continue };
+        for pid in preset_ids {
+            let Some(entries) = rig_floats.get(pid) else { continue };
+            for &(h, v) in entries {
+                if allowed_inputs.contains(&h) && v.is_finite() {
+                    resolved.insert(h, v);
+                }
+            }
+        }
+    }
+    resolved
+        .into_iter()
+        .filter(|&(_, v)| v != 0.0)
+        .map(|(h, v)| (format!("rig:{h:08x}"), v))
+        .collect()
+}
+
+/// Resolve per-character `Mouth_Shapes_*` and `Teeth_Shapes_Male` float inputs
+/// for an outfit's head / eyes drawables from `packs.rpf`'s `20e0f6ed` asset
+/// registries (`PROP_RIG_PRESETS`) and `anim.rpf`'s `890b5009` preset PSOs.
+/// Returns an empty list if `anim.rpf` or `packs.rpf` is not indexed or none
+/// of the drawables carry mouth/teeth presets.
+pub fn head_mouth_teeth_controls(game_root: &Path, drawable_names: &[&str]) -> Vec<(String, f32)> {
+    if drawable_names.is_empty() {
+        return Vec::new();
+    }
+    let Ok(asset_presets) = asset_rig_presets(game_root) else { return Vec::new() };
+    let Ok(rig_floats) = preset_rig_floats_table(game_root) else { return Vec::new() };
+    let mut allowed: HashSet<u32> = HashSet::new();
+    if let Ok(m) = get_mouth(game_root) {
+        allowed.extend(m.inputs.keys().copied());
+    }
+    if let Ok(t) = get_teeth(game_root) {
+        allowed.extend(t.inputs.keys().copied());
+    }
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    head_mouth_teeth_controls_from(drawable_names, asset_presets, rig_floats, &allowed)
 }
 
 #[cfg(test)]
@@ -1996,5 +2270,85 @@ mod tests {
         preset_items_of(&hashed, &mut out);
         assert_eq!(out.get(&0x1111_2222), Some(&vec![(0xaaaa_0001, 0.25)]));
         assert_eq!(out.get(&0x3333_4444), Some(&vec![(0xbbbb_0002, -0.5)]));
+    }
+
+    #[test]
+    fn preset_items_into_extracts_direct_float_rig_inputs_only() {
+        let j = serde_json::json!([{
+            "_struct": "00000100",
+            "Key": 0xa618_3eadu32,
+            "Item": {
+                "_struct": "890b5009",
+                "Values": [],
+                "f8586c9e": [
+                    {"Name": 0x6f57_7982u32, "ef3665c9": RIG_INPUT_TYPE_FLOAT, "Value": [-0.1741, 0.0, 0.0, 0.0]},
+                    {"Name": 0x2ea1_7d83u32, "ef3665c9": 0x0116_6164u32, "Value": [0.001, -0.002, 0.0, 0.0]},
+                    {"Name": 0xc19e_4cd1u32, "ef3665c9": RIG_INPUT_TYPE_FLOAT, "Value": [0.05, 0.0, 0.0, 0.0]}
+                ]
+            }
+        }]);
+        let (mut ctrls, mut rfs) = (HashMap::new(), HashMap::new());
+        preset_items_into(&j, &mut ctrls, &mut rfs);
+        assert_eq!(rfs.get(&0xa618_3ead), Some(&vec![(0x6f57_7982, -0.1741), (0xc19e_4cd1, 0.05)]));
+    }
+
+    #[test]
+    fn rig_hex_inputs_round_trip_unclamped() {
+        let c = parse_spec("gcweightbelly=0.5,rig:6f577982=-0.1741,rig:c19e4cd1=1.5").unwrap();
+        let m = input_values(&c);
+        assert_eq!(m.get(&0xefc858c0), Some(&0.5));
+        assert!((m[&0x6f577982] + 0.1741).abs() < 1e-6);
+        assert!((m[&0xc19e4cd1] - 1.5).abs() < 1e-6);
+        assert!(parse_spec("rig:nothex=1").is_err());
+    }
+
+    #[test]
+    fn head_mouth_teeth_controls_eyes_override_head_and_synthesize_twin() {
+        let head = "head_fr1_test_000_m_full";
+        let eyes = "head_fr1_test_000_m_eyes_full";
+        let head_only = "head_fr1_solo_000_y_full";
+        let mut asset_presets = HashMap::new();
+        asset_presets.insert(asset_id(head), vec![0x1111_0001]);
+        asset_presets.insert(asset_id(eyes), vec![0x2222_0002]);
+        asset_presets.insert(asset_id(head_only), vec![0x3333_0003]);
+        let mut rig_floats = HashMap::new();
+        // Coarse default on head (-0.5) overridden by sculpted eyes (+0.075), plus an unrelated non-mouth input (0xdeadbeef) filtered out.
+        rig_floats.insert(0x1111_0001, vec![(0x6f57_7982, -0.5), (0xdead_beef, 1.0)]);
+        rig_floats.insert(0x2222_0002, vec![(0x6f57_7982, 0.075), (0xc19e_4cd1, 0.05)]);
+        rig_floats.insert(0x3333_0003, vec![(0x6f57_7982, -0.02)]);
+        let allowed = HashSet::from([0x6f57_7982, 0xc19e_4cd1]);
+
+        // Passing only head synthesizes the paired `_eyes_full` lookup and applies eyes over head.
+        let got = head_mouth_teeth_controls_from(&[head], &asset_presets, &rig_floats, &allowed);
+        assert_eq!(got, vec![("rig:6f577982".to_string(), 0.075), ("rig:c19e4cd1".to_string(), 0.05)]);
+
+        // Head-only character without an eyes preset retains its head preset.
+        let solo = head_mouth_teeth_controls_from(&[head_only], &asset_presets, &rig_floats, &allowed);
+        assert_eq!(solo, vec![("rig:6f577982".to_string(), -0.02)]);
+    }
+
+    #[test]
+    fn pose_chain_runs_rigs_in_order() {
+        let bone = |i: u16, name: &str, parent: Option<u16>, z: f32| {
+            let mut b: Bone = serde_json::from_value(serde_json::json!({"index": i, "name": name, "parent": parent, "next_sibling": null, "flags": 0, "hash16": 0, "rotation": [0.0, 0.0, 0.0, 1.0], "translation": [0.0, 0.0, z], "scale": [1.0, 1.0, 1.0]})).unwrap();
+            b.bind_matrix = Some(from_trs([0.0, 0.0, z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+            b
+        };
+        let bones = vec![bone(0, "root", None, 0.0), bone(1, "FB_Teeth_Main_Top", Some(0), 1.0)];
+        let make_shift = |in_hash: u32, dy: f32| {
+            let mut prog = Vec::new();
+            for x in [1u16, 0, 0, 0, 1, 0, 1] {
+                prog.extend(x.to_le_bytes());
+            }
+            for x in [0.0f32, dy, 0.0] {
+                prog.extend(x.to_le_bytes());
+            }
+            let ch = Channel { t: 0, reg: 1, hash: joaat("FB_Teeth_Main_Top") };
+            Rig { registers: 4, inputs: HashMap::from([(in_hash, 0)]), bone_in: vec![ch], bone_out: vec![ch], blocks: vec![(0x86, 0, prog.len())], prog }
+        };
+        let r1 = make_shift(1, 0.01);
+        let r2 = make_shift(2, 0.02);
+        let posed = pose_chain(&bones, &[&r1, &r2], &HashMap::from([(1, 1.0), (2, 1.0)])).unwrap();
+        assert!((posed.matrices[1][13] - 0.03).abs() < 1e-5);
     }
 }

@@ -3947,9 +3947,11 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
         .collect();
     if let Some(p) = ped {
         let mut j: Vec<Joint> = p.bones.iter().map(|b| joint(b, 0)).collect();
-        // kid and infant bodies have no body-shape rig
-        let child = crate::pedskel::is_child_name(e.name.as_deref().unwrap_or(""));
-        if child && !o.body_shape.is_empty() && animal.is_none() {
+        // kid and infant bodies have no body-shape rig (only Mouth_Shapes_Kid / Mouth_Shapes_Infant)
+        let dname = e.name.as_deref().unwrap_or("");
+        let child = crate::pedskel::is_child_name(dname);
+        let has_body_controls = o.body_shape.iter().any(|(k, _)| !k.starts_with("rig:"));
+        if child && has_body_controls && animal.is_none() {
             item.warnings.push("body shape: kid and infant bodies have no body-shape rig; neutral body exported".into());
         }
         // Clothing / accessory helper bones posed by the drawable's rig-set
@@ -3957,15 +3959,37 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
         // falling back to the generic garment surface rig if the drawable has
         // no `rigsets` registry entry.
         let mut garment: Vec<Option<[f32; 16]>> = Vec::new();
-        if !o.body_shape.is_empty() && animal.is_none() && !child {
+        if !o.body_shape.is_empty() && animal.is_none() {
             let root = game_root(a);
             let inputs = crate::bodyshape::input_values(&o.body_shape);
-            match crate::bodyshape::get(&root, female) {
-                Ok(rig) => match crate::bodyshape::pose(&p.bones, rig, &inputs) {
+            let mut rigs: Vec<&crate::bodyshape::Rig> = Vec::new();
+            let mut body_ran = false;
+            if has_body_controls && !child {
+                match crate::bodyshape::get(&root, female) {
+                    Ok(rig) => {
+                        rigs.push(rig);
+                        body_ran = true;
+                    }
+                    Err(err) => item.warnings.push(format!("body shape: {err}; neutral body exported")),
+                }
+            }
+            if let Ok(mouth) = crate::bodyshape::get_mouth_for(&root, dname) {
+                if mouth.inputs.keys().any(|h| inputs.contains_key(h)) {
+                    rigs.push(mouth);
+                }
+            }
+            if !child {
+                if let Ok(teeth) = crate::bodyshape::get_teeth(&root) {
+                    if teeth.inputs.keys().any(|h| inputs.contains_key(h)) {
+                        rigs.push(teeth);
+                    }
+                }
+            }
+            if !rigs.is_empty() {
+                match crate::bodyshape::pose_chain(&p.bones, &rigs, &inputs) {
                     Some(posed) => {
                         j.iter_mut().zip(&posed.matrices).for_each(|(j, m)| j.pose = Some(*m));
-                        if skeleton.iter().any(|b| b.parent.is_none() && b.parent_hash.is_some()) {
-                            let dname = e.name.as_deref().unwrap_or("");
+                        if body_ran && skeleton.iter().any(|b| b.parent.is_none() && b.parent_hash.is_some()) {
                             match crate::bodyshape::garment_rigs_for(&root, dname) {
                                 Ok(rigs) if !rigs.is_empty() => {
                                     let refs: Vec<&crate::bodyshape::Rig> = rigs.iter().map(|(_, r)| *r).collect();
@@ -3983,8 +4007,7 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
                         }
                     }
                     None => item.warnings.push("body shape: shared skeleton has bones without a bind pose; neutral body exported".into()),
-                },
-                Err(err) => item.warnings.push(format!("body shape: {err}; neutral body exported")),
+                }
             }
         }
         let ped_joints = j.len();
