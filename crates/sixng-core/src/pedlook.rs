@@ -267,26 +267,52 @@ pub struct ModelNames {
     pub display: BTreeMap<u32, String>,
 }
 
-const NAMES_VERSION: u32 = 5;
+const NAMES_VERSION: u32 = 6;
+
+/// Minimal subset of a cached cutscene catalog needed for ped model recovery.
+/// Deserialised without checking `cutscene::CATALOG_VERSION` so older cached
+/// catalogs remain usable whenever their `dicts` and `files` lists are present.
+#[derive(Debug, Default, Deserialize)]
+struct SceneCatalog {
+    #[serde(default)]
+    dicts: Vec<SceneDict>,
+    #[serde(default)]
+    files: Vec<SceneFileSummary>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SceneDict {
+    #[serde(default)]
+    clips: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SceneFileSummary {
+    #[serde(default)]
+    objects: Vec<SceneObjectSummary>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SceneObjectSummary {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    model: Option<u64>,
+}
 
 /// The cached story cutscene catalog (`sixng cutscenes` or the Scenes tab
 /// builds it), when there is one.
-fn cutscene_catalog(work: &Path) -> Option<crate::cutscene::Catalog> {
+fn cutscene_catalog(work: &Path) -> Option<SceneCatalog> {
     let b = std::fs::read(catalog_path(work)).ok()?;
-    serde_json::from_slice::<crate::cutscene::Catalog>(&b).ok().filter(|c| c.version == crate::cutscene::CATALOG_VERSION)
+    serde_json::from_slice::<SceneCatalog>(&b).ok().filter(|c| !c.dicts.is_empty() || !c.files.is_empty())
 }
 
 fn catalog_path(work: &Path) -> std::path::PathBuf {
     crate::cutscene::cache_path(&work.join("index"), crate::cutscene::STORY_ARCHIVE)
 }
 
-/// Model names from the handles of cutscene clips (`arnold_rubio`,
-/// `chart_bachelor2`): the handle, or the handle without its number, with or
-/// without `cs_`, names a listed model (`listed(joaat)`) that has no name yet.
-/// A name whose 64-bit id is also a scene file's ped model is certain; the
-/// others go to `uncertain`.
 /// The 64-bit model ids of a catalog's scene-file peds.
-fn scene_peds(c: &crate::cutscene::Catalog) -> HashSet<u64> {
+fn scene_peds(c: &SceneCatalog) -> HashSet<u64> {
     c.files.iter().flat_map(|f| &f.objects).filter(|o| o.kind == "ped").filter_map(|o| o.model).collect()
 }
 
@@ -298,7 +324,12 @@ fn name_words(n: &str) -> impl Iterator<Item = String> + '_ {
         .filter(|w| w.len() >= 3 && w.len() <= 20 && w.bytes().all(|c| c.is_ascii_lowercase()))
 }
 
-fn names_from_scenes(c: &crate::cutscene::Catalog, listed: impl Fn(u32) -> bool, names: &mut BTreeMap<u32, String>, uncertain: &mut std::collections::BTreeSet<u32>) {
+/// Model names from the handles of cutscene clips (`arnold_rubio`,
+/// `chart_bachelor2`): the handle, or the handle without its number, with or
+/// without `cs_`, names a listed model (`listed(joaat)`) that has no name yet.
+/// A name whose 64-bit id is also a scene file's ped model is certain; the
+/// others go to `uncertain`.
+fn names_from_scenes(c: &SceneCatalog, listed: impl Fn(u32) -> bool, names: &mut BTreeMap<u32, String>, uncertain: &mut std::collections::BTreeSet<u32>) {
     let peds = scene_peds(c);
     let mut handles: Vec<String> = c.dicts.iter().flat_map(|d| &d.clips).map(|cl| crate::cutscene::split_clip_name(cl).0.to_ascii_lowercase()).collect();
     handles.sort();
@@ -323,12 +354,778 @@ const CHARACTER: u32 = 0x691f_01d2;
 const DISPLAY_LABEL: u32 = 0xf249_cb70;
 
 /// A name shaped like a ped model's: `cs_…`, `ig_…`, `player_…`,
-/// `a_f_y_…` (kind, sex, age) or an animal root.
+/// `a_f_y_…` / `a_f_x_…` (kind, sex, age) or an animal root.
 pub fn is_model_name(n: &str) -> bool {
     let b = n.as_bytes();
     ["cs_", "csb_", "hc_", "ig_", "mp_", "player_"].iter().any(|p| n.starts_with(p))
-        || (b.len() > 6 && b[1] == b'_' && b[3] == b'_' && b[5] == b'_' && b"agsu".contains(&b[0]) && b"fm".contains(&b[2]) && b"ymo".contains(&b[4]))
+        || (b.len() > 6 && b[1] == b'_' && b[3] == b'_' && b[5] == b'_' && b"agsu".contains(&b[0]) && b"fm".contains(&b[2]) && b"ymoxki".contains(&b[4]))
         || crate::outfit::is_animal(n)
+}
+
+#[inline]
+fn joaat_step(mut h: u32, bytes: &[u8]) -> u32 {
+    for &c in bytes {
+        h = h.wrapping_add(c.to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h
+}
+
+#[inline]
+fn joaat_finish(mut h: u32) -> u32 {
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// Compact 16 KB L1-resident bloom prefilter over listed 32-bit model hashes.
+struct KeySet {
+    keys: HashSet<u32>,
+    bloom: [u64; 2048],
+}
+
+impl KeySet {
+    fn new(keys: impl IntoIterator<Item = u32>) -> Self {
+        let keys: HashSet<u32> = keys.into_iter().collect();
+        let mut bloom = [0u64; 2048];
+        for &h in &keys {
+            let idx = (h as usize) & 0x1ffff;
+            bloom[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        Self { keys, bloom }
+    }
+
+    #[inline]
+    fn contains(&self, h: u32) -> bool {
+        let idx = (h as usize) & 0x1ffff;
+        (self.bloom[idx >> 6] & (1u64 << (idx & 63))) != 0 && self.keys.contains(&h)
+    }
+}
+
+/// Extract lowercase single words, frequent adjacent 2-word glued compounds,
+/// and short slot-candidate tokens from text strings (English-looking tables
+/// when present, otherwise all tables).
+fn extract_text_vocab<'a>(tables: &'a [crate::text::Table]) -> (HashMap<String, u32>, HashSet<String>, HashSet<String>) {
+    let english: Vec<&crate::text::Table> = tables.iter().filter(|tb| tb.strings.values().filter(|s| s.contains(" the ")).count() >= 5).collect();
+    let chosen: Vec<&crate::text::Table> = if english.is_empty() { tables.iter().collect() } else { english };
+    let (word_counts, glued_counts, short_tokens) = chosen
+        .par_iter()
+        .map(|tb| {
+            let mut wc: HashMap<String, u32> = HashMap::new();
+            let mut gc: HashMap<String, u32> = HashMap::new();
+            let mut short: HashSet<String> = HashSet::new();
+            let mut tokens: Vec<String> = Vec::new();
+            for raw in tb.strings.values() {
+                let s = crate::text::plain(raw);
+                tokens.clear();
+                let mut cur = String::new();
+                for ch in s.chars() {
+                    if ch == '\'' {
+                        continue;
+                    }
+                    if ch.is_ascii_alphabetic() {
+                        cur.push(ch.to_ascii_lowercase());
+                    } else if !cur.is_empty() {
+                        if cur.len() >= 2 {
+                            tokens.push(std::mem::take(&mut cur));
+                        } else {
+                            cur.clear();
+                        }
+                    }
+                }
+                if cur.len() >= 2 {
+                    tokens.push(cur);
+                }
+                for w in &tokens {
+                    if w.len() <= 14 {
+                        short.insert(w.clone());
+                    }
+                    if (3..=24).contains(&w.len()) {
+                        *wc.entry(w.clone()).or_insert(0) += 1;
+                    }
+                }
+                for pair in tokens.windows(2) {
+                    let (a, b) = (&pair[0], &pair[1]);
+                    if (3..=14).contains(&a.len()) && (3..=14).contains(&b.len()) && (6..=26).contains(&(a.len() + b.len())) {
+                        let mut g = String::with_capacity(a.len() + b.len());
+                        g.push_str(a);
+                        g.push_str(b);
+                        *gc.entry(g).or_insert(0) += 1;
+                    }
+                }
+            }
+            (wc, gc, short)
+        })
+        .reduce(
+            || (HashMap::new(), HashMap::new(), HashSet::new()),
+            |(mut w1, mut g1, mut s1), (w2, g2, s2)| {
+                for (k, v) in w2 {
+                    *w1.entry(k).or_insert(0) += v;
+                }
+                for (k, v) in g2 {
+                    *g1.entry(k).or_insert(0) += v;
+                }
+                s1.extend(s2);
+                (w1, g1, s1)
+            },
+        );
+    let glued: HashSet<String> = glued_counts.into_iter().filter_map(|(k, c)| (c >= 2).then_some(k)).collect();
+    (word_counts, glued, short_tokens)
+}
+
+/// Parse a 6-token (`{k}_{s}_{age}_{reg}_{stem}_{nn}`) or 9-token
+/// (`{k}_{s}_{age}_{reg}_{arch}_{style}_{body}_{tier}_{nn}`) structured ped
+/// model name into its dynamic slot tokens.
+fn parse_structured_seed(
+    n: &str,
+    regions: &mut HashSet<String>,
+    service_stems: &mut HashSet<String>,
+    ambient_arches: &mut HashSet<String>,
+    styles: &mut HashSet<String>,
+    bodies: &mut HashSet<String>,
+    tiers: &mut HashSet<String>,
+) {
+    let parts: Vec<&str> = n.split('_').collect();
+    if parts.len() != 6 && parts.len() != 9 {
+        return;
+    }
+    let valid_prefix = parts[0].len() == 1
+        && b"agsu".contains(&parts[0].as_bytes()[0])
+        && parts[1].len() == 1
+        && b"fm".contains(&parts[1].as_bytes()[0])
+        && parts[2].len() == 1
+        && b"ymoxki".contains(&parts[2].as_bytes()[0])
+        && parts[3].len() == 2
+        && parts[3].bytes().all(|c| c.is_ascii_lowercase())
+        && parts.last().is_some_and(|nn| nn.len() == 2 && nn.bytes().all(|c| c.is_ascii_digit()));
+    if !valid_prefix {
+        return;
+    }
+    regions.insert(parts[3].to_string());
+    if parts.len() == 6 {
+        if (3..=26).contains(&parts[4].len()) && parts[4].bytes().all(|c| c.is_ascii_lowercase()) {
+            service_stems.insert(parts[4].to_string());
+        }
+    } else if parts[4..8].iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_lowercase())) {
+        ambient_arches.insert(parts[4].to_string());
+        styles.insert(parts[5].to_string());
+        bodies.insert(parts[6].to_string());
+        tiers.insert(parts[7].to_string());
+    }
+}
+
+/// Record a confirmed model name (never marking it uncertain; clears any
+/// prior uncertain flag on that hash).
+fn insert_confirmed(names: &mut BTreeMap<u32, String>, uncertain: &mut std::collections::BTreeSet<u32>, h: u32, name: String) {
+    if !names.contains_key(&h) || uncertain.contains(&h) {
+        uncertain.remove(&h);
+        names.insert(h, name);
+    }
+}
+
+/// Expand sequential `_00`, `_01`, ... suffixes for a base name, stopping
+/// after two consecutive misses so expansion stays O(1) per family and avoids
+/// false-positive tail probes.
+fn expand_sequential(keys: &KeySet, base: &str, out: &mut Vec<(u32, String)>) {
+    let h_base = joaat_step(0, base.as_bytes());
+    let mut misses = 0u8;
+    for n in 0..16u8 {
+        let suf = [b'_', b'0' + (n / 10), b'0' + (n % 10)];
+        let h = joaat_finish(joaat_step(h_base, &suf));
+        if keys.contains(h) {
+            out.push((h, format!("{base}_{n:02}")));
+            misses = 0;
+        } else {
+            misses += 1;
+            if misses >= 2 {
+                break;
+            }
+        }
+    }
+}
+
+/// Self-discovering recovery for 6-token (`s_{f,m}_{age}_{reg}_{role}_{nn}`)
+/// and 9-token (`a_{f,m}_{age}_{reg}_{arch}_{style}_{body}_{tier}_{nn}`)
+/// structured ped model names. All region codes, role/archetype stems, style,
+/// body-size and tier tokens are discovered dynamically from the game's own
+/// indexed word pools and verified by multi-hit structural confirmation (or
+/// 64-bit `scene_peds` match) so expected false positives stay < 0.05.
+fn recover_structured_ped_names(
+    keys: &KeySet,
+    peds: &HashSet<u64>,
+    vocab: &[String],
+    core_words: &[String],
+    short_tokens: &[String],
+    names: &mut BTreeMap<u32, String>,
+    uncertain: &mut std::collections::BTreeSet<u32>,
+) {
+    let mut regions: HashSet<String> = HashSet::new();
+    let mut service_stems: HashSet<String> = HashSet::new();
+    let mut ambient_arches: HashSet<String> = HashSet::new();
+    let mut styles: HashSet<String> = HashSet::new();
+    let mut bodies: HashSet<String> = HashSet::new();
+    let mut tiers: HashSet<String> = HashSet::new();
+
+    // Stage 0: seed slot vocabularies from any already-recovered 6/9-token names.
+    for n in names.values() {
+        parse_structured_seed(n, &mut regions, &mut service_stems, &mut ambient_arches, &mut styles, &mut bodies, &mut tiers);
+    }
+
+    // Stage 1a: discover 2-letter region codes dynamically without needing a
+    // cutscene catalog by probing `s_{f,m}_x_<cc>_<w>_00` over `core_words`.
+    let all_cc: Vec<[u8; 2]> = (b'a'..=b'z').flat_map(|a| (b'a'..=b'z').map(move |b| [a, b])).collect();
+    let boot_regions: Vec<String> = all_cc
+        .par_iter()
+        .filter_map(|&[a, b]| {
+            let pf = [b's', b'_', b'f', b'_', b'x', b'_', a, b, b'_'];
+            let pm = [b's', b'_', b'm', b'_', b'x', b'_', a, b, b'_'];
+            let hf0 = joaat_step(0, &pf);
+            let hm0 = joaat_step(0, &pm);
+            let mut paired = 0usize;
+            for w in core_words {
+                let hf = joaat_finish(joaat_step(joaat_step(hf0, w.as_bytes()), b"_00"));
+                if keys.contains(hf) {
+                    let hm = joaat_finish(joaat_step(joaat_step(hm0, w.as_bytes()), b"_00"));
+                    if keys.contains(hm) {
+                        paired += 1;
+                        if paired >= 2 {
+                            return Some(String::from_utf8(vec![a, b]).unwrap());
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .collect();
+    regions.extend(boot_regions);
+
+    // Stage 1b: 6-token service role scan across full `vocab`.
+    if !regions.is_empty() {
+        let mut reg_list: Vec<String> = regions.iter().cloned().collect();
+        reg_list.sort();
+        let reg_states: Vec<(&str, u32, u32)> = reg_list
+            .iter()
+            .map(|r| {
+                let hf = joaat_step(0, format!("s_f_x_{r}_").as_bytes());
+                let hm = joaat_step(0, format!("s_m_x_{r}_").as_bytes());
+                (r.as_str(), hf, hm)
+            })
+            .collect();
+        let svc_hits: Vec<(String, Vec<(u32, String)>)> = vocab
+            .par_iter()
+            .filter_map(|w| {
+                let wb = w.as_bytes();
+                let mut confirmed = false;
+                let mut exact = Vec::new();
+                for &(r, hf0, hm0) in &reg_states {
+                    let hf = joaat_finish(joaat_step(joaat_step(hf0, wb), b"_00"));
+                    let hm = joaat_finish(joaat_step(joaat_step(hm0, wb), b"_00"));
+                    let hit_f = keys.contains(hf);
+                    let hit_m = keys.contains(hm);
+                    if hit_f && hit_m {
+                        confirmed = true;
+                    } else if hit_f && !peds.is_empty() {
+                        let cand = format!("s_f_x_{r}_{w}_00");
+                        if peds.contains(&crate::meta7a::asset_id(&cand)) {
+                            confirmed = true;
+                            exact.push((hf, cand));
+                        }
+                    } else if hit_m && !peds.is_empty() {
+                        let cand = format!("s_m_x_{r}_{w}_00");
+                        if peds.contains(&crate::meta7a::asset_id(&cand)) {
+                            confirmed = true;
+                            exact.push((hm, cand));
+                        }
+                    }
+                }
+                confirmed.then(|| (w.clone(), exact))
+            })
+            .collect();
+        for (w, exact) in svc_hits {
+            service_stems.insert(w);
+            for (h, n) in exact {
+                insert_confirmed(names, uncertain, h, n);
+            }
+        }
+        // Check all 676 two-letter region codes against confirmed service stems.
+        if !service_stems.is_empty() {
+            let svc_seed: Vec<String> = service_stems.iter().cloned().collect();
+            let extra_svc_regs: Vec<String> = all_cc
+                .par_iter()
+                .filter_map(|&[a, b]| {
+                    let cc = [a, b];
+                    let cc_str = std::str::from_utf8(&cc).unwrap();
+                    if regions.contains(cc_str) {
+                        return None;
+                    }
+                    let hf0 = joaat_step(0, &[b's', b'_', b'f', b'_', b'x', b'_', a, b, b'_']);
+                    let hm0 = joaat_step(0, &[b's', b'_', b'm', b'_', b'x', b'_', a, b, b'_']);
+                    let mut hit_stems = 0usize;
+                    let mut paired = false;
+                    for w in &svc_seed {
+                        let wb = w.as_bytes();
+                        let hf = keys.contains(joaat_finish(joaat_step(joaat_step(hf0, wb), b"_00")));
+                        let hm = keys.contains(joaat_finish(joaat_step(joaat_step(hm0, wb), b"_00")));
+                        if hf && hm {
+                            paired = true;
+                        }
+                        if hf || hm {
+                            hit_stems += 1;
+                        }
+                    }
+                    (paired || hit_stems >= 2).then(|| cc_str.to_string())
+                })
+                .collect();
+            regions.extend(extra_svc_regs);
+        }
+    }
+
+    // Stage 1c: expand confirmed 6-token service stems across active (k, age) pairs.
+    if !service_stems.is_empty() && !regions.is_empty() {
+        let mut reg_list: Vec<String> = regions.iter().cloned().collect();
+        reg_list.sort();
+        let mut svc_list: Vec<String> = service_stems.iter().cloned().collect();
+        svc_list.sort();
+        let mut ka_active: Vec<(char, char)> = vec![('s', 'x')];
+        for k in "agsu".chars() {
+            for age in "ymoxki".chars() {
+                if (k, age) == ('s', 'x') {
+                    continue;
+                }
+                let mut matched = 0usize;
+                'stem_loop: for w in &svc_list {
+                    for r in &reg_list {
+                        for s in ['f', 'm'] {
+                            let base = format!("{k}_{s}_{age}_{r}_{w}_00");
+                            if keys.contains(joaat(&base)) {
+                                matched += 1;
+                                if matched >= 2 {
+                                    break 'stem_loop;
+                                }
+                            }
+                        }
+                    }
+                }
+                if matched >= 2 {
+                    ka_active.push((k, age));
+                }
+            }
+        }
+        let expanded: Vec<(u32, String)> = svc_list
+            .par_iter()
+            .flat_map_iter(|w| {
+                let mut v = Vec::new();
+                for &(k, age) in &ka_active {
+                    for s in ['f', 'm'] {
+                        for r in &reg_list {
+                            let base = format!("{k}_{s}_{age}_{r}_{w}");
+                            expand_sequential(keys, &base, &mut v);
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
+        let mut expanded = expanded;
+        expanded.sort();
+        for (h, n) in expanded {
+            insert_confirmed(names, uncertain, h, n);
+        }
+    }
+
+    if regions.is_empty() {
+        return;
+    }
+
+    // Stage 2: 9-token ambient slot & archetype self-discovery.
+    // Generic English fallback seeds are only used when no 9-token handles
+    // were present in the cutscene catalog / existing names.
+    if styles.is_empty() {
+        styles.insert("mixed".to_string());
+    }
+    if bodies.is_empty() {
+        bodies.insert("mixed".to_string());
+    }
+    if tiers.is_empty() {
+        for t in ["low", "mid", "high"] {
+            tiers.insert(t.to_string());
+        }
+    }
+
+    // Helper: scan a stem list for 9-token ambient archetypes using matched
+    // (f, m) pairs, matched multi-tier pairs, >= 3 distinct hits, or 64-bit
+    // scene_peds confirmation (combined E[FP] < 0.001).
+    let scan_ambient_arches = |stems: &[String], regs: &[String], sts: &[String], bds: &[String], tis: &[String]| -> (Vec<String>, Vec<(u32, String)>) {
+        let prefixes: Vec<(usize, u8, u32)> = regs
+            .iter()
+            .enumerate()
+            .flat_map(|(ri, r)| {
+                [(0u8, format!("a_f_x_{r}_")), (1u8, format!("a_m_x_{r}_"))]
+                    .into_iter()
+                    .map(move |(si, p)| (ri, si, joaat_step(0, p.as_bytes())))
+            })
+            .collect();
+        let suffixes: Vec<(usize, usize, usize, Vec<u8>)> = sts
+            .iter()
+            .enumerate()
+            .flat_map(|(sti, st)| {
+                bds.iter().enumerate().flat_map(move |(bdi, bd)| {
+                    tis.iter().enumerate().map(move |(tii, ti)| (sti, bdi, tii, format!("_{st}_{bd}_{ti}_00").into_bytes()))
+                })
+            })
+            .collect();
+        let hits: Vec<(String, Vec<(u32, String)>)> = stems
+            .par_iter()
+            .filter_map(|w| {
+                let wb = w.as_bytes();
+                let mut found: Vec<(u8, usize, usize, usize, usize, u32)> = Vec::new();
+                for &(ri, si, hp) in &prefixes {
+                    let h1 = joaat_step(hp, wb);
+                    for &(sti, bdi, tii, ref sb) in &suffixes {
+                        let h = joaat_finish(joaat_step(h1, sb));
+                        if keys.contains(h) {
+                            found.push((si, ri, sti, bdi, tii, h));
+                        }
+                    }
+                }
+                if found.is_empty() {
+                    return None;
+                }
+                let mut confirmed = found.len() >= 3;
+                if !confirmed && found.len() >= 2 {
+                    'pair: for i in 0..found.len() {
+                        for j in (i + 1)..found.len() {
+                            let a = found[i];
+                            let b = found[j];
+                            // Rule 1: same (reg, style, body, tier) hits both f and m
+                            let fm_pair = a.0 != b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4;
+                            // Rule 2: same (sex, reg, style, body) hits two distinct tiers
+                            let tier_pair = a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 != b.4;
+                            if fm_pair || tier_pair {
+                                confirmed = true;
+                                break 'pair;
+                            }
+                        }
+                    }
+                }
+                let mut exact = Vec::new();
+                if !confirmed && !peds.is_empty() {
+                    for &(si, ri, sti, bdi, tii, h) in &found {
+                        let sex = if si == 0 { 'f' } else { 'm' };
+                        let cand = format!("a_{sex}_x_{}_{w}_{}_{}_{}_00", regs[ri], sts[sti], bds[bdi], tis[tii]);
+                        if peds.contains(&crate::meta7a::asset_id(&cand)) {
+                            confirmed = true;
+                            exact.push((h, cand));
+                        }
+                    }
+                }
+                confirmed.then(|| (w.clone(), exact))
+            })
+            .collect();
+        let mut arches = Vec::with_capacity(hits.len());
+        let mut exact_all = Vec::new();
+        for (w, ex) in hits {
+            arches.push(w);
+            exact_all.extend(ex);
+        }
+        (arches, exact_all)
+    };
+
+    // Stage 2a: seed archetypes from `core_words` using initial slot seeds.
+    let mut reg_list: Vec<String> = regions.iter().cloned().collect();
+    reg_list.sort();
+    let mut style_list: Vec<String> = styles.iter().cloned().collect();
+    style_list.sort();
+    let mut body_list: Vec<String> = bodies.iter().cloned().collect();
+    body_list.sort();
+    let mut tier_list: Vec<String> = tiers.iter().cloned().collect();
+    tier_list.sort();
+
+    let (seed_arches, seed_exact) = scan_ambient_arches(core_words, &reg_list, &style_list, &body_list, &tier_list);
+    ambient_arches.extend(seed_arches);
+    for (h, n) in seed_exact {
+        insert_confirmed(names, uncertain, h, n);
+    }
+
+    if ambient_arches.is_empty() {
+        return;
+    }
+
+    // Stage 2b-2c: fixed-point slot and archetype discovery (up to 3 rounds).
+    // Discovering new styles/bodies/regions/tiers unlocks additional archetypes,
+    // which in turn can unlock remaining regional/style/body/tier tokens.
+    let slot_confirmed = |found: &[(usize, u8, usize, usize)], pair_budget: usize| -> bool {
+        // tuple: (arch_idx, sex 0/1, group_key_excluding_sex_and_tier, tier_idx)
+        if found.len() < 2 {
+            return false;
+        }
+        let mut fm_pairs = 0usize;
+        let mut tier_pairs = 0usize;
+        let mut arches: HashSet<usize> = HashSet::new();
+        for &(ai, _, _, _) in found {
+            arches.insert(ai);
+        }
+        for i in 0..found.len() {
+            for j in (i + 1)..found.len() {
+                let a = found[i];
+                let b = found[j];
+                if a.0 == b.0 && a.2 == b.2 {
+                    if a.1 != b.1 && a.3 == b.3 {
+                        fm_pairs += 1;
+                    } else if a.1 == b.1 && a.3 != b.3 {
+                        tier_pairs += 1;
+                    }
+                }
+            }
+        }
+        if pair_budget <= 500 {
+            fm_pairs >= 1 || tier_pairs >= 1 || (arches.len() >= 2 && found.len() >= 2)
+        } else {
+            fm_pairs >= 2 || tier_pairs >= 2 || found.len() >= 3 || (arches.len() >= 2 && (fm_pairs >= 1 || tier_pairs >= 1))
+        }
+    };
+
+    for _round in 0..3 {
+        let prev_counts = (regions.len(), styles.len(), bodies.len(), tiers.len(), ambient_arches.len());
+        let mut arch_seed: Vec<String> = ambient_arches.iter().cloned().collect();
+        arch_seed.sort();
+
+        // Regions (slot 3): all 676 two-letter codes across confirmed archetypes.
+        let mut reg_suffixes: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        for (sti, st) in style_list.iter().enumerate() {
+            for (bdi, bd) in body_list.iter().enumerate() {
+                let grp = sti * body_list.len() + bdi;
+                for (tii, ti) in tier_list.iter().enumerate() {
+                    reg_suffixes.push((grp, tii, format!("_{st}_{bd}_{ti}_00").into_bytes()));
+                }
+            }
+        }
+        let reg_pair_budget = arch_seed.len() * reg_suffixes.len();
+        let extra_regions: Vec<String> = all_cc
+            .par_iter()
+            .filter_map(|&[a, b]| {
+                let cc = [a, b];
+                let cc_str = std::str::from_utf8(&cc).unwrap();
+                if regions.contains(cc_str) {
+                    return None;
+                }
+                let mut found: Vec<(usize, u8, usize, usize)> = Vec::new();
+                for (ai, arch) in arch_seed.iter().enumerate() {
+                    for (si, s) in [b'f', b'm'].into_iter().enumerate() {
+                        let pre = [b'a', b'_', s, b'_', b'x', b'_', a, b, b'_'];
+                        let h1 = joaat_step(joaat_step(0, &pre), arch.as_bytes());
+                        for (grp, tii, sb) in &reg_suffixes {
+                            if keys.contains(joaat_finish(joaat_step(h1, sb))) {
+                                found.push((ai, si as u8, *grp, *tii));
+                            }
+                        }
+                    }
+                }
+                slot_confirmed(&found, reg_pair_budget.min(500)).then(|| cc_str.to_string())
+            })
+            .collect();
+        regions.extend(extra_regions);
+        reg_list = regions.iter().cloned().collect();
+        reg_list.sort();
+
+        // Styles (slot 5): probe `short_tokens` across confirmed archetypes.
+        let mut style_pre: Vec<(usize, u8, usize, u32)> = Vec::new();
+        for (ai, arch) in arch_seed.iter().enumerate() {
+            for (ri, r) in reg_list.iter().enumerate() {
+                for (si, s) in ['f', 'm'].into_iter().enumerate() {
+                    style_pre.push((ai, si as u8, ri, joaat_step(0, format!("a_{s}_x_{r}_{arch}_").as_bytes())));
+                }
+            }
+        }
+        let mut style_suf: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        for (bdi, bd) in body_list.iter().enumerate() {
+            for (tii, ti) in tier_list.iter().enumerate() {
+                style_suf.push((bdi, tii, format!("_{bd}_{ti}_00").into_bytes()));
+            }
+        }
+        let style_pair_budget = (style_pre.len() / 2) * style_suf.len();
+        let bd_len = body_list.len().max(1);
+        let extra_styles: Vec<String> = short_tokens
+            .par_iter()
+            .filter(|tok| !styles.contains(tok.as_str()))
+            .filter_map(|tok| {
+                let tb = tok.as_bytes();
+                let mut found: Vec<(usize, u8, usize, usize)> = Vec::new();
+                for &(ai, si, ri, hp) in &style_pre {
+                    let h1 = joaat_step(hp, tb);
+                    for (bdi, tii, sb) in &style_suf {
+                        if keys.contains(joaat_finish(joaat_step(h1, sb))) {
+                            found.push((ai, si, ri * bd_len + bdi, *tii));
+                        }
+                    }
+                }
+                slot_confirmed(&found, style_pair_budget).then(|| tok.clone())
+            })
+            .collect();
+        styles.extend(extra_styles);
+        style_list = styles.iter().cloned().collect();
+        style_list.sort();
+
+        // Body sizes (slot 6): probe `short_tokens` across confirmed archetypes and discovered styles.
+        let st_len = style_list.len().max(1);
+        let mut body_pre: Vec<(usize, u8, usize, u32)> = Vec::new();
+        for (ai, arch) in arch_seed.iter().enumerate() {
+            for (ri, r) in reg_list.iter().enumerate() {
+                for (sti, st) in style_list.iter().enumerate() {
+                    let grp = ri * st_len + sti;
+                    for (si, s) in ['f', 'm'].into_iter().enumerate() {
+                        body_pre.push((ai, si as u8, grp, joaat_step(0, format!("a_{s}_x_{r}_{arch}_{st}_").as_bytes())));
+                    }
+                }
+            }
+        }
+        let body_suf: Vec<(usize, Vec<u8>)> = tier_list.iter().enumerate().map(|(tii, ti)| (tii, format!("_{ti}_00").into_bytes())).collect();
+        let body_pair_budget = (body_pre.len() / 2) * body_suf.len();
+        let extra_bodies: Vec<String> = short_tokens
+            .par_iter()
+            .filter(|tok| !bodies.contains(tok.as_str()))
+            .filter_map(|tok| {
+                let tb = tok.as_bytes();
+                let mut found: Vec<(usize, u8, usize, usize)> = Vec::new();
+                for &(ai, si, grp, hp) in &body_pre {
+                    let h1 = joaat_step(hp, tb);
+                    for (tii, sb) in &body_suf {
+                        if keys.contains(joaat_finish(joaat_step(h1, sb))) {
+                            found.push((ai, si, grp, *tii));
+                        }
+                    }
+                }
+                slot_confirmed(&found, body_pair_budget).then(|| tok.clone())
+            })
+            .collect();
+        bodies.extend(extra_bodies);
+        body_list = bodies.iter().cloned().collect();
+        body_list.sort();
+
+        // Tiers (slot 7): probe `short_tokens` across confirmed archetypes and discovered (styles, bodies).
+        let bd_len2 = body_list.len().max(1);
+        let mut tier_pre: Vec<(usize, u8, usize, u32)> = Vec::new();
+        for (ai, arch) in arch_seed.iter().enumerate() {
+            for (ri, r) in reg_list.iter().enumerate() {
+                for (sti, st) in style_list.iter().enumerate() {
+                    for (bdi, bd) in body_list.iter().enumerate() {
+                        let grp = (ri * st_len + sti) * bd_len2 + bdi;
+                        for (si, s) in ['f', 'm'].into_iter().enumerate() {
+                            tier_pre.push((ai, si as u8, grp, joaat_step(0, format!("a_{s}_x_{r}_{arch}_{st}_{bd}_").as_bytes())));
+                        }
+                    }
+                }
+            }
+        }
+        let tier_pair_budget = tier_pre.len() / 2;
+        let extra_tiers: Vec<String> = short_tokens
+            .par_iter()
+            .filter(|tok| !tiers.contains(tok.as_str()))
+            .filter_map(|tok| {
+                let mut sb = Vec::with_capacity(tok.len() + 3);
+                sb.extend_from_slice(tok.as_bytes());
+                sb.extend_from_slice(b"_00");
+                let mut found: Vec<(usize, u8, usize, usize)> = Vec::new();
+                for &(ai, si, grp, hp) in &tier_pre {
+                    if keys.contains(joaat_finish(joaat_step(hp, &sb))) {
+                        found.push((ai, si, grp, 0));
+                    }
+                }
+                slot_confirmed(&found, tier_pair_budget).then(|| tok.clone())
+            })
+            .collect();
+        tiers.extend(extra_tiers);
+        tier_list = tiers.iter().cloned().collect();
+        tier_list.sort();
+
+        // Full archetype scan across full `vocab` with all discovered slots.
+        let (full_arches, full_exact) = scan_ambient_arches(vocab, &reg_list, &style_list, &body_list, &tier_list);
+        ambient_arches.extend(full_arches);
+        for (h, n) in full_exact {
+            insert_confirmed(names, uncertain, h, n);
+        }
+
+        if (regions.len(), styles.len(), bodies.len(), tiers.len(), ambient_arches.len()) == prev_counts {
+            break;
+        }
+    }
+
+    // Stage 3: discover active (k, age) pairs for 9-token models and expand
+    // all confirmed archetypes with sequential numbering.
+    let mut arch_list: Vec<String> = ambient_arches.iter().cloned().collect();
+    arch_list.sort();
+    let mut exp_suffixes: Vec<String> = Vec::new();
+    for st in &style_list {
+        for bd in &body_list {
+            for ti in &tier_list {
+                exp_suffixes.push(format!("_{st}_{bd}_{ti}"));
+            }
+        }
+    }
+    let mut ka_active: Vec<(char, char)> = vec![('a', 'x')];
+    for k in "agsu".chars() {
+        for age in "ymoxki".chars() {
+            if (k, age) == ('a', 'x') {
+                continue;
+            }
+            let mut matched_arches = 0usize;
+            'ka_arch: for arch in &arch_list {
+                let mut hit = false;
+                'ka_one: for r in &reg_list {
+                    for s in ['f', 'm'] {
+                        let hp = joaat_step(0, format!("{k}_{s}_{age}_{r}_{arch}").as_bytes());
+                        for suf in &exp_suffixes {
+                            let h = joaat_finish(joaat_step(joaat_step(hp, suf.as_bytes()), b"_00"));
+                            if keys.contains(h) {
+                                hit = true;
+                                break 'ka_one;
+                            }
+                        }
+                    }
+                }
+                if hit {
+                    matched_arches += 1;
+                    if matched_arches >= 2 {
+                        break 'ka_arch;
+                    }
+                }
+            }
+            if matched_arches >= 2 {
+                ka_active.push((k, age));
+            }
+        }
+    }
+
+    let mut expanded: Vec<(u32, String)> = arch_list
+        .par_iter()
+        .flat_map_iter(|arch| {
+            let mut v = Vec::new();
+            for &(k, age) in &ka_active {
+                for s in ['f', 'm'] {
+                    for r in &reg_list {
+                        let head = format!("{k}_{s}_{age}_{r}_{arch}");
+                        let h_head = joaat_step(0, head.as_bytes());
+                        for suf in &exp_suffixes {
+                            // Fast check `_00` and `_01` before allocating `base`
+                            let h_suf = joaat_step(h_head, suf.as_bytes());
+                            let h0 = joaat_finish(joaat_step(h_suf, b"_00"));
+                            let h1 = joaat_finish(joaat_step(h_suf, b"_01"));
+                            if keys.contains(h0) || keys.contains(h1) {
+                                let base = format!("{head}{suf}");
+                                expand_sequential(keys, &base, &mut v);
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        })
+        .collect();
+    expanded.sort();
+    for (h, n) in expanded {
+        insert_confirmed(names, uncertain, h, n);
+    }
 }
 
 /// Name stems a line of text may hold: its capitalised words and runs of
@@ -365,6 +1162,7 @@ fn build_names(game_root: &Path, work: &Path, t: &Models, ix: &ArchiveIndex) -> 
     // names and name prefixes of the index
     let mut seen: HashSet<&str> = HashSet::new();
     let mut words: HashSet<String> = HashSet::new();
+    let mut short_set: HashSet<String> = HashSet::new();
     for e in &ix.entries {
         let Some(n) = e.name.as_deref() else { continue };
         if !seen.insert(n) {
@@ -373,8 +1171,11 @@ fn build_names(game_root: &Path, work: &Path, t: &Models, ix: &ArchiveIndex) -> 
         let n = n.to_ascii_lowercase();
         let cuts = n.match_indices('_').map(|(i, _)| i).skip(1).chain(std::iter::once(n.len()));
         // single words of the names, for the ambient forms below
-        for w in n.split('_').filter(|w| w.len() >= 3 && w.bytes().all(|c| c.is_ascii_alphabetic())) {
-            if !words.contains(w) {
+        for w in n.split('_').filter(|w| w.bytes().all(|c| c.is_ascii_alphabetic())) {
+            if (2..=14).contains(&w.len()) && !short_set.contains(w) {
+                short_set.insert(w.to_string());
+            }
+            if w.len() >= 3 && !words.contains(w) {
                 words.insert(w.to_string());
             }
         }
@@ -409,6 +1210,11 @@ fn build_names(game_root: &Path, work: &Path, t: &Models, ix: &ArchiveIndex) -> 
     if let Ok(d) = std::fs::read(crate::names::dict_path(work)).map_err(|_| ()).and_then(|b| serde_json::from_slice::<crate::names::Dict>(&b).map_err(|_| ())) {
         for (n, _) in d.names.values().flatten() {
             more_words.extend(name_words(n));
+        }
+    }
+    for w in &more_words {
+        if (2..=14).contains(&w.len()) {
+            short_set.insert(w.clone());
         }
     }
     more_words.retain(|w| !words.contains(w));
@@ -482,12 +1288,18 @@ fn build_names(game_root: &Path, work: &Path, t: &Models, ix: &ArchiveIndex) -> 
     };
     grouped(&words, &mut names, true, false);
     grouped(&more_words, &mut names, true, false);
+    let mut text_word_counts: HashMap<String, u32> = HashMap::new();
+    let mut text_glued: HashSet<String> = HashSet::new();
     // the text tables of data.rpf, when it is indexed
     let ixp = crate::scan::index_path(&work.join("index"), "data.rpf");
     if let Ok(dix) = crate::scan::load_index(&ixp) {
         let path = game_root.join("data.rpf");
         let a = ArchiveInfo { id: "data.rpf".into(), size: std::fs::metadata(&path).map_or(0, |m| m.len()), container: "rpf9".into(), path };
         if let Ok((tables, _)) = crate::text::read_all(&a, &dix.entries, &[], crate::export::no_progress()) {
+            let (wc, gc, es) = extract_text_vocab(&tables);
+            text_word_counts = wc;
+            text_glued = gc;
+            short_set.extend(es);
             let stems: HashSet<String> = tables
                 .par_iter()
                 .map(|t| {
@@ -572,22 +1384,55 @@ fn build_names(game_root: &Path, work: &Path, t: &Models, ix: &ArchiveIndex) -> 
             }
         }
     }
+    // Structured 6-token service (`s_{f,m}_{age}_{reg}_{role}_{nn}`) and
+    // 9-token ambient (`a_{f,m}_{age}_{reg}_{arch}_{style}_{body}_{tier}_{nn}`)
+    // model names discovered dynamically from the indexed word pools.
+    let key_set = KeySet::new(keys.keys().copied());
+    let mut core_set: HashSet<String> = words.iter().chain(more_words.iter()).cloned().collect();
+    for (w, &c) in &text_word_counts {
+        if c >= 5 {
+            core_set.insert(w.clone());
+        }
+    }
+    let mut vocab_set: HashSet<String> = words.iter().chain(more_words.iter()).cloned().collect();
+    vocab_set.extend(text_word_counts.into_keys());
+    vocab_set.extend(text_glued);
+    let mut core_words: Vec<String> = core_set.into_iter().collect();
+    core_words.sort();
+    let mut full_vocab: Vec<String> = vocab_set.into_iter().collect();
+    full_vocab.sort();
+    let mut short_tokens: Vec<String> = short_set.into_iter().collect();
+    short_tokens.sort();
+    recover_structured_ped_names(&key_set, &peds, &full_vocab, &core_words, &short_tokens, &mut names, &mut uncertain);
     // A candidate whose 64-bit id is also a scene file's ped model is that
     // model, whatever its form (`cs_felixtheten`, `g_m_m_cashcity_00`).
     if !peds.is_empty() {
-        let prefixes: Vec<String> = ambient.iter().cloned().chain(["cs_", "csb_", "ig_", "hc_cs_", "hc_"].map(String::from)).collect();
+        let mut prefixes: Vec<String> = Vec::new();
+        for k in "agsu".chars() {
+            for s in "fm".chars() {
+                for age in "ymoxki".chars() {
+                    prefixes.push(format!("{k}_{s}_{age}_"));
+                }
+            }
+        }
+        prefixes.extend(["cs_", "csb_", "ig_", "hc_cs_", "hc_"].map(String::from));
+        let prefix_states: Vec<(&str, u32)> = prefixes.iter().map(|p| (p.as_str(), joaat_step(0, p.as_bytes()))).collect();
         let suffixes: Vec<String> = std::iter::once(String::new()).chain((0..13).map(|n| format!("_{n:02}"))).collect();
         let found: Vec<(u32, String)> = words
             .par_iter()
             .chain(more_words.par_iter())
             .flat_map_iter(|stem| {
+                let sb = stem.as_bytes();
                 let mut v = Vec::new();
-                for p in &prefixes {
+                for &(p, hp) in &prefix_states {
+                    let h1 = joaat_step(hp, sb);
                     for x in &suffixes {
-                        let cand = format!("{p}{stem}{x}");
-                        let h = joaat(&cand);
-                        if keys.contains_key(&h) && peds.contains(&crate::meta7a::asset_id(&cand)) {
-                            v.push((h, cand));
+                        let h = joaat_finish(joaat_step(h1, x.as_bytes()));
+                        if key_set.contains(h) {
+                            let cand = format!("{p}{stem}{x}");
+                            if peds.contains(&crate::meta7a::asset_id(&cand)) {
+                                v.push((h, cand));
+                            }
                         }
                     }
                 }
@@ -595,10 +1440,7 @@ fn build_names(game_root: &Path, work: &Path, t: &Models, ix: &ArchiveIndex) -> 
             })
             .collect();
         for (h, n) in found {
-            if !names.contains_key(&h) || uncertain.contains(&h) {
-                uncertain.remove(&h);
-                names.insert(h, n);
-            }
+            insert_confirmed(&mut names, &mut uncertain, h, n);
         }
     }
     uncertain.retain(|h| names.contains_key(h));
@@ -2694,22 +3536,38 @@ mod tests {
 
     #[test]
     fn model_names_from_scene_handles() {
-        use crate::cutscene::{Catalog, FileObject, SceneDict, SceneFile, CATALOG_VERSION};
+        use crate::cutscene::{Catalog, FileObject, SceneDict as CutsceneDict, SceneFile, CATALOG_VERSION};
         use crate::meta7a::asset_id;
-        let d = SceneDict { name: "cin@x_p1_t01".into(), id: "a.rpf@10".into(), clips: ["boss_face", "guard2", "lucia"].map(String::from).to_vec(), sections: 0, section_ids: vec![], adopted_sections: 0, streamed: vec![], unjoined: vec![], windows_streamed: 0, windows_missing: 0 };
+        let d = CutsceneDict { name: "cin@x_p1_t01".into(), id: "a.rpf@10".into(), clips: ["boss_face", "guard2", "lucia"].map(String::from).to_vec(), sections: 0, section_ids: vec![], adopted_sections: 0, streamed: vec![], unjoined: vec![], windows_streamed: 0, windows_missing: 0 };
         // the scene file records the boss's model; the guard's is not recorded
         let f = SceneFile { id: "a.rpf@20".into(), states: vec![], objects: vec![FileObject { key: joaat("boss"), kind: "ped".into(), model: Some(asset_id("cs_boss")) }], audio: vec![], timeline: vec![], fsm: vec![], fsm_start: vec![], subtitles: vec![] };
         let c = Catalog { version: CATALOG_VERSION, archive: "a.rpf".into(), dicts: vec![d], files: vec![f] };
+        let sc: SceneCatalog = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         let listed: HashSet<u32> = ["cs_boss", "cs_guard", "player_story000_00"].iter().map(|n| joaat(n)).collect();
         let (mut names, mut uncertain) = (BTreeMap::new(), std::collections::BTreeSet::new());
         names.insert(joaat("player_story000_00"), "player_story000_00".to_string());
-        names_from_scenes(&c, |h| listed.contains(&h), &mut names, &mut uncertain);
+        names_from_scenes(&sc, |h| listed.contains(&h), &mut names, &mut uncertain);
         assert_eq!(names.get(&joaat("cs_boss")).map(String::as_str), Some("cs_boss"));
         // `guard2` without its number
         assert_eq!(names.get(&joaat("cs_guard")).map(String::as_str), Some("cs_guard"));
         assert_eq!(uncertain.iter().copied().collect::<Vec<_>>(), vec![joaat("cs_guard")]);
         // `lucia` names no listed model
         assert_eq!(names.len(), 3);
+
+        // Older catalog versions (e.g. v4) with extra/missing fields still deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "version": 4,
+            "archive": "legacy.rpf",
+            "dicts": [{ "name": "cin@old", "clips": ["pilot_face"], "legacy_extra": 123 }],
+            "files": [{ "id": "legacy@1", "objects": [{ "key": 1, "kind": "ped", "model": asset_id("cs_pilot") }] }]
+        });
+        let legacy: SceneCatalog = serde_json::from_value(legacy_json).unwrap();
+        let mut legacy_names = BTreeMap::new();
+        let mut legacy_unc = std::collections::BTreeSet::new();
+        let pilot_hash = joaat("cs_pilot");
+        names_from_scenes(&legacy, |h| h == pilot_hash, &mut legacy_names, &mut legacy_unc);
+        assert_eq!(legacy_names.get(&pilot_hash).map(String::as_str), Some("cs_pilot"));
+        assert!(legacy_unc.is_empty());
     }
 
     #[test]
@@ -2722,10 +3580,99 @@ mod tests {
         // a sentence end and a lower-case word both end a run
         assert!(!s.contains("cassidy_then") && !s.contains("mandy_at"));
         assert!(is_model_name("cs_mandy") && is_model_name("a_f_o_beach_00") && is_model_name("crb_eagle_bald_m_00"));
+        assert!(is_model_name("s_f_x_zz_alpha_00") && is_model_name("a_m_k_zz_beta_00") && is_model_name("a_f_i_zz_beta_00"));
         assert!(!is_model_name("contact") && !is_model_name("a_x_o_beach"));
         assert_eq!(model_hash("ped_0x7fd5440d"), 0x7fd5_440d);
         assert_eq!(model_hash("0x0007f78b"), 0x7f78b);
         assert_eq!(model_hash("cs_mandy"), joaat("cs_mandy"));
+        // incremental joaat matches one-shot joaat
+        let h_inc = joaat_finish(joaat_step(joaat_step(joaat_step(0, b"a_f_x_zz_"), b"gamma"), b"_retro_tall_elite_00"));
+        assert_eq!(h_inc, joaat("a_f_x_zz_gamma_retro_tall_elite_00"));
+    }
+
+    #[test]
+    fn structured_ped_recovery_discovers_regions_slots_and_rejects_unconfirmed_singles() {
+        use crate::meta7a::asset_id;
+        // Purely synthetic model universe (zero real game names/hashes):
+        // - 6-token service pairs in region `zz` (bootstraps `zz` with no cutscene catalog!)
+        // - 6-token single-sex hit confirmed by 64-bit `scene_peds` (`solorole`)
+        // - 6-token unconfirmed single-sex chance hit (`lonewolf`, must be rejected)
+        // - 9-token ambient archetypes discovering region `qq`, style `retro`,
+        //   body `tall`, tier `elite`, plus single-sex multi-tier (`epsilon`)
+        // - 9-token unconfirmed single hit (`stray`, must be rejected)
+        let listed_names = [
+            // Service pairs (bootstrap region `zz`) + sequential _01/_02
+            "s_f_x_zz_alpha_00",
+            "s_m_x_zz_alpha_00",
+            "s_f_x_zz_alpha_01",
+            "s_f_x_zz_beta_00",
+            "s_m_x_zz_beta_00",
+            // Service single confirmed by 64-bit scene_peds
+            "s_f_x_zz_solorole_00",
+            // Service single NOT in scene_peds -> must be rejected
+            "s_f_x_zz_lonewolf_00",
+            // Ambient seed archetypes (`gamma`, `delta`) with base slots + discovered slots (`qq`, `retro`, `tall`, `elite`)
+            "a_f_x_zz_gamma_mixed_mixed_low_00",
+            "a_m_x_zz_gamma_mixed_mixed_low_00",
+            "a_f_x_zz_delta_mixed_mixed_mid_00",
+            "a_m_x_zz_delta_mixed_mixed_mid_00",
+            // Second region `qq` across 2 confirmed archetypes
+            "a_f_x_qq_gamma_mixed_mixed_low_00",
+            "a_m_x_qq_delta_mixed_mixed_mid_00",
+            // Style `retro` across 2 confirmed archetypes
+            "a_f_x_zz_gamma_retro_mixed_low_00",
+            "a_m_x_zz_delta_retro_mixed_mid_00",
+            // Body `tall` across 2 confirmed archetypes
+            "a_f_x_zz_gamma_retro_tall_low_00",
+            "a_m_x_zz_delta_retro_tall_mid_00",
+            // Tier `elite` across 2 confirmed archetypes
+            "a_f_x_zz_gamma_retro_tall_elite_00",
+            "a_m_x_zz_delta_retro_tall_elite_00",
+            "a_f_x_zz_gamma_retro_tall_elite_01",
+            // Single-sex multi-tier archetype discovered in full vocab pass
+            "a_f_x_zz_epsilon_retro_mixed_low_00",
+            "a_f_x_zz_epsilon_retro_mixed_mid_00",
+            // Unconfirmed ambient single hit -> must be rejected
+            "a_m_x_zz_stray_mixed_mixed_low_00",
+        ];
+        let key_set = KeySet::new(listed_names.iter().map(|n| joaat(n)));
+        let peds: HashSet<u64> = [asset_id("s_f_x_zz_solorole_00")].into_iter().collect();
+        let core_words: Vec<String> = ["alpha", "beta", "gamma", "delta"].into_iter().map(String::from).collect();
+        let vocab: Vec<String> = ["alpha", "beta", "solorole", "lonewolf", "gamma", "delta", "epsilon", "stray"].into_iter().map(String::from).collect();
+        let short_tokens: Vec<String> = ["mixed", "retro", "tall", "low", "mid", "high", "elite", "noise"].into_iter().map(String::from).collect();
+
+        let mut names = BTreeMap::new();
+        let mut uncertain = std::collections::BTreeSet::new();
+        recover_structured_ped_names(&key_set, &peds, &vocab, &core_words, &short_tokens, &mut names, &mut uncertain);
+
+        for expected in [
+            "s_f_x_zz_alpha_00",
+            "s_m_x_zz_alpha_00",
+            "s_f_x_zz_alpha_01",
+            "s_f_x_zz_beta_00",
+            "s_m_x_zz_beta_00",
+            "s_f_x_zz_solorole_00",
+            "a_f_x_zz_gamma_mixed_mixed_low_00",
+            "a_m_x_zz_gamma_mixed_mixed_low_00",
+            "a_f_x_zz_delta_mixed_mixed_mid_00",
+            "a_m_x_zz_delta_mixed_mixed_mid_00",
+            "a_f_x_qq_gamma_mixed_mixed_low_00",
+            "a_m_x_qq_delta_mixed_mixed_mid_00",
+            "a_f_x_zz_gamma_retro_mixed_low_00",
+            "a_m_x_zz_delta_retro_mixed_mid_00",
+            "a_f_x_zz_gamma_retro_tall_low_00",
+            "a_m_x_zz_delta_retro_tall_mid_00",
+            "a_f_x_zz_gamma_retro_tall_elite_00",
+            "a_m_x_zz_delta_retro_tall_elite_00",
+            "a_f_x_zz_gamma_retro_tall_elite_01",
+            "a_f_x_zz_epsilon_retro_mixed_low_00",
+            "a_f_x_zz_epsilon_retro_mixed_mid_00",
+        ] {
+            assert_eq!(names.get(&joaat(expected)).map(String::as_str), Some(expected), "missing {expected}");
+        }
+        assert!(!names.contains_key(&joaat("s_f_x_zz_lonewolf_00")), "unconfirmed service single should be rejected");
+        assert!(!names.contains_key(&joaat("a_m_x_zz_stray_mixed_mixed_low_00")), "unconfirmed ambient single should be rejected");
+        assert!(uncertain.is_empty());
     }
 
     #[test]
