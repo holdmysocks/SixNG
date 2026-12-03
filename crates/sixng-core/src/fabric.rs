@@ -1209,6 +1209,112 @@ pub fn bake_stitches(
     painted
 }
 
+/// Export raw native-resolution fabric preset source textures (`tilematerialmap`,
+/// `tilenormalmap`, `tintablepatternmap`, `tintmaskmap`, and optional seam
+/// `StitchAtlas` maps) into `raw_textures/fabric/` using `load` to decode each
+/// 64-bit texture hash.
+pub fn export_preset_raw_textures_with<F>(
+    sink: &crate::rawtex::RawTexSink,
+    lib: &Library,
+    preset: u32,
+    part: &str,
+    stitch_atlas: Option<&StitchAtlas>,
+    mut load: F,
+) where
+    F: FnMut(u64) -> Option<(Vec<u8>, u32, u32)>,
+{
+    if !lib.presets.contains_key(&preset) {
+        return;
+    }
+    let mut cache: HashMap<u64, Option<(Vec<u8>, u32, u32)>> = HashMap::new();
+    let mut save_hash = |hex: &str, material: &str, slot: &str, note: Option<String>| {
+        let Some(hash) = u64::from_str_radix(hex, 16).ok().filter(|&h| h != 0) else { return };
+        let entry = cache.entry(hash).or_insert_with(|| load(hash));
+        if let Some((px, w, h)) = entry.as_ref().filter(|(_, w, h)| *w > 0 && *h > 0) {
+            let _ = sink.save_rgba(
+                "fabric",
+                &format!("{hash:016x}.png"),
+                px,
+                *w,
+                *h,
+                crate::rawtex::RawTexMeta {
+                    part: Some(part.to_string()),
+                    material: Some(material.to_string()),
+                    slot: Some(slot.to_string()),
+                    hash: Some(format!("{hash:016x}")),
+                    note,
+                },
+            );
+        }
+    };
+    for s in 0..8 {
+        if lib.colour(preset, s, 0).is_none() {
+            continue;
+        }
+        let mat = format!("preset_{preset:08x}_sub{s}");
+        if let Some(tile) = lib.tile(preset, s) {
+            let note = Some(format!("tile {}", tile.tile));
+            save_hash(&tile.material_map, &mat, "tilematerialmap", note.clone());
+            save_hash(&tile.normal_map, &mat, "tilenormalmap", note);
+        }
+        if let Some(pat) = lib.pattern(preset, s) {
+            save_hash(&pat.map, &mat, "tintablepatternmap", Some("pattern layer".into()));
+        }
+        for l in lib.layers(preset, s) {
+            let active = l.tint.is_some_and(|_| l.opacity > 0.0)
+                || l.roughness_opacity > 0.0
+                || l.metallic_opacity > 0.0;
+            if active {
+                save_hash(&l.mask_map, &mat, &format!("tintmaskmap_{}", l.layer), Some("tint mask layer".into()));
+            }
+        }
+    }
+    if let Some(atlas) = stitch_atlas.filter(|a| a.w > 0 && a.h > 0) {
+        let mat = format!("preset_{preset:08x}");
+        for (fname, slot, px) in [
+            ("stitch_atlas_diffuse.png", "stitch_diffuse", &atlas.diffuse),
+            ("stitch_atlas_ma.png", "stitch_ma", &atlas.ma),
+            ("stitch_atlas_normal.png", "stitch_normal", &atlas.normal),
+        ] {
+            if px.len() >= (atlas.w as usize) * (atlas.h as usize) * 4 {
+                let _ = sink.save_rgba(
+                    "fabric",
+                    fname,
+                    px,
+                    atlas.w,
+                    atlas.h,
+                    crate::rawtex::RawTexMeta {
+                        part: Some(part.to_string()),
+                        material: Some(mat.clone()),
+                        slot: Some(slot.to_string()),
+                        hash: None,
+                        note: Some("ped_standard_muv seam stitch atlas".into()),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Export raw native-resolution fabric preset source PNGs (tile maps, pattern
+/// maps, tint-mask layers, and optional stitch atlas) into `<raw_textures>/fabric/`.
+pub fn export_preset_raw_textures(
+    sink: &crate::rawtex::RawTexSink,
+    game: &Path,
+    preset: u32,
+    part: &str,
+    stitch_atlas: Option<&StitchAtlas>,
+) {
+    let Some(lib) = library(game) else { return };
+    let set = crate::ttpf::global(game);
+    export_preset_raw_textures_with(sink, lib, preset, part, stitch_atlas, |hash| {
+        let (store, t) = set.get(hash)?;
+        let (data, skipped) = store.data_ex(t).ok()?;
+        let mip = if skipped == 0 { 0 } else { store.best_mip(t)? };
+        crate::ttpf::decode_rgba(t, &data, mip).ok()
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1624,5 +1730,50 @@ mod tests {
         }
         assert!(!is_muv_shader("00000000"));
         assert!(!is_muv_shader("d00219c7")); // ped_skin
+    }
+
+    #[test]
+    fn export_preset_raw_textures_saves_tiles_patterns_masks_and_stitches() {
+        let dir = std::env::temp_dir().join(format!("sixng_fabric_raw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = crate::rawtex::RawTexSink::new(&dir);
+        let j = crate::meta7a::joaat;
+        let mut lib = Library::default();
+        let mut tile = matlib::Record::default();
+        tile.textures.push((j("tilematerialmap"), 0, 0, 0x1111));
+        tile.textures.push((j("tilenormalmap"), 0, 0, 0x2222));
+        lib.tiles.insert(0x77, tile);
+        let mut base = matlib::Record::default();
+        base.tiles[0] = 0x77;
+        lib.base.insert(0x55, base);
+        let mut preset = matlib::Record::default();
+        preset.bases[0] = 0x55;
+        preset.colours.push((j("tiletint"), 0, 0, 0xffff_8040));
+        preset.textures.push((j("tintablepatternmap"), 0, 0, 0x3333));
+        preset.floats.push((j("tintablepatternopacity"), 0, 0, 0.75));
+        preset.textures.push((j("tintmaskmap"), 0, 0, 0x4444));
+        preset.colours.push((j("tintmasktint"), 0, 0, 0xffff_2020));
+        preset.floats.push((j("tintmaskopacity"), 0, 0, 0.5));
+        lib.presets.insert(0x9999, preset);
+        let atlas = StitchAtlas {
+            w: 2,
+            h: 2,
+            diffuse: vec![200, 180, 160, 255].repeat(4),
+            ma: vec![10, 200, 0, 255].repeat(4),
+            normal: vec![128, 128, 255, 255].repeat(4),
+        };
+        export_preset_raw_textures_with(&sink, &lib, 0x9999, "jacket_test", Some(&atlas), |_| {
+            Some((vec![255, 255, 255, 255].repeat(4), 2, 2))
+        });
+        // 4 preset textures + 3 stitch atlas maps = 7 files
+        assert_eq!(sink.file_count(), 7);
+        assert!(dir.join("fabric").join("0000000000001111.png").is_file());
+        assert!(dir.join("fabric").join("0000000000002222.png").is_file());
+        assert!(dir.join("fabric").join("0000000000003333.png").is_file());
+        assert!(dir.join("fabric").join("0000000000004444.png").is_file());
+        assert!(dir.join("fabric").join("stitch_atlas_diffuse.png").is_file());
+        assert!(dir.join("fabric").join("stitch_atlas_ma.png").is_file());
+        assert!(dir.join("fabric").join("stitch_atlas_normal.png").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

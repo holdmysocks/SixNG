@@ -936,6 +936,70 @@ pub fn export_under_layer_textures(out_root: &Path, layers: &[UnderPaint], game:
         .collect()
 }
 
+/// Export every non-zero `mask`, `direction`, and `detail` source map of
+/// `layers` (all zones: head scalp/brows/beard + upper/lower body hair) into
+/// `raw_textures/hair_under/` using `load` to decode each 64-bit texture hash.
+pub fn export_under_raw_textures_with<F>(
+    sink: &crate::rawtex::RawTexSink,
+    part: &str,
+    layers: &[UnderPaint],
+    mut load: F,
+) where
+    F: FnMut(u64) -> Option<(Vec<u8>, u32, u32)>,
+{
+    let mut cache: std::collections::HashMap<u64, Option<(Vec<u8>, u32, u32)>> = std::collections::HashMap::new();
+    for p in layers {
+        let y = &p.layer;
+        let uv_space = if y.other_uv {
+            "scalp (TEXCOORD_3)"
+        } else if y.zone == 0 {
+            "face (TEXCOORD_2)"
+        } else {
+            "body (TEXCOORD_2)"
+        };
+        let note = format!("zone {} ({uv_space})", y.zone);
+        for (slot, hash) in [("mask", y.mask), ("direction", y.direction), ("detail", y.detail)] {
+            if hash == 0 {
+                continue;
+            }
+            let entry = cache.entry(hash).or_insert_with(|| load(hash));
+            if let Some((px, w, h)) = entry.as_ref().filter(|(_, w, h)| *w > 0 && *h > 0) {
+                let _ = sink.save_rgba(
+                    "hair_under",
+                    &format!("{hash:016x}.png"),
+                    px,
+                    *w,
+                    *h,
+                    crate::rawtex::RawTexMeta {
+                        part: Some(part.to_string()),
+                        material: Some(p.slot_name.clone()),
+                        slot: Some(slot.to_string()),
+                        hash: Some(format!("{hash:016x}")),
+                        note: Some(note.clone()),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Export raw native-resolution `mask`, `direction`, and `detail` source PNGs
+/// for all zones of `layers` into `<raw_textures>/hair_under/`.
+pub fn export_under_raw_textures(
+    sink: &crate::rawtex::RawTexSink,
+    part: &str,
+    layers: &[UnderPaint],
+    game: &Path,
+) {
+    let set = crate::ttpf::global(game);
+    export_under_raw_textures_with(sink, part, layers, |hash| {
+        let (store, t) = set.get(hash)?;
+        let (data, skipped) = store.data_ex(t).ok()?;
+        let mip = if skipped == 0 { 0 } else { store.best_mip(t)? };
+        crate::ttpf::decode_rgba(t, &data, mip).ok()
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1318,5 +1382,52 @@ mod tests {
         assert_eq!(z2.len(), 1);
         assert_eq!(z2[0].layer.mask, 0x30);
         assert_eq!(under_paints_for_all_zones(&parts, &t).len(), 3);
+    }
+
+    #[test]
+    fn export_under_raw_textures_saves_all_zones_and_dedups() {
+        let dir = std::env::temp_dir().join(format!("sixng_hairunder_raw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = crate::rawtex::RawTexSink::new(&dir);
+        let mk_up = |zone: u8, slot_name: &str, mask: u64, dir_h: u64, det: u64| UnderPaint {
+            slot_name: slot_name.into(),
+            layer: UnderLayer {
+                slot: 0,
+                zone,
+                mask,
+                direction: dir_h,
+                detail: det,
+                lo: 0.2,
+                hi: 0.8,
+                strength: 0.9,
+                tile: 1.0,
+                detail_scale: 1.0,
+                opacity: 1.0,
+                other_uv: zone == 0,
+                mirror: [false; 2],
+            },
+            a: [0.2; 3],
+            b: [0.4; 3],
+        };
+        let layers = vec![
+            mk_up(0, "hair", 0x101, 0x102, 0x103),
+            mk_up(1, "chesthair", 0x201, 0, 0x103),
+            mk_up(2, "bodyhair", 0x301, 0x302, 0),
+        ];
+        export_under_raw_textures_with(&sink, "part_test", &layers, |h| {
+            Some((vec![(h & 0xff) as u8, 128, 64, 255].repeat(4), 2, 2))
+        });
+        // 6 unique non-zero hashes (0x103 shared across zone 0 & zone 1 -> deduplicated on disk)
+        assert_eq!(sink.file_count(), 6);
+        assert_eq!(sink.entry_count(), 7);
+        assert!(dir.join("hair_under").join("0000000000000101.png").is_file());
+        assert!(dir.join("hair_under").join("0000000000000201.png").is_file());
+        assert!(dir.join("hair_under").join("0000000000000302.png").is_file());
+        let manifest = sink.write_manifest().unwrap().unwrap();
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("\"zone 0 (scalp (TEXCOORD_3))\""));
+        assert!(text.contains("\"zone 1 (body (TEXCOORD_2))\""));
+        assert!(text.contains("\"zone 2 (body (TEXCOORD_2))\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

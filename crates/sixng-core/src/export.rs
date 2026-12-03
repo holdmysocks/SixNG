@@ -2721,7 +2721,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // garment prints (shirt logos, patches) bake on top of the garment's
     // fabric/tinted UV0 diffuse via its record UV set (typically TEXCOORD_1).
     if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
-        bake_decorations(a, &mut shader_tex, &info.shaders, names, dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
+        bake_decorations(a, &mut shader_tex, &info.shaders, names, e.name.as_deref(), dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
     }
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let mut bones: Vec<&str> = mesh_meta.iter().filter(|m| m["shader_index"] == si).flat_map(|m| m["bones"].as_array().into_iter().flatten()).filter_map(|b| b.as_str()).collect();
@@ -2997,6 +2997,7 @@ fn bake_fabric(
         return done;
     };
     let stitch_atlas = (fab.stitches.blend > 0.0).then(|| crate::fabric::stitch_atlas(&root).ok()).flatten();
+    let mut any_stitches = false;
     let tdir = o.out.join("textures").join("ttpf");
     let up = dir.strip_prefix(&o.out).map(|r| r.components().count()).unwrap_or(3);
     let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
@@ -3050,6 +3051,7 @@ fn bake_fabric(
             Vec::new()
         };
         let has_stitches = stitch_atlas.is_some() && !st_tris.is_empty();
+        any_stitches |= has_stitches;
         let ids_png = st.entries.iter().find(|x| x["param_hash"] == idp.as_str()).and_then(|x| x["png"].as_str()).map(|p| o.out.join(p));
         let ids = |w: u32, h: u32| -> Option<Vec<u8>> {
             let m = image::open(ids_png.as_ref()?).ok()?.to_rgba8();
@@ -3157,6 +3159,17 @@ fn bake_fabric(
         rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light), and seam stitches (ped_stitches_d/ma/n on TEXCOORD_2 via stitchesblendamount + stitchtint[0..2]); metallicRoughnessTexture (G = roughness, B = metallic) = tilematerialmap.R * tileroughnessmultiplier (and tilemetallic, or tilematerialmap.B when tileflags/tilepresetflags bit 0x10000 is set), speculartex2.G pivoted Overlay, tint-mask roughness/metallic layers, and stitch metallic/roughness; normal = garment bumptex RNM-blended with ped_stitches_n on stitched seams; the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, the tile normal map, dirt and sheen".into();
         done.push(si);
     }
+    if !done.is_empty() {
+        if let Some(sink) = crate::rawtex::current() {
+            crate::fabric::export_preset_raw_textures(
+                &sink,
+                &root,
+                preset,
+                part,
+                if any_stitches { stitch_atlas } else { None },
+            );
+        }
+    }
     done
 }
 
@@ -3187,8 +3200,68 @@ fn replace_uri_filename(uri: &str, name: &str) -> String {
     }
 }
 
+/// Export native-resolution source PNGs for every decoration record (skin
+/// tattoos, head makeup, scars, body marks, and garment decals) into
+/// `<raw_textures>/tattoos/` when `--raw-textures` / `+Raw tex` is active.
+fn export_decorations_raw_textures<F>(
+    sink: &crate::rawtex::RawTexSink,
+    found: &[&crate::peddeco::Decoration],
+    part: Option<&str>,
+    mut decal: F,
+) where
+    F: FnMut(u64) -> Option<std::sync::Arc<crate::peddeco::Image>>,
+{
+    let slot_name = |idx: usize, is_mask: bool| -> String {
+        if is_mask {
+            return match idx {
+                0 => "mask".into(),
+                _ => format!("mask_slot_{idx}"),
+            };
+        }
+        match idx {
+            0 => "diffuse".into(),
+            1 => "normal".into(),
+            2 => "spec".into(),
+            3 => "spec_aux".into(),
+            4 => "spec2".into(),
+            _ => format!("slot_{idx}"),
+        }
+    };
+    for d in found {
+        let kind = match crate::peddeco::skin_slot(d.category) {
+            Some(s) => format!("ped decoration ({s})"),
+            None => "garment decal".into(),
+        };
+        let mat = format!("deco_{:08x}", d.name);
+        for (l, mask) in crate::peddeco::masked(&d.layers) {
+            for (is_mask, layer) in std::iter::once((false, l)).chain(mask.map(|m| (true, m))) {
+                for (idx, &h) in layer.textures.iter().enumerate() {
+                    if h == 0 {
+                        continue;
+                    }
+                    let Some(im) = decal(h).filter(|im| im.w > 0 && im.h > 0) else { continue };
+                    let _ = sink.save_rgba(
+                        "tattoos",
+                        &format!("{h:016x}.png"),
+                        &im.rgba,
+                        im.w,
+                        im.h,
+                        crate::rawtex::RawTexMeta {
+                            part: part.map(str::to_string),
+                            material: Some(mat.clone()),
+                            slot: Some(slot_name(idx, is_mask)),
+                            hash: Some(format!("{h:016x}")),
+                            note: Some(kind.clone()),
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) {
+fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], part: Option<&str>, dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     let root = game_root(a);
@@ -3261,6 +3334,12 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
     let any_normal = layers.iter().any(|(l, _)| l.has_normal_target());
     let any_spec = layers.iter().any(|(l, _)| l.has_spec_target());
     let any_spec2 = layers.iter().any(|(l, _)| l.has_spec2_target());
+    // When `--raw-textures` / `+Raw tex` is active, save every decoration's
+    // native-resolution source PNGs (skin tattoos, head makeup, body marks,
+    // and garment decals) into `<raw_textures>/tattoos/`.
+    if let Some(sink) = crate::rawtex::current() {
+        export_decorations_raw_textures(&sink, &found, part, &decal);
+    }
     // For garment prints, also export the raw source decal PNG(s) into
     // `<out>/textures/ttpf/<hash>.png` so artists can grab the original logo
     // (and any normal/spec decal maps) directly alongside the baked maps.
@@ -6791,5 +6870,63 @@ mod dictionary_tests {
         let glass = breakable_glass_json(&mk("6a817597")).unwrap();
         assert_eq!(glass["specular_aa_cap"], 0.18);
         assert!(breakable_glass_json(&mk("97596162")).is_none());
+    }
+
+    #[test]
+    fn export_decorations_raw_textures_saves_skin_and_garment_slots() {
+        let dir = std::env::temp_dir().join(format!("sixng_deco_raw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = crate::rawtex::RawTexSink::new(&dir);
+        let mk_layer = |textures: Vec<u64>, flags: u32| crate::peddeco::Layer {
+            textures,
+            const_diffuse: 0,
+            const_extra: [0; 4],
+            colours: [0; 3],
+            clip: [[f32::MAX; 4]; 4],
+            flags,
+            opacity: 1.0,
+            saturation: 1.0,
+            mode: 0,
+            uv: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            p3: [[0.0; 4]; 3],
+            zone: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            record_uv: 0,
+        };
+        // Skin tattoo with diffuse + normal + paired mask layer, plus garment decal
+        let skin_deco = crate::peddeco::Decoration {
+            name: 0x1234_5678,
+            category: 0x1028_0a31, // head
+            layers: vec![
+                mk_layer(vec![0xdead_0001, 0xdead_0002], 0),
+                mk_layer(vec![0xdead_0003], 0x20),
+            ],
+            projection: 0,
+        };
+        let garment_deco = crate::peddeco::Decoration {
+            name: 0x9999_0001,
+            category: 0x1111_2222, // non-skin garment
+            layers: vec![mk_layer(vec![0xbeef_0001, 0, 0xbeef_0002], 0)],
+            projection: 0,
+        };
+        let found = vec![&skin_deco, &garment_deco];
+        export_decorations_raw_textures(&sink, &found, Some("head_test"), |_| {
+            Some(std::sync::Arc::new(crate::peddeco::Image {
+                w: 2,
+                h: 2,
+                rgba: vec![200, 100, 50, 255].repeat(4),
+                srgb: true,
+            }))
+        });
+        assert_eq!(sink.file_count(), 5);
+        assert!(dir.join("tattoos").join("00000000dead0001.png").is_file());
+        assert!(dir.join("tattoos").join("00000000dead0002.png").is_file());
+        assert!(dir.join("tattoos").join("00000000dead0003.png").is_file());
+        assert!(dir.join("tattoos").join("00000000beef0001.png").is_file());
+        assert!(dir.join("tattoos").join("00000000beef0002.png").is_file());
+        let manifest = sink.write_manifest().unwrap().unwrap();
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("\"deco_12345678\""));
+        assert!(text.contains("\"garment decal\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

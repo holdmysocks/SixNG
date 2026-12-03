@@ -2115,6 +2115,9 @@ pub fn export_outfit_lod_complete(
                 let zone_ovs: Vec<crate::skinoverlay::OverlayLayer> = skin_overlays.iter().filter(|(z, _)| *z == pz).map(|(_, l)| l.clone()).collect();
                 if !zone_ovs.is_empty() {
                     let game = crate::export::game_root(main);
+                    if let Some(sink) = crate::rawtex::current() {
+                        crate::skinoverlay::export_overlay_raw_textures(&sink, &pname, pz, &zone_ovs, &game);
+                    }
                     let base_chromo = crate::skinoverlay::get(&game)
                         .map(|t| t.chromophore((o.skin_tone != 0).then_some(o.skin_tone)))
                         .unwrap_or(crate::skinoverlay::DEFAULT_CHROMOPHORE);
@@ -2187,6 +2190,9 @@ pub fn export_outfit_lod_complete(
                 let zone_under: Vec<crate::hairtone::UnderPaint> = under.iter().filter(|u| u.layer.zone == pz).cloned().collect();
                 if !zone_under.is_empty() {
                     let game = crate::export::game_root(main);
+                    if let Some(sink) = crate::rawtex::current() {
+                        crate::hairtone::export_under_raw_textures(&sink, &pname, &zone_under, &game);
+                    }
                     let fp = crate::hairtone::under_paint_fingerprint(&zone_under) as u32;
                     let raw_meta = if pz == 0 { crate::hairtone::export_under_layer_textures(&dir, &zone_under, &game) } else { Vec::new() };
                     for (mi, m) in b.materials.iter_mut().enumerate() {

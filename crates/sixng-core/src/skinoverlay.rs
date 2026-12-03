@@ -1102,6 +1102,64 @@ pub fn layers_for_presets(table: &Table, presets: &[(String, f32)], zone: Option
     out
 }
 
+/// Export every non-zero `mask`, `tile`, and `normal` source map of `layers`
+/// into `raw_textures/skin_overlays/` using `load` to decode each 64-bit hash.
+pub fn export_overlay_raw_textures_with<F>(
+    sink: &crate::rawtex::RawTexSink,
+    part: &str,
+    zone: u8,
+    layers: &[OverlayLayer],
+    mut load: F,
+) where
+    F: FnMut(u64) -> Option<(Vec<u8>, u32, u32)>,
+{
+    let mut cache: HashMap<u64, Option<(Vec<u8>, u32, u32)>> = HashMap::new();
+    let note = format!("skin overlay zone {zone}");
+    for l in layers {
+        let material = format!("mode{}_slot{}", l.mode, l.slot);
+        for (slot, hash) in [("mask", l.mask), ("tile", l.tile), ("normal", l.normal)] {
+            if hash == 0 {
+                continue;
+            }
+            let entry = cache.entry(hash).or_insert_with(|| load(hash));
+            if let Some((px, w, h)) = entry.as_ref().filter(|(_, w, h)| *w > 0 && *h > 0) {
+                let _ = sink.save_rgba(
+                    "skin_overlays",
+                    &format!("{hash:016x}.png"),
+                    px,
+                    *w,
+                    *h,
+                    crate::rawtex::RawTexMeta {
+                        part: Some(part.to_string()),
+                        material: Some(material.clone()),
+                        slot: Some(slot.to_string()),
+                        hash: Some(format!("{hash:016x}")),
+                        note: Some(note.clone()),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Export raw native-resolution `mask`, `tile`, and `normal` source PNGs for
+/// `layers` into `<raw_textures>/skin_overlays/`.
+pub fn export_overlay_raw_textures(
+    sink: &crate::rawtex::RawTexSink,
+    part: &str,
+    zone: u8,
+    layers: &[OverlayLayer],
+    game: &Path,
+) {
+    let set = crate::ttpf::global(game);
+    export_overlay_raw_textures_with(sink, part, zone, layers, |hash| {
+        let (store, t) = set.get(hash)?;
+        let (data, skipped) = store.data_ex(t).ok()?;
+        let mip = if skipped == 0 { 0 } else { store.best_mip(t)? };
+        crate::ttpf::decode_rgba(t, &data, mip).ok()
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,5 +1520,51 @@ mod tests {
         assert_eq!(n2, 1);
         assert_eq!(&px2[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3], &[190, 150, 125], "sub-threshold noise must stay untouched");
         assert!(px2[(4 * w + 6) * 4 + 1] < 145, "above-threshold freckle peak must tint");
+    }
+
+    #[test]
+    fn export_overlay_raw_textures_saves_mask_tile_normal() {
+        let dir = std::env::temp_dir().join(format!("sixng_skinov_raw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = crate::rawtex::RawTexSink::new(&dir);
+        let layer = OverlayLayer {
+            mode: 2,
+            slot: 1,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 0xaaa1,
+            tile: 0xaaa2,
+            normal: 0xaaa3,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 0.8,
+            use_gradient: false,
+            tint: 0,
+            tint_amount: 1.0,
+            inks: [0; 3],
+            dark_range: 0.0,
+            bright_range: 0.0,
+            use_threshold: false,
+        };
+        export_overlay_raw_textures_with(&sink, "hand_test", 1, &[layer], |_| {
+            Some((vec![128, 128, 255, 255].repeat(4), 2, 2))
+        });
+        assert_eq!(sink.file_count(), 3);
+        assert_eq!(sink.entry_count(), 3);
+        assert!(dir.join("skin_overlays").join("000000000000aaa1.png").is_file());
+        assert!(dir.join("skin_overlays").join("000000000000aaa2.png").is_file());
+        assert!(dir.join("skin_overlays").join("000000000000aaa3.png").is_file());
+        let manifest = sink.write_manifest().unwrap().unwrap();
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("\"skin overlay zone 1\""));
+        assert!(text.contains("\"mode2_slot1\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
