@@ -8730,7 +8730,7 @@ fn load_parts(
         }
     }
     if let (Some(m), false, false) = (&mut model, skin_meshes.is_empty(), heel_meshes.is_empty()) {
-        if let Some(deg) = pose_feet_for_heels(m, &skin_meshes, &heel_meshes) {
+        if let Some(deg) = pose_feet_for_heels(m, &skin_meshes, &heel_meshes, &rig_parts) {
             notes.push(format!("Heeled shoes: the feet are tilted {deg:.0} degrees at the ankle with the toes bent back level, the angle that puts most of the foot's skin on the shoe. (The game poses the foot for the shoe's heel class; that pose is not decoded.)"));
         }
     }
@@ -10331,29 +10331,70 @@ fn hide_covered_inserts(m: &mut glb::Model, inserts: &[(std::ops::Range<usize>, 
 /// Pose the feet for heeled shoes: rotate each foot about its ankle (toes
 /// down) and the toes back about the toe joint, by the angle (0 to 44
 /// degrees) that puts the most foot-skin vertices within 10 mm of the shoe
-/// surface and the fewest below the shoe. Uses the skin's own weights on the
-/// shared skeleton's foot and toe bones. Returns the angle when one was
-/// applied.
-fn pose_feet_for_heels(m: &mut glb::Model, skin: &[std::ops::Range<usize>], shoes: &[std::ops::Range<usize>]) -> Option<f32> {
+/// surface and the fewest below the shoe. Classifies each mesh's joint
+/// indices against its own part skeleton (`rig_parts`, before `rig_character`
+/// unifies part-own helper bones onto the shared skeleton), so part-own bones
+/// at indices `>= shared` (eyes `FB_*`, garment `GM_*`, etc.) never collide
+/// with a shoe part's `MH_*_Foot` helper bones on `m.joints`. Returns the
+/// angle when one was applied.
+fn pose_feet_for_heels(
+    m: &mut glb::Model,
+    skin: &[std::ops::Range<usize>],
+    shoes: &[std::ops::Range<usize>],
+    rig_parts: &[(std::ops::Range<usize>, Vec<glb::Joint>, Option<usize>)],
+) -> Option<f32> {
     use glam::{Mat4, Vec3};
-    let find = |n: &str| m.joints.iter().position(|j| j.name == n);
-    let pos = |i: usize| Mat4::from_cols_array(&m.joints[i].ibm).inverse().transform_point3(Vec3::ZERO);
-    let under = |mut i: usize, root: usize| loop {
-        if i == root {
-            return true;
-        }
-        match m.joints[i].parent.filter(|&p| p != i) {
-            Some(p) => i = p,
-            None => return false,
-        }
-    };
-    // per side: ankle, toe joint, and per joint 0 = other, 1 = foot, 2 = toes
-    let mut sides = Vec::new();
-    for s in ["L", "R"] {
+    let classify = |js: &[glb::Joint], s: &str| -> Option<(Vec3, Vec3, Vec<u8>)> {
+        let find = |n: &str| js.iter().position(|j| j.name == n);
+        let pos = |i: usize| Mat4::from_cols_array(&js[i].ibm).inverse().transform_point3(Vec3::ZERO);
+        let under = |mut i: usize, root: usize| {
+            for _ in 0..64 {
+                if i == root {
+                    return true;
+                }
+                match js.get(i).and_then(|j| j.parent).filter(|&p| p != i && p < js.len()) {
+                    Some(p) => i = p,
+                    None => return false,
+                }
+            }
+            false
+        };
         let (foot, toe) = (find(&format!("SKEL_{s}_Foot"))?, find(&format!("SKEL_{s}_Toe0"))?);
         let bm_toe = find(&format!("BM_{s}_Toe"));
-        let kind: Vec<u8> = (0..m.joints.len()).map(|i| if under(i, toe) || bm_toe.is_some_and(|b| under(i, b)) { 2 } else if under(i, foot) { 1 } else { 0 }).collect();
-        sides.push((pos(foot), pos(toe), kind));
+        let kind: Vec<u8> = (0..js.len())
+            .map(|i| {
+                if under(i, toe) || bm_toe.is_some_and(|b| under(i, b)) {
+                    2
+                } else if under(i, foot) {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        Some((pos(foot), pos(toe), kind))
+    };
+    let part_for = |mi: usize| -> (&[glb::Joint], Option<usize>) {
+        rig_parts
+            .iter()
+            .find(|(r, _, _)| r.contains(&mi))
+            .map(|(_, pj, at)| (pj.as_slice(), *at))
+            .unwrap_or((m.joints.as_slice(), None))
+    };
+    // Pivot positions (ankle, toe) from the first skin mesh's skeleton (or m.joints).
+    let pivot_js = skin.iter().cloned().flatten().next().map(|mi| part_for(mi).0).unwrap_or(m.joints.as_slice());
+    // per side: ankle, toe joint, and per-mesh joint classification (0 = other, 1 = foot, 2 = toes)
+    let mut sides = Vec::new();
+    for s in ["L", "R"] {
+        let (ankle, toe, _) = classify(pivot_js, s)?;
+        let mesh_kinds: Vec<(Vec<u8>, Option<usize>)> = (0..m.meshes.len())
+            .map(|mi| {
+                let (js, attached) = part_for(mi);
+                let kind = classify(js, s).map(|x| x.2).unwrap_or_default();
+                (kind, attached)
+            })
+            .collect();
+        sides.push((ankle, toe, mesh_kinds));
     }
     // shoe surface points and the shoes' lowest point
     const CELL: f32 = 0.01;
@@ -10406,28 +10447,38 @@ fn pose_feet_for_heels(m: &mut glb::Model, skin: &[std::ops::Range<usize>], shoe
         let r2 = about(r1.transform_point3(toe), -toes.to_radians()) * r1;
         (r1, r2)
     };
-    let moved = |v: &glb::Vertex, side: &(Vec3, Vec3, Vec<u8>), mt: &(Mat4, Mat4)| -> Option<Vec3> {
-        let tot: f32 = v.weights.iter().map(|x| *x as f32).sum();
+    let moved = |v: &glb::Vertex, kind: &[u8], attached: Option<usize>, mt: &(Mat4, Mat4)| -> Option<(Vec3, u8)> {
         let p0 = Vec3::from(v.pos);
+        if let Some(at) = attached {
+            return match kind.get(at) {
+                Some(1) => Some((mt.0.transform_point3(p0), 1)),
+                Some(2) => Some((mt.1.transform_point3(p0), 2)),
+                _ => None,
+            };
+        }
+        let tot: f32 = v.weights.iter().map(|x| *x as f32).sum();
         let (mut p, mut on) = (Vec3::ZERO, 0.0);
+        let (mut toes_w, mut foot_w) = (0u32, 0u32);
         for k in 0..4 {
             if v.weights[k] == 0 {
                 continue;
             }
             let w = v.weights[k] as f32 / tot.max(1.0);
-            p += w * match side.2.get(v.joints[k] as usize) {
+            p += w * match kind.get(v.joints[k] as usize) {
                 Some(1) => {
                     on += w;
+                    foot_w += v.weights[k] as u32;
                     mt.0.transform_point3(p0)
                 }
                 Some(2) => {
                     on += w;
+                    toes_w += v.weights[k] as u32;
                     mt.1.transform_point3(p0)
                 }
                 _ => p0,
             };
         }
-        (on > 0.0).then_some(p)
+        (on > 0.0).then_some((p, if toes_w > foot_w { 2 } else { 1 }))
     };
     // Fit on both feet: skin that sinks into the sole counts against an
     // angle (three times), skin resting on the sole (within 8 mm above it)
@@ -10440,9 +10491,11 @@ fn pose_feet_for_heels(m: &mut glb::Model, skin: &[std::ops::Range<usize>], shoe
             let mut score = 0i64;
             for side in &sides {
                 let mt = mats(side.0, side.1, deg, toes);
-                for me in skin.iter().cloned().flatten().filter_map(|i| m.meshes.get(i)) {
+                for mi in skin.iter().cloned().flatten() {
+                    let Some(me) = m.meshes.get(mi) else { continue };
+                    let (ref kind, attached) = side.2[mi];
                     for v in &me.verts {
-                        let Some(p) = moved(v, side, &mt) else { continue };
+                        let Some((p, _)) = moved(v, kind, attached, &mt) else { continue };
                         if p.y < floor - 0.002 {
                             score -= 3;
                             continue;
@@ -10474,13 +10527,15 @@ fn pose_feet_for_heels(m: &mut glb::Model, skin: &[std::ops::Range<usize>], shoe
             if shoes.iter().any(|r| r.contains(&i)) {
                 continue;
             }
+            let (ref kind, attached) = side.2[i];
+            if kind.is_empty() {
+                continue;
+            }
             let Some(me) = m.meshes.get_mut(i) else { continue };
             for v in &mut me.verts {
-                if let Some(p) = moved(v, side, &mt) {
+                if let Some((p, dominant)) = moved(v, kind, attached, &mt) {
                     // the normal turns with the stronger of the two parts
-                    let toes = (0..4).filter(|&k| side.2.get(v.joints[k] as usize) == Some(&2)).map(|k| v.weights[k] as u32).sum::<u32>();
-                    let foot = (0..4).filter(|&k| side.2.get(v.joints[k] as usize) == Some(&1)).map(|k| v.weights[k] as u32).sum::<u32>();
-                    let r = if toes > foot { mt.1 } else { mt.0 };
+                    let r = if dominant == 2 { mt.1 } else { mt.0 };
                     v.nrm = r.transform_vector3(Vec3::from(v.nrm)).normalize_or_zero().to_array();
                     v.pos = p.to_array();
                 }
@@ -14392,13 +14447,99 @@ mod tests {
             vertices: 0,
             extras: serde_json::Value::Null,
         };
-        let deg = pose_feet_for_heels(&mut m, &[0..1], &[2..3]).expect("heel tilt solved");
+        let deg = pose_feet_for_heels(&mut m, &[0..1], &[2..3], &[]).expect("heel tilt solved");
         assert!(deg >= 10.0, "expected noticeable heel tilt, got {deg}");
         // Skin and toenails both moved down into the heel; shoe mesh stayed untouched.
         assert!(m.meshes[0].verts[1].pos[1] < -0.07, "skin toe={:?}", m.meshes[0].verts[1].pos);
         assert!(m.meshes[1].verts[0].pos[1] < orig_nail_y - 0.02, "toenail did not move with foot: {:?}", m.meshes[1].verts[0].pos);
         assert!((m.meshes[1].verts[0].pos[1] - m.meshes[0].verts[1].pos[1]).abs() < 0.02, "toenail detached from skin toe");
         assert!((m.meshes[2].verts[2].pos[1] - orig_shoe_y).abs() < 1e-6, "shoe mesh must stay fixed");
+    }
+
+    #[test]
+    fn pose_feet_for_heels_ignores_colliding_non_foot_helper_bone_indices() {
+        // Regression test (GH #794): when the first merged part is a heeled shoe
+        // whose part-own foot helper bones (e.g. MH_L_Foot, MH_R_Foot) sit at
+        // indices >= shared skeleton length, other parts' own helper bones at the
+        // same indices (eyes FB_R_Eyeball_Roll, jacket GM_U01_*) must NOT be
+        // misclassified as foot bones and rotated around the ankle.
+        let j = |name: &str, parent: Option<usize>, p: Vec3| glb::Joint {
+            name: name.into(),
+            parent,
+            local: Mat4::IDENTITY.to_cols_array(),
+            ibm: Mat4::from_translation(-p).to_cols_array(),
+        };
+        let mk_mesh = |verts: Vec<glb::Vertex>| glb::Mesh {
+            name: String::new(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned: true,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let shared = || {
+            vec![
+                j("SKEL_Head", None, Vec3::new(0.0, 1.55, 0.0)),
+                j("SKEL_L_Foot", None, Vec3::new(0.15, 0.0, 0.0)),
+                j("SKEL_L_Toe0", Some(1), Vec3::new(0.15, -0.05, 0.10)),
+                j("SKEL_R_Foot", None, Vec3::new(-0.15, 0.0, 0.0)),
+                j("SKEL_R_Toe0", Some(3), Vec3::new(-0.15, -0.05, 0.10)),
+            ]
+        };
+        // Shoe skeleton (part 0 -> becomes m.joints): index 5 is MH_R_Foot under SKEL_R_Foot.
+        let shoe_joints = || {
+            let mut v = shared();
+            v.push(j("MH_R_Foot", Some(3), Vec3::new(-0.15, -0.02, 0.03)));
+            v
+        };
+        // Eyes skeleton (part 2): index 5 is FB_R_Eyeball_Roll under SKEL_Head (same index 5!).
+        let mut eye_joints = shared();
+        eye_joints.push(j("FB_R_Eyeball_Roll", Some(0), Vec3::new(-0.03, 1.60, 0.09)));
+
+        let vtx = |pos: [f32; 3], ji: u16| glb::Vertex { pos, nrm: [0.0, 1.0, 0.0], joints: [ji, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() };
+        let mut shoe = mk_mesh(vec![
+            vtx([0.13, -0.075, 0.05], 1),
+            vtx([0.17, -0.075, 0.05], 1),
+            vtx([0.15, -0.105, 0.13], 1),
+            vtx([-0.17, -0.075, 0.05], 3),
+            vtx([-0.13, -0.075, 0.05], 3),
+            vtx([-0.15, -0.105, 0.13], 3),
+        ]);
+        shoe.indices = vec![0, 1, 2, 3, 4, 5];
+        let skin = mk_mesh(vec![
+            vtx([0.15, -0.05, 0.06], 1),
+            vtx([0.15, -0.05, 0.12], 2),
+            vtx([-0.15, -0.05, 0.06], 3),
+            vtx([-0.15, -0.05, 0.12], 4),
+        ]);
+        let eye_pos = [-0.03f32, 1.60, 0.09];
+        let eyes = mk_mesh(vec![vtx(eye_pos, 5)]);
+        let rig_parts = vec![
+            (0..1, shoe_joints(), None),
+            (1..2, shared(), None),
+            (2..3, eye_joints, None),
+        ];
+        let mut m = glb::Model {
+            path: PathBuf::new(),
+            meshes: vec![shoe, skin, eyes],
+            materials: Vec::new(),
+            joints: shoe_joints(),
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        let deg = pose_feet_for_heels(&mut m, &[1..2], &[0..1], &rig_parts).expect("heel tilt solved");
+        assert!(deg >= 10.0, "expected noticeable heel tilt, got {deg}");
+        // Foot skin must tilt into the heel, while eyes at colliding index 5 must not move at all.
+        assert!(m.meshes[1].verts[1].pos[1] < -0.07, "skin toe should move into heel");
+        assert_eq!(m.meshes[2].verts[0].pos, eye_pos, "eye vertex at colliding joint index 5 must stay fixed");
     }
 }
 
