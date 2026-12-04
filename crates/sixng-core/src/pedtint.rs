@@ -44,6 +44,9 @@ use std::sync::Mutex;
 pub const SHADE_PARAM: &str = "739e3d0d";
 /// Palette used when the item that sets the tint bytes names none.
 pub const DEFAULT_PALETTE: &str = "ped_tint_vstation_generic";
+/// `ped_tint_generic_clean`: base-template placeholder palette whose `[0,0,0]`
+/// rows mean unset rather than row 0.
+const PALETTE_GENERIC_CLEAN: u32 = 0xa7c8_d8e0;
 /// First and last texel of a row's colour ramp.
 pub const RAMP: (usize, usize) = (2, 55);
 
@@ -102,8 +105,15 @@ impl Tint {
 pub type ChainItem = (u32, u32, [u8; 3]);
 
 /// The tint of an item from its chain (see the module notes).
+///
+/// `[255, 255, 255]` means inherit from parent; `[0, 0, 0]` means unset when
+/// no palette or the placeholder `ped_tint_generic_clean` (`a7c8d8e0`) is
+/// named, but is a real row-0 tint (e.g. charcoal/black) when an item
+/// explicitly names another palette such as `ped_tint_garment_vibrant`.
 pub fn resolve(chain: &[ChainItem]) -> Option<Tint> {
-    let &(item, pal, rows) = chain.iter().find(|c| c.2 != [255; 3] && c.2 != [0; 3])?;
+    let &(item, pal, rows) = chain
+        .iter()
+        .find(|c| c.2 != [255; 3] && (c.2 != [0; 3] || (c.1 != 0 && c.1 != PALETTE_GENERIC_CLEAN)))?;
     let default_palette = pal == 0;
     Some(Tint { palette: if default_palette { joaat(DEFAULT_PALETTE) } else { pal }, rows, item, default_palette })
 }
@@ -175,18 +185,23 @@ fn linear_to_srgb(v: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Colour an animal coat tint-mask texture (`diffusetex`, linear RGBA8) through
-/// a tint palette and its three row indices `[r0, r1, r2]` (`255` = off),
-/// matching `ped_standard_animal`:
-/// 1. If `r0 == 255`, skip all tinting and return `mask` unchanged.
+/// Colour a linear 3-channel tint-mask texture (RGBA8) through a tint palette
+/// and its three row indices `[r0, r1, r2]` (`255` = off), matching the RDNA2
+/// `PS_DeferredPedTexturedNC` formula shared by `ped_standard_animal`,
+/// `ped_standard`, and non-preset `ped_standard_muv` 3-channel tint masks:
+/// 1. If `r0 == 255`, skip all tinting and return `mask` unchanged (with alpha
+///    flattened to 255 when `!keep_alpha`).
 /// 2. `col = palette(G, r0)` (linear RGB, direct `u = G` in `[0, 1]`).
 /// 3. If `r1 != 255 && r1 != r0`, `col = lerp(col, palette(G, r1), R)`.
 /// 4. If `r2 != 255`, `col = lerp(col, palette(G, r2), B)`.
 ///
-/// Outputs sRGB RGBA8, preserving the mask's alpha channel.
-pub fn bake_animal_tint(mask: &[u8], pal: &Palette, rows: [u8; 3]) -> Vec<u8> {
+/// Outputs sRGB RGBA8, preserving `mask` alpha when `keep_alpha` is true.
+pub fn bake_tint_3row(mask: &[u8], pal: &Palette, rows: [u8; 3], keep_alpha: bool) -> Vec<u8> {
     if rows[0] == 255 {
-        return mask.to_vec();
+        if keep_alpha {
+            return mask.to_vec();
+        }
+        return mask.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2], 255]).collect();
     }
     let build_lut = |row: u8| -> [[f32; 3]; 256] {
         std::array::from_fn(|g| pal.sample_direct(row, g as u8))
@@ -216,10 +231,17 @@ pub fn bake_animal_tint(mask: &[u8], pal: &Palette, rows: [u8; 3]) -> Vec<u8> {
             linear_to_srgb(c[0]),
             linear_to_srgb(c[1]),
             linear_to_srgb(c[2]),
-            px[3],
+            if keep_alpha { px[3] } else { 255 },
         ]);
     }
     out
+}
+
+/// Colour an animal coat tint-mask texture (`diffusetex`, linear RGBA8) through
+/// a tint palette and its three row indices `[r0, r1, r2]` (`255` = off),
+/// preserving the mask's alpha channel.
+pub fn bake_animal_tint(mask: &[u8], pal: &Palette, rows: [u8; 3]) -> Vec<u8> {
+    bake_tint_3row(mask, pal, rows, true)
 }
 
 /// Untile a palette texture (Gfx10 `SW_4KB_S`, one mip, 4-byte texels).
@@ -359,6 +381,10 @@ mod tests {
         assert_eq!(t.spec(), "05317603:19.19.19");
         // all unset or inherited: no stored colour
         assert!(resolve(&[(1, clean, [0; 3]), (2, 0, [255; 3])]).is_none());
+        // explicit non-placeholder palette with [0, 0, 0] keeps row-0 colour (e.g. black/charcoal)
+        let vibrant = joaat("ped_tint_garment_vibrant");
+        let zero = resolve(&[(10, vibrant, [0, 0, 0]), (11, clean, [0, 0, 0])]).unwrap();
+        assert_eq!((zero.item, zero.palette, zero.rows, zero.default_palette), (10, vibrant, [0, 0, 0], false));
     }
 
     #[test]

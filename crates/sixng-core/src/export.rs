@@ -931,8 +931,41 @@ fn is_paint(s: &crate::drawable::Shader, st: &ShaderTextures) -> bool {
     classify_shader(s, st)["class"] == "car_paint"
 }
 
+/// Default wardrobe fallback resolved by `clothskin` for standalone all-white
+/// `ped_standard_muv*` drawables when no outfit override is provided.
+#[derive(Default, Clone, Copy)]
+struct ClothSkinFallback {
+    tint: Option<(u32, [u8; 3])>,
+    flat_colour: Option<[u8; 3]>,
+    preset: Option<u32>,
+}
+
+impl ClothSkinFallback {
+    fn from_head(head: Option<&(Vec<crate::drawable::Shader>, serde_json::Value)>) -> Self {
+        let Some((_, rec)) = head else { return Self::default() };
+        let tint = rec.get("cloth_tint").and_then(|t| {
+            let pal = t["palette"].as_u64()? as u32;
+            let r = t["rows"].as_array()?;
+            if r.len() < 3 {
+                return None;
+            }
+            Some((pal, [r[0].as_u64()? as u8, r[1].as_u64()? as u8, r[2].as_u64()? as u8]))
+        });
+        let flat_colour = rec.get("cloth_flat_colour").and_then(|c| {
+            let a = c.as_array()?;
+            if a.len() < 3 {
+                return None;
+            }
+            Some([a[0].as_u64()? as u8, a[1].as_u64()? as u8, a[2].as_u64()? as u8])
+        });
+        let preset = rec["cloth_preset"].as_u64().map(|v| v as u32).filter(|&v| v != 0);
+        Self { tint, flat_colour, preset }
+    }
+}
+
 /// Resolve each shader's texture references in the ttpf stores, write the
 /// decodable ones as shared PNGs, and pick base-colour and normal maps.
+#[allow(clippy::too_many_arguments)]
 fn link_textures(
     a: &ArchiveInfo,
     shaders: &[crate::drawable::Shader],
@@ -942,6 +975,7 @@ fn link_textures(
     o: &ExportOptions,
     part: Option<&str>,
     animal_tints: &[Option<(u32, [u8; 3])>],
+    cloth_fallback: ClothSkinFallback,
 ) -> Vec<ShaderTextures> {
     let set = crate::ttpf::global(&game_root(a));
     // Textures embedded in the model itself (tint palettes), by store key.
@@ -1203,7 +1237,7 @@ fn link_textures(
                 st.normal = normal_fallback;
             }
             if st.base.is_none() && o.png {
-                if let Some((p, rec)) = bake_ped_tint(&st, s, part, o, &tdir, &game_root(a)) {
+                if let Some((p, rec)) = bake_ped_tint(&st, s, part, o, &tdir, &game_root(a), cloth_fallback) {
                     st.base = Some(uri_of(&p));
                     st.ped_tint = Some(rec);
                 }
@@ -1213,6 +1247,27 @@ fn link_textures(
                     if let Some((p, rec)) = bake_animal_tint_png(&st, pal_hash, rows, o, &tdir, &game_root(a)) {
                         st.base = Some(uri_of(&p));
                         st.animal_tint = Some(rec);
+                    }
+                } else if st.animal_tint.is_none()
+                    && st.ped_tint.is_none()
+                    && !crate::fabric::is_muv_shader(&s.name_hash)
+                    && !crate::skinspec::is_skin_shader(&s.name_hash)
+                    && !crate::skinspec::is_eye_or_cap_shader(&s.name_hash)
+                {
+                    // `ped_standard*` (non-skin/non-eye/non-MUV) with a linear
+                    // non-sRGB `diffusetex` 3-channel tint mask (e.g.
+                    // `costumeanimal_mr1_004/005` after `tex_remap`) uses the
+                    // exact RDNA2 `PS_DeferredPedTexturedNC` 3-row palette
+                    // formula (`pedtint::bake_tint_3row`).
+                    let tint = part
+                        .and_then(|p| o.ped_tints.get(p).or_else(|| o.ped_tints.get(&p.to_ascii_lowercase())))
+                        .copied()
+                        .or(cloth_fallback.tint);
+                    if let Some((pal_hash, rows)) = tint.filter(|&(_, r)| r[0] != 255) {
+                        if let Some((p, rec)) = bake_ped_3row_diffuse_png(&st, s, pal_hash, rows, o, &tdir, &game_root(a)) {
+                            st.base = Some(uri_of(&p));
+                            st.ped_tint = Some(rec);
+                        }
                     }
                 }
             }
@@ -1683,6 +1738,19 @@ fn lit_map(rgba: &[u8]) -> Option<Vec<u8>> {
     Some(rgba.chunks_exact(4).flat_map(|c| [0, 1, 2].map(|i| ((c[i] as u32 * c[3] as u32 + 127) / 255) as u8).into_iter().chain([255])).collect())
 }
 
+/// True when a linear RGBA8 shade/mask map uses zero-based RGB mask channels
+/// (`R = row 1`, `B = row 2`, with at least 25% of pixels having `R < 16 && B < 16`),
+/// as opposed to a standard `ped_standard_muv` curvature/abrasion `speculartex`
+/// whose `B` channel is centered near 128 for Linear Light blending.
+fn is_three_row_tint_mask(rgba: &[u8]) -> bool {
+    let n = rgba.len() / 4;
+    if n == 0 {
+        return false;
+    }
+    let zero_rb = rgba.chunks_exact(4).filter(|p| p[0] < 16 && p[2] < 16).count();
+    zero_rb * 4 >= n
+}
+
 fn bake_ped_tint(
     st: &ShaderTextures,
     shader: &crate::drawable::Shader,
@@ -1690,11 +1758,24 @@ fn bake_ped_tint(
     o: &ExportOptions,
     tdir: &Path,
     game: &Path,
+    cloth_fallback: ClothSkinFallback,
 ) -> Option<(PathBuf, serde_json::Value)> {
-    let e = st.entries.iter().find(|e| e["param_hash"] == crate::pedtint::SHADE_PARAM && e["status"].as_str().is_some_and(|x| x.starts_with("ok")))?;
-    let m: [f64; 4] = serde_json::from_value(e["mean_rgba"].clone()).ok()?;
-    if m[0] < 240.0 || !(96.0..=160.0).contains(&m[3]) {
-        return None;
+    let is_muv = crate::fabric::is_muv_shader(&shader.name_hash);
+    let spec2 = st
+        .entries
+        .iter()
+        .find(|e| e["param_hash"] == crate::pedtint::SHADE_PARAM && e["status"].as_str().is_some_and(|x| x.starts_with("ok")) && e["png"].is_string());
+    // For non-MUV shaders, keep the strict `speculartex2` heuristic so world /
+    // prop / weapon maps are never mistaken for ped clothing. Known
+    // `ped_standard_*muv*` shaders may bind `5d7a3a87cc19967d` in `speculartex2`
+    // (e.g. novelty gloves/shoes/tails) or have `mean_r < 240` (e.g. balaclavas)
+    // while carrying a valid `speculartex` map.
+    if !is_muv {
+        let e = spec2?;
+        let m: [f64; 4] = serde_json::from_value(e["mean_rgba"].clone()).ok()?;
+        if m[0] < 240.0 || !(96.0..=160.0).contains(&m[3]) {
+            return None;
+        }
     }
     // The fabric's own shading (seams, folds) is the green channel of the
     // garment's packed map (`speculartex`, slot c6f46e79): the clothing
@@ -1703,10 +1784,14 @@ fn bake_ped_tint(
     // (`speculartex2`) never enters the colour in the shader: its green
     // modulates gloss, and used as the shade it mottles every garment. It
     // stays the fallback for garments without a packed map.
-    let packed = st.entries.iter().find(|x| x["param_hash"] == "c6f46e79" && x["status"].as_str().is_some_and(|s| s.starts_with("ok")) && x["png"].is_string());
-    let (src, source) = match packed {
-        Some(x) => (x, "speculartex.g"),
-        None => (e, "speculartex2.g"),
+    let packed = st
+        .entries
+        .iter()
+        .find(|x| x["param_hash"] == SPEC_PARAM && x["status"].as_str().is_some_and(|s| s.starts_with("ok")) && x["png"].is_string());
+    let (src, source) = match (packed, spec2) {
+        (Some(x), _) => (x, "speculartex.g"),
+        (None, Some(e)) => (e, "speculartex2.g"),
+        (None, None) => return None,
     };
     // Cutout and alpha MUV clothing shaders (`ped_standard_muv_cutout*` /
     // `ped_standard_muv_alpha*`, or render bucket cutout/alpha) mask holes
@@ -1735,6 +1820,7 @@ fn bake_ped_tint(
         let will_bake = part
             .and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase())))
             .copied()
+            .or(cloth_fallback.preset)
             .is_some_and(|preset| crate::fabric::fabric(game, preset).is_some());
         if !will_bake && (o.force || !p.exists()) {
             let mut img = image::open(&shade).ok()?.to_rgba8();
@@ -1757,9 +1843,26 @@ fn bake_ped_tint(
             "applied": if ids.is_some() { "base colour = the garment preset's colour of each texel's sub-material (materialid texture, red x 63), times the fabric shade (G / 125); the preset's gradient stops and fabric weave are not applied" } else { "base colour = the fabric shade (G / 125) only; GLB COLOR_0 holds each vertex's garment preset colour (linear), multiplied in: this material has no materialid texture and its parts are numbered per vertex (raw vertex colour green = 4 x id + 2, kept in _COLOR0). The preset's gradient stops and fabric weave are not applied" }});
         return Some((p, rec));
     }
+    // Standalone `clothskin` garment preset fallback (no outfit `part_colours`):
+    // emit a stub record so `bake_fabric` bakes the full layered preset.
+    if let Some(cp) = cloth_fallback.preset.filter(|&preset| crate::fabric::fabric(game, preset).is_some()) {
+        let p = tdir.join(format!("{stem}_cpreset_{cp:08x}{asuf}.png"));
+        let rec = serde_json::json!({
+            "shade_texture": src["png"],
+            "shade_source": source,
+            "alpha_preserved": keep_alpha,
+            "png": rel(&o.out, &p),
+            "cloth_preset": cp,
+            "applied": "standalone clothskin garment preset queued for fabric bake"
+        });
+        return Some((p, rec));
+    }
     // A stored flat colour (the item state's own swatch/fallback colour) when
     // the item has no garment preset.
-    let part_get_flat = part.and_then(|p| o.part_flat_colours.get(p).or_else(|| o.part_flat_colours.get(&p.to_ascii_lowercase()))).copied();
+    let part_get_flat = part
+        .and_then(|p| o.part_flat_colours.get(p).or_else(|| o.part_flat_colours.get(&p.to_ascii_lowercase())))
+        .copied()
+        .or(cloth_fallback.flat_colour);
     if let Some(c) = part_get_flat {
         let p = tdir.join(format!("{stem}_flat_{:02x}{:02x}{:02x}{asuf}.png", c[0], c[1], c[2]));
         if o.force || !p.exists() {
@@ -1776,32 +1879,52 @@ fn bake_ped_tint(
             "applied": "base colour = the item's stored flat colour times the fabric shade (G / 125)"});
         return Some((p, rec));
     }
-    let tint = part.and_then(|p| o.ped_tints.get(p)).copied();
+    let tint = part
+        .and_then(|p| o.ped_tints.get(p).or_else(|| o.ped_tints.get(&p.to_ascii_lowercase())))
+        .copied()
+        .or(cloth_fallback.tint);
     let pals = tint.map(|_| crate::pedtint::palettes(game));
     let pal = match (tint, &pals) {
-        (Some((h, r)), Some(Ok(ps))) if r[0] != 255 => ps.get(&h).map(|p| (p, r[0])),
+        (Some((h, r)), Some(Ok(ps))) if r[0] != 255 => ps.get(&h).map(|p| (p, r)),
         _ => None,
     };
-    let p = tdir.join(match (tint, pal) {
-        (Some((h, r)), Some(_)) => format!("{stem}_tint_{h:08x}_{:02x}{asuf}.png", r[0]),
+    let img = image::open(&shade).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    // Non-preset `ped_standard_muv` 3-channel tint masks (e.g. novelty tails,
+    // gloves, shoes) pack G = shade, R = row-1 mask, B = row-2 mask rather than
+    // a 128-centered Linear Light abrasion map.
+    let use_3row = pal.is_some()
+        && source == "speculartex.g"
+        && (spec2.is_none() || is_three_row_tint_mask(img.as_raw()));
+    let p = tdir.join(match (tint, pal, use_3row) {
+        (Some((ph, r)), Some(_), true) => format!("{stem}_tint_3row_{ph:08x}_{:02x}_{:02x}_{:02x}{asuf}.png", r[0], r[1], r[2]),
+        (Some((ph, r)), Some(_), false) => format!("{stem}_tint_{ph:08x}_{:02x}{asuf}.png", r[0]),
         _ => format!("{stem}_shade{asuf}.png"),
     });
     if o.force || !p.exists() {
-        let img = image::open(&shade).ok()?.to_rgba8();
-        let (w, h) = img.dimensions();
-        texture::save_png(&p, &crate::pedtint::bake_alpha(img.as_raw(), pal, keep_alpha), w, h).ok()?;
+        let baked = match (pal, use_3row) {
+            (Some((pl, r)), true) => crate::pedtint::bake_tint_3row(img.as_raw(), pl, r, keep_alpha),
+            (Some((pl, r)), false) => crate::pedtint::bake_alpha(img.as_raw(), Some((pl, r[0])), keep_alpha),
+            (None, _) => crate::pedtint::bake_alpha(img.as_raw(), None, keep_alpha),
+        };
+        texture::save_png(&p, &baked, w, h).ok()?;
     }
     let mut rec = serde_json::json!({"shade_texture": src["png"], "shade_source": source, "alpha_preserved": keep_alpha, "png": rel(&o.out, &p)});
     match (tint, pal) {
-        (Some((h, r)), Some((pl, _))) => {
-            rec["palette"] = format!("{h:08x}").into();
-            rec["palette_name"] = crate::pedtint::palette_name(h).into();
+        (Some((ph, r)), Some((pl, _))) => {
+            rec["palette"] = format!("{ph:08x}").into();
+            rec["palette_name"] = crate::pedtint::palette_name(ph).into();
             rec["rows"] = serde_json::json!(r);
             rec["mid_colour"] = serde_json::json!(pl.sample(r[0], 128));
-            rec["applied"] = "base colour = palette row tint 0 at the shade map's G (texel 2 + G * 53 / 255); tint 1 and 2 (rows[1], rows[2]) are not applied: how the R and B channels select them is not decoded".into();
+            rec["applied"] = if use_3row {
+                "base colour = 3-row direct-UV palette tint (col = palette(G, r0), lerp to palette(G, r1) by R, lerp to palette(G, r2) by B)"
+            } else {
+                "base colour = palette row tint 0 at the shade map's G (texel 2 + G * 53 / 255)"
+            }
+            .into();
         }
-        (Some((h, r)), None) => {
-            rec["palette"] = format!("{h:08x}").into();
+        (Some((ph, r)), None) => {
+            rec["palette"] = format!("{ph:08x}").into();
             rec["rows"] = serde_json::json!(r);
             rec["applied"] = match &pals {
                 Some(Err(err)) => format!("grey shade only: palettes not loaded ({err})"),
@@ -1812,6 +1935,55 @@ fn bake_ped_tint(
         }
         _ => rec["applied"] = "grey shade only: no tint for this part (outfit --tint, from ped-variations); in game the colour comes from a tint palette".into(),
     }
+    Some((p, rec))
+}
+
+/// Linear non-sRGB `diffusetex` 3-channel tint mask on `ped_standard*` (e.g.
+/// `costumeanimal_mr1_004/005` after wardrobe `tex_remap`): colour through its
+/// `ped_tint_*` palette and three rows `[r0, r1, r2]` (`pedtint::bake_tint_3row`,
+/// matching RDNA2 `PS_DeferredPedTexturedNC`). Returns `None` for sRGB albedos.
+fn bake_ped_3row_diffuse_png(
+    st: &ShaderTextures,
+    shader: &crate::drawable::Shader,
+    pal_hash: u32,
+    rows: [u8; 3],
+    o: &ExportOptions,
+    tdir: &Path,
+    game: &Path,
+) -> Option<(PathBuf, serde_json::Value)> {
+    if rows[0] == 255 {
+        return None;
+    }
+    let src = st.entries.iter().find(|e| {
+        e["role_guess"] == "base_color"
+            && e["status"].as_str().is_some_and(|x| x.starts_with("ok"))
+            && e["png"].is_string()
+            && e["format"].as_str().is_some_and(|f| !f.ends_with("_SRGB"))
+    })?;
+    let pals = crate::pedtint::palettes(game).ok()?;
+    let pal = pals.get(&pal_hash)?;
+    let keep_alpha = shader.flags.get(4).is_some_and(|&b| b & 0x0a != 0);
+    let asuf = if keep_alpha { "_a" } else { "" };
+    let mask_path = o.out.join(src["png"].as_str()?);
+    let stem = mask_path.file_stem()?.to_string_lossy();
+    let p = tdir.join(format!("{stem}_tint_3row_{pal_hash:08x}_{:02x}_{:02x}_{:02x}{asuf}.png", rows[0], rows[1], rows[2]));
+    if !p.exists() || (o.force && crate::ttpf::first_write_this_run(&p)) {
+        let img = image::open(&mask_path).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let baked = crate::pedtint::bake_tint_3row(img.as_raw(), pal, rows, keep_alpha);
+        texture::save_png(&p, &baked, w, h).ok()?;
+    }
+    let rec = serde_json::json!({
+        "shade_texture": src["png"],
+        "shade_source": "diffusetex (linear 3-row tint mask)",
+        "alpha_preserved": keep_alpha,
+        "png": rel(&o.out, &p),
+        "palette": format!("{pal_hash:08x}"),
+        "palette_name": crate::pedtint::palette_name(pal_hash),
+        "rows": rows,
+        "mid_colour": pal.sample(rows[0], 128),
+        "applied": "base colour = ped_standard 3-row direct-UV palette tint (col = palette(G, r0), lerp to palette(G, r1) by R, lerp to palette(G, r2) by B)"
+    });
     Some((p, rec))
 }
 
@@ -2400,7 +2572,8 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             None => (None, Vec::new()),
         },
     };
-    let mut shader_tex = link_textures(a, head.as_ref().map_or(&info.shaders[..], |h| &h.0[..]), r, &info.embedded_textures, dir, o, e.name.as_deref(), &animal_tints);
+    let cloth_fallback = ClothSkinFallback::from_head(head.as_ref());
+    let mut shader_tex = link_textures(a, head.as_ref().map_or(&info.shaders[..], |h| &h.0[..]), r, &info.embedded_textures, dir, o, e.name.as_deref(), &animal_tints, cloth_fallback);
     // Weapons: the `weapon` shader binds no colour map; a part's colours are
     // those of its layered-material preset, one per sub-material, and a
     // vertex names its sub-material in the green byte of the raw colour
@@ -2657,7 +2830,12 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // garment fabric, once the meshes are decoded: the preset's tiles,
     // patterns, tint-mask layers and `speculartex` R/G/B shading over its
     // colours, laid out in UV0
-    let part_preset = e.name.as_deref().and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase()))).copied();
+    let part_preset = e
+        .name
+        .as_deref()
+        .and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase())))
+        .copied()
+        .or(cloth_fallback.preset);
     if let Some(preset) = part_preset.filter(|_| o.png) {
         let baked = bake_fabric(
             a,
@@ -3074,7 +3252,7 @@ fn bake_fabric(
     let up = dir.strip_prefix(&o.out).map(|r| r.components().count()).unwrap_or(3);
     let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
     for (si, st) in shader_tex.iter_mut().enumerate() {
-        let Some(rec) = st.ped_tint.as_mut().filter(|r| r["preset_colours"].is_array()) else { continue };
+        let Some(rec) = st.ped_tint.as_mut().filter(|r| r["preset_colours"].is_array() || r["cloth_preset"].is_number()) else { continue };
         let Some(shade) = rec["shade_texture"].as_str().and_then(|p| image::open(o.out.join(p)).ok()).map(|i| i.to_rgba8()) else { continue };
         let spec_img = if rec["shade_source"] == "speculartex.g" {
             Some(shade.clone())
@@ -3823,28 +4001,56 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         // `bake_ped_tint` and glTF PBR metallicRoughness render them cleanly.
         let low_name = name.to_ascii_lowercase();
         if any_muv && !o.part_presets.contains_key(&low_name) {
-            let bump_is_placeholder = |s: &crate::drawable::Shader| {
+            let slot_is_placeholder = |s: &crate::drawable::Shader, param: &str| {
                 s.textures
                     .iter()
-                    .find(|t| t.param_hash == "1e77bf4c")
+                    .find(|t| t.param_hash == param)
                     .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
                     .and_then(|h| set.get(h))
                     .is_none_or(|(_, t)| t.width <= 8 && t.height <= 8)
             };
+            let needs_muv_inject = |s: &crate::drawable::Shader| {
+                crate::fabric::is_muv_shader(&s.name_hash)
+                    && (slot_is_placeholder(s, "1e77bf4c") || slot_is_placeholder(s, crate::skinspec::SLOT_SPEC))
+            };
             let real_skin = list
                 .iter()
-                .find(|&&(alb, _)| !matches!(alb, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2) && set.get(alb).is_some());
-            if let (Some(&(alb, nrm)), true) = (real_skin, shaders.iter().any(|s| crate::fabric::is_muv_shader(&s.name_hash) && bump_is_placeholder(s))) {
-                let nrm = list.iter().find(|s| s.0 == alb && s.1 != 0 && set.get(s.1).is_some()).map_or(nrm, |s| s.1);
+                .find(|&&(alb, _)| !crate::clothskin::is_placeholder_albedo(alb) && set.get(alb).is_some());
+            if let (Some(&(alb, _)), true) = (real_skin, shaders.iter().any(needs_muv_inject)) {
+                // Child states often override `Albedo` with `Normal = 0`,
+                // inheriting the BC5 normal map from their parent state entry.
+                let nrm = list
+                    .iter()
+                    .find(|s| s.0 == alb && !crate::clothskin::is_placeholder_normal(s.1) && set.get(s.1).is_some())
+                    .or_else(|| list.iter().find(|s| !crate::clothskin::is_placeholder_normal(s.1) && set.get(s.1).is_some()))
+                    .map_or(0, |s| s.1);
+                let is_srgb = set.get(alb).is_some_and(|(_, t)| crate::clothskin::is_srgb_format(t.dxgi_format));
                 let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
                 let sh = shaders
                     .iter()
                     .map(|s| {
                         let mut s = s.clone();
-                        if crate::fabric::is_muv_shader(&s.name_hash) && bump_is_placeholder(&s) {
-                            s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
-                            s.textures.push(tex(crate::skinspec::SLOT_SPEC, alb));
-                            if nrm != 0 && set.get(nrm).is_some() {
+                        if needs_muv_inject(&s) {
+                            if is_srgb {
+                                // Ready-painted sRGB albedo (e.g. novelty masks):
+                                // bind directly as `diffusetex` rather than tint-masking.
+                                s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
+                                s.textures.push(tex(ALBEDO_PARAMS[0], alb));
+                                if let Some(sp) = spec {
+                                    if sp.spec != 0 && set.get(sp.spec).is_some() {
+                                        s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                                        s.textures.push(tex(crate::skinspec::SLOT_SPEC, sp.spec));
+                                    }
+                                    if sp.spec2 != 0 && set.get(sp.spec2).is_some() {
+                                        s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
+                                        s.textures.push(tex(crate::skinspec::SLOT_SPEC2, sp.spec2));
+                                    }
+                                }
+                            } else {
+                                s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                                s.textures.push(tex(crate::skinspec::SLOT_SPEC, alb));
+                            }
+                            if nrm != 0 && set.get(nrm).is_some() && slot_is_placeholder(&s, "1e77bf4c") {
                                 s.textures.retain(|t| t.param_hash != "1e77bf4c");
                                 s.textures.push(tex("1e77bf4c", nrm));
                             }
@@ -3859,6 +4065,7 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     "count": 1,
                     "albedo": format!("{alb:016x}"),
                     "normal": format!("{nrm:016x}"),
+                    "srgb_painted": is_srgb,
                 });
                 if let Some(sp) = spec.filter(|sp| sp.spec != 0 && set.get(sp.spec).is_some()) {
                     rec["muv_pbr_spec"] = format!("{:016x}", sp.spec).into();
@@ -3932,6 +4139,91 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
     let set = crate::ttpf::global(&game_root(a));
     let stored = |t: &crate::drawable::TexRef| u64::from_str_radix(&t.hash64, 16).is_ok_and(|h| set.get(h).is_some());
     let has_albedo = |s: &crate::drawable::Shader| s.textures.iter().any(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && stored(t));
+    // Standalone `ped_standard_*muv*` clothing/accessory drawables whose own
+    // shader slots bind only built-in 1x1 white placeholders (`5d7a3a87cc19967d`,
+    // e.g. `masksnovelty_mr1_005_hc_un_full`): resolve textures, normal map,
+    // material spec, and default tint/preset from the cached `cloth_skins`
+    // wardrobe catalog (`packs.rpf` PSO + NPC `0x7a` wardrobes).
+    let is_all_placeholder_muv = |s: &crate::drawable::Shader| {
+        crate::fabric::is_muv_shader(&s.name_hash) && !s.textures.iter().any(stored)
+    };
+    if !crate::headskin::is_head(name) && shaders.iter().any(is_all_placeholder_muv) {
+        if let Some(cs) = crate::clothskin::get(&game_root(a)).ok().and_then(|t| t.of_drawable(name)) {
+            let has_tex = |h: u64| h != 0 && set.get(h).is_some();
+            let srgb_albedo = cs.srgb_painted && has_tex(cs.albedo);
+            let shade_h = if !srgb_albedo {
+                if cs.preset != 0 {
+                    if has_tex(cs.spec) { cs.spec } else if has_tex(cs.albedo) { cs.albedo } else { 0 }
+                } else if has_tex(cs.albedo) {
+                    cs.albedo
+                } else if has_tex(cs.spec) {
+                    cs.spec
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if srgb_albedo || shade_h != 0 || has_tex(cs.normal) || has_tex(cs.spec2) {
+                let sh = shaders
+                    .iter()
+                    .map(|s| {
+                        let mut s = s.clone();
+                        if is_all_placeholder_muv(&s) {
+                            if srgb_albedo {
+                                s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
+                                s.textures.push(tex(ALBEDO_PARAMS[0], cs.albedo));
+                                if has_tex(cs.spec) {
+                                    s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                                    s.textures.push(tex(crate::skinspec::SLOT_SPEC, cs.spec));
+                                }
+                            } else if shade_h != 0 {
+                                s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                                s.textures.push(tex(crate::skinspec::SLOT_SPEC, shade_h));
+                            }
+                            if has_tex(cs.spec2) {
+                                s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
+                                s.textures.push(tex(crate::skinspec::SLOT_SPEC2, cs.spec2));
+                            }
+                            if has_tex(cs.normal) {
+                                s.textures.retain(|t| t.param_hash != "1e77bf4c");
+                                s.textures.push(tex("1e77bf4c", cs.normal));
+                            }
+                        }
+                        s
+                    })
+                    .collect();
+                let mut rec = serde_json::json!({
+                    "source": if cs.from_pso { "cloth_skins (PSO catalog)" } else { "cloth_skins (wardrobe)" },
+                    "kit": format!("{:08x}", cs.kit),
+                    "albedo": format!("{:016x}", cs.albedo),
+                    "normal": format!("{:016x}", cs.normal),
+                    "srgb_painted": srgb_albedo,
+                });
+                if cs.preset != 0 && !srgb_albedo {
+                    rec["cloth_preset"] = serde_json::json!(cs.preset);
+                }
+                if has_tex(cs.spec) && (srgb_albedo || (cs.preset == 0 && cs.spec != shade_h)) {
+                    rec["muv_pbr_spec"] = format!("{:016x}", cs.spec).into();
+                }
+                if cs.material != 0 || has_tex(cs.spec) || has_tex(cs.spec2) {
+                    rec["spec"] = serde_json::json!({
+                        "material": format!("{:016x}", cs.material),
+                        "speculartex": format!("{:016x}", cs.spec),
+                        "speculartex2": format!("{:016x}", cs.spec2),
+                    });
+                }
+                if cs.has_tint() && !srgb_albedo {
+                    rec["cloth_tint"] = serde_json::json!({"palette": cs.palette, "rows": cs.rows});
+                }
+                if let Some(fc) = cs.flat_colour.filter(|_| !srgb_albedo) {
+                    rec["cloth_flat_colour"] = serde_json::json!(fc);
+                }
+                return Some((sh, rec));
+            }
+        }
+        return None;
+    }
     if !crate::headskin::is_head(name) || shaders.iter().any(has_albedo) {
         return None;
     }
@@ -7019,5 +7311,39 @@ mod dictionary_tests {
         assert_eq!(out.get_pixel(0, 0).0, [255, 32, 250, 255]);
         assert_eq!(out.get_pixel(1, 0).0, [255, 210, 0, 255]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_three_row_tint_mask_distinguishes_rgb_masks_from_abrasion_maps() {
+        // 3-channel tint mask: mostly base region (R=0, G=115, B=0) with R=255 and B=255 patches.
+        let tint_mask = [
+            0u8, 115, 0, 255,
+            0, 115, 0, 255,
+            255, 115, 0, 255,
+            0, 115, 255, 255,
+        ];
+        assert!(is_three_row_tint_mask(&tint_mask));
+        // Standard ped_standard_muv speculartex: B centered around 128 (Linear Light abrasion).
+        let abrasion = [
+            0u8, 128, 128, 255,
+            10, 124, 132, 255,
+            5, 130, 120, 255,
+            0, 126, 127, 255,
+        ];
+        assert!(!is_three_row_tint_mask(&abrasion));
+    }
+
+    #[test]
+    fn cloth_skin_fallback_reads_head_record_fields() {
+        let rec = serde_json::json!({
+            "cloth_tint": {"palette": 0x1a5e_6fbfu32, "rows": [57, 6, 0]},
+            "cloth_flat_colour": [180, 90, 20],
+            "cloth_preset": 0x428d_a243u32,
+        });
+        let fb = ClothSkinFallback::from_head(Some(&(Vec::new(), rec)));
+        assert_eq!(fb.tint, Some((0x1a5e_6fbf, [57, 6, 0])));
+        assert_eq!(fb.flat_colour, Some([180, 90, 20]));
+        assert_eq!(fb.preset, Some(0x428d_a243));
+        assert_eq!(ClothSkinFallback::from_head(None).tint, None);
     }
 }
