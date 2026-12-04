@@ -120,6 +120,24 @@ impl HairColour {
             HairColour::Presets(p) => crate::hairtone::ramp(p[v].a, p[v].b, t),
         }
     }
+
+    /// True when every stop of all four ramps is pure white (`>= 0.99`, such as
+    /// `Albedo_White_000`, `Fur_Albedo_White_00`, or `Pure_White`), indicating
+    /// the game multiplies the strand colour by the underlying skin or garment
+    /// albedo (`mix(C, C * T, groom.tint_weight)`).
+    pub fn is_albedo_tinted(&self) -> bool {
+        match self {
+            HairColour::Set(r) => is_albedo_tinted_colour_set(r),
+            HairColour::Presets(_) => false,
+        }
+    }
+}
+
+/// True when every colour stop of a 4-ramp strand colour set is pure white
+/// (`>= 0.99`), meaning the underlying skin or garment albedo drives the fur
+/// colour via `mix(C, C * T, groom.tint_weight)`.
+pub fn is_albedo_tinted_colour_set(ramps: &[crate::hairtone::ColourRamp; 4]) -> bool {
+    ramps.iter().all(|r| r.stops.iter().all(|c| c.iter().all(|&x| x >= 0.99)))
 }
 
 /// Wardrobe item category of each strand slot, as the outfit's strand
@@ -192,18 +210,62 @@ pub fn animal_fur_sets<'a>(
     (colour, pset, params)
 }
 
-/// Spatial index of an exported animal/character model's skin linear RGB
-/// colours (RAGE Z-up metres), for per-strand `mix(C, C * T, groom.tint_weight)`
-/// animal fur tinting matching Model Viewer.
+/// Clothing-with-fur strand colour & parameter sets resolved from `hairsets`
+/// (by wardrobe asset GUID or drawable `asset_id(placeholder)`). Returns
+/// `(colour, param_set_hash, param_ramps, needs_surface_tint)` where
+/// `needs_surface_tint` is true when the colour set is absent or pure white
+/// (`Albedo_White_000` / `Fur_Albedo_White_00`), so the strands should be
+/// tinted by the underlying garment mesh's baked/tinted albedo.
+pub fn garment_fur_sets<'a>(
+    sets: &crate::hairsets::AssetSets,
+    guid: Option<&str>,
+    placeholder: &str,
+    tables: Option<&'a crate::hairtone::StrandData>,
+) -> (Option<(HairColour, u32)>, Option<u32>, Option<&'a [crate::hairtone::ParamRamp; 4]>, bool) {
+    let s = guid
+        .and_then(|g| u64::from_str_radix(g, 16).ok())
+        .and_then(|g| sets.of(g))
+        .or_else(|| sets.of(crate::meta7a::asset_id(placeholder)));
+    let Some(s) = s else {
+        return (None, None, None, true);
+    };
+    let colour = (s.colour != 0)
+        .then(|| tables.and_then(|t| t.colour_set(s.colour)).map(|cs| (HairColour::Set(Box::new(cs.clone())), s.colour)))
+        .flatten();
+    let pset = (s.param != 0).then_some(s.param);
+    let params = pset.and_then(|n| tables?.param_set(n));
+    let needs_surface_tint = colour.as_ref().is_none_or(|(c, _)| c.is_albedo_tinted());
+    (colour, pset, params, needs_surface_tint)
+}
+
+/// Optional direct-UV surface albedo texture attached to [`SkinTint`] when all
+/// sampled primitives of a garment share one base-color image.
+struct SurfaceUvTex {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    factor: [f32; 3],
+    tint_mask: bool,
+    verts: Vec<([f32; 3], [f32; 2])>,
+}
+
+/// Spatial index of an exported animal/character model's skin or garment linear
+/// RGB colours (RAGE Z-up metres), for per-strand `mix(C, C * T, groom.tint_weight)`
+/// fur tinting matching Model Viewer.
 pub struct SkinTint {
     cell: f32,
     grid: std::collections::HashMap<(i32, i32, i32), Vec<([f32; 3], [f32; 3])>>,
     all: Vec<([f32; 3], [f32; 3])>,
+    uv_tex: Option<SurfaceUvTex>,
 }
 
 impl SkinTint {
     /// Build a spatial colour index from raw `(pos_rage_zup, linear_rgb)` samples.
     pub fn new(samples: Vec<([f32; 3], [f32; 3])>) -> Option<Self> {
+        Self::with_uv_tex(samples, None)
+    }
+
+    fn with_uv_tex(samples: Vec<([f32; 3], [f32; 3])>, uv_tex: Option<SurfaceUvTex>) -> Option<Self> {
         if samples.is_empty() {
             return None;
         }
@@ -213,18 +275,28 @@ impl SkinTint {
             let key = ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32, (p[2] / cell).floor() as i32);
             grid.entry(key).or_default().push((p, c));
         }
-        Some(Self { cell, grid, all: samples })
+        Some(Self { cell, grid, all: samples, uv_tex })
     }
 
     /// Sample skin vertex linear RGB colours from an exported model GLB
     /// (decoding embedded PNG base-color textures + `baseColorFactor`,
     /// skipping eye/teeth/fur meshes; positions converted to RAGE Z-up).
     pub fn from_glb(model: &[u8]) -> Option<Self> {
+        Self::from_glb_in(model, None, None)
+    }
+
+    /// Like [`SkinTint::from_glb`], also resolving external PNG texture URIs
+    /// relative to `base_dir` and optionally restricting sampling to a single
+    /// drawable name (`only_drawable`, case-insensitive, for clothing-with-fur
+    /// pieces so adjacent garments never bleed colours across seams).
+    pub fn from_glb_in(model: &[u8], base_dir: Option<&std::path::Path>, only_drawable: Option<&str>) -> Option<Self> {
         let (doc, bin) = glb_parts(model)?;
         let lin = |v: u8| {
             let c = v as f32 / 255.0;
             if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
         };
+        let target_lo = only_drawable.map(|d| d.to_ascii_lowercase());
+        let target_stem = target_lo.as_deref().map(|d| d.trim_end_matches("_full"));
         let mut img_cache: std::collections::HashMap<usize, Option<(u32, u32, Vec<u8>)>> = Default::default();
         let skip = ["eyes", "eyecaps", "teeth", "teeth accessory", "hair", "brows", "lashes", "beard", "body hair"];
         let mut raw_prims = Vec::new();
@@ -232,7 +304,11 @@ impl SkinTint {
         for node in doc["nodes"].as_array()? {
             let (Some(name), Some(mi)) = (node["name"].as_str(), node["mesh"].as_u64()) else { continue };
             let d = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
-            if d.contains("_fur_") || d.contains("_eyes") || d.contains("_teeth") || skip.contains(&crate::pedlook::slot_of(&d).as_str()) {
+            if let Some(t) = target_lo.as_deref() {
+                if d != t && target_stem.is_none_or(|s| d.trim_end_matches("_full") != s) {
+                    continue;
+                }
+            } else if d.contains("_fur_") || d.contains("_eyes") || d.contains("_teeth") || skip.contains(&crate::pedlook::slot_of(&d).as_str()) {
                 continue;
             }
             for pr in doc["meshes"][mi as usize]["primitives"].as_array().into_iter().flatten() {
@@ -249,6 +325,9 @@ impl SkinTint {
         }
         let step = (total_verts / 20_000).max(1);
         let mut samples = Vec::with_capacity(total_verts / step + 1);
+        let mut single_tex: Option<(usize, [f32; 3], bool)> = None;
+        let mut multi_tex = false;
+        let mut uv_verts: Vec<([f32; 3], [f32; 2])> = Vec::new();
         for (pos, uv, mat_idx) in raw_prims {
             let mat = mat_idx.and_then(|i| doc["materials"].get(i));
             let pbr = mat.and_then(|m| m.get("pbrMetallicRoughness"));
@@ -265,25 +344,48 @@ impl SkinTint {
                     .or_insert_with(|| {
                         let src_idx = doc["textures"].get(ti)?["source"].as_u64()? as usize;
                         let img_obj = doc["images"].get(src_idx)?;
-                        let bv_idx = img_obj["bufferView"].as_u64()? as usize;
-                        let bv = doc["bufferViews"].get(bv_idx)?;
-                        let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
-                        let len = bv["byteLength"].as_u64()? as usize;
-                        let raw = bin.get(off..off + len)?;
-                        let dec = image::load_from_memory(raw).ok()?.to_rgba8();
+                        if let Some(bv_idx) = img_obj["bufferView"].as_u64().map(|x| x as usize) {
+                            let bv = doc["bufferViews"].get(bv_idx)?;
+                            let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+                            let len = bv["byteLength"].as_u64()? as usize;
+                            let raw = bin.get(off..off + len)?;
+                            let dec = image::load_from_memory(raw).ok()?.to_rgba8();
+                            let (w, h) = dec.dimensions();
+                            return Some((w, h, dec.into_raw()));
+                        }
+                        let uri = img_obj["uri"].as_str()?;
+                        let dir = base_dir?;
+                        let dec = image::open(dir.join(uri)).ok()?.to_rgba8();
                         let (w, h) = dec.dimensions();
                         Some((w, h, dec.into_raw()))
                     })
                     .as_ref()
                     .map(|(w, h, px)| (*w, *h, px.as_slice()))
             });
+            if target_lo.is_some() {
+                match (tex_idx, decoded.is_some()) {
+                    (Some(ti), true) => match single_tex {
+                        None => single_tex = Some((ti, factor, tint_mask)),
+                        Some((prev, pf, pm)) if prev == ti && pf == factor && pm == tint_mask => {}
+                        _ => multi_tex = true,
+                    },
+                    _ => multi_tex = true,
+                }
+            }
             let n = pos.len() / 3;
             for vi in (0..n).step_by(step) {
                 let mut c = factor;
+                // glTF Y-up back to RAGE Z-up: (x, y, z) -> (x, -z, y)
+                let p = [pos[vi * 3], -pos[vi * 3 + 2], pos[vi * 3 + 1]];
                 if let (Some((w, h, px)), Some(uvs)) = (decoded, uv.as_deref()) {
                     if vi * 2 + 1 < uvs.len() && w > 0 && h > 0 {
-                        let x = ((uvs[vi * 2].rem_euclid(1.0)) * w as f32) as usize % w as usize;
-                        let y = ((uvs[vi * 2 + 1].rem_euclid(1.0)) * h as f32) as usize % h as usize;
+                        let u = uvs[vi * 2];
+                        let v = uvs[vi * 2 + 1];
+                        if target_lo.is_some() && !multi_tex {
+                            uv_verts.push((p, [u, v]));
+                        }
+                        let x = ((u.rem_euclid(1.0)) * w as f32) as usize % w as usize;
+                        let y = ((v.rem_euclid(1.0)) * h as f32) as usize % h as usize;
                         let o = (y * w as usize + x) * 4;
                         if o + 2 < px.len() {
                             let rgb = if tint_mask { [px[o + 1]; 3] } else { [px[o], px[o + 1], px[o + 2]] };
@@ -293,12 +395,71 @@ impl SkinTint {
                         }
                     }
                 }
-                // glTF Y-up back to RAGE Z-up: (x, y, z) -> (x, -z, y)
-                let p = [pos[vi * 3], -pos[vi * 3 + 2], pos[vi * 3 + 1]];
                 samples.push((p, c.map(|v| v.clamp(0.0, 1.0))));
             }
         }
-        Self::new(samples)
+        let uv_tex = if !multi_tex {
+            single_tex.and_then(|(ti, factor, tint_mask)| {
+                let (w, h, rgba) = img_cache.remove(&ti).flatten()?;
+                (!uv_verts.is_empty()).then_some(SurfaceUvTex { w, h, rgba, factor, tint_mask, verts: uv_verts })
+            })
+        } else {
+            None
+        };
+        Self::with_uv_tex(samples, uv_tex)
+    }
+
+    /// True when `self` holds a single garment base-color texture and the
+    /// groom's guide `root_uv` coordinates align with the garment mesh's
+    /// `TEXCOORD_0` (median error `< 0.05` UV units).
+    pub fn uv_matches_groom(&self, g: &Groom) -> bool {
+        let Some(ut) = self.uv_tex.as_ref() else { return false };
+        let k = g.points_per_strand;
+        if k == 0 || g.root_uv.len() != g.strands || g.strands == 0 || ut.verts.is_empty() {
+            return false;
+        }
+        let step = (g.strands / 64).max(1);
+        let mut errs = Vec::with_capacity(64);
+        for s in (0..g.strands).step_by(step) {
+            let Some(&r) = g.points.get(s * k) else { break };
+            let best = ut
+                .verts
+                .iter()
+                .min_by(|a, b| {
+                    let da = (a.0[0] - r[0]).powi(2) + (a.0[1] - r[1]).powi(2) + (a.0[2] - r[2]).powi(2);
+                    let db = (b.0[0] - r[0]).powi(2) + (b.0[1] - r[1]).powi(2) + (b.0[2] - r[2]).powi(2);
+                    da.total_cmp(&db)
+                });
+            if let Some((_, muv)) = best {
+                let guv = g.root_uv[s];
+                errs.push(((muv[0] - guv[0]).powi(2) + (muv[1] - guv[1]).powi(2)).sqrt());
+            }
+        }
+        if errs.is_empty() {
+            return false;
+        }
+        errs.sort_by(f32::total_cmp);
+        errs[errs.len() / 2] < 0.05
+    }
+
+    /// Sample the garment base-color texture directly at `(u, v)` (linear RGB).
+    pub fn sample_uv(&self, uv: [f32; 2]) -> Option<[f32; 3]> {
+        let ut = self.uv_tex.as_ref()?;
+        if ut.w == 0 || ut.h == 0 {
+            return None;
+        }
+        let lin = |v: u8| {
+            let c = v as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let x = ((uv[0].rem_euclid(1.0)) * ut.w as f32) as usize % ut.w as usize;
+        let y = ((uv[1].rem_euclid(1.0)) * ut.h as f32) as usize % ut.h as usize;
+        let o = (y * ut.w as usize + x) * 4;
+        if o + 2 >= ut.rgba.len() {
+            return None;
+        }
+        let rgb = if ut.tint_mask { [ut.rgba[o + 1]; 3] } else { [ut.rgba[o], ut.rgba[o + 1], ut.rgba[o + 2]] };
+        Some([0, 1, 2].map(|ch| (ut.factor[ch] * lin(rgb[ch])).clamp(0.0, 1.0)))
     }
 
     /// Nearest linear RGB skin colour to RAGE Z-up position `p`.
@@ -357,6 +518,7 @@ fn prim(g: &Groom, name: String, k: usize, points: &[[f32; 3]], uv: &[[f32; 2]],
     let kk = if o.points >= 2 { o.points } else { k };
     let has_colour = colour.is_some() || skin.is_some();
     let tw = g.tint_weight.clamp(0.0, 1.0);
+    let use_skin_uv = skin.is_some_and(|sk| !uv.is_empty() && sk.uv_matches_groom(g));
     let mut pos = Vec::with_capacity(n * kk);
     let (mut width, mut uvs, mut cl, mut var) = (Vec::with_capacity(n * kk), Vec::with_capacity(n * kk), Vec::with_capacity(n * kk), Vec::with_capacity(n * kk));
     let mut col = Vec::with_capacity(if has_colour { n * kk } else { 0 });
@@ -367,7 +529,13 @@ fn prim(g: &Groom, name: String, k: usize, points: &[[f32; 3]], uv: &[[f32; 2]],
         } else {
             pos.extend(resample(src, kk));
         }
-        let skin_rgb = skin.map(|sk| sk.nearest(src[0]));
+        let skin_rgb = skin.map(|sk| {
+            if use_skin_uv {
+                uv.get(s).and_then(|&u| sk.sample_uv(u)).unwrap_or_else(|| sk.nearest(src[0]))
+            } else {
+                sk.nearest(src[0])
+            }
+        });
         for j in 0..kk {
             let t = j as f32 / (kk.max(2) - 1) as f32;
             width.push(match params {
@@ -565,21 +733,47 @@ pub fn animal_grooms(
     Ok(out)
 }
 
-/// The groom pieces of a character's outfit: per strand part of outfit
+/// The groom pieces of a character's outfit: per strand part (`p.strands`) AND
+/// any non-placeholder clothing-with-fur part (`!p.strands`, e.g. animal
+/// costumes, novelty masks/gloves/shoes/tails, fuzzy sliders) of outfit
 /// `outfit` of `look` whose slot is in `slots` (all when empty), its slot,
 /// the placeholder the grooms are placed under, and the densest groom of
-/// every piece. Resolved as the viewer does: by the item's hair asset (for
-/// the head's fit), else by the placeholder name.
+/// every piece. Resolved as the viewer does: by the item's asset GUID (for
+/// the head's fit), else by the placeholder/drawable name.
 pub fn character_grooms(work: &std::path::Path, a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry], look: &crate::pedlook::Look, outfit: usize, slots: &[String]) -> Result<Vec<(String, String, Vec<u64>, f32)>, String> {
     let t = crate::hairlink::get(work, a, all)?;
     let o = look.outfits.get(outfit).ok_or_else(|| format!("{} has {} outfits", look.model, look.outfits.len()))?;
+    let want_garment_fur = slots.is_empty()
+        || slots
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("hair") || s.eq_ignore_ascii_case("fur") || s.eq_ignore_ascii_case("garment"));
     let mut v = Vec::new();
-    for p in o.parts.iter().filter(|p| p.strands && (slots.is_empty() || slots.iter().any(|s| s.eq_ignore_ascii_case(&p.slot)))) {
-        let guid = p.guid.as_deref().unwrap_or("");
-        let l = u64::from_str_radix(guid, 16).ok().and_then(|g| t.resolve(g, look.fit.as_deref())).or_else(|| t.by_placeholder(&p.drawable));
-        if let Some(l) = l {
-            v.push((p.slot.clone(), l.placeholder.clone(), t.uncontested(l), l.confidence));
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &o.parts {
+        let slot_ok = if p.strands {
+            slots.is_empty() || slots.iter().any(|s| s.eq_ignore_ascii_case(&p.slot))
+        } else {
+            want_garment_fur || slots.iter().any(|s| s.eq_ignore_ascii_case(&p.slot))
+        };
+        if !slot_ok {
+            continue;
         }
+        let guid = p.guid.as_deref().unwrap_or("");
+        let l = u64::from_str_radix(guid, 16)
+            .ok()
+            .and_then(|g| t.resolve(g, look.fit.as_deref()))
+            .or_else(|| t.by_placeholder(&p.drawable));
+        let Some(l) = l else { continue };
+        // Non-placeholder garments (`!p.strands`) only attach grooms when the
+        // link is confident (avoids spurious inferred matches on plain clothes).
+        if !p.strands && (l.confidence < 0.5 || l.grooms.is_empty()) {
+            continue;
+        }
+        let grooms = t.uncontested(l);
+        if grooms.is_empty() || !seen.insert(l.placeholder.clone()) {
+            continue;
+        }
+        v.push((p.slot.clone(), l.placeholder.clone(), grooms, l.confidence));
     }
     Ok(v)
 }
@@ -1467,10 +1661,10 @@ pub fn piece_skin_transform(
 ) -> Option<[f32; 16]> {
     let slot_lc = slot.to_ascii_lowercase();
     let is_head_slot = matches!(slot_lc.as_str(), "hair" | "brows" | "lashes" | "beard");
-    let has_head_bone = bones.iter().any(|b| b.to_ascii_lowercase().ends_with("_head"));
-    let chosen = if (is_head_slot || has_head_bone) && skins.contains_key("BM_Head") {
+    let single_head_bone = bones.len() == 1 && bones[0].to_ascii_lowercase().ends_with("_head");
+    let chosen = if (is_head_slot || single_head_bone) && skins.contains_key("BM_Head") {
         Some("BM_Head")
-    } else if is_head_slot || has_head_bone {
+    } else if is_head_slot || single_head_bone {
         bones
             .iter()
             .find(|b| b.to_ascii_lowercase().ends_with("_head") && skins.contains_key(b.as_str()))
@@ -2117,5 +2311,74 @@ mod tests {
         let (tex, h) = slot_mat_map(&o1, "hair", Some(&tables_json)).expect("mat_map resolved");
         assert_eq!(tex, "Multi_Color_Highlights_012_MatMap");
         assert_eq!(h, crate::meta7a::asset_id("Multi_Color_Highlights_012_MatMap"));
+    }
+
+    #[test]
+    fn garment_fur_sets_distinguish_albedo_white_from_pigmented_wig() {
+        let white_h = crate::meta7a::joaat("albedo_white_000");
+        let red_h = crate::meta7a::joaat("neon_red_002");
+        let param_h = crate::meta7a::joaat("garment_furry_000");
+        let curve = [[0.0, 0.0], [0.1, 0.1], [0.2, 0.2], [0.3, 0.3], [0.4, 0.4], [0.5, 0.5], [0.6, 0.6], [0.7, 0.7], [0.8, 0.8], [1.0, 1.0]];
+        let tables_json = json!({
+            "colour_ramps": {
+                "W": { "colours": [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], "curve": curve },
+                "R": { "colours": [[0.9, 0.1, 0.1], [0.9, 0.1, 0.1], [0.9, 0.1, 0.1], [0.9, 0.1, 0.1]], "curve": curve }
+            },
+            "colour_sets": {
+                "Albedo_White_000": { "hash": format!("{white_h:08x}"), "colours": ["W", "W", "W", "W"] },
+                "Neon_Red_002": { "hash": format!("{red_h:08x}"), "colours": ["R", "R", "R", "R"] }
+            },
+            "parameter_ramps": {
+                "Furry": {
+                    "Thickness": 0.00036,
+                    "ThicknessCurve": curve,
+                    "Roughness": 1.0,
+                    "RoughnessCurve": curve,
+                    "BinormalRoughness": 0.9,
+                    "BinormalRoughnessCurve": curve,
+                    "Translucency": 1.0,
+                    "TranslucencyCurve": curve
+                }
+            },
+            "parameter_sets": {
+                "Garment_Furry_000": { "hash": format!("{param_h:08x}"), "materials": ["Furry", "Furry", "Furry", "Furry"] }
+            }
+        });
+        let sd = crate::hairtone::StrandData::from_json(&tables_json);
+        let suit_guid = crate::meta7a::asset_id("garment_suit_test_full");
+        let wig_guid = crate::meta7a::asset_id("garment_wig_test_full");
+        let mut sets = crate::hairsets::AssetSets::default();
+        sets.sets.insert(format!("{suit_guid:016x}"), crate::hairsets::Sets { colour: white_h, param: param_h });
+        sets.sets.insert(format!("{wig_guid:016x}"), crate::hairsets::Sets { colour: red_h, param: param_h });
+
+        let (c1, ps1, pr1, tint1) = garment_fur_sets(&sets, None, "garment_suit_test_full", Some(&sd));
+        assert_eq!(c1.as_ref().map(|x| x.1), Some(white_h));
+        assert_eq!(ps1, Some(param_h));
+        assert!(pr1.is_some());
+        assert!(tint1, "pure white colour set must request garment surface albedo tinting");
+
+        let (c2, ps2, _, tint2) = garment_fur_sets(&sets, None, "garment_wig_test_full", Some(&sd));
+        assert_eq!(c2.as_ref().map(|x| x.1), Some(red_h));
+        assert_eq!(ps2, Some(param_h));
+        assert!(!tint2, "pigmented colour set must not multiply by garment surface albedo");
+
+        let (c3, ps3, _, tint3) = garment_fur_sets(&sets, None, "garment_missing_test_full", Some(&sd));
+        assert!(c3.is_none() && ps3.is_none() && tint3);
+    }
+
+    #[test]
+    fn piece_skin_transform_skips_multi_bone_garment_with_head_bone() {
+        let mut skins = std::collections::HashMap::new();
+        let moved = glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.1, 0.0)).to_cols_array();
+        skins.insert("BM_Head".to_string(), moved);
+        skins.insert("BM_pelvis".to_string(), moved);
+        // Multi-bone clothing-with-fur groom that includes BM_Head must NOT be forced rigidly onto BM_Head
+        let multi = vec!["BM_Head".to_string(), "BM_Neck0".to_string(), "BM_Spine4".to_string()];
+        assert!(piece_skin_transform("mask", &multi, &skins).is_none());
+        // Single-bone BM_Head mask and single-bone BM_pelvis tail still resolve their bone
+        assert_eq!(piece_skin_transform("mask", &["BM_Head".to_string()], &skins), Some(moved));
+        assert_eq!(piece_skin_transform("beltattachmentnovelty", &["BM_pelvis".to_string()], &skins), Some(moved));
+        // Human hair slot still resolves BM_Head even with multiple bones
+        assert_eq!(piece_skin_transform("hair", &multi, &skins), Some(moved));
     }
 }

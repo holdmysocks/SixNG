@@ -89,6 +89,138 @@ impl Loaded {
     }
 }
 
+/// Baked/tinted surface colour sampler for a clothing-with-fur garment
+/// (costume, novelty mask, gloves, shoes, tail, fuzzy sliders). Supports
+/// pixel-exact direct `root_uv` texture lookup when the groom's `root_uv`
+/// matches the garment mesh's `TEXCOORD_0`, with nearest-vertex fallback.
+#[derive(Clone, Default)]
+pub struct GarmentSurface {
+    /// `(pos_rage_zup, linear_rgb_u8)` samples across the garment mesh.
+    pub samples: Vec<([f32; 3], [u8; 3])>,
+    /// Single baked base-color texture `(w, h, rgba, srgb, factor, tint_mask, verts_pos_uv)`
+    /// for direct `root_uv` sampling when all primitives of the garment share one image.
+    pub uv_tex: Option<(u32, u32, Arc<Vec<u8>>, bool, [f32; 3], bool, Vec<([f32; 3], [f32; 2])>)>,
+}
+
+impl GarmentSurface {
+    fn from_model(m: &glb::Model) -> Self {
+        let lin = |v: u8| {
+            let c = v as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let total: usize = m.meshes.iter().map(|me| me.verts.len()).sum();
+        let step = (total / 20_000).max(1);
+        let mut samples = Vec::with_capacity(total / step + 1);
+        let mut single_img: Option<(usize, [f32; 3], bool)> = None;
+        let mut multi_img = false;
+        let mut uv_verts: Vec<([f32; 3], [f32; 2])> = Vec::new();
+        for me in &m.meshes {
+            let Some(mat) = me.material.and_then(|i| m.materials.get(i)) else { continue };
+            let img = mat
+                .base
+                .and_then(|i| m.images.get(i).and_then(|im| im.mips.first().filter(|l| l.2.len() >= (l.0 * l.1 * 4) as usize).map(|l| (i, l, im.srgb))));
+            match img {
+                Some((idx, _, _)) => match single_img {
+                    None => single_img = Some((idx, [mat.base_factor[0], mat.base_factor[1], mat.base_factor[2]], mat.tint_mask)),
+                    Some((prev, pf, pm)) if prev == idx && pf == [mat.base_factor[0], mat.base_factor[1], mat.base_factor[2]] && pm == mat.tint_mask => {}
+                    _ => multi_img = true,
+                },
+                None => multi_img = true,
+            }
+            for v in me.verts.iter().step_by(step) {
+                let p = [v.pos[0], -v.pos[2], v.pos[1]];
+                let mut c = [mat.base_factor[0], mat.base_factor[1], mat.base_factor[2]];
+                if let Some((_, (w, h, px), srgb)) = img {
+                    if !multi_img {
+                        uv_verts.push((p, v.uv0));
+                    }
+                    let x = ((v.uv0[0].rem_euclid(1.0)) * *w as f32) as usize % *w as usize;
+                    let y = ((v.uv0[1].rem_euclid(1.0)) * *h as f32) as usize % *h as usize;
+                    let o = (y * *w as usize + x) * 4;
+                    let t = if mat.tint_mask { [px[o + 1]; 3] } else { [px[o], px[o + 1], px[o + 2]] };
+                    for k in 0..3 {
+                        c[k] *= if srgb { lin(t[k]) } else { t[k] as f32 / 255.0 };
+                    }
+                } else if v.tint != [0, 0, 0, 0] {
+                    // bare_tint stores linear RGB in v.tint
+                    for k in 0..3 {
+                        c[k] *= v.tint[k] as f32 / 255.0;
+                    }
+                }
+                samples.push((p, c.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)));
+            }
+        }
+        let uv_tex = if !multi_img {
+            single_img.and_then(|(idx, factor, tint_mask)| {
+                let im = m.images.get(idx)?;
+                let (w, h, px) = im.mips.first()?;
+                (!uv_verts.is_empty() && px.len() >= (*w * *h * 4) as usize)
+                    .then(|| (*w, *h, Arc::new(px.clone()), im.srgb, factor, tint_mask, uv_verts))
+            })
+        } else {
+            None
+        };
+        GarmentSurface { samples, uv_tex }
+    }
+
+    fn uv_matches_groom(&self, g: &sixng_core::groom::Groom) -> bool {
+        let Some((_, _, _, _, _, _, verts)) = self.uv_tex.as_ref() else { return false };
+        let k = g.points_per_strand;
+        if k == 0 || g.root_uv.len() != g.strands || g.strands == 0 || verts.is_empty() {
+            return false;
+        }
+        let step = (g.strands / 64).max(1);
+        let mut errs = Vec::with_capacity(64);
+        for s in (0..g.strands).step_by(step) {
+            let Some(&r) = g.points.get(s * k) else { break };
+            let best = verts.iter().min_by(|a, b| {
+                let da = (a.0[0] - r[0]).powi(2) + (a.0[1] - r[1]).powi(2) + (a.0[2] - r[2]).powi(2);
+                let db = (b.0[0] - r[0]).powi(2) + (b.0[1] - r[1]).powi(2) + (b.0[2] - r[2]).powi(2);
+                da.total_cmp(&db)
+            });
+            if let Some((_, muv)) = best {
+                let guv = g.root_uv[s];
+                errs.push(((muv[0] - guv[0]).powi(2) + (muv[1] - guv[1]).powi(2)).sqrt());
+            }
+        }
+        if errs.is_empty() {
+            return false;
+        }
+        errs.sort_by(f32::total_cmp);
+        errs[errs.len() / 2] < 0.05
+    }
+
+    fn sample_uv_u8(&self, uv: [f32; 2]) -> Option<[u8; 3]> {
+        let (w, h, px, srgb, factor, tint_mask, _) = self.uv_tex.as_ref()?;
+        if *w == 0 || *h == 0 {
+            return None;
+        }
+        let lin = |v: u8| {
+            let c = v as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let x = ((uv[0].rem_euclid(1.0)) * *w as f32) as usize % *w as usize;
+        let y = ((uv[1].rem_euclid(1.0)) * *h as f32) as usize % *h as usize;
+        let o = (y * *w as usize + x) * 4;
+        if o + 2 >= px.len() {
+            return None;
+        }
+        let t = if *tint_mask { [px[o + 1]; 3] } else { [px[o], px[o + 1], px[o + 2]] };
+        Some([0, 1, 2].map(|k| {
+            let ch = if *srgb { lin(t[k]) } else { t[k] as f32 / 255.0 };
+            ((factor[k] * ch).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        }))
+    }
+
+    fn nearest_u8(&self, r: [f32; 3]) -> [u8; 3] {
+        let d = |p: &[f32; 3]| (p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2) + (p[2] - r[2]).powi(2);
+        self.samples
+            .iter()
+            .min_by(|a, b| d(&a.0).total_cmp(&d(&b.0)))
+            .map_or([255; 3], |x| x.1)
+    }
+}
+
 pub struct Loaded {
     pub model: glb::Model,
     pub lods: Vec<PathBuf>,
@@ -106,6 +238,10 @@ pub struct Loaded {
     /// Animals: skin samples (RAGE model space position, linear colour) the
     /// fur takes its colour from.
     pub fur_skin: SkinColours,
+    /// Characters: per-drawable baked surface colour samplers for clothing-with-fur
+    /// garments (`costumeanimal_*`, `masksnovelty_*`, `glovesnovelty_*`, `shoesnovelty_*`,
+    /// `beltattachmentnovelty_*`, `shoesflipflops_*`), keyed by lowercase drawable name.
+    pub garment_skins: Arc<HashMap<String, GarmentSurface>>,
     /// Characters: the outfits of the game's outfit list (`pedlook`) and the
     /// one shown.
     pub look: Option<LookInfo>,
@@ -371,6 +507,10 @@ pub struct HairPick {
     /// Wardrobe `MaterialMapPreset` tag hash (`0x2cd31b46`), overriding per-guide
     /// variant thresholds via `hair_tables.json["material_map_presets"]`.
     pub mat_map_preset: Option<u32>,
+    /// True when these grooms are attached to a real skinned clothing mesh
+    /// (`!p.strands`, e.g. animal costume, novelty mask/gloves/shoes/tail),
+    /// rather than a 3-vertex human hair placeholder.
+    pub garment_fur: bool,
 }
 
 /// A character's hair piece (hair, brows, lashes, beard ...) and how it is
@@ -425,8 +565,13 @@ impl HairTone {
 /// Colouring of one loaded part of an outfit.
 #[derive(Clone, Default)]
 pub struct PartFx {
-    /// Tint palette (name hash) and row of tint 0.
-    pub tint: Option<(u32, u8)>,
+    /// Tint palette (name hash) and three rows `[r0, r1, r2]`.
+    pub tint: Option<(u32, [u8; 3])>,
+    /// Per-part texture remaps (`old_hash -> new_hash`) from wardrobe item overrides.
+    pub tex_remap: Vec<(u64, u64)>,
+    /// True when this garment drawable has attached clothing-with-fur grooms, so
+    /// `load_parts` captures its post-tint surface albedo into `garment_skins`.
+    pub has_fur: bool,
     /// Flat colour of the item (sRGB).
     pub colour: Option<[u8; 3]>,
     /// Colour word of the item's colour tag.
@@ -1780,7 +1925,7 @@ fn primary_morphed_head_mesh(model: &glb::Model) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-type HairBuildResult = Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usize)>, Option<Arc<serde_json::Value>>), String>;
+type HairBuildResult = Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usize, bool)>, Option<Arc<serde_json::Value>>), String>;
 
 /// Strand hair / fur shown with the model: grooms picked from the packs
 /// catalog (no groom-to-ped link is stored), drawn as crossed ribbons.
@@ -1820,6 +1965,10 @@ pub struct Hair {
     key: String,
     loading: bool,
     gpu: Vec<GpuModel>,
+    /// Parallel to `gpu`: true when the groom was bound to the full character/animal
+    /// skeleton via `FurRig::bind_groom` (animals and clothing-with-fur pieces) rather
+    /// than riding rigidly on `SKEL_Head * head_shape`.
+    gpu_skinned: Vec<bool>,
     sims: Vec<Option<LiveHairPiece>>,
     facial_binds: Vec<Option<FacialHairBind>>,
     facial_expr_dirty: bool,
@@ -1869,6 +2018,7 @@ pub struct Hair {
     fits_pending: Arc<Mutex<Option<Result<Vec<sixng_core::furlink::OnSkin>, String>>>>,
     fitting: bool,
     skin: SkinColours,
+    garment_skins: Arc<HashMap<String, GarmentSurface>>,
 }
 
 impl Default for Hair {
@@ -1899,6 +2049,7 @@ impl Default for Hair {
             key: String::new(),
             loading: false,
             gpu: Vec::new(),
+            gpu_skinned: Vec::new(),
             sims: Vec::new(),
             facial_binds: Vec::new(),
             facial_expr_dirty: false,
@@ -1931,6 +2082,7 @@ impl Default for Hair {
             fits_pending: Arc::new(Mutex::new(None)),
             fitting: false,
             skin: Default::default(),
+            garment_skins: Default::default(),
         }
     }
 }
@@ -1972,7 +2124,7 @@ impl Hair {
         tones.sort();
         let mut own: Vec<(u64, [u32; 3])> = self.groom_colours().iter().map(|(g, c)| (*g, c.0.map(f32::to_bits))).collect();
         own.sort();
-        format!("{tones:?}|{own:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}", self.selected, self.fur_pick, self.width_mm, self.colour, self.skin_colour && !self.skin.is_empty(), self.full_coat, self.density, self.hat.as_ref().map(|h| h.id), self.collide.as_ref().map(|c| c.id), self.rig.as_ref().map(|r| (r.verts.len(), r.joints.len())))
+        format!("{tones:?}|{own:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{}", self.selected, self.fur_pick, self.width_mm, self.colour, self.skin_colour && !self.skin.is_empty(), self.full_coat, self.density, self.hat.as_ref().map(|h| h.id), self.collide.as_ref().map(|c| c.id), self.rig.as_ref().map(|r| (r.verts.len(), r.joints.len())), self.garment_skins.len())
     }
     pub fn settled(&self) -> bool {
         !self.loading && !self.listing && !self.exporting && self.key == self.want_key()
@@ -2265,7 +2417,7 @@ impl ModelView {
                     if let Some(note) = ren.load_hair_luts(rs, std::path::Path::new(&self.game)) {
                         eprintln!("[hair] {note}");
                     }
-                    let total_tris: usize = built.iter().map(|(m, _, _, _)| m.triangles).sum();
+                    let total_tris: usize = built.iter().map(|(m, _, _, _, _)| m.triangles).sum();
                     let head_bind_target: Option<(usize, &glb::Mesh, glam::Mat4)> = self.loaded.as_ref().and_then(|l| {
                         let hi = primary_morphed_head_mesh(&l.model)?;
                         let head_shape = l.model.extras["head_shape"]
@@ -2280,11 +2432,12 @@ impl ModelView {
                         Some((hi, &l.model.meshes[hi], head_shape.inverse()))
                     });
                     let mut gpus = Vec::with_capacity(built.len());
+                    let mut gpu_skinned = Vec::with_capacity(built.len());
                     let mut sims = Vec::with_capacity(built.len());
                     let mut facial_binds = Vec::with_capacity(built.len());
-                    for (m, sim, off, verts_per_strand) in built {
+                    for (m, sim, off, verts_per_strand, is_skinned_rig) in built {
                         let bind = head_bind_target.and_then(|(hi, hme, hs_inv)| {
-                            if m.meshes.len() != 1 || verts_per_strand == 0 {
+                            if is_skinned_rig || m.meshes.len() != 1 || verts_per_strand == 0 {
                                 return None;
                             }
                             let slot = self.hair.slot_of.get(&off).map(|s| s.as_str()).unwrap_or("");
@@ -2296,10 +2449,12 @@ impl ModelView {
                             FacialHairBind::build(hi, hme, hs_inv, m.meshes[0].verts.clone(), verts_per_strand)
                         });
                         gpus.push(ren.upload(rs, &m, &[]));
+                        gpu_skinned.push(is_skinned_rig);
                         sims.push(sim);
                         facial_binds.push(bind);
                     }
                     self.hair.gpu = gpus;
+                    self.hair.gpu_skinned = gpu_skinned;
                     self.hair.sims = sims;
                     self.hair.facial_binds = facial_binds;
                     self.hair.facial_expr_dirty = true;
@@ -2322,6 +2477,7 @@ impl ModelView {
                 Err(e) => {
                     eprintln!("[hair] {e}");
                     self.hair.gpu.clear();
+                    self.hair.gpu_skinned.clear();
                     self.hair.sims.clear();
                     self.hair.facial_binds.clear();
                     self.hair.facial_expr_dirty = false;
@@ -2339,6 +2495,7 @@ impl ModelView {
         self.hair.key = want;
         if self.hair.selected.is_empty() {
             self.hair.gpu.clear();
+            self.hair.gpu_skinned.clear();
             self.hair.sims.clear();
             self.hair.facial_binds.clear();
             self.hair.facial_expr_dirty = false;
@@ -2390,6 +2547,7 @@ impl ModelView {
         });
         let mut groom_placeholder: HashMap<u64, String> = HashMap::new();
         let mut groom_mat_map_preset: HashMap<u64, u32> = HashMap::new();
+        let mut groom_garment: HashMap<u64, String> = HashMap::new();
         if let Some(lk) = self.loaded.as_ref().and_then(|l| l.look.as_ref()) {
             for h in &lk.hair {
                 for &g in &h.grooms {
@@ -2397,9 +2555,14 @@ impl ModelView {
                     if let Some(mm) = h.mat_map_preset {
                         groom_mat_map_preset.entry(g).or_insert(mm);
                     }
+                    if h.garment_fur {
+                        groom_garment.entry(g).or_insert_with(|| h.placeholder.to_ascii_lowercase());
+                    }
                 }
             }
         }
+        let garment_skins = self.hair.garment_skins.clone();
+        let is_animal_model = self.hair.fur.is_some();
         // the coat: automatic fur (coloured from the skin) and hand-picked
         // grooms (one colour)
         let coat_on = self.hair.full_coat;
@@ -2438,7 +2601,7 @@ impl ModelView {
         let fur_sets: Option<(u32, u32)> = std::env::var("SIXNG_FUR_SETS").ok().and_then(|s| s.split_once(',').map(|(c, p)| (joaat(&c.to_ascii_lowercase()), joaat(&p.to_ascii_lowercase()))));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usize)>, Option<Arc<serde_json::Value>>)> {
+            let r = (|| -> anyhow::Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usize, bool)>, Option<Arc<serde_json::Value>>)> {
                 let (a, ix) = index_for(&ws, "packs", &idx)?;
                 std::fs::create_dir_all(&dir)?;
                 // the game's tables (unless given by file); without them the hair keeps its stored preset colours
@@ -2518,6 +2681,9 @@ impl ModelView {
                         let d = |p: &[f32; 3]| (p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2) + (p[2] - r[2]).powi(2);
                         skin.iter().min_by(|a, b| d(&a.0).total_cmp(&d(&b.0))).map_or([255; 3], |x| x.1)
                     };
+                    let garment_surf: Option<&GarmentSurface> = groom_garment
+                        .get(&off)
+                        .and_then(|ph| garment_skins.get(ph).or_else(|| garment_skins.get(ph.trim_end_matches("_full"))));
                     let mut lod: Option<glb::StrandLod> = None;
                     let mut built_coat: Option<sixng_core::groom::Coat> = None;
                     let glb_bytes = if coat_on && g.stored_strands() > 0 {
@@ -2525,8 +2691,18 @@ impl ModelView {
                         let one = lin.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
                         let cols: Vec<[u8; 3]> = match tones.get(&off) {
                             // a character's hair: the two colours of its preset
-                            Some(t) => t.strands(&g),
-                            None => (0..g.strands).map(|s| if skin.is_empty() { one } else { nearest(g.points[s * k], &skin) }).collect(),
+                            Some(t) if garment_surf.is_none() => t.strands(&g),
+                            _ => (0..g.strands)
+                                .map(|s| {
+                                    if let Some(gs) = garment_surf {
+                                        gs.nearest_u8(g.points[s * k])
+                                    } else if skin.is_empty() {
+                                        one
+                                    } else {
+                                        nearest(g.points[s * k], &skin)
+                                    }
+                                })
+                                .collect(),
                         };
                         // Long hair has many points per strand: keep one groom
                         // under about 1.5 million ribbon vertices (a vertex
@@ -2597,16 +2773,43 @@ impl ModelView {
                                 None => fallback,
                             }
                         };
+                        let garment_uv_ok = garment_surf.is_some_and(|gs| gs.uv_matches_groom(&g));
+                        let coat_uvs: Vec<[f32; 2]> = if garment_uv_ok {
+                            sixng_core::hairexport::coat_uvs(&g, &coat)
+                        } else {
+                            Vec::new()
+                        };
+                        let garment_rgb = |s: usize| -> [u8; 3] {
+                            let Some(gs) = garment_surf else { return [255; 3] };
+                            if garment_uv_ok {
+                                if let Some(c) = coat_uvs.get(s).and_then(|&u| gs.sample_uv_u8(u)) {
+                                    return c;
+                                }
+                            }
+                            blend(s)
+                        };
                         let bytes = match (tones.get(&off), strand_data.as_deref()) {
-                            // a character's hair with the game's tables: the colour set its item names
-                            // (or the forced one) and the parameter set named for its slot
+                            // a character's hair (or clothing-with-fur) with the game's tables:
+                            // clothing-with-fur pieces whose colour set is pure white
+                            // (`Albedo_White_000`, `Fur_Albedo_White_00`, `Pure_White`) multiply by
+                            // the underlying garment's baked/tinted albedo (`mix(C, C * T, tint_weight)`),
+                            // while coloured wig/mask sets (e.g. `Neon_Red_002`) render directly.
                             (Some(t), Some(d)) if d.colour_set(force_colour.unwrap_or(t.set)).is_some() => {
                                 let cs = d.colour_set(force_colour.unwrap_or(t.set)).unwrap();
                                 let pn = param_of(t);
                                 let ps = pn.and_then(|n| d.param_set(n));
-                                let fallback_lod_name = match t.slot.as_str() { "brows" => "Brows", "lashes" => "Lashes", "beard" => "Beard", "body hair" => "BodyHair", _ => "Default" };
+                                let is_garment = groom_garment.contains_key(&off);
+                                let fallback_lod_name = if is_garment {
+                                    "Animal"
+                                } else {
+                                    match t.slot.as_str() { "brows" => "Brows", "lashes" => "Lashes", "beard" => "Beard", "body hair" => "BodyHair", _ => "Default" }
+                                };
                                 let lod_entry = exact_lod.map(|(_, v)| v).or_else(|| lod_presets.as_ref().map(|lp| &lp[fallback_lod_name]));
-                                let fallback_thick = match t.slot.as_str() { "brows" | "lashes" | "beard" => 1.0, "body hair" => 2.0, _ => 0.0 };
+                                let fallback_thick = if is_garment {
+                                    0.0
+                                } else {
+                                    match t.slot.as_str() { "brows" | "lashes" | "beard" => 1.0, "body hair" => 2.0, _ => 0.0 }
+                                };
                                 let thick = thick_from_lod(lod_entry, fallback_thick);
                                 let lit = pn.and_then(|n| d.param_flags(n)).map_or(2.0, |(std, fs)| if std && !force_hair_sum { 1000.0 + fs } else { 1.0 + fs });
                                 if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { eprintln!("coat {off:x}: slot {:?} lod={:?} (hash {:08x}) lighting flag {lit} (sets flags {:?}, forced hair sum {force_hair_sum})", t.slot, exact_lod.map_or(fallback_lod_name, |(n, _)| n), g.lod_preset, pn.map(|n| d.param_flags(n))); }
@@ -2614,10 +2817,32 @@ impl ModelView {
                                     lod = strand_lod(lp_val, &ps[0], &coat);
                                 }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
-                                g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), [255; 3]), ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
+                                let use_garment_albedo = is_garment
+                                    && garment_surf.is_some()
+                                    && sixng_core::hairexport::is_albedo_tinted_colour_set(cs);
+                                if use_garment_albedo {
+                                    let tint_mul = |s: usize| garment_rgb(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8);
+                                    g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), tint_mul(s)), ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
+                                } else {
+                                    g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), [255; 3]), ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
+                                }
+                            }
+                            // a clothing-with-fur piece whose asset has a parameter set but no colour set:
+                            // tint directly from the underlying garment albedo with its parameter ramp
+                            (Some(t), Some(d)) if groom_garment.contains_key(&off) && garment_surf.is_some() => {
+                                let pn = param_of(t);
+                                let ps = pn.and_then(|n| d.param_set(n));
+                                let lod_entry = exact_lod.map(|(_, v)| v).or_else(|| lod_presets.as_ref().map(|lp| &lp["Animal"]));
+                                let thick = thick_from_lod(lod_entry, 0.0);
+                                let lit = pn.and_then(|n| d.param_flags(n)).map_or(2.0, |(std, fs)| if std && !force_hair_sum { 1000.0 + fs } else { 1.0 + fs });
+                                if let (Some(ps), Some(lp_val)) = (ps, lod_entry) {
+                                    lod = strand_lod(lp_val, &ps[0], &coat);
+                                }
+                                let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
+                                g.coat_glb_ramped(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
                             }
                             // a character's hair without them: the appearance preset of each strand's variant
-                            (Some(t), _) => g.coat_glb_with(&name, &coat, w, &|s, f| t.rgb(coat.variants.get(s).copied().unwrap_or(0), f), serde_json::json!({})),
+                            (Some(t), _) if !groom_garment.contains_key(&off) => g.coat_glb_with(&name, &coat, w, &|s, f| t.rgb(coat.variants.get(s).copied().unwrap_or(0), f), serde_json::json!({})),
                             // an animal's strands with the game's tables: the colour and parameter sets the fur asset
                             // names (`hairsets`, or `SIXNG_FUR_SETS` override), mixed with the body skin under the root:
                             // colour = mix(C, C x T, tint_weight) as the game's strand resolve does (item tag 2f9afe84
@@ -2636,10 +2861,14 @@ impl ModelView {
                                 let tint_mul = |s: usize| if skin.is_empty() { [255u8; 3] } else { blend(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8) };
                                 g.coat_glb_ramped(&name, &coat, w, &|s, f| match cs { Some(cs) => lin8(cs[var(s)].at(f), tint_mul(s)), None => { let c = blend(s); [c[0], c[1], c[2], 255] } }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
                             }
-                            (None, _) => g.coat_glb(&name, &coat, w, &cols, serde_json::json!({})),
+                            _ => g.coat_glb(&name, &coat, w, &cols, serde_json::json!({})),
                         };
                         built_coat = Some(coat);
                         bytes
+                    } else if let Some(gs) = garment_surf {
+                        let k = g.points_per_strand.max(1);
+                        let cols: Vec<[u8; 3]> = (0..g.strands).map(|s| gs.nearest_u8(g.points[s * k])).collect();
+                        g.ribbon_glb_coloured(&format!("groom_{off:x}"), hw, &cols, serde_json::json!({}))
                     } else if let Some(t) = tones.get(&off) {
                         g.ribbon_glb_coloured(&format!("groom_{off:x}"), hw, &t.strands(&g), serde_json::json!({}))
                     } else if skin.is_empty() {
@@ -2673,13 +2902,15 @@ impl ModelView {
                         }
                         gm.meshes[0].strand_lod = Some(l);
                     }
-                    if let Some(r) = &rig {
+                    let use_full_rig = is_animal_model || groom_garment.contains_key(&off);
+                    if let Some(r) = rig.as_ref().filter(|_| use_full_rig) {
                         r.bind_groom(&mut gm, &g, built_coat.as_ref());
                     }
+                    let is_skinned_rig = !gm.joints.is_empty();
                     let live_piece = if let (Some(coat), true) = (built_coat.as_ref(), g.sim.is_some()) {
                         if gm.meshes.len() == 1 && gm.meshes[0].verts.len() == coat.guides.len() * coat.k * 2 && coat.k > 0 {
                             let k = g.points_per_strand.max(1);
-                            let guide_skin: Vec<([u16; 4], [f32; 4])> = if let Some(r) = &rig {
+                            let guide_skin: Vec<([u16; 4], [f32; 4])> = if let Some(r) = rig.as_ref().filter(|_| use_full_rig) {
                                 (0..g.strands)
                                     .map(|s| {
                                         if let Some((j, wb)) = g.guide_skin(s, &r.joint_by_hash) {
@@ -2703,7 +2934,7 @@ impl ModelView {
                                 guide_skin,
                                 collide.as_deref(),
                                 crown_for_sim,
-                                rig.is_some(),
+                                use_full_rig && rig.is_some(),
                             )
                             .map(|sim| {
                                 let deform = sixng_core::hairsim::CoatDeformer::from_coat(coat, &g.points);
@@ -2723,7 +2954,7 @@ impl ModelView {
                     } else {
                         g.points_per_strand * 4
                     };
-                    out.push((gm, live_piece, off, verts_per_strand));
+                    out.push((gm, live_piece, off, verts_per_strand, is_skinned_rig));
                 }
                 *note.lock().unwrap() = if coat_on && stored > 0 { format!("coat: {drawn} of the {stored} stored strands drawn") } else { String::new() };
                 Ok((out, game_tables.map(Arc::new)))
@@ -4963,6 +5194,7 @@ impl ModelView {
                     base,
                     fur: None,
                     fur_skin: Default::default(),
+                    garment_skins: Default::default(),
                     look,
                     hair_bounds: None,
                 })
@@ -5042,7 +5274,9 @@ impl ModelView {
                 self.plate_applied = None;
                 self.window_tint_applied = None;
                 self.hair.on_loaded(&l.fur, &l.fur_skin, &l.source);
-                self.hair.rig = (l.look.is_none() && l.fur.is_some()).then(|| FurRig::of(&l.model)).flatten().map(Arc::new);
+                self.hair.garment_skins = l.garment_skins.clone();
+                let has_garment_fur = l.look.as_ref().is_some_and(|lk| lk.hair.iter().any(|h| h.garment_fur));
+                self.hair.rig = ((l.look.is_none() && l.fur.is_some()) || has_garment_fur).then(|| FurRig::of(&l.model)).flatten().map(Arc::new);
                 self.hair.bounds = l.hair_bounds.clone();
                 self.hair.head_joint = l.model.joints.iter().position(|j| j.name == "SKEL_Head").and_then(|i| u16::try_from(i).ok()).unwrap_or(0);
                 if l.look.is_none() && l.fur.is_some() {
@@ -5083,9 +5317,12 @@ impl ModelView {
                             }
                         }
                         self.hair.pieces.sort_by_key(|p| p.slot != "hair");
-                        if let Some(first) = self.hair.pieces.first().map(|p| p.slot.clone()) {
-                            for p in self.hair.pieces.iter_mut().skip(1) {
-                                p.link = Some(first.clone());
+                        let garment_slots: std::collections::HashSet<&str> = look.hair.iter().filter(|h| h.garment_fur).map(|h| piece_slot(&h.slot)).collect();
+                        if let Some(first) = self.hair.pieces.iter().find(|p| !garment_slots.contains(p.slot.as_str())).map(|p| p.slot.clone()) {
+                            for p in self.hair.pieces.iter_mut() {
+                                if p.slot != first && !garment_slots.contains(p.slot.as_str()) {
+                                    p.link = Some(first.clone());
+                                }
                             }
                         }
                         if let Some(c) = self.auto.hair_colour {
@@ -7494,7 +7731,8 @@ impl ModelView {
                 Vec::new()
             };
             let mut any_awake = false;
-            for (g, piece_opt) in self.hair.gpu.iter_mut().zip(self.hair.sims.iter_mut()) {
+            for (gi, (g, piece_opt)) in self.hair.gpu.iter_mut().zip(self.hair.sims.iter_mut()).enumerate() {
+                let skinned_rig = self.hair.gpu_skinned.get(gi).copied().unwrap_or(false);
                 if let Some(p) = piece_opt {
                     let cfg = base_cfg.for_groom(self.hair.tables.as_deref(), p.sim.context_preset, p.sim.is_animal);
                     if do_reset {
@@ -7515,7 +7753,7 @@ impl ModelView {
                         ren.write_vertices(rs, g, 0, &p.out_verts);
                         p.dirty_gpu = true;
                     }
-                    if is_char {
+                    if is_char && !skinned_rig {
                         ren.set_instances(rs, g, &[crate::render3d::Instance::new(Mat4::IDENTITY, false)]);
                     } else if !id_skin.is_empty() && crate::render3d::joints_fit(g.joints_buf.size(), id_skin.len()) {
                         ren.set_joints(rs, g, &id_skin);
@@ -7523,10 +7761,12 @@ impl ModelView {
                     if !p.sim.sleeping && (self.hair.sim_steps_target == 0 || self.hair.sim_steps_done < self.hair.sim_steps_target) {
                         any_awake = true;
                     }
-                } else if let Some((_, head)) = char_head {
-                    ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
-                } else if self.hair.rig.is_some() && !skin.is_empty() && crate::render3d::joints_fit(g.joints_buf.size(), skin.len()) {
+                } else if skinned_rig && self.hair.rig.is_some() && !skin.is_empty() && crate::render3d::joints_fit(g.joints_buf.size(), skin.len()) {
                     ren.set_joints(rs, g, &skin);
+                } else if !skinned_rig {
+                    if let Some((_, head)) = char_head {
+                        ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
+                    }
                 }
             }
             self.hair.physics_was_on = true;
@@ -7549,22 +7789,26 @@ impl ModelView {
                 self.hair.facial_expr_dirty = true;
                 self.hair_head.invalidate();
             }
-            // an animal's fur is bound to its skin and takes the same joint
-            // matrices; right after a switch from a character, `hair.gpu` still
-            // holds the character's hair (one-matrix buffers) until the fur has
-            // loaded, so only models built for this skeleton take them
+            // animal fur and clothing-with-fur grooms are bound to the full skeleton
+            // and take the same joint matrices; right after a switch from a character,
+            // `hair.gpu` may still hold one-matrix buffers until reloaded, so check `joints_fit`.
             if self.hair.rig.is_some() && !skin.is_empty() {
-                for g in self.hair.gpu.iter().filter(|g| crate::render3d::joints_fit(g.joints_buf.size(), skin.len())) {
-                    ren.set_joints(rs, g, &skin);
+                for (gi, g) in self.hair.gpu.iter().enumerate() {
+                    if self.hair.gpu_skinned.get(gi).copied().unwrap_or(false)
+                        && crate::render3d::joints_fit(g.joints_buf.size(), skin.len())
+                    {
+                        ren.set_joints(rs, g, &skin);
+                    }
                 }
             }
-            // a character's hair, brows and beard ride on the head bone, scaled
-            // as the body shape scales the head (`head_shape`: how it moves
-            // BM_Head, which the scalp and the ponytail root hang from)
+            // a character's head/facial hair (brows, lashes, beard, scalp) rides on
+            // the head bone, scaled by `head_shape`; full-rig garment fur stays at IDENTITY.
             if let Some((_, head)) = char_head {
                 if self.hair_head.needs_apply(head, self.hair.gpu.len()) {
-                    for g in self.hair.gpu.iter_mut() {
-                        ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
+                    for (gi, g) in self.hair.gpu.iter_mut().enumerate() {
+                        if !self.hair.gpu_skinned.get(gi).copied().unwrap_or(false) {
+                            ren.set_instances(rs, g, &[crate::render3d::Instance::new(head, false)]);
+                        }
                     }
                     self.hair_head.mark_applied(head, self.hair.gpu.len());
                 }
@@ -8853,6 +9097,15 @@ fn body_bound_pieces(a: &sixng_core::game::ArchiveInfo, entries: &[sixng_core::s
     sixng_core::hairexport::body_bound_pieces(a, entries, name, &joints)
 }
 
+/// Non-preset palette tint to forward to `ExportOptions::ped_tints` during
+/// viewer part export (preset/flat-colour garments keep untinted shade maps
+/// so `colour_part` can bake their fabric presets in-memory).
+fn fx_export_tint(f: &PartFx) -> Option<(u32, [u8; 3])> {
+    let has_preset = f.preset.is_some() || f.subs.iter().any(|c| c.is_some());
+    (!has_preset && f.colour.is_none()).then_some(f.tint).flatten()
+}
+
+#[allow(clippy::type_complexity)]
 fn load_parts(
     a: &sixng_core::game::ArchiveInfo,
     parts: &[&sixng_core::scan::Entry],
@@ -8862,7 +9115,7 @@ fn load_parts(
     fx: &HashMap<u64, PartFx>,
     game: &Path,
     hats: &[String],
-) -> (Option<glb::Model>, Vec<PathBuf>, Vec<String>, Vec<String>, Vec<(String, Vec<[f32; 3]>)>, Vec<([f32; 3], [u8; 3])>, Vec<bool>, Vec<String>, Vec<[[f32; 3]; 3]>) {
+) -> (Option<glb::Model>, Vec<PathBuf>, Vec<String>, Vec<String>, Vec<(String, Vec<[f32; 3]>)>, Vec<([f32; 3], [u8; 3])>, Vec<bool>, Vec<String>, Vec<[[f32; 3]; 3]>, HashMap<String, GarmentSurface>) {
     let mut first = Vec::new();
     // the triangles of the parts named in `hats` (RAGE model space), for pressing hair under them
     let mut hat_tris = Vec::new();
@@ -8870,6 +9123,7 @@ fn load_parts(
     let mut errs = Vec::new();
     let mut skin = Vec::new();
     let mut colours = Vec::new();
+    let mut garment_skins: HashMap<String, GarmentSurface> = HashMap::new();
     let mut mask = Vec::new();
     let mut notes = Vec::new();
     let mut fresh = true;
@@ -8912,7 +9166,7 @@ fn load_parts(
         for e in parts {
             let Some(f) = fx.get(&e.off) else { continue };
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &mouth_teeth);
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &mouth_teeth, &f.tex_remap, fx_export_tint(f));
             if f.skeletal {
                 if let Ok((m, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
@@ -8947,7 +9201,7 @@ fn load_parts(
                 continue;
             }
             let Some(f) = fx.get(&e.off) else { continue };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &mouth_teeth);
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &mouth_teeth, &f.tex_remap, fx_export_tint(f));
             if f.skeletal {
                 if let Ok((m, _, _)) = &mut r {
                     apply_pose(m);
@@ -8961,7 +9215,18 @@ fn load_parts(
         let f = fx.get(&e.off);
         let r = match posed.remove(&e.off) {
             Some(r) => r,
-            None => export_load_skin(a, e, cache, lod, f.map_or(&[], |f| &f.skins), f.filter(|f| f.head || f.body).map_or((&[][..], 0), |f| (f.decorations.as_slice(), f.skin_tone))),
+            None => export_load_shaped(
+                a,
+                e,
+                cache,
+                lod,
+                f.map_or(&[], |f| &f.skins),
+                f.filter(|f| f.head || f.body).map_or((&[][..], 0), |f| (f.decorations.as_slice(), f.skin_tone)),
+                NEUTRAL_BODY,
+                &[],
+                f.map_or(&[], |f| &f.tex_remap),
+                f.and_then(fx_export_tint),
+            ),
         };
         match r {
             Ok((mut m, lods, _)) => {
@@ -9036,6 +9301,11 @@ fn load_parts(
                 // skin colour at the vertices of the body and head (not eyes or teeth)
                 if e.name.as_deref().is_some_and(|n| n.contains("_body_") || n.contains("_head_")) {
                     colours.extend(skin_colours(&m, &mut mask));
+                }
+                if f.is_some_and(|f| f.has_fur) {
+                    if let Some(n) = e.name.as_deref() {
+                        garment_skins.insert(n.to_ascii_lowercase(), GarmentSurface::from_model(&m));
+                    }
                 }
                 let mat0 = model.as_ref().map_or(0, |into| into.materials.len());
                 if f.is_some_and(|f| f.body) {
@@ -9244,7 +9514,7 @@ fn load_parts(
     if coloured > 0 {
         notes.push(format!("Clothing colours: {coloured} part(s) coloured from the outfit data: the item's garment preset with its fabric (weave under the colour gradient, then the trim and wash layers, baked into the garment's texture; one per sub-material, picked by the garment's materialid texture, or by the part number in its vertex colour where it has none), else the item's stored colour, else row tint 0 of its tint palette (for the generic palette only when it agrees with the item's colour tag), else the colour tag itself (one of 18 words such as navy or khaki, shown in a plain shade of ours). Second and third tints are not applied."));
     }
-    (model, first, names, errs, skin, colours, mask, notes, hat_tris)
+    (model, first, names, errs, skin, colours, mask, notes, hat_tris, garment_skins)
 }
 
 /// Colour a ped clothing part of an outfit: its grey shade maps become the
@@ -9964,18 +10234,18 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
             return true;
         }
     }
-    let pal = f.tint.and_then(|(h, row)| sixng_core::pedtint::palettes(game).ok()?.get(&h).map(|p| (p, row)));
+    let pal = f.tint.and_then(|(h, rows)| sixng_core::pedtint::palettes(game).ok()?.get(&h).map(|p| (p, rows)));
     // `ped_tint_generic_clean` rows are often placeholders the game fills at
     // run time: such a row counts only when it is the colour the item's
     // colour tag names.
     let generic = f.tint.is_some_and(|t| t.0 == 0xa7c8_d8e0);
-    let pal = pal.filter(|(p, row)| !generic || f.tag.is_none_or(|t| sixng_core::pedtint::nearest_word(p.sample(*row, 128)) == t));
+    let pal = pal.filter(|(p, rows)| !generic || f.tag.is_none_or(|t| sixng_core::pedtint::nearest_word(p.sample(rows[0], 128)) == t));
     let word = f.tag.and_then(|t| sixng_core::pedtint::COLOUR_WORDS.iter().find(|w| w.0 == t)).map(|w| w.1);
     // the fabric shade is mid grey (about 125) on plain cloth: the colour is kept there
     let flat = |c: [u8; 3]| -> [[u8; 3]; 256] { std::array::from_fn(|v| c.map(|x| ((x as f32) * (v as f32 / 125.0)).min(255.0) as u8)) };
     let lut: [[u8; 3]; 256] = match (f.colour, pal, word) {
         (Some(c), _, _) => flat(c),
-        (None, Some((p, row)), _) => std::array::from_fn(|v| p.sample(row, v as u8)),
+        (None, Some((p, rows)), _) => std::array::from_fn(|v| p.sample(rows[0], v as u8)),
         (None, None, Some(c)) => flat(c),
         (None, None, None) => {
             // Nothing in the install gives this item a colour: its own
@@ -10006,12 +10276,27 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
             continue;
         }
         let Some(im) = m.images.get_mut(i).filter(|im| im.bc.is_none()) else { continue };
-        for (_, _, px) in im.mips.iter_mut() {
-            for t in px.chunks_exact_mut(4) {
-                let c = lut[t[1] as usize];
-                t[0] = c[0];
-                t[1] = c[1];
-                t[2] = c[2];
+        // Already palette-baked by `export.rs` (`ExportOptions::ped_tints`): never re-tint.
+        if im.key.contains("_tint_") || im.key.contains("_atint_") {
+            continue;
+        }
+        let three_row = f.colour.is_none()
+            && pal.is_some_and(|(_, rows)| rows[1] != 255 || rows[2] != 255)
+            && im.mips.first().is_some_and(|l| {
+                l.2.chunks_exact(4).step_by(7).any(|t| t[0].abs_diff(t[1]) > 8 || t[2].abs_diff(t[1]) > 8)
+            });
+        if let (true, Some((p, rows))) = (three_row, pal) {
+            for (_, _, px) in im.mips.iter_mut() {
+                *px = sixng_core::pedtint::bake_animal_tint(px, p, rows);
+            }
+        } else {
+            for (_, _, px) in im.mips.iter_mut() {
+                for t in px.chunks_exact_mut(4) {
+                    let c = lut[t[1] as usize];
+                    t[0] = c[0];
+                    t[1] = c[1];
+                    t[2] = c[2];
+                }
             }
         }
         im.key = format!("{}#{:?}{:?}", im.key, f.colour, f.tint);
@@ -11363,6 +11648,7 @@ fn load_query_sel(
             base: String::new(),
             fur: None,
             fur_skin: Default::default(),
+            garment_skins: Default::default(),
             look: None,
             hair_bounds: None,
         });
@@ -11428,6 +11714,7 @@ fn load_query_sel(
                 let display = sixng_core::pedlook::model_names(&ws.game).ok().and_then(|n| n.display.get(&sixng_core::pedlook::model_hash(&look.model)).cloned());
                 info.parts = Some(Arc::new(sixng_core::pedset::part_set(&look, display)));
                 info.hats = look.outfits[k].parts.iter().filter(|p| p.slot == "hat").map(|p| p.drawable.to_ascii_lowercase()).collect();
+                let mut garment_parts: Vec<(String, String, String, u64)> = Vec::new();
                 for (oi, o) in look.outfits.iter().enumerate() {
                     for p in &o.parts {
                         if p.strands {
@@ -11461,6 +11748,7 @@ fn load_query_sel(
                             None => opts.push(crate::assemble::PartOpt { off: e.off, id: e.id.clone(), name: drawable.clone(), group: p.slot.clone(), label: drawable.trim_start_matches(&format!("{prefix}_")).to_string(), default: oi == k }),
                         }
                         if oi == k {
+                            garment_parts.push((p.slot.clone(), p.drawable.clone(), p.guid.clone().unwrap_or_default(), e.off));
                             // the anatomical inserts are skin too: the body's skin tone, under the clothes
                             let body = p.slot == "body upper" || p.slot == "body lower" || sixng_core::pedlook::is_skin_insert(&p.slot);
                             if let Some(how) = p.skin_from.filter(|_| body) {
@@ -11489,7 +11777,12 @@ fn load_query_sel(
                             } else {
                                 Vec::new()
                             };
-                            fx.insert(e.off, PartFx { tint: p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows[0]))).filter(|t| t.1 != 255), colour: p.colour.map(|c| [c[1], c[2], c[3]]), tag: p.colour_tag, subs: p.preset_colours.clone(), preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()), head: p.slot == "head", body, insert: sixng_core::pedlook::is_skin_insert(&p.slot), skeletal: body || matches!(p.slot.as_str(), "head" | "eyes" | "teeth" | "teeth accessory"), covers: matches!(p.slot.as_str(), "top" | "outer" | "bottom" | "full" | "feet" | "gloves"), layer: match p.slot.as_str() { "outer" => 2, "top" | "bottom" | "full" => 1, _ => 0 }, heel: p.slot == "feet" && p.drawable.split('_').any(|t| matches!(t, "sh" | "mh" | "hh")), region_layer: p.layer.as_deref().and_then(|l| u32::from_str_radix(l, 16).ok()).unwrap_or(match p.slot.as_str() { "body upper" => 0xb4d9_d470, "body lower" => 0xe062_2b84, _ => 0 }), hides: p.hides.iter().filter_map(|(l, m)| Some((u32::from_str_radix(l, 16).ok()?, m.clone()))).collect(), hides_sub: p.hides_sub.iter().filter_map(|(l, k, m)| Some((u32::from_str_radix(l, 16).ok()?, *k, m.clone()))).collect(), under: Vec::new(), decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(), skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0), skin_zone, skin_overlays, skins: part_skins });
+                            let tex_remap: Vec<(u64, u64)> = p
+                                .tex_remap
+                                .iter()
+                                .filter_map(|(a, b)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)))
+                                .collect();
+                            fx.insert(e.off, PartFx { tint: p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows))).filter(|t| t.1[0] != 255), tex_remap, has_fur: false, colour: p.colour.map(|c| [c[1], c[2], c[3]]), tag: p.colour_tag, subs: p.preset_colours.clone(), preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()), head: p.slot == "head", body, insert: sixng_core::pedlook::is_skin_insert(&p.slot), skeletal: body || matches!(p.slot.as_str(), "head" | "eyes" | "teeth" | "teeth accessory"), covers: matches!(p.slot.as_str(), "top" | "outer" | "bottom" | "full" | "feet" | "gloves"), layer: match p.slot.as_str() { "outer" => 2, "top" | "bottom" | "full" => 1, _ => 0 }, heel: p.slot == "feet" && p.drawable.split('_').any(|t| matches!(t, "sh" | "mh" | "hh")), region_layer: p.layer.as_deref().and_then(|l| u32::from_str_radix(l, 16).ok()).unwrap_or(match p.slot.as_str() { "body upper" => 0xb4d9_d470, "body lower" => 0xe062_2b84, _ => 0 }), hides: p.hides.iter().filter_map(|(l, m)| Some((u32::from_str_radix(l, 16).ok()?, m.clone()))).collect(), hides_sub: p.hides_sub.iter().filter_map(|(l, k, m)| Some((u32::from_str_radix(l, 16).ok()?, *k, m.clone()))).collect(), under: Vec::new(), decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(), skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0), skin_zone, skin_overlays, skins: part_skins });
                         }
                     }
                 }
@@ -11588,7 +11881,7 @@ fn load_query_sel(
                             });
                             let colour = colour.or(tone.as_ref().map(|t| sixng_core::hairtone::display(t.variants[0].a)));
                             let mat_map_preset = info.strand_mat_maps.iter().find(|p| p.0 == *slot).map(|p| p.1);
-                            info.hair.push(HairPick { slot: slot.clone(), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: l.confidence >= 0.5 && slot != "body hair" && l.part != "body", colour, tone, mat_map_preset });
+                            info.hair.push(HairPick { slot: slot.clone(), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: l.confidence >= 0.5 && slot != "body hair" && l.part != "body", colour, tone, mat_map_preset, garment_fur: false });
                             // research: SIXNG_HAIR_GROOMS=hair:10c5cc010+10c605010+... draws those pieces (first LOD offsets) for the slot
                             if let Ok(v) = std::env::var("SIXNG_HAIR_GROOMS") {
                                 for part in v.split(',') {
@@ -11601,6 +11894,47 @@ fn load_query_sel(
                                     }
                                 }
                             }
+                        }
+                        // Clothing-with-fur drawables (`!p.strands`): real skinned garments (animal
+                        // costumes, novelty masks/gloves/shoes/tails, fuzzy sliders) that also own
+                        // exact strand grooms in `hair_links` (`part == "other"`).
+                        for (slot, drawable, guid, part_off) in &garment_parts {
+                            let Some(l) = u64::from_str_radix(guid, 16)
+                                .ok()
+                                .and_then(|g| t.resolve(g, look.fit.as_deref()))
+                                .or_else(|| t.by_placeholder(drawable))
+                                .filter(|l| l.confidence >= 0.5 && !l.grooms.is_empty())
+                            else {
+                                continue;
+                            };
+                            let grooms = t.uncontested(l);
+                            if grooms.is_empty() || info.hair.iter().any(|h| h.placeholder == l.placeholder) {
+                                continue;
+                            }
+                            if let Some(f) = fx.get_mut(part_off) {
+                                f.has_fur = true;
+                            }
+                            let asset = u64::from_str_radix(guid, 16)
+                                .ok()
+                                .and_then(|g| asset_sets.of(g))
+                                .or_else(|| asset_sets.of(sixng_core::meta7a::asset_id(&l.placeholder)));
+                            let tone = asset.filter(|s| s.colour != 0 || s.param != 0).map(|s| {
+                                let white = sixng_core::hairtone::Preset { a: [255, 255, 255], b: [255, 255, 255], texture: 0, flag: false, values: Default::default() };
+                                HairTone { name: s.colour, set: s.colour, slot: slot.clone(), param: s.param, variants: [white.clone(), white.clone(), white.clone(), white] }
+                            });
+                            info.hair.push(HairPick {
+                                slot: slot.clone(),
+                                placeholder: l.placeholder.clone(),
+                                confidence: l.confidence,
+                                exact: t.exact,
+                                grooms,
+                                off_head: 0,
+                                shown: true,
+                                colour: None,
+                                tone,
+                                mat_map_preset: None,
+                                garment_fur: true,
+                            });
                         }
                     }
                     Err(e) => info.notes.push(format!("Strand hair: {e}")),
@@ -11616,7 +11950,7 @@ fn load_query_sel(
                     for l in extra {
                         let slot = sixng_core::pedlook::slot_of(&l.placeholder);
                         if slot == "hair" || slot == "beard" {
-                            info.hair.push(HairPick { slot: format!("other {slot}"), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: false, colour: None, tone: None, mat_map_preset: None });
+                            info.hair.push(HairPick { slot: format!("other {slot}"), placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown: false, colour: None, tone: None, mat_map_preset: None, garment_fur: false });
                         }
                     }
                 }
@@ -11660,7 +11994,7 @@ fn load_query_sel(
                         let Some(l) = t.by_placeholder(&o.name.to_ascii_lowercase()) else { continue };
                         let slot = sixng_core::pedlook::slot_of(&l.placeholder);
                         let shown = l.confidence >= 0.5 && slot != "body hair" && l.part != "body";
-                        info.hair.push(HairPick { slot, placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown, colour: None, tone: None, mat_map_preset: None });
+                        info.hair.push(HairPick { slot, placeholder: l.placeholder.clone(), confidence: l.confidence, exact: t.exact, grooms: t.uncontested(l), off_head: 0, shown, colour: None, tone: None, mat_map_preset: None, garment_fur: false });
                     }
                     if !info.hair.is_empty() {
                         if missing_tu {
@@ -11682,7 +12016,7 @@ fn load_query_sel(
             return Err(anyhow::anyhow!("no parts of {prefix} selected"));
         }
         let hats = look_info.as_ref().map(|l| l.hats.clone()).unwrap_or_default();
-        let (model, first, names, errs, skin, _, _, notes, hat_tris) = load_parts(&a, &parts, cache, lod, None, &fx, &ws.game, &hats);
+        let (model, first, names, errs, skin, _, _, notes, hat_tris, garment_skins) = load_parts(&a, &parts, cache, lod, None, &fx, &ws.game, &hats);
         let model = model
             .ok_or_else(|| anyhow::anyhow!("no part of {prefix} loaded: {}", errs.join("; ")))?;
         let mut char_hair_bounds: Option<Arc<sixng_core::hairsim::LiveBoundRig>> = None;
@@ -11801,6 +12135,7 @@ fn load_query_sel(
             base: String::new(),
             fur: None,
             fur_skin: Default::default(),
+            garment_skins: Arc::new(garment_skins),
             look: look_info,
             hair_bounds: char_hair_bounds,
         });
@@ -11862,7 +12197,7 @@ fn load_query_sel(
         }
         let opts = crate::assemble::animal_options(&ix, name);
         let (selected, parts) = pick(&ix, &opts, &sel);
-        let (m, _, names, _, skin, mut colours, mask, _, _) = load_parts(&a, &parts, cache, level, Some(model), &HashMap::new(), &ws.game, &[]);
+        let (m, _, names, _, skin, mut colours, mask, _, _, _) = load_parts(&a, &parts, cache, level, Some(model), &HashMap::new(), &ws.game, &[]);
         let mut model = m.expect("root model passed in");
         let borrowed = tint_masks_from_painted(&mut model, &mut colours, &mask);
         // fur: the grooms of this animal's fur variants (cached per animal)
@@ -11907,6 +12242,7 @@ fn load_query_sel(
             base: String::new(),
             fur,
             fur_skin: Arc::new(colours),
+            garment_skins: Default::default(),
             look: None,
             hair_bounds,
         });
@@ -12073,6 +12409,7 @@ fn load_query_sel(
                 base: String::new(),
                 fur: None,
                 fur_skin: Arc::new(Vec::new()),
+                garment_skins: Default::default(),
                 look: None,
                 hair_bounds: None,
             });
@@ -12280,6 +12617,7 @@ fn load_query_sel(
                     base: String::new(),
                     fur: None,
                     fur_skin: Default::default(),
+                    garment_skins: Default::default(),
                     look: None,
                     hair_bounds: None,
                 });
@@ -12299,6 +12637,7 @@ fn load_query_sel(
         base: String::new(),
         fur: None,
         fur_skin: Default::default(),
+        garment_skins: Default::default(),
         look: None,
         hair_bounds: None,
     })
@@ -13672,11 +14011,12 @@ fn export_load_skin(
     skins: &[(u64, u64)],
     decorations: (&[u32], u32),
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
-    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[])
+    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None)
 }
 
 /// `export_load_skin` with a body shape (`BodyShape`) and optional direct rig
-/// float inputs (e.g. per-head `Mouth_Shapes_*` / `Teeth_Shapes_Male` presets).
+/// float inputs (e.g. per-head `Mouth_Shapes_*` / `Teeth_Shapes_Male` presets),
+/// per-part texture remaps (`tex_remap`), and optional non-preset 3-row tint.
 /// Shaped exports go to their own folder, so the cached neutral models stay neutral.
 #[allow(clippy::too_many_arguments)]
 fn export_load_shaped(
@@ -13688,6 +14028,8 @@ fn export_load_shaped(
     (decorations, skin_tone): (&[u32], u32),
     shape: BodyShape,
     extra_rig: &[(String, f32)],
+    tex_remap: &[(u64, u64)],
+    ped_tint: Option<(u32, [u8; 3])>,
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
     // a content-pack part of an outfit is read from its own archive
     let a = &*sixng_core::packparts::archive_of(a, e);
@@ -13771,15 +14113,16 @@ fn export_load_shaped(
                 || (j.contains("d00219c7") && j.contains("\"part_skin\": null"))
                 || (j.contains("295b85a9") && j.contains("\"part_skin\": null") && j.contains("BC1_UNORM\""))
         });
-    // Skin meshes are shared by many characters: baked decorations of an
-    // earlier outfit must not stay in the cached export.
-    let stale_deco = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| j.contains("\"decorations\""));
+    // Skin meshes and tinted/remapped garments are shared by many outfits:
+    // decorations, remaps, or baked tints from an earlier outfit must not stay cached.
+    let stale_deco = std::fs::read_to_string(dir.join("model.json"))
+        .is_ok_and(|j| j.contains("\"decorations\"") || j.contains("\"replaced_by\"") || j.contains("\"palette\""));
     let opts = ExportOptions {
         out: cache.to_path_buf(),
         png: true,
         dds: false,
         raw: false,
-        force: head || shaped || !skins.is_empty() || !decorations.is_empty() || stale_deco || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
+        force: head || shaped || !skins.is_empty() || !decorations.is_empty() || !tex_remap.is_empty() || ped_tint.is_some() || stale_deco || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
         skip_embedded_textures: false,
         lod: export::LodSelection::Default,
         obj: false,
@@ -13787,7 +14130,11 @@ fn export_load_shaped(
         head_skin: HEAD_SKIN.load(std::sync::atomic::Ordering::Relaxed),
         animal_coat,
         paint: None,
-        tex_remap: Default::default(), ped_tints: Default::default(),
+        tex_remap: tex_remap.iter().copied().collect(),
+        ped_tints: ped_tint
+            .and_then(|pt| e.name.as_ref().map(|n| (n.to_ascii_lowercase(), pt)))
+            .into_iter()
+            .collect(),
         part_skins: e.name.as_ref().filter(|_| !skins.is_empty()).map(|n| (n.to_ascii_lowercase(), skins.to_vec())).into_iter().collect(),
         part_decorations: e.name.as_ref().filter(|_| !decorations.is_empty()).map(|n| (n.to_ascii_lowercase(), decorations.to_vec())).into_iter().collect(),
         skin_tone,
@@ -14259,6 +14606,7 @@ mod tests {
                     colour: None,
                     tone: None,
                     mat_map_preset: None,
+                    garment_fur: false,
                 },
                 super::HairPick {
                     slot: "brows".into(),
@@ -14271,6 +14619,7 @@ mod tests {
                     colour: None,
                     tone: None,
                     mat_map_preset: None,
+                    garment_fur: false,
                 },
             ],
             ..Default::default()
@@ -14297,6 +14646,7 @@ mod tests {
             base: "packs.rpf#outfit:cs_ali#look=2".into(),
             fur: None,
             fur_skin: Default::default(),
+            garment_skins: Default::default(),
             look: Some(look),
             hair_bounds: None,
         });
@@ -14364,6 +14714,7 @@ mod tests {
             base: "packs.rpf#outfit:cs_jason#look=0".into(),
             fur: None,
             fur_skin: Default::default(),
+            garment_skins: Default::default(),
             look: Some(look),
             hair_bounds: None,
         });
@@ -14450,6 +14801,7 @@ mod tests {
             colour: None,
             tone: None,
             mat_map_preset: None,
+            garment_fur: false,
         };
         let fallback_empty = super::LookInfo { model: "char_a".into(), current: 0, ..Default::default() };
         let fallback_own = super::LookInfo { model: "char_a".into(), current: 0, hair: vec![pick("hair", "char_a_hair", 5)], ..Default::default() };

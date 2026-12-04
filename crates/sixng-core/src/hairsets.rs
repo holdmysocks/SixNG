@@ -1,10 +1,12 @@
 //! The strand colour set and parameter set each hair / fur asset names.
 //!
-//! An asset's registry record (PSO, struct `20e0f6ed`, type 30) carries
-//! properties as a key with a list of name hashes. Two of them name the
-//! asset's strand sets by the joaat of the set's lower-case name: 960033653
-//! the colour set and 2259149558 the parameter set (the names of the game's
-//! strand tables, `hairtables`). Cached in `<work>/index/hair_asset_sets.json`.
+//! An asset's registry record (PSO, struct `20e0f6ed` — type 30 for hair /
+//! animal fur, and garment/accessory asset types such as 1 and 23 for
+//! clothing-with-fur pieces) carries properties as a key with a list of name
+//! hashes. Two of them name the asset's strand sets by the joaat of the set's
+//! lower-case name: 960033653 the colour set and 2259149558 the parameter set
+//! (the names of the game's strand tables, `hairtables`). Cached in
+//! `<work>/index/hair_asset_sets.json`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,7 +18,7 @@ pub const PROP_COLOUR_SET: u32 = 960_033_653;
 /// Registry property: the asset's strand parameter set.
 pub const PROP_PARAM_SET: u32 = 2_259_149_558;
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 /// The two sets of one asset (0 when the asset names none).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -42,7 +44,7 @@ impl AssetSets {
 /// Build the table from the registries of an archive.
 pub fn build(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry]) -> AssetSets {
     let first = |p: &std::collections::HashMap<u32, Vec<u32>>, k: u32| p.get(&k).and_then(|v| v.first()).copied().unwrap_or(0);
-    let sets = crate::hairlink::registry_props(&a.path, all, &[PROP_COLOUR_SET, PROP_PARAM_SET])
+    let sets = crate::hairlink::registry_props_any(&a.path, all, &[PROP_COLOUR_SET, PROP_PARAM_SET])
         .into_iter()
         .map(|(g, p)| (format!("{g:016x}"), Sets { colour: first(&p, PROP_COLOUR_SET), param: first(&p, PROP_PARAM_SET) }))
         .filter(|(_, s)| s.colour != 0 || s.param != 0)

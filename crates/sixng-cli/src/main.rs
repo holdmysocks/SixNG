@@ -2853,6 +2853,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             for p in look_parts.iter().map(|(_, p)| p).chain(&hide_parts) {
                 let key = hide_twins.get(&p.drawable).unwrap_or(&p.drawable);
+                // outfit texture remaps (e.g. costume tint-mask swaps and normal remaps);
+                // explicit `--tex-remap` overrides added above keep precedence via `or_insert`.
+                for (from, to) in &p.tex_remap {
+                    if let (Ok(k), Ok(v)) = (u64::from_str_radix(from, 16), u64::from_str_radix(to, 16)) {
+                        eo.tex_remap.entry(k).or_insert(v);
+                    }
+                }
                 // a head's face, a body item's painted skin, or a non-preset
                 // MUV accessory's wardrobe Asset textures (e.g. bracelets/jewellery)
                 let skin_part = matches!(p.slot.as_str(), "head" | "body upper" | "body lower") || sixng_core::pedlook::is_skin_insert(&p.slot);
@@ -3068,8 +3075,16 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     }
                     // body-shape / pose skinning transforms of the model's bones, placed on each hair node
                     let joint_skins = model.as_deref().map(sixng_core::hairexport::glb_joint_skins).unwrap_or_default();
+                    let glb_dir = first_glb.parent();
                     // animal fur blends strand colour tables with the animal's baked skin colours
-                    let skin_tint = if animal { model.as_deref().and_then(sixng_core::hairexport::SkinTint::from_glb) } else { None };
+                    let skin_tint = if animal {
+                        model.as_deref().and_then(|b| sixng_core::hairexport::SkinTint::from_glb_in(b, glb_dir, None))
+                    } else {
+                        None
+                    };
+                    // per-garment baked/tinted albedo sampler for clothing-with-fur drawables
+                    let mut garment_tints: std::collections::HashMap<String, Option<sixng_core::hairexport::SkinTint>> =
+                        std::collections::HashMap::new();
                     // a hat of the outfit: the scalp hair is pressed under it, as in the viewer
                     let hats: Vec<String> = outfit_of.map(|of| of.parts.iter().filter(|p| p.slot == "hat").map(|p| p.drawable.to_ascii_lowercase()).collect()).unwrap_or_default();
                     let hat = model.as_deref().and_then(|b| sixng_core::hairexport::hat_shell(b, &hats));
@@ -3108,8 +3123,12 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 })
                                 .is_some_and(|hc| hc.conform_groom(&mut g));
                             let mut bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
+                            let is_strand_part = !animal
+                                && outfit_of.is_some_and(|of| {
+                                    of.parts.iter().any(|p| p.strands && p.slot == *slot)
+                                });
                             let is_head_hair = matches!(slot.to_ascii_lowercase().as_str(), "hair" | "brows" | "lashes" | "beard")
-                                || bones.iter().any(|b| b.to_ascii_lowercase().ends_with("_head"));
+                                || (bones.len() == 1 && bones[0].to_ascii_lowercase().ends_with("_head"));
                             if matches!(rig_mode, sixng_core::outfit::RigMode::Simple | sixng_core::outfit::RigMode::BakedHelpers) && is_head_hair {
                                 // Simple / BakedHelpers strip BM_Head (baking head-scale delta) and keep SKEL_Head;
                                 // attach head/facial hair to SKEL_Head so Blender and glTF viewers track head posing.
@@ -3121,29 +3140,55 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 ex["head_conformed"] = json!(true);
                             }
                             let uv_set = sixng_core::hairexport::tag_uv_set(&g, head.as_ref(), &mut ex);
-                            let (colour, pset, params) = if animal {
-                                sixng_core::hairexport::animal_fur_sets(asset_sets, placeholder, tables.as_ref())
-                            } else {
+                            let (colour, pset, params, garment_surface_tint) = if animal {
+                                let (c, ps, pr) = sixng_core::hairexport::animal_fur_sets(asset_sets, placeholder, tables.as_ref());
+                                (c, ps, pr, false)
+                            } else if is_strand_part {
                                 let colour = outfit_of.and_then(|of| sixng_core::hairexport::slot_colour(of, slot, tables.as_ref(), presets.as_ref()));
                                 let guid = outfit_of.and_then(|of| of.parts.iter().find(|p| p.strands && p.slot == *slot)).and_then(|p| p.guid.as_deref());
                                 let pset = sixng_core::hairexport::slot_param_set(asset_sets, guid, slot);
                                 let params = pset.and_then(|n| tables.as_ref()?.param_set(n));
-                                (colour, pset, params)
+                                (colour, pset, params, false)
+                            } else {
+                                let guid = outfit_of
+                                    .and_then(|of| {
+                                        of.parts
+                                            .iter()
+                                            .find(|p| p.drawable.eq_ignore_ascii_case(placeholder) || p.slot == *slot)
+                                    })
+                                    .and_then(|p| p.guid.as_deref());
+                                sixng_core::hairexport::garment_fur_sets(asset_sets, guid, placeholder, tables.as_ref())
+                            };
+                            let active_skin_tint: Option<&sixng_core::hairexport::SkinTint> = if animal {
+                                skin_tint.as_ref()
+                            } else if garment_surface_tint {
+                                garment_tints
+                                    .entry(placeholder.to_ascii_lowercase())
+                                    .or_insert_with(|| {
+                                        model.as_deref().and_then(|b| {
+                                            sixng_core::hairexport::SkinTint::from_glb_in(b, glb_dir, Some(placeholder))
+                                                .or_else(|| sixng_core::hairexport::SkinTint::from_glb_in(b, glb_dir, None))
+                                        })
+                                    })
+                                    .as_ref()
+                            } else {
+                                None
                             };
                             if hat.is_some() && slot == "hair" {
                                 ex["under_hat"] = json!(hats);
                             }
                             if let Some((c, set)) = &colour {
                                 ex["colour_set"] = json!(format!("{set:08x}"));
-                                ex["colour_source"] = json!(match (c, skin_tint.is_some()) {
-                                    (sixng_core::hairexport::HairColour::Set(_), true) => "strand tables + skin tint",
+                                ex["colour_source"] = json!(match (c, active_skin_tint.is_some()) {
+                                    (sixng_core::hairexport::HairColour::Set(_), true) if animal => "strand tables + skin tint",
+                                    (sixng_core::hairexport::HairColour::Set(_), true) => "strand tables + garment albedo",
                                     (sixng_core::hairexport::HairColour::Set(_), false) => "strand tables",
                                     (sixng_core::hairexport::HairColour::Presets(_), _) => "item presets",
                                 });
-                            } else if skin_tint.is_some() {
-                                ex["colour_source"] = json!("animal skin");
+                            } else if active_skin_tint.is_some() {
+                                ex["colour_source"] = json!(if animal { "animal skin" } else { "garment albedo" });
                             }
-                            if animal {
+                            if animal || active_skin_tint.is_some() {
                                 ex["tint_weight"] = json!(g.tint_weight);
                             }
                             if let (Some(n), Some(_)) = (pset, params) {
@@ -3179,7 +3224,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 &name,
                                 &o,
                                 colour.as_ref().map(|c| &c.0),
-                                skin_tint.as_ref(),
+                                active_skin_tint,
                                 params,
                                 colliders.as_ref().map(|c| &c.0),
                                 hat.as_ref().filter(|_| slot == "hair"),
