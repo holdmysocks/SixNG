@@ -26,6 +26,7 @@ pub mod navmesh;
 pub mod occluders;
 pub mod lights;
 pub mod partskin;
+pub mod clothskin;
 pub mod pedtint;
 pub mod paths;
 pub mod popzones;
