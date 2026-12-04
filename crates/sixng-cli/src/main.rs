@@ -1785,11 +1785,13 @@ enum Cmd {
         /// head diffuse texture (same effect as `SIXNG_NO_UNDER=1`).
         #[arg(long)]
         no_hair_under: bool,
-        /// Target skeleton mode: `native` (full RAGE skeleton) or `simple`
-        /// (clean ~68-bone `SKEL_*` humanoid rig with active body-shape /
-        /// `BM_*` / `GM_*` baked into rest-pose geometry and helper weights
-        /// merged onto their nearest `SKEL_*` parent — ideal for Blender
-        /// Rigify, Mixamo, Unity Humanoid, and Unreal).
+        /// Target skeleton mode: `native` (full RAGE skeleton), `helpers`
+        /// (bakes active body-shape / `BM_*` / `GM_*` into rest-pose geometry
+        /// with unit-scale binds while preserving helper/corrective bones such
+        /// as `MH_*`, `RB_*`, `PH_*`, `FACIAL_*`, `FB_*` and up to 8 weights),
+        /// or `simple` (clean ~68-bone `SKEL_*` humanoid rig with helper
+        /// weights merged onto their nearest `SKEL_*` parent — ideal for
+        /// Blender Rigify, Mixamo, Unity Humanoid, and Unreal).
         #[arg(long, default_value = "native")]
         rig: String,
         /// Also export worn garments' retail `phVerletCloth` soft-body meshes
@@ -1836,6 +1838,20 @@ enum Cmd {
         /// Archive holding the parts.
         #[arg(long, default_value = "packs")]
         archive: String,
+    },
+    /// Reverse lookup: list every ped model (named characters and unnamed
+    /// `ped_0x<hash>` models) whose wardrobe uses a given clothing/head
+    /// drawable, `.ttpf` 64-bit texture hash, or strand hair groom offset.
+    PedUsers {
+        /// Clothing, accessory, head, or hair-placeholder drawable name.
+        #[arg(long)]
+        drawable: Option<String>,
+        /// 64-bit `.ttpf` texture hash (16 hex digits, optional `0x` prefix).
+        #[arg(long)]
+        texture: Option<String>,
+        /// Strand hair groom offset in `packs.rpf` (hex, optional `0x` or `packs.rpf@` prefix).
+        #[arg(long)]
+        groom: Option<String>,
     },
     /// Characters and animals that `outfit` can assemble: named characters
     /// (outfit prefixes such as cs_ali, sc_slow_demon) and animal roots
@@ -3094,9 +3110,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             let mut bones = cat.iter().find(|c| c.off == *off).map(|c| c.bones.clone()).unwrap_or_default();
                             let is_head_hair = matches!(slot.to_ascii_lowercase().as_str(), "hair" | "brows" | "lashes" | "beard")
                                 || bones.iter().any(|b| b.to_ascii_lowercase().ends_with("_head"));
-                            if rig_mode == sixng_core::outfit::RigMode::Simple && is_head_hair {
-                                // Simple rig strips BM_Head and keeps SKEL_Head; attach head/facial
-                                // hair to SKEL_Head so Blender and glTF viewers track head posing.
+                            if matches!(rig_mode, sixng_core::outfit::RigMode::Simple | sixng_core::outfit::RigMode::BakedHelpers) && is_head_hair {
+                                // Simple / BakedHelpers strip BM_Head (baking head-scale delta) and keep SKEL_Head;
+                                // attach head/facial hair to SKEL_Head so Blender and glTF viewers track head posing.
                                 bones = vec!["SKEL_Head".to_string()];
                             }
                             let name = format!("{}_{off:x}", slot.replace(' ', "_"));
@@ -3334,6 +3350,39 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let set = sixng_core::pedset::of(&ws.game, &a, &ix, model).map_err(|e| anyhow!(e))?;
             let file = write(&set)?;
             out.print(&json!({"ok": true, "file": file, "set": set}));
+        }
+        Cmd::PedUsers { drawable, texture, groom } => {
+            let modes = drawable.is_some() as u8 + texture.is_some() as u8 + groom.is_some() as u8;
+            if modes != 1 {
+                bail!("pass exactly one of --drawable <name>, --texture <hex64>, or --groom <hex_off>");
+            }
+            let (kind, query, peds) = if let Some(dr) = drawable {
+                let v = sixng_core::pedlook::peds_using_drawable(&ws.game, dr).map_err(|e| anyhow!(e))?;
+                ("drawable", dr.clone(), v)
+            } else if let Some(tx) = texture {
+                let raw = tx.trim().trim_start_matches("0x").trim_start_matches("0X");
+                let h = u64::from_str_radix(raw, 16).map_err(|_| anyhow!("invalid 64-bit hex texture hash {tx:?}"))?;
+                let v = sixng_core::pedlook::peds_using_texture(&ws.game, h).map_err(|e| anyhow!(e))?;
+                ("texture", format!("{h:016x}"), v)
+            } else {
+                let gr = groom.as_deref().unwrap();
+                let raw = gr.trim().rsplit_once('@').map_or(gr.trim(), |(_, off)| off);
+                let raw = raw.trim_start_matches("0x").trim_start_matches("0X");
+                let off = u64::from_str_radix(raw, 16).map_err(|_| anyhow!("invalid hex groom offset {gr:?}"))?;
+                let v = sixng_core::pedlook::peds_using_groom(&ws.game, off).map_err(|e| anyhow!(e))?;
+                ("groom", format!("{off:x}"), v)
+            };
+            let named_count = peds.iter().filter(|p| p.named).count();
+            let unnamed_count = peds.len() - named_count;
+            out.print(&json!({
+                "ok": true,
+                "kind": kind,
+                "query": query,
+                "count": peds.len(),
+                "named_count": named_count,
+                "unnamed_count": unnamed_count,
+                "peds": peds,
+            }));
         }
         Cmd::Characters { name, kind, archive } => {
             let a = ws.resolve(archive)?;

@@ -1513,6 +1513,364 @@ pub fn model_hash(model: &str) -> u32 {
     m.strip_prefix("0x").filter(|x| x.len() <= 8).and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or_else(|| joaat(model))
 }
 
+/// One ped model (named character or unnamed `ped_0x<hash>`) that uses a
+/// clothing drawable, texture, or strand hair groom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PedUser {
+    /// Model name (e.g. `cs_ali`) or `ped_0x<hash>` when unnamed.
+    pub name: String,
+    /// 8-digit lowercase hex joaat hash of the ped model.
+    pub hash: String,
+    /// True when `name` is a known model name (false for `ped_0x<hash>`).
+    pub named: bool,
+    /// Character display name as the game shows it, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    /// Wardrobe resource offset (`packs.rpf`) that owns the model.
+    pub resource: u64,
+}
+
+const PED_USAGE_VERSION: u32 = 1;
+
+/// Reverse lookup index mapping every 64-bit drawable / wardrobe-item asset ID
+/// (`meta7a::asset_id`) found in a wardrobe `0x7a` resource to the sorted
+/// wardrobe resource offsets (`packs.rpf`) that reference it. Built once from
+/// `packs.rpf` (~2 seconds) and cached as `<work>/index/ped_usage.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PedUsageIndex {
+    version: u32,
+    /// 64-bit asset_id / GUID -> sorted wardrobe resource offsets (`packs.rpf`)
+    by_asset_id: HashMap<u64, Vec<u64>>,
+    /// lowercase drawable name -> sorted extra GUIDs from `asset_drawables_v2.json`
+    /// whose items resolved to that drawable when GUID != `asset_id(drawable)`.
+    #[serde(default)]
+    drawable_guids: HashMap<String, Vec<u64>>,
+}
+
+struct ReverseState {
+    /// wardrobe resource offset -> sorted ped model hashes (`Models::by_model`)
+    by_resource: HashMap<u64, Vec<u32>>,
+    usage: PedUsageIndex,
+    /// groom offset (densest, LOD chain, or shared) -> `(asset_guid, placeholder_lower)`
+    groom_to_assets: HashMap<u64, Vec<(u64, String)>>,
+}
+
+fn normalize_drawable_query(name: &str) -> String {
+    let s = name.trim();
+    let s = s.rsplit_once('#').map_or(s, |(_, tail)| tail);
+    let s = s.rsplit_once('/').map_or(s, |(_, tail)| tail);
+    let s = s.rsplit_once('\\').map_or(s, |(_, tail)| tail);
+    let mut low = s.to_ascii_lowercase();
+    if let Some(stripped) = low.strip_suffix(".dr") {
+        low = stripped.to_string();
+    }
+    low
+}
+
+fn build_ped_usage(packs: &Path, ix: &ArchiveIndex, work: &Path, owned_resources: &HashSet<u64>) -> PedUsageIndex {
+    let mut targets: HashSet<u64> = HashSet::new();
+    for e in &ix.entries {
+        if e.rtype.as_deref() != Some("dr") {
+            continue;
+        }
+        let Some(n) = e.name.as_deref() else { continue };
+        let low = n.to_ascii_lowercase();
+        targets.insert(crate::meta7a::asset_id(&low));
+    }
+    let mut drawable_guids: HashMap<String, Vec<u64>> = HashMap::new();
+    let ad_path = work.join("index").join("asset_drawables_v2.json");
+    if let Ok(b) = std::fs::read(&ad_path) {
+        if let Ok(ad) = serde_json::from_slice::<AssetDrawables>(&b) {
+            // Only index unambiguous 1:1 GUID -> drawable entries. Multi-drawable
+            // GUIDs (such as shared body/head slot GUIDs spanning hundreds of
+            // heads) would attribute every ped in that slot to a single drawable.
+            for (guid_hex, list) in &ad.by_guid {
+                if list.len() != 1 {
+                    continue;
+                }
+                let Ok(guid) = u64::from_str_radix(guid_hex, 16) else { continue };
+                if guid == 0 {
+                    continue;
+                }
+                targets.insert(guid);
+                let low = list[0].0.to_ascii_lowercase();
+                if crate::meta7a::asset_id(&low) != guid {
+                    let v = drawable_guids.entry(low).or_default();
+                    if !v.contains(&guid) {
+                        v.push(guid);
+                    }
+                }
+            }
+        }
+    }
+    for v in drawable_guids.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    let hl_path = work.join("index").join("hair_links.json");
+    if let Ok(b) = std::fs::read(&hl_path) {
+        if let Ok(hl) = serde_json::from_slice::<crate::hairlink::HairLinks>(&b) {
+            for guid_hex in hl.links.keys() {
+                if let Some(g) = u64::from_str_radix(guid_hex, 16).ok().filter(|&x| x != 0) {
+                    targets.insert(g);
+                }
+            }
+        }
+    }
+
+    let pairs: Vec<(u64, u64)> = ix
+        .entries
+        .par_iter()
+        .filter(|e| e.sub == "7a" && (owned_resources.is_empty() || owned_resources.contains(&e.off)))
+        .flat_map_iter(|e| {
+            let mut hit = Vec::new();
+            let Ok(r) = Resource::load_meta(packs, e) else { return hit };
+            let Some(m) = Meta::parse(&r) else { return hit };
+            if m.objects(VARIATION).is_empty() {
+                return hit;
+            }
+            for c in r.sys.chunks_exact(8).chain(r.gfx.chunks_exact(8)) {
+                let h = u64::from_le_bytes(c.try_into().unwrap());
+                if targets.contains(&h) {
+                    hit.push((h, e.off));
+                }
+            }
+            hit.sort_unstable();
+            hit.dedup();
+            hit
+        })
+        .collect();
+
+    let mut by_asset_id: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (h, off) in pairs {
+        by_asset_id.entry(h).or_default().push(off);
+    }
+    for v in by_asset_id.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    PedUsageIndex { version: PED_USAGE_VERSION, by_asset_id, drawable_guids }
+}
+
+fn load_groom_asset_map(work: &Path) -> HashMap<u64, Vec<(u64, String)>> {
+    let mut map: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
+    let hl_path = work.join("index").join("hair_links.json");
+    let Ok(b) = std::fs::read(&hl_path) else { return map };
+    let Ok(hl) = serde_json::from_slice::<crate::hairlink::HairLinks>(&b) else { return map };
+    for (guid_hex, links) in &hl.links {
+        let guid = u64::from_str_radix(guid_hex, 16).unwrap_or(0);
+        for link in links {
+            let ph = link.placeholder.to_ascii_lowercase();
+            let mut offs: Vec<u64> = Vec::new();
+            offs.extend(&link.grooms);
+            for ch in &link.chains {
+                offs.extend(ch);
+            }
+            offs.extend(&link.shared);
+            offs.sort_unstable();
+            offs.dedup();
+            for off in offs {
+                let v = map.entry(off).or_default();
+                if !v.iter().any(|(g, p)| *g == guid && *p == ph) {
+                    v.push((guid, ph.clone()));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn reverse_state(game_root: &Path) -> Result<&'static ReverseState, String> {
+    static T: crate::names::WorkCache<ReverseState> = crate::names::WorkCache::new();
+    T.get_or_try_init(|| {
+        let m = models(game_root)?;
+        let work = crate::names::work_dir().ok_or("no work directory")?;
+        let mut by_resource: HashMap<u64, Vec<u32>> = HashMap::new();
+        for (&model_hash, row) in &m.by_model {
+            by_resource.entry(row.resource).or_default().push(model_hash);
+        }
+        for v in by_resource.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        let owned: HashSet<u64> = by_resource.keys().copied().collect();
+        let cache = work.join("index").join("ped_usage.json");
+        let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
+        let adp = work.join("index").join("asset_drawables_v2.json");
+        let hlp = work.join("index").join("hair_links.json");
+        let stamp = |p: &Path| std::fs::metadata(p).and_then(|md| md.modified()).ok();
+        let usage = if let Ok(b) = std::fs::read(&cache) {
+            if let Ok(u) = serde_json::from_slice::<PedUsageIndex>(&b) {
+                if u.version == PED_USAGE_VERSION && stamp(&cache) >= stamp(&ixp) && stamp(&cache) >= stamp(&adp) && stamp(&cache) >= stamp(&hlp) {
+                    Some(u)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let usage = match usage {
+            Some(u) => u,
+            None => {
+                let ix = crate::scan::load_index(&ixp).map_err(|e| format!("packs.rpf index ({}): {e}; index packs.rpf first", ixp.display()))?;
+                let u = build_ped_usage(&game_root.join("packs.rpf"), &ix, &work, &owned);
+                if let Ok(b) = serde_json::to_vec(&u) {
+                    let _ = crate::atomic::write(&cache, b);
+                }
+                u
+            }
+        };
+        let groom_to_assets = load_groom_asset_map(&work);
+        Ok(ReverseState { by_resource, usage, groom_to_assets })
+    })
+}
+
+/// Pure helper mapping wardrobe resource offsets to sorted, deduplicated
+/// [`PedUser`] records (named models first alphabetically, then unnamed
+/// `ped_0x<hash>` models by hash).
+fn resolve_ped_users(by_resource: &HashMap<u64, Vec<u32>>, names: Option<&ModelNames>, resources: &[u64]) -> Vec<PedUser> {
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut out: Vec<PedUser> = Vec::new();
+    for &res in resources {
+        let Some(models) = by_resource.get(&res) else { continue };
+        for &h in models {
+            if !seen.insert(h) {
+                continue;
+            }
+            let known = names.and_then(|n| n.names.get(&h));
+            let display = names.and_then(|n| n.display.get(&h)).cloned();
+            out.push(PedUser {
+                name: known.cloned().unwrap_or_else(|| format!("ped_0x{h:08x}")),
+                hash: format!("{h:08x}"),
+                named: known.is_some(),
+                display,
+                resource: res,
+            });
+        }
+    }
+    out.sort_by(|a, b| (!a.named, &a.name, &a.hash).cmp(&(!b.named, &b.name, &b.hash)));
+    out
+}
+
+fn collect_drawable_resources(m: &Models, usage: &PedUsageIndex, drawable_name: &str, out: &mut Vec<u64>) {
+    let low = normalize_drawable_query(drawable_name);
+    if low.is_empty() {
+        return;
+    }
+    let aid = crate::meta7a::asset_id(&low);
+    if let Some(v) = usage.by_asset_id.get(&aid) {
+        out.extend(v);
+    }
+    if !low.ends_with("_full") {
+        let full_id = crate::meta7a::asset_id(&format!("{low}_full"));
+        if let Some(v) = usage.by_asset_id.get(&full_id) {
+            out.extend(v);
+        }
+    }
+    if let Some(guids) = usage.drawable_guids.get(&low) {
+        for &g in guids {
+            if let Some(v) = usage.by_asset_id.get(&g) {
+                out.extend(v);
+            }
+        }
+    }
+    if let Some(v) = m.parts.get(&aid) {
+        out.extend(v);
+    }
+    if let Some(v) = m.heads.get(&joaat(&low)) {
+        out.extend(v);
+    }
+    if let Some(base) = low.strip_suffix("_full") {
+        if let Some(v) = m.heads.get(&joaat(base)) {
+            out.extend(v);
+        }
+    }
+}
+
+/// Resolve a slice of `packs.rpf` wardrobe resource offsets to every ped model
+/// (both named characters and unnamed `ped_0x<hash>` models) that owns one.
+pub fn peds_for_wardrobe_resources(game_root: &Path, resources: &[u64]) -> Result<Vec<PedUser>, String> {
+    let rev = reverse_state(game_root)?;
+    let names = model_names(game_root).ok();
+    Ok(resolve_ped_users(&rev.by_resource, names, resources))
+}
+
+/// Every ped model (named and unnamed `ped_0x<hash>`) whose wardrobe uses a
+/// given clothing, accessory, head, or hair placeholder drawable name.
+pub fn peds_using_drawable(game_root: &Path, drawable_name: &str) -> Result<Vec<PedUser>, String> {
+    let m = models(game_root)?;
+    let rev = reverse_state(game_root)?;
+    let mut resources: Vec<u64> = Vec::new();
+    collect_drawable_resources(m, &rev.usage, drawable_name, &mut resources);
+    resources.sort_unstable();
+    resources.dedup();
+    let names = model_names(game_root).ok();
+    Ok(resolve_ped_users(&rev.by_resource, names, &resources))
+}
+
+/// Every ped model (named and unnamed `ped_0x<hash>`) that uses a given 64-bit
+/// `.ttpf` texture hash — checking both direct wardrobe-item texture references
+/// (`wardrobe_textures.json`: skin, eyes, wardrobe overrides) and drawable-bound
+/// materials (`texture_users.jsonl.gz` -> drawable -> wardrobe).
+pub fn peds_using_texture(game_root: &Path, texture_hash: u64) -> Result<Vec<PedUser>, String> {
+    let m = models(game_root)?;
+    let rev = reverse_state(game_root)?;
+    let mut resources: Vec<u64> = Vec::new();
+    if let Ok(wt) = wardrobe_textures(game_root) {
+        if let Some(list) = wt.by_texture.get(&texture_hash) {
+            resources.extend(list.iter().map(|&(off, _)| off));
+        }
+    }
+    if let Some(work) = crate::names::work_dir() {
+        if let Ok(tu) = tex_users(&work) {
+            let mut seen_models: HashSet<u32> = HashSet::new();
+            for mat_idx in tu.users(texture_hash) {
+                for &mo in &tu.material_models[mat_idx as usize] {
+                    if !seen_models.insert(mo) {
+                        continue;
+                    }
+                    let (id, name) = &tu.models[mo as usize];
+                    if id.starts_with("packs.rpf@") && !name.is_empty() {
+                        collect_drawable_resources(m, &rev.usage, name, &mut resources);
+                    }
+                }
+            }
+        }
+    }
+    resources.sort_unstable();
+    resources.dedup();
+    let names = model_names(game_root).ok();
+    Ok(resolve_ped_users(&rev.by_resource, names, &resources))
+}
+
+/// Every ped model (named and unnamed `ped_0x<hash>`) whose wardrobe uses a
+/// given strand hair/beard/brow/body-hair groom resource offset (`packs.rpf`),
+/// matching densest pieces, LOD chains, and shared pieces via `hair_links.json`.
+pub fn peds_using_groom(game_root: &Path, groom_off: u64) -> Result<Vec<PedUser>, String> {
+    let m = models(game_root)?;
+    let rev = reverse_state(game_root)?;
+    let mut resources: Vec<u64> = Vec::new();
+    if let Some(assets) = rev.groom_to_assets.get(&groom_off) {
+        for (guid, placeholder) in assets {
+            if *guid != 0 {
+                if let Some(v) = rev.usage.by_asset_id.get(guid) {
+                    resources.extend(v);
+                }
+            }
+            if !placeholder.is_empty() {
+                collect_drawable_resources(m, &rev.usage, placeholder, &mut resources);
+            }
+        }
+    }
+    resources.sort_unstable();
+    resources.dedup();
+    let names = model_names(game_root).ok();
+    Ok(resolve_ped_users(&rev.by_resource, names, &resources))
+}
+
 /// Textures the wardrobe data names: store hash -> (wardrobe resource, head
 /// drawable hash or 0). Ped skin has no texture bound in its drawables: a
 /// head's face, the body's normal, detail and mask maps and the eyes'
@@ -3884,5 +4242,43 @@ mod tests {
         assert!(!should_prefer_base_head(true, false, false));
         // Non-display-name variants (e.g. `hc_cs_*` / `u_*`) keep their own variant head.
         assert!(!should_prefer_base_head(false, true, false));
+    }
+
+    #[test]
+    fn reverse_ped_usage_resolves_named_unnamed_and_drawable_variants() {
+        assert_eq!(normalize_drawable_query("packs.rpf#Jacket_FR1_000_Full.dr"), "jacket_fr1_000_full");
+        assert_eq!(normalize_drawable_query("dir/Boots_001"), "boots_001");
+
+        let mut by_resource: HashMap<u64, Vec<u32>> = HashMap::new();
+        by_resource.insert(0x1000, vec![0xaaaa_1111, 0xbbbb_2222]);
+        by_resource.insert(0x2000, vec![0xcccc_3333]);
+        let mut mn = ModelNames::default();
+        mn.names.insert(0xbbbb_2222, "cs_beta".into());
+        mn.display.insert(0xbbbb_2222, "Beta".into());
+        mn.names.insert(0xcccc_3333, "cs_alpha".into());
+
+        // Named models sort first alphabetically, then unnamed `ped_0x<hash>` models.
+        let users = resolve_ped_users(&by_resource, Some(&mn), &[0x1000, 0x2000, 0x1000]);
+        assert_eq!(users.len(), 3);
+        assert_eq!(users[0].name, "cs_alpha");
+        assert!(users[0].named);
+        assert_eq!(users[1].name, "cs_beta");
+        assert_eq!(users[1].display.as_deref(), Some("Beta"));
+        assert_eq!(users[2].name, "ped_0xaaaa1111");
+        assert!(!users[2].named);
+        assert_eq!(users[2].resource, 0x1000);
+
+        // collect_drawable_resources matches by asset_id, `_full` suffix, extra GUIDs, and heads tag.
+        let mut usage = PedUsageIndex::default();
+        usage.by_asset_id.insert(crate::meta7a::asset_id("jacket_fr1_000_full"), vec![0x1000]);
+        usage.by_asset_id.insert(0xdead_beef_cafe_0001, vec![0x2000]);
+        usage.drawable_guids.insert("jacket_fr1_000_full".into(), vec![0xdead_beef_cafe_0001]);
+        let mut m = Models { version: CACHE_VERSION, by_model: BTreeMap::new(), heads: BTreeMap::new(), aliases: BTreeMap::new(), parts: BTreeMap::new() };
+        m.heads.insert(joaat("jacket_fr1_000"), vec![0x3000]);
+        let mut res = Vec::new();
+        collect_drawable_resources(&m, &usage, "jacket_fr1_000_full", &mut res);
+        res.sort_unstable();
+        res.dedup();
+        assert_eq!(res, vec![0x1000, 0x2000, 0x3000]);
     }
 }
