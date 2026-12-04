@@ -2861,6 +2861,11 @@ impl ModelView {
                                 let tint_mul = |s: usize| if skin.is_empty() { [255u8; 3] } else { blend(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8) };
                                 g.coat_glb_ramped(&name, &coat, w, &|s, f| match cs { Some(cs) => lin8(cs[var(s)].at(f), tint_mul(s)), None => { let c = blend(s); [c[0], c[1], c[2], 255] } }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
                             }
+                            // clothing-with-fur without strand tables (e.g. non-TOC installs):
+                            // still sample the tinted garment texture by root_uv directly
+                            (_, None) if groom_garment.contains_key(&off) && garment_surf.is_some() => {
+                                g.coat_glb_with(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, serde_json::json!({}))
+                            }
                             _ => g.coat_glb(&name, &coat, w, &cols, serde_json::json!({})),
                         };
                         built_coat = Some(coat);

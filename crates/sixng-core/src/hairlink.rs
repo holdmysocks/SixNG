@@ -76,7 +76,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 const ITEM: u32 = 0xf795_e8ba;
 const TAG_PLACEHOLDER: u32 = 0x023e_5a2f;
 const STATE_BASE: u32 = 0x44e2_1c90;
@@ -1117,9 +1117,20 @@ pub fn build_inferred(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::s
             slots[i].cands.push(Candidate { guid: *g, new: new.clone(), length, side });
         }
     }
+    // Discover clothing-with-fur drawables before the HMM walk so the walk
+    // allows free gaps where non-STRAND garment grooms sit in archive order
+    // (just like `"cr"` for animals), preventing adjacent hair slots from
+    // being pulled onto belt/costume/glove/mask/shoe grooms.
+    let asset_sets = crate::hairsets::get(work, a, all);
+    let garment_drawables = discover_garment_drawables(all, &table, asset_sets);
     // the animals lie between the last name before "cr" and the first after
     if let Some(i) = phs.iter().rposition(|p| p.name.as_str() < "cr") {
         slots[i].free = true;
+    }
+    for name in garment_drawables.keys() {
+        if let Some(i) = phs.iter().rposition(|p| p.name.as_str() < name.as_str()) {
+            slots[i].free = true;
+        }
     }
     // shapes of the pieces
     let by_off: HashMap<u64, &crate::scan::Entry> = all.iter().map(|e| (e.off, e)).collect();
@@ -1201,6 +1212,7 @@ pub fn build_inferred(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::s
             });
         }
     }
+    infer_garment_links(a, &garment_drawables, &cat, &pcs, &table, &slots, &placed, &by_off, &mut links);
     for v in links.values_mut() {
         v.sort_by(|x, y| y.confidence.total_cmp(&x.confidence));
     }
@@ -1211,6 +1223,623 @@ pub fn build_inferred(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::s
         note: "Inferred from name words, archive order, piece counts and geometry; not the stored link. confidence = model posterior of this asset on exactly these pieces. Under 0.5 treat the grooms as a guess; rivals > 0 = assets of the same words that could not be told apart.".into(),
         links,
     })
+}
+
+/// Group catalog grooms in `slice` into LOD chains (densest first) when the
+/// table of contents is unavailable: a groom attaches to the most recent piece
+/// with identical bones, matching root box (within 2 mm), and fewer strands.
+fn group_garment_pieces(slice: &[GroomInfo], skip: &HashSet<u64>) -> Vec<(Vec<u64>, Vec<String>, [[f32; 3]; 2], u32)> {
+    let close = |a: &[[f32; 3]; 2], b: &[[f32; 3]; 2]| {
+        (0..3).all(|k| (a[0][k] - b[0][k]).abs() < 0.002 && (a[1][k] - b[1][k]).abs() < 0.002)
+    };
+    // (lods, bones, root_box, last_strands)
+    let mut out: Vec<(Vec<u64>, Vec<String>, [[f32; 3]; 2], u32)> = Vec::new();
+    for g in slice {
+        if skip.contains(&g.off) {
+            continue;
+        }
+        if let Some(p) = out
+            .iter_mut()
+            .rev()
+            .find(|p| p.1 == g.bones && close(&p.2, &g.root_box) && g.strands < p.3)
+        {
+            p.0.push(g.off);
+            p.3 = g.strands;
+        } else {
+            out.push((vec![g.off], g.bones.clone(), g.root_box, g.strands));
+        }
+    }
+    out
+}
+
+/// Discover all non-animal, non-STRAND drawables whose name GUID is listed in
+/// both the groom piece table and the strand asset sets (`hairsets`), picking
+/// the highest-LOD (largest) archive entry per lowercase name. Requiring a
+/// strand colour/parameter set filters out hats, helmets, hoodies, and wraps
+/// whose piece-table entries are non-groom physics resources.
+fn discover_garment_drawables<'a>(
+    all: &'a [crate::scan::Entry],
+    table: &HashMap<u64, Vec<u64>>,
+    asset_sets: &crate::hairsets::AssetSets,
+) -> BTreeMap<String, &'a crate::scan::Entry> {
+    let mut best: BTreeMap<String, &'a crate::scan::Entry> = BTreeMap::new();
+    for e in all.iter().filter(|e| e.rtype.as_deref() == Some("dr")) {
+        let Some(raw) = e.name.as_deref() else { continue };
+        let name = raw.to_ascii_lowercase();
+        if name.starts_with("cr")
+            || placeholder(&name).is_some()
+            || ["hair", "beard", "mustache", "brows", "lashes"].iter().any(|k| name.contains(k))
+        {
+            continue;
+        }
+        let guid = crate::meta7a::asset_id(&name);
+        if !table.get(&guid).is_some_and(|v| !v.is_empty()) || asset_sets.of(guid).is_none() {
+            continue;
+        }
+        best.entry(name)
+            .and_modify(|cur| {
+                if e.usize > cur.usize {
+                    *cur = e;
+                }
+            })
+            .or_insert(e);
+    }
+    best
+}
+
+/// Sampled RAGE-space surface points, bounding box, and skeleton bone names of
+/// a drawable, used to fit clothing-with-fur groom roots when the TOC cannot
+/// be read.
+fn drawable_surface(archive: &Path, entry: &crate::scan::Entry) -> Option<(Vec<[f32; 3]>, [[f32; 3]; 2], HashSet<String>)> {
+    let r = Resource::load(archive, entry).ok()?;
+    let bufs = crate::drawable::find_buffers(&r);
+    let geoms = crate::drawable::find_geometries(&r, &bufs);
+    let slice = |i: usize| {
+        let b = &bufs[i];
+        let end = (b.gfx_off + b.bytes).min(r.gfx.len() as u64) as usize;
+        &r.gfx[(b.gfx_off as usize).min(end)..end]
+    };
+    let mut pts: Vec<[f32; 3]> = Vec::new();
+    for g in &geoms {
+        let Some(h) = bufs.get(g.vertex_buffer).and_then(|b| b.mesh_blob.as_ref()) else { continue };
+        let m = crate::drawable::decode_mesh(slice(g.vertex_buffer), h, slice(g.index_buffer));
+        if m.positions.is_empty() {
+            continue;
+        }
+        pts.extend(crate::furlink::skin_points(&m.positions, &m.indices));
+    }
+    if pts.is_empty() {
+        return None;
+    }
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for p in &pts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let step = (pts.len() / 6_000).max(1);
+    if step > 1 {
+        pts = pts.into_iter().step_by(step).collect();
+    }
+    let bones: HashSet<String> = crate::drawable::find_skeletons(&r)
+        .into_iter()
+        .flatten()
+        .filter(|b| !b.name.is_empty())
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
+    Some((pts, [lo, hi], bones))
+}
+
+/// True when a groom piece's named `SKEL_*` bones are compatible with a
+/// drawable's skeleton. Clothing drawables store `SKEL_*` and `GM_*` bones
+/// rather than body muscle/helper bones (`BM_*`, `MH_*`, `RB_*`), so we only
+/// check `SKEL_*` bones (rejecting quadruped-only bones such as `SKEL_Neck7`
+/// or `SKEL_Tail*` against human garments).
+fn bones_compatible(groom_bones: &[String], drawable_bones: &HashSet<String>) -> bool {
+    if drawable_bones.is_empty() {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut matched = 0usize;
+    for b in groom_bones {
+        if b.starts_with("SKEL_") {
+            total += 1;
+            if drawable_bones.contains(&b.to_ascii_lowercase()) {
+                matched += 1;
+            }
+        }
+    }
+    total == 0 || matched * 4 >= total * 3
+}
+
+/// Monotonic sequence DP placing `drawables` (with expected piece counts
+/// `listed`) onto contiguous runs of `kept` pieces in archive order, allowing
+/// `listed` (preferred), `listed - 1` (one missing piece), or `listed + 1`
+/// pieces per drawable and skipping unmatched gap pieces.
+fn monotonic_assign(dists: &[Vec<f32>], listed: &[usize]) -> Vec<Vec<usize>> {
+    let m = listed.len();
+    let n = dists.len();
+    if m == 0 || n == 0 {
+        return vec![Vec::new(); m];
+    }
+    const INF: f64 = 1e18;
+    // dp[i][p] = min cost placing drawables 0..i using pieces from 0..p
+    let mut dp = vec![vec![INF; n + 1]; m + 1];
+    // back[i][p] = (prev_p, count_taken) — count_taken == usize::MAX means skipped piece p-1
+    let mut back = vec![vec![(0usize, usize::MAX); n + 1]; m + 1];
+    dp[0][0] = 0.0;
+    for p in 1..=n {
+        // Small cost to skip leading unrelated pieces before drawable 0
+        dp[0][p] = dp[0][p - 1] + 0.008;
+        back[0][p] = (p - 1, usize::MAX);
+    }
+    for i in 0..m {
+        let k = listed[i];
+        let mut opts: Vec<(usize, f64)> = Vec::new();
+        if k > 0 {
+            for cnt in 1..=k {
+                opts.push((cnt, 0.025 * (k - cnt) as f64));
+            }
+            opts.push((k + 1, 0.060));
+        }
+        // Prefix sum of piece-to-drawable distances for drawable i
+        let mut pref = vec![0.0f64; n + 1];
+        for p in 0..n {
+            let d = dists[p][i];
+            let c = if d <= 0.16 { d as f64 } else { 0.50 };
+            pref[p + 1] = pref[p] + c;
+        }
+        for p in 0..=n {
+            // Option: skip a gap piece after placing drawable i (only between drawables, or trailing)
+            if p > 0 && dp[i + 1][p - 1] < INF {
+                let gap = if i + 1 == m { 0.004 } else { 0.045 };
+                let cand = dp[i + 1][p - 1] + gap;
+                if cand < dp[i + 1][p] {
+                    dp[i + 1][p] = cand;
+                    back[i + 1][p] = (p - 1, usize::MAX);
+                }
+            }
+            if dp[i][p] >= INF {
+                continue;
+            }
+            for &(cnt, pen) in &opts {
+                if p + cnt <= n {
+                    let cand = dp[i][p] + pen + (pref[p + cnt] - pref[p]);
+                    if cand < dp[i + 1][p + cnt] {
+                        dp[i + 1][p + cnt] = cand;
+                        back[i + 1][p + cnt] = (p, cnt);
+                    }
+                }
+            }
+        }
+    }
+    // Pick best ending position p (allowing trailing unrelated pieces like mustaches after masks)
+    let mut best_p = n;
+    let mut best_cost = INF;
+    for p in 0..=n {
+        if dp[m][p] < best_cost {
+            best_cost = dp[m][p];
+            best_p = p;
+        }
+    }
+    let mut out = vec![Vec::new(); m];
+    if best_cost >= INF {
+        return out;
+    }
+    let mut i = m;
+    let mut p = best_p;
+    while i > 0 {
+        let (prev_p, cnt) = back[i][p];
+        if cnt == usize::MAX {
+            p = prev_p;
+        } else {
+            out[i - 1] = (prev_p..p).collect();
+            p = prev_p;
+            i -= 1;
+        }
+    }
+    out
+}
+
+/// Median Euclidean distance from `roots` to the nearest point in `pts`.
+fn root_median_dist(roots: &[[f32; 3]], pts: &[[f32; 3]]) -> f32 {
+    if roots.is_empty() || pts.is_empty() {
+        return f32::MAX;
+    }
+    let mut d: Vec<f32> = roots
+        .iter()
+        .map(|r| {
+            pts.iter()
+                .map(|p| {
+                    let dx = r[0] - p[0];
+                    let dy = r[1] - p[1];
+                    let dz = r[2] - p[2];
+                    dx * dx + dy * dy + dz * dz
+                })
+                .fold(f32::MAX, f32::min)
+                .sqrt()
+        })
+        .collect();
+    d.sort_by(|a, b| a.total_cmp(b));
+    d[d.len() / 2]
+}
+
+/// Minimum-cost bipartite matching of `rows` (left) to `cols` (right), where
+/// `rows <= cols` is NOT required: matches `min(rows, cols)` pairs minimizing
+/// the sum of `cost[r][c]`. Returns `Some(col)` for each matched row.
+fn min_cost_assign(cost: &[Vec<f64>]) -> Vec<Option<usize>> {
+    let nr = cost.len();
+    let nc = cost.first().map_or(0, Vec::len);
+    if nr == 0 || nc == 0 {
+        return vec![None; nr];
+    }
+    // Hungarian algorithm on the smaller side (rows <= cols). If nr > nc, transpose.
+    if nr > nc {
+        let trans: Vec<Vec<f64>> = (0..nc).map(|c| (0..nr).map(|r| cost[r][c]).collect()).collect();
+        let col_to_row = min_cost_assign(&trans);
+        let mut row_to_col = vec![None; nr];
+        for (c, r_opt) in col_to_row.into_iter().enumerate() {
+            if let Some(r) = r_opt {
+                row_to_col[r] = Some(c);
+            }
+        }
+        return row_to_col;
+    }
+    // 1-indexed Hungarian algorithm (nr <= nc)
+    let mut u = vec![0.0f64; nr + 1];
+    let mut v = vec![0.0f64; nc + 1];
+    let mut p = vec![0usize; nc + 1];
+    let mut way = vec![0usize; nc + 1];
+    for i in 1..=nr {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![f64::INFINITY; nc + 1];
+        let mut used = vec![false; nc + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=nc {
+                if !used[j] {
+                    let cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=nc {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+    let mut out = vec![None; nr];
+    for j in 1..=nc {
+        if p[j] > 0 {
+            out[p[j] - 1] = Some(j - 1);
+        }
+    }
+    out
+}
+
+/// Infer links for clothing-with-fur drawables (`part == "other"`) when the
+/// archive table of contents cannot be read: every non-animal, non-STRAND
+/// drawable listed in both the groom piece table and `hairsets` is bracketed
+/// alphabetically between the placed human hair slots and fitted to the
+/// bracket's unclaimed groom pieces by skeleton compatibility and
+/// strand-root-to-mesh distance.
+#[allow(clippy::too_many_arguments)]
+fn infer_garment_links(
+    a: &crate::game::ArchiveInfo,
+    best_dr: &BTreeMap<String, &crate::scan::Entry>,
+    cat: &[GroomInfo],
+    pcs: &[crate::furlink::Piece],
+    table: &HashMap<u64, Vec<u64>>,
+    slots: &[Slot],
+    placed: &[Vec<Placed>],
+    by_off: &HashMap<u64, &crate::scan::Entry>,
+    links: &mut BTreeMap<String, Vec<Link>>,
+) {
+    if best_dr.is_empty() {
+        return;
+    }
+
+    // 1. Build catalog index map, claimed-groom set, and confident human hair anchors.
+    let cat_pos: HashMap<u64, usize> = cat.iter().enumerate().map(|(i, g)| (g.off, i)).collect();
+    let mut claimed: HashSet<u64> = HashSet::new();
+    let mut anchors: Vec<(&str, usize, usize)> = Vec::new();
+    for (s, pl) in slots.iter().zip(placed) {
+        let Some((_, p)) = s.cands.iter().zip(pl).max_by(|x, y| x.1.post.total_cmp(&y.1.post)) else { continue };
+        if p.post < 0.5 || p.count == 0 {
+            continue;
+        }
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for q in p.start..p.start + p.count {
+            if let Some(piece) = pcs.get(q) {
+                for &off in &piece.lods {
+                    claimed.insert(off);
+                    if let Some(&idx) = cat_pos.get(&off) {
+                        lo = lo.min(idx);
+                        hi = hi.max(idx);
+                    }
+                }
+            }
+        }
+        if lo <= hi {
+            anchors.push((s.name.as_str(), lo, hi));
+        }
+    }
+
+    // 2. Group clothing-with-fur drawables sharing the same alphabetical bracket (lo..hi).
+    let mut brackets: BTreeMap<(usize, usize), Vec<(String, u64, usize, &crate::scan::Entry)>> = BTreeMap::new();
+    for (name, &entry) in best_dr {
+        let guid = crate::meta7a::asset_id(name);
+        let listed = table.get(&guid).map_or(0, Vec::len);
+        let lo = anchors
+            .iter()
+            .rev()
+            .find(|(an, _, _)| *an < name.as_str())
+            .map_or(0, |(_, _, hi)| hi + 1);
+        let hi = anchors
+            .iter()
+            .find(|(an, _, _)| *an > name.as_str())
+            .map_or(cat.len(), |(_, lo, _)| *lo);
+        if lo < hi {
+            brackets.entry((lo, hi)).or_default().push((name.clone(), guid, listed, entry));
+        }
+    }
+
+    // 3. For each bracket, group unclaimed grooms into LOD chains, fit to drawable surfaces,
+    //    and assign pieces with globally optimal min-cost matching.
+    for ((lo, hi), drawables) in brackets {
+        let grouped = group_garment_pieces(&cat[lo..hi], &claimed);
+        if grouped.is_empty() {
+            continue;
+        }
+        let surfaces: Vec<Option<(Vec<[f32; 3]>, [[f32; 3]; 2], HashSet<String>)>> = drawables
+            .par_iter()
+            .map(|(_, _, _, e)| drawable_surface(&a.path, e))
+            .collect();
+        let box_fits = |rb: &[[f32; 3]; 2], db: &[[f32; 3]; 2]| {
+            let m = 0.15;
+            (0..3).all(|k| rb[0][k] >= db[0][k] - m && rb[1][k] <= db[1][k] + m)
+        };
+        let total_listed: usize = drawables.iter().map(|(_, _, l, _)| *l).sum();
+        // Wide brackets that also span unrelated animal grooms (`cr*`) use a tighter
+        // surface distance threshold than compact garment-only brackets (shoes/masks
+        // where tall boot cuffs or wig caps can sit 5-8 cm off the underlying mesh).
+        let max_dist: f32 = if grouped.len() > total_listed.saturating_mul(2) + 30 {
+            0.045
+        } else {
+            0.16
+        };
+        // Keep only pieces whose root_box and bones match at least one drawable in this bracket.
+        let cand_idx: Vec<usize> = grouped
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                surfaces
+                    .iter()
+                    .flatten()
+                    .any(|(_, db, bones)| box_fits(&p.2, db) && bones_compatible(&p.1, bones))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if cand_idx.is_empty() {
+            continue;
+        }
+        // Sample strand roots for each candidate piece in parallel.
+        let cand_roots: Vec<Vec<[f32; 3]>> = cand_idx
+            .par_iter()
+            .map(|&pi| {
+                let off = grouped[pi].0[0];
+                let Some(e) = by_off.get(&off) else { return Vec::new() };
+                let Ok(res) = Resource::load(&a.path, e) else { return Vec::new() };
+                let Ok(g) = crate::groom::parse(&res) else { return Vec::new() };
+                let k = g.points_per_strand.max(1);
+                let step = (g.strands / 48).max(1);
+                (0..g.strands).step_by(step).filter_map(|s| g.points.get(s * k).copied()).collect()
+            })
+            .collect();
+        // Compute (piece, drawable) median root distances in parallel, dropping pieces > 3.5 cm from all drawables.
+        let raw_dists: Vec<Vec<f32>> = cand_idx
+            .par_iter()
+            .zip(&cand_roots)
+            .map(|(&pi, roots)| {
+                let rb = &grouped[pi].2;
+                let gb = &grouped[pi].1;
+                surfaces
+                    .iter()
+                    .map(|surf| match surf {
+                        Some((pts, db, bones)) if box_fits(rb, db) && bones_compatible(gb, bones) => {
+                            root_median_dist(roots, pts)
+                        }
+                        _ => f32::MAX,
+                    })
+                    .collect()
+            })
+            .collect();
+        let cand_len = cand_idx.len();
+        let kept: Vec<(usize, Vec<f32>)> = cand_idx
+            .into_iter()
+            .zip(raw_dists)
+            .filter(|(_, ds)| ds.iter().copied().fold(f32::MAX, f32::min) <= max_dist)
+            .collect();
+        if std::env::var_os("SIXNG_DEBUG_HAIR").is_some() {
+            eprintln!(
+                "[hair] garment bracket [{lo}..{hi}]: {} drawables, {} grouped, {} cand, {} kept (max_dist={max_dist})",
+                drawables.len(),
+                grouped.len(),
+                cand_len,
+                kept.len()
+            );
+        }
+        if kept.is_empty() {
+            continue;
+        }
+
+        let mut per_dr: Vec<Vec<(usize, f32)>> = vec![Vec::new(); drawables.len()];
+
+        // Special coherent LOD-tier partition for 2-drawable brackets whose pieces
+        // cleanly split into multi-LOD (> 1 LOD file) vs single-LOD (1 LOD file)
+        // matching the two drawables' exact listed piece counts (e.g. interleaved
+        // mascot costume/tail/glove pairs where one item stores full LOD chains
+        // and the other stores single-LOD grooms). For wide brackets that also
+        // contain animals after the garment block, check the leading `k0 + k1`
+        // matching pieces as well.
+        let mut solved_by_lod = false;
+        if drawables.len() == 2 {
+            let (k0, k1) = (drawables[0].2, drawables[1].2);
+            let want = k0 + k1;
+            if kept.len() >= want {
+                let prefix = &kept[..want];
+                let multi: Vec<usize> = (0..want).filter(|&r| grouped[prefix[r].0].0.len() > 1).collect();
+                let single: Vec<usize> = (0..want).filter(|&r| grouped[prefix[r].0].0.len() == 1).collect();
+                if !multi.is_empty() && !single.is_empty() {
+                    let score_pair = |g0: &[usize], g1: &[usize]| -> f64 {
+                        let d0: f64 = g0.iter().map(|&r| prefix[r].1[0].min(10.0) as f64).sum();
+                        let d1: f64 = g1.iter().map(|&r| prefix[r].1[1].min(10.0) as f64).sum();
+                        let ord = if g0.first() < g1.first() { 0.0 } else { 0.001 };
+                        d0 + d1 + ord
+                    };
+                    let mut best_opt: Option<(f64, &Vec<usize>, &Vec<usize>)> = None;
+                    if multi.len() == k0 && single.len() == k1 {
+                        let s = score_pair(&multi, &single);
+                        best_opt = Some((s, &multi, &single));
+                    }
+                    if single.len() == k0 && multi.len() == k1 {
+                        let s = score_pair(&single, &multi);
+                        if best_opt.is_none_or(|b| s < b.0) {
+                            best_opt = Some((s, &single, &multi));
+                        }
+                    }
+                    if let Some((_, g0, g1)) = best_opt {
+                        for &r in g0 {
+                            per_dr[0].push((prefix[r].0, prefix[r].1[0]));
+                        }
+                        for &r in g1 {
+                            per_dr[1].push((prefix[r].0, prefix[r].1[1]));
+                        }
+                        solved_by_lod = true;
+                    }
+                }
+            }
+        }
+
+        if !solved_by_lod {
+            // Preserve strict alphabetical archive-order contiguity across drawables
+            // in the bracket (handles masks, shoes, and any other sequential group
+            // without cross-swapping pieces between similarly-shaped items).
+            let dist_mat: Vec<Vec<f32>> = kept.iter().map(|(_, ds)| ds.clone()).collect();
+            let listed_vec: Vec<usize> = drawables.iter().map(|(_, _, l, _)| *l).collect();
+            let seq = monotonic_assign(&dist_mat, &listed_vec);
+            let mut matched_total = 0usize;
+            for (di, rows) in seq.into_iter().enumerate() {
+                for r in rows {
+                    let d = kept[r].1[di];
+                    if d <= max_dist {
+                        per_dr[di].push((kept[r].0, d));
+                        matched_total += 1;
+                    }
+                }
+            }
+            if matched_total == 0 {
+                // Fallback to unconstrained min-cost assignment if monotonic DP found no fit.
+                let mut slot_owner: Vec<usize> = Vec::new();
+                for (di, (_, _, listed, _)) in drawables.iter().enumerate() {
+                    for _ in 0..*listed {
+                        slot_owner.push(di);
+                    }
+                }
+                let n_pcs = kept.len();
+                let n_slots = slot_owner.len();
+                if n_slots > 0 {
+                    let cost: Vec<Vec<f64>> = kept
+                        .iter()
+                        .enumerate()
+                        .map(|(r, (_, ds))| {
+                            let p_frac = r as f64 / n_pcs.max(1) as f64;
+                            slot_owner
+                                .iter()
+                                .enumerate()
+                                .map(|(c, &di)| {
+                                    let d = ds[di];
+                                    let base = if d.is_finite() { d as f64 } else { 10.0 };
+                                    let s_frac = c as f64 / n_slots.max(1) as f64;
+                                    base + 0.002 * (p_frac - s_frac).abs()
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let assign = min_cost_assign(&cost);
+                    for (r, slot_opt) in assign.into_iter().enumerate() {
+                        if let Some(c) = slot_opt {
+                            let di = slot_owner[c];
+                            let d = kept[r].1[di];
+                            if d <= max_dist {
+                                per_dr[di].push((kept[r].0, d));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (di, (name, guid, listed, _)) in drawables.into_iter().enumerate() {
+            let mut assigned = std::mem::take(&mut per_dr[di]);
+            if assigned.is_empty() {
+                continue;
+            }
+            assigned.sort_by_key(|(pi, _)| *pi);
+            let worst = assigned.iter().map(|(_, d)| *d).fold(0.0f32, f32::max);
+            let conf = if assigned.len() == listed && worst <= 0.025 {
+                0.95
+            } else if worst <= 0.035 {
+                0.80
+            } else {
+                0.60
+            };
+            let grooms: Vec<u64> = assigned.iter().map(|(pi, _)| grouped[*pi].0[0]).collect();
+            let chains: Vec<Vec<u64>> = assigned.iter().map(|(pi, _)| grouped[*pi].0.clone()).collect();
+            let missing = listed.saturating_sub(grooms.len());
+            let fit = name.split('_').find(|t| is_fit(t)).unwrap_or_default().to_string();
+            links.entry(format!("{guid:016x}")).or_default().push(Link {
+                placeholder: name,
+                fit,
+                part: "other".to_string(),
+                confidence: conf,
+                grooms,
+                chains,
+                shared: Vec::new(),
+                listed,
+                missing,
+                rivals: 0,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1340,5 +1969,56 @@ mod tests {
         assert_eq!((p[1][0].start, p[1][0].count), (4, 1));
         assert_eq!((p[2][0].start, p[2][0].count), (5, 2));
         assert!(p.iter().all(|x| x[0].post > 0.8), "{p:?}");
+    }
+
+    #[test]
+    fn min_cost_assign_and_garment_grouping() {
+        // Interleaved multi-LOD and single-LOD garment grooms group cleanly by (bones, root_box, decreasing strands).
+        let g = |off: u64, strands: u32, bones: &[&str], top: f32| GroomInfo {
+            off,
+            id: String::new(),
+            strands,
+            root_triangles: 0,
+            bones: bones.iter().map(|b| b.to_string()).collect(),
+            root_box: [[0.0, 0.0, top - 0.1], [0.1, 0.1, top]],
+            category: String::new(),
+            chain: 0,
+            lod: 0,
+        };
+        let cat = [
+            g(10, 300, &["a", "b"], 0.2),
+            g(11, 180, &["a", "b"], 0.2),
+            g(20, 120, &["a"], 0.1), // interleaved piece
+            g(12, 90, &["a", "b"], 0.2), // LOD2 of 10
+        ];
+        let grouped = group_garment_pieces(&cat, &HashSet::new());
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, vec![10, 11, 12]);
+        assert_eq!(grouped[1].0, vec![20]);
+
+        // Optimal bipartite assignment with more rows than cols picks the minimum-cost subset.
+        let cost = vec![
+            vec![0.50, 0.01],
+            vec![0.02, 0.40],
+            vec![0.90, 0.80],
+        ];
+        assert_eq!(min_cost_assign(&cost), vec![Some(1), Some(0), None]);
+
+        // Monotonic DP preserves archive order, handles a missing listed piece, and ignores trailing unrelated pieces.
+        let dists = vec![
+            vec![0.002, 0.010],
+            vec![0.003, 0.010],
+            vec![0.010, 0.002],
+            vec![0.250, 0.250], // trailing unrelated piece (> 0.16 m)
+        ];
+        assert_eq!(monotonic_assign(&dists, &[2, 2]), vec![vec![0, 1], vec![2]]);
+
+        // Human muscle/helper bones pass while quadruped-only SKEL_* bones are rejected.
+        let human: HashSet<String> = ["skel_pelvis", "skel_head", "skel_spine0"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(bones_compatible(&["BM_pelvis".into(), "MH_L_Butt".into()], &human));
+        assert!(!bones_compatible(&["SKEL_Neck6".into(), "SKEL_Neck7".into()], &human));
     }
 }
