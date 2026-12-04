@@ -13,13 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// What the wardrobe data says about textures no model binds (ped skin):
-/// the table, and names for its heads and wardrobe resources.
+/// the table, and names for its heads.
 pub struct WardrobeUsers {
     table: &'static sixng_core::pedlook::WardrobeTextures,
     /// joaat(head drawable name) -> (entry id, name)
     heads: std::collections::HashMap<u32, (String, String)>,
-    /// wardrobe resource -> named characters that use it
-    characters: std::collections::HashMap<u64, Vec<String>>,
 }
 type WardrobeSlot = Arc<Mutex<Option<Result<Arc<WardrobeUsers>, String>>>>;
 
@@ -73,6 +71,11 @@ pub struct TextureView {
     wardrobe: Option<Result<Arc<WardrobeUsers>, String>>,
     wardrobe_slot: WardrobeSlot,
     wardrobe_started: bool,
+    /// Async reverse ped-usage lookup (`peds_using_texture`) for the selected hash.
+    ped_users_hash: Option<u64>,
+    ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
+    ped_users_slot: crate::model_view::PedUsersSlot<u64>,
+    ped_users_show_all: bool,
     /// Set when "Used by" asks to open a model in the Model viewer.
     pub open_model: Option<String>,
     /// Set when "Used by" asks to build its index (a `texture-users` job).
@@ -115,6 +118,10 @@ impl TextureView {
             wardrobe: None,
             wardrobe_slot: Arc::new(Mutex::new(None)),
             wardrobe_started: false,
+            ped_users_hash: None,
+            ped_users: None,
+            ped_users_slot: Arc::new(Mutex::new(None)),
+            ped_users_show_all: false,
             open_model: None,
             want_users_job: false,
         }
@@ -124,6 +131,8 @@ impl TextureView {
     pub fn reload_users(&mut self) {
         self.users = None;
         self.users_started = false;
+        self.ped_users_hash = None;
+        self.ped_users = None;
     }
 
     fn ensure_users(&mut self) {
@@ -175,24 +184,75 @@ impl TextureView {
                     })) {
                         heads.insert(joaat(&n), (e.id.clone(), n));
                     }
-                    let mut characters: std::collections::HashMap<u64, Vec<String>> = Default::default();
-                    if let Ok(models) = sixng_core::pedlook::models(&game) {
-                        for c in sixng_core::outfit::characters(&ix).into_iter().filter(|c| c.kind == "character") {
-                            if let Some(row) = models.by_model.get(&joaat(&c.name)) {
-                                characters.entry(row.resource).or_default().push(c.name);
-                            }
-                        }
-                    }
-                    Ok(Arc::new(WardrobeUsers { table, heads, characters }))
+                    Ok(Arc::new(WardrobeUsers { table, heads }))
                 })();
                 *slot.lock().unwrap() = Some(r);
             });
         }
     }
 
-    /// For a texture no material uses: what the wardrobe data names it for
-    /// (heads to open, characters to open, and how many other wardrobes).
-    fn wardrobe_users_ui(&mut self, ui: &mut egui::Ui, hash: u64) {
+    /// Reverse ped-usage lookup (`peds_using_texture`: unions wardrobe skin/eye/head
+    /// textures + clothing/accessory drawables bound via `texture_users.jsonl.gz`)
+    /// listing both named characters and unnamed `ped_0x<hash>` models as clickable links.
+    fn ped_users_ui(&mut self, ui: &mut egui::Ui, hash: u64, default_open: bool) -> bool {
+        if self.game.is_empty() {
+            return false;
+        }
+        if let Some((done_hash, res)) = self.ped_users_slot.lock().unwrap().take() {
+            if done_hash == hash {
+                self.ped_users = Some(res);
+            }
+        }
+        if self.ped_users_hash != Some(hash) {
+            self.ped_users_hash = Some(hash);
+            self.ped_users = None;
+            self.ped_users_show_all = false;
+            let game = PathBuf::from(&self.game);
+            let slot = self.ped_users_slot.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let res = sixng_core::pedlook::peds_using_texture(&game, hash);
+                *slot.lock().unwrap() = Some((hash, res));
+                ctx.request_repaint();
+            });
+        }
+        match &self.ped_users {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("looking up peds …");
+                });
+                ui.ctx().request_repaint();
+                false
+            }
+            Some(Err(_)) => false,
+            Some(Ok(peds)) if peds.is_empty() => false,
+            Some(Ok(peds)) => {
+                let summary = crate::model_view::ped_users_summary(peds);
+                let mut open = None;
+                egui::CollapsingHeader::new(format!("Used by {summary}"))
+                    .id_salt(("tv_ped_users", hash))
+                    .default_open(default_open || peds.len() <= 20)
+                    .show(ui, |ui| {
+                        open = crate::model_view::ped_users_links_ui(
+                            ui,
+                            ("tv_ped_users_scroll", hash),
+                            peds,
+                            &mut self.ped_users_show_all,
+                            180.0,
+                        );
+                    });
+                if open.is_some() {
+                    self.open_model = open;
+                }
+                true
+            }
+        }
+    }
+
+    /// For a texture no material uses: what heads in the wardrobe data name it
+    /// (peds themselves are shown by `ped_users_ui` right above).
+    fn wardrobe_users_ui(&mut self, ui: &mut egui::Ui, hash: u64, has_peds: bool) {
         self.ensure_wardrobe();
         let w = match &self.wardrobe {
             None => {
@@ -204,51 +264,52 @@ impl TextureView {
                 return;
             }
             Some(Err(e)) => {
-                ui.weak(format!("No material in the indexed models uses this texture. (Wardrobe data not read: {e})"));
+                if !has_peds {
+                    ui.weak(format!("No material in the indexed models uses this texture. (Wardrobe data not read: {e})"));
+                }
                 return;
             }
             Some(Ok(w)) => w.clone(),
         };
         let Some(rows) = w.table.by_texture.get(&hash) else {
-            ui.weak("No material in the indexed models uses this texture, and no wardrobe item names it.");
+            if !has_peds {
+                ui.weak("No material in the indexed models uses this texture, and no wardrobe item names it.");
+            }
             return;
         };
-        ui.label("No model binds this texture. Ped skin (faces, body, eyes) gets its textures from the wardrobe data, which names this one for:");
         let mut heads: Vec<&(String, String)> = rows.iter().filter_map(|r| w.heads.get(&r.1)).collect();
         heads.sort();
         heads.dedup();
-        let mut chars: Vec<&String> = rows.iter().flat_map(|r| w.characters.get(&r.0).into_iter().flatten()).collect();
-        chars.sort();
-        chars.dedup();
-        let mut res: Vec<u64> = rows.iter().map(|r| r.0).collect();
-        res.sort();
-        res.dedup();
-        let unnamed = res.iter().filter(|r| !w.characters.contains_key(r)).count();
+        if heads.is_empty() {
+            if !has_peds {
+                ui.weak("No model binds this texture; referenced by wardrobe entries with no resolved head or ped.");
+            }
+            return;
+        }
         let mut open = None;
-        egui::ScrollArea::vertical().id_salt("tv_wardrobe_scroll").auto_shrink([false; 2]).show(ui, |ui| {
-            if !heads.is_empty() {
-                ui.strong(format!("{} head{}", heads.len(), if heads.len() == 1 { "" } else { "s" }));
-                for (id, name) in heads.iter().take(40) {
-                    if ui.link(egui::RichText::new(name.as_str()).small()).on_hover_text(format!("open {id} in the Model viewer")).clicked() {
-                        open = Some(id.clone());
-                    }
-                }
-            }
-            if !chars.is_empty() {
-                ui.strong(format!("{} character{}", chars.len(), if chars.len() == 1 { "" } else { "s" }));
-                for c in chars.iter().take(40) {
-                    if ui.link(egui::RichText::new(c.as_str()).small()).on_hover_text("open this character in the Model viewer").clicked() {
-                        open = Some(format!("packs.rpf#outfit:{c}"));
-                    }
-                }
-                if chars.len() > 40 {
-                    ui.weak(format!("+ {} more", chars.len() - 40));
-                }
-            }
-            if unnamed > 0 {
-                ui.weak(format!("{}{unnamed} wardrobe{} of models without a name in the index", if heads.is_empty() && chars.is_empty() { "" } else { "+ " }, if unnamed == 1 { "" } else { "s" }));
-            }
-        });
+        egui::CollapsingHeader::new(format!("{} head{}", heads.len(), if heads.len() == 1 { "" } else { "s" }))
+            .id_salt(("tv_wardrobe_heads", hash))
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("tv_wardrobe_scroll")
+                    .max_height(140.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (id, name) in heads.iter().take(40) {
+                            if ui
+                                .link(egui::RichText::new(name.as_str()).small())
+                                .on_hover_text(format!("open {id} in the Model viewer"))
+                                .clicked()
+                            {
+                                open = Some(id.clone());
+                            }
+                        }
+                        if heads.len() > 40 {
+                            ui.weak(format!("+ {} more", heads.len() - 40));
+                        }
+                    });
+            });
         if open.is_some() {
             self.open_model = open;
         }
@@ -256,7 +317,8 @@ impl TextureView {
 
     /// "Used by": the materials that use `hash`, each with its slots
     /// (click one to view that texture) and some of its models (click to
-    /// open in the Model viewer).
+    /// open in the Model viewer), plus clickable named & unnamed `ped_0x...`
+    /// ped users.
     fn users_ui(&mut self, ui: &mut egui::Ui, hash: u64) {
         self.ensure_users();
         ui.strong("Used by");
@@ -270,6 +332,7 @@ impl TextureView {
                 return;
             }
             Some(Err(e)) if e == "missing" => {
+                let _ = self.ped_users_ui(ui, hash, true);
                 ui.label("Which materials use a texture, and their other maps (normal, roughness/metal …), comes from an index of every model's materials. It isn't built yet.");
                 if ui
                     .button("Build index")
@@ -287,8 +350,9 @@ impl TextureView {
             Some(Ok(u)) => u.clone(),
         };
         let mats = users.users(hash);
+        let has_peds = self.ped_users_ui(ui, hash, mats.is_empty());
         if mats.is_empty() {
-            self.wardrobe_users_ui(ui, hash);
+            self.wardrobe_users_ui(ui, hash, has_peds);
             return;
         }
         let models: std::collections::HashSet<u32> = mats
@@ -359,8 +423,9 @@ impl TextureView {
             && !self.decoding
             && (self.sel.is_none() || self.tex.is_some() || self.error.is_some())
             && (self.sel.is_none() || self.users.is_some())
-            // the wardrobe links, once asked for, have arrived
+            // the wardrobe links and ped-usage lookup, once asked for, have arrived
             && (!self.wardrobe_started || self.wardrobe.is_some())
+            && (self.ped_users_hash.is_none() || self.ped_users.is_some())
     }
 
     fn ensure_loading(&mut self) {

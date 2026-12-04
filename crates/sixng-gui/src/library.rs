@@ -89,6 +89,11 @@ pub struct Library {
     export_obj: bool,
     /// User-selectable options for assembled MLO interior exports (`sixng interior-export`).
     interior_opts: InteriorExportOptions,
+    /// Async reverse ped-usage lookup for the currently viewed clothing/ped-part drawable.
+    ped_users_key: Option<String>,
+    ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
+    ped_users_slot: crate::model_view::PedUsersSlot<String>,
+    ped_users_show_all: bool,
 }
 
 /// Full option set for GUI `sixng interior-export` (1:1 parity with CLI flags).
@@ -383,6 +388,10 @@ impl Library {
             model_export_lod: ExportLod::All,
             export_obj: false,
             interior_opts: InteriorExportOptions::default(),
+            ped_users_key: None,
+            ped_users: None,
+            ped_users_slot: Arc::new(std::sync::Mutex::new(None)),
+            ped_users_show_all: false,
         }
     }
 
@@ -851,7 +860,7 @@ impl Library {
                 // (`sixng outfit`), not as its own default parts, one file each: those leave out the
                 // clothes the outfit takes from shared items, the tints and the body shape.
                 if id.contains("#outfit:") {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let hover = if mv.shows_look_of(id) {
                             format!("Queues a job: the outfit, body shape, face variant, pose, facial expressions, animation clip and active strand hair shown in the 3D viewer as a rigged GLB (glTF + textures) in {out_root}/characters/<character>/ at the selected LOD level")
                         } else {
@@ -872,6 +881,7 @@ impl Library {
                             })
                             .response
                             .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs writes one GLB per available level).");
+                        crate::model_view::rig_mode_combo_ui(ui, "lib_char_export_rig_mode", &mut mv.export_rig_mode);
                         ui.checkbox(&mut self.export_obj, "+ OBJ")
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
@@ -977,6 +987,76 @@ impl Library {
                 }
             });
         });
+        if !id.contains("#outfit:")
+            && !mv.game.is_empty()
+            && !name.is_empty()
+            && it.is_none_or(|i| matches!(i.cat, Cat::People | Cat::Props | Cat::Unnamed))
+        {
+            if let Some((done_key, res)) = self.ped_users_slot.lock().unwrap().take() {
+                if done_key == name {
+                    self.ped_users = Some(res);
+                }
+            }
+            if self.ped_users_key.as_deref() != Some(name.as_str()) {
+                self.ped_users_key = Some(name.clone());
+                self.ped_users = None;
+                self.ped_users_show_all = false;
+                let game = PathBuf::from(&mv.game);
+                let slot = self.ped_users_slot.clone();
+                let ctx_bg = ctx.clone();
+                let req = name.clone();
+                std::thread::spawn(move || {
+                    let res = sixng_core::pedlook::peds_using_drawable(&game, &req);
+                    *slot.lock().unwrap() = Some((req, res));
+                    ctx_bg.request_repaint();
+                });
+            }
+            let is_people = it.is_some_and(|i| i.cat == Cat::People);
+            match &self.ped_users {
+                None => {
+                    if is_people {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("Checking which peds use this piece …");
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+                Some(Err(e)) => {
+                    if is_people {
+                        ui.separator();
+                        ui.weak(format!("Ped usage lookup unavailable: {e}"));
+                    }
+                }
+                Some(Ok(peds)) if peds.is_empty() => {
+                    if is_people {
+                        ui.separator();
+                        ui.weak("No ped wardrobe references this drawable directly.");
+                    }
+                }
+                Some(Ok(peds)) => {
+                    ui.separator();
+                    let summary = crate::model_view::ped_users_summary(peds);
+                    let mut open_ped = None;
+                    egui::CollapsingHeader::new(format!("Used by {summary}"))
+                        .id_salt(("lib_ped_users", &name))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            open_ped = crate::model_view::ped_users_links_ui(
+                                ui,
+                                ("lib_ped_users_scroll", &name),
+                                peds,
+                                &mut self.ped_users_show_all,
+                                180.0,
+                            );
+                        });
+                    if let Some(ped) = open_ped {
+                        *act = Some(Action::OpenModel(ped));
+                    }
+                }
+            }
+        }
         ui.separator();
         ui.heading("Files");
         let direct_dir = item_export_dir(Path::new(out_root), id, &name, it.map(|i| i.cat));

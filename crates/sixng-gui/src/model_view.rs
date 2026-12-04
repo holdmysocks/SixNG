@@ -1177,9 +1177,8 @@ pub struct ModelView {
     /// Also save original unbaked mip-0 source textures into `raw_textures/`
     /// beside the exported model (`--raw-textures`).
     pub export_raw_textures: bool,
-    /// Export character outfits with `--rig simple` (clean ~68-bone `SKEL_*`
-    /// humanoid skeleton with body-shape baked into rest geometry).
-    pub export_simple_rig: bool,
+    /// Target skeleton mode for character outfit exports (`sixng outfit --rig`).
+    pub export_rig_mode: sixng_core::outfit::RigMode,
     /// Also export companion `.cloth.glb` (`--cloth`: garment Verlet cloth
     /// surfaces, pin weights, constraints, and bone-attached collision hulls).
     pub export_cloth: bool,
@@ -1277,6 +1276,168 @@ pub struct ModelView {
     /// occlusion, and hemisphere AO in Model Viewer (`gpu_rt.rs`).
     pub rt_lighting: bool,
     pub hair: Hair,
+    /// Async reverse ped-usage lookup for the currently loaded non-outfit drawable.
+    drawable_ped_users_key: Option<String>,
+    drawable_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
+    drawable_ped_users_slot: PedUsersSlot<String>,
+    drawable_ped_users_show_all: bool,
+    /// Async reverse ped-usage lookup for the currently selected grooms in `hair_ui`.
+    groom_ped_users_key: Vec<u64>,
+    groom_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
+    groom_ped_users_slot: PedUsersSlot<Vec<u64>>,
+    groom_ped_users_show_all: bool,
+}
+
+pub(crate) type PedUsersSlot<K> = Arc<Mutex<Option<(K, Result<Vec<sixng_core::pedlook::PedUser>, String>)>>>;
+
+/// Compact dropdown label for a character export [`sixng_core::outfit::RigMode`].
+pub(crate) fn rig_mode_label(mode: sixng_core::outfit::RigMode) -> &'static str {
+    match mode {
+        sixng_core::outfit::RigMode::Native => "Native",
+        sixng_core::outfit::RigMode::BakedHelpers => "Baked + helpers",
+        sixng_core::outfit::RigMode::Simple => "Simple SKEL",
+    }
+}
+
+/// Tooltip explaining each character export [`sixng_core::outfit::RigMode`].
+pub(crate) fn rig_mode_hover(mode: sixng_core::outfit::RigMode) -> &'static str {
+    match mode {
+        sixng_core::outfit::RigMode::Native => {
+            "Full native RAGE skeleton (`SKEL_*`, `BM_*`, `GM_*`, `MH_*`, `RB_*`, `FACIAL_*`).\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
+        }
+        sixng_core::outfit::RigMode::BakedHelpers => {
+            "Export with `--rig helpers`: bakes `BM_*`/`GM_*` body-shape deformation into rest geometry and normalizes bind scales to 1.0 while keeping deform/corrective/facial helper bones (`SKEL_*`, `MH_*`, `RB_*`, `PH_*`, `FB_*`, `FACIAL_*`) and up to 8 weights/vertex.\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
+        }
+        sixng_core::outfit::RigMode::Simple => {
+            "Export with `--rig simple`: bakes body-shape / `BM_*` / `GM_*` into rest-pose geometry and merges all helper bone weights onto a clean ~68-bone `SKEL_*` humanoid skeleton (for Blender Rigify, Mixamo, Unity, Unreal).\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
+        }
+    }
+}
+
+/// Compact `Rig:` combo box shared by Model Viewer toolbar and Library character export row.
+pub(crate) fn rig_mode_combo_ui(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    mode: &mut sixng_core::outfit::RigMode,
+) {
+    use sixng_core::outfit::RigMode;
+    ui.horizontal(|ui| {
+        ui.label("Rig:");
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(rig_mode_label(*mode))
+            .width(118.0)
+            .show_ui(ui, |ui| {
+                for choice in [RigMode::Native, RigMode::BakedHelpers, RigMode::Simple] {
+                    ui.selectable_value(mode, choice, rig_mode_label(choice))
+                        .on_hover_text(rig_mode_hover(choice));
+                }
+            })
+            .response
+            .on_hover_text(rig_mode_hover(*mode));
+    });
+}
+
+/// Format a `PedUser` link label: `"cs_ali (Ali)"` when a distinct display name is known,
+/// otherwise `"cs_ali"` or `"ped_0x1234abcd"`.
+pub(crate) fn ped_user_label(u: &sixng_core::pedlook::PedUser) -> String {
+    match u
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&u.name))
+    {
+        Some(d) => format!("{} ({d})", u.name),
+        None => u.name.clone(),
+    }
+}
+
+/// Query ID to open a `PedUser` (named character or unnamed `ped_0x<hash>`) in the 3D Model Viewer.
+pub(crate) fn ped_user_open_id(u: &sixng_core::pedlook::PedUser) -> String {
+    format!("packs.rpf#outfit:{}", u.name)
+}
+
+/// Human-readable count summary for a `PedUser` list (e.g. `"5 peds (2 named, 3 unnamed)"`).
+pub(crate) fn ped_users_summary(peds: &[sixng_core::pedlook::PedUser]) -> String {
+    let total = peds.len();
+    let named = peds.iter().filter(|p| p.named).count();
+    let unnamed = total - named;
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    match (named, unnamed) {
+        (n, 0) => format!("{n} named ped{}", s(n)),
+        (0, u) => format!("{u} unnamed ped{}", s(u)),
+        (n, u) => format!("{total} peds ({n} named, {u} unnamed)"),
+    }
+}
+
+/// Render a scrollable list of clickable `PedUser` links (named characters +
+/// unnamed `ped_0x<hash>` models), returning `Some("packs.rpf#outfit:<name>")`
+/// when one is clicked.
+pub(crate) fn ped_users_links_ui(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    peds: &[sixng_core::pedlook::PedUser],
+    show_all: &mut bool,
+    max_height: f32,
+) -> Option<String> {
+    const INITIAL_LIMIT: usize = 60;
+    let mut clicked = None;
+    let shown = if *show_all {
+        peds.len()
+    } else {
+        peds.len().min(INITIAL_LIMIT)
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for u in &peds[..shown] {
+                let label = ped_user_label(u);
+                let tip = if u.named {
+                    format!("Open character {} in the 3D Model viewer", u.name)
+                } else {
+                    format!("Open unnamed ped {} (0x{}) in the 3D Model viewer", u.name, u.hash)
+                };
+                let text = if u.named {
+                    egui::RichText::new(label).small()
+                } else {
+                    egui::RichText::new(label).monospace().small()
+                };
+                if ui.link(text).on_hover_text(tip).clicked() {
+                    clicked = Some(ped_user_open_id(u));
+                }
+            }
+            if !*show_all && peds.len() > INITIAL_LIMIT {
+                if ui
+                    .small_button(format!(
+                        "Show all {} peds (+{} more)",
+                        peds.len(),
+                        peds.len() - INITIAL_LIMIT
+                    ))
+                    .clicked()
+                {
+                    *show_all = true;
+                }
+            }
+        });
+    clicked
+}
+
+/// Extract the drawable name for a loaded non-outfit model (`Loaded.source` or `Loaded.info["name"]`).
+pub(crate) fn loaded_drawable_name(source: &str, info: &serde_json::Value) -> Option<String> {
+    if source.contains("#outfit:") {
+        return None;
+    }
+    let from_src = source
+        .split_whitespace()
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let from_info = info["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    from_src.or(from_info).map(str::to_string)
 }
 
 type GroomList = Result<Vec<sixng_core::groom::GroomInfo>, String>;
@@ -1980,7 +2141,7 @@ impl ModelView {
             out: Path::new(work).join("out").display().to_string(),
             export_obj: false,
             export_raw_textures: false,
-            export_simple_rig: false,
+            export_rig_mode: sixng_core::outfit::RigMode::Native,
             export_cloth: false,
             export_hair_abc: false,
             export_request: None,
@@ -2034,6 +2195,14 @@ impl ModelView {
             rt_lighting: crate::gpu_rt::enabled_by_env(),
             hair: Hair::default(),
             open_scenes: None,
+            drawable_ped_users_key: None,
+            drawable_ped_users: None,
+            drawable_ped_users_slot: Arc::new(Mutex::new(None)),
+            drawable_ped_users_show_all: false,
+            groom_ped_users_key: Vec::new(),
+            groom_ped_users: None,
+            groom_ped_users_slot: Arc::new(Mutex::new(None)),
+            groom_ped_users_show_all: false,
         }
     }
 
@@ -2814,7 +2983,159 @@ impl ModelView {
         });
     }
 
-    fn hair_ui(&mut self, ui: &mut egui::Ui) {
+    fn groom_ped_users_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        if self.hair.selected.is_empty() || self.game.is_empty() {
+            return None;
+        }
+        let mut key = self.hair.selected.clone();
+        key.sort_unstable();
+        key.dedup();
+        if let Some((done_key, res)) = self.groom_ped_users_slot.lock().unwrap().take() {
+            if done_key == key {
+                self.groom_ped_users = Some(res);
+            }
+        }
+        if self.groom_ped_users_key != key {
+            self.groom_ped_users_key = key.clone();
+            self.groom_ped_users = None;
+            self.groom_ped_users_show_all = false;
+            let game = PathBuf::from(&self.game);
+            let slot = self.groom_ped_users_slot.clone();
+            let ctx = ui.ctx().clone();
+            let req = key.clone();
+            std::thread::spawn(move || {
+                let mut by_hash: HashMap<String, sixng_core::pedlook::PedUser> = HashMap::new();
+                let mut first_err: Option<String> = None;
+                for off in &req {
+                    match sixng_core::pedlook::peds_using_groom(&game, *off) {
+                        Ok(list) => {
+                            for u in list {
+                                by_hash.entry(u.hash.clone()).or_insert(u);
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                let res = if by_hash.is_empty() {
+                    match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(Vec::new()),
+                    }
+                } else {
+                    let mut peds: Vec<sixng_core::pedlook::PedUser> = by_hash.into_values().collect();
+                    peds.sort_by(|a, b| (!a.named).cmp(&!b.named).then_with(|| a.name.cmp(&b.name)));
+                    Ok(peds)
+                };
+                *slot.lock().unwrap() = Some((req, res));
+                ctx.request_repaint();
+            });
+        }
+        let mut clicked = None;
+        match &self.groom_ped_users {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("looking up peds using selected groom(s) …");
+                });
+                ui.ctx().request_repaint();
+            }
+            Some(Err(e)) => {
+                ui.weak(format!("Ped lookup unavailable: {e}"));
+            }
+            Some(Ok(peds)) if peds.is_empty() => {
+                ui.weak("No ped wardrobe links directly to the selected groom(s).");
+            }
+            Some(Ok(peds)) => {
+                let summary = ped_users_summary(peds);
+                egui::CollapsingHeader::new(format!("Selected groom(s) used by {summary}"))
+                    .id_salt(("groom_ped_users", &self.groom_ped_users_key))
+                    .default_open(peds.len() <= 20)
+                    .show(ui, |ui| {
+                        clicked = ped_users_links_ui(
+                            ui,
+                            ("groom_ped_users_scroll", &self.groom_ped_users_key),
+                            peds,
+                            &mut self.groom_ped_users_show_all,
+                            160.0,
+                        );
+                    });
+            }
+        }
+        clicked
+    }
+
+    fn drawable_ped_users_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let Some(l) = &self.loaded else {
+            return None;
+        };
+        if self.game.is_empty() {
+            return None;
+        }
+        let Some(name) = loaded_drawable_name(&l.source, &l.info) else {
+            return None;
+        };
+        let may_be_ped = sixng_core::outfit::is_ped_part(&name)
+            || name.to_ascii_lowercase().starts_with("p_")
+            || l.source.starts_with("packs.rpf@");
+        if !may_be_ped {
+            return None;
+        }
+        if let Some((done_key, res)) = self.drawable_ped_users_slot.lock().unwrap().take() {
+            if done_key == name {
+                self.drawable_ped_users = Some(res);
+            }
+        }
+        if self.drawable_ped_users_key.as_deref() != Some(name.as_str()) {
+            self.drawable_ped_users_key = Some(name.clone());
+            self.drawable_ped_users = None;
+            self.drawable_ped_users_show_all = false;
+            let game = PathBuf::from(&self.game);
+            let slot = self.drawable_ped_users_slot.clone();
+            let ctx = ui.ctx().clone();
+            let req = name.clone();
+            std::thread::spawn(move || {
+                let res = sixng_core::pedlook::peds_using_drawable(&game, &req);
+                *slot.lock().unwrap() = Some((req, res));
+                ctx.request_repaint();
+            });
+        }
+        let mut clicked = None;
+        match &self.drawable_ped_users {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("checking which peds use this model …");
+                });
+                ui.ctx().request_repaint();
+            }
+            Some(Err(_)) => {}
+            Some(Ok(peds)) if peds.is_empty() => {}
+            Some(Ok(peds)) => {
+                let summary = ped_users_summary(peds);
+                egui::CollapsingHeader::new(format!("Used by {summary}"))
+                    .id_salt(("mv_drawable_ped_users", &name))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        clicked = ped_users_links_ui(
+                            ui,
+                            ("mv_drawable_ped_users_scroll", &name),
+                            peds,
+                            &mut self.drawable_ped_users_show_all,
+                            180.0,
+                        );
+                    });
+                ui.separator();
+            }
+        }
+        clicked
+    }
+
+    fn hair_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let mut open_ped = None;
         egui::CollapsingHeader::new("Hair and fur (grooms)").default_open(!self.hair.selected.is_empty() || self.hair.physics_on || self.auto.find_hair || self.auto.export_hair).show(ui, |ui| {
             ui.label(egui::RichText::new("Strand grooms from packs.rpf. Characters get their hair and animals their fur automatically, read from the game's own link (where the archive's table of contents cannot be read, worked out from the order of the files and a fit to the skin instead); other grooms can be picked here. Shown as ribbons; width and colour are display choices.").weak());
             self.hair_fit_ui(ui);
@@ -2984,6 +3305,11 @@ impl ModelView {
                     self.hair.selected.clear();
                 }
             });
+            if !self.hair.selected.is_empty() {
+                if let Some(ped) = self.groom_ped_users_ui(ui) {
+                    open_ped = Some(ped);
+                }
+            }
             if self.hair.loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -2994,6 +3320,7 @@ impl ModelView {
                 ui.label(egui::RichText::new(if note.is_empty() { self.hair.status.clone() } else { format!("{} · {note}", self.hair.status) }).weak());
             }
         });
+        open_ped
     }
 
     /// Car extras settled: vehicle data applied and the fitted wheels loaded.
@@ -3328,8 +3655,14 @@ impl ModelView {
         if self.export_raw_textures {
             args.push("--raw-textures".into());
         }
-        if self.export_simple_rig {
-            args.extend(["--rig".into(), "simple".into()]);
+        match self.export_rig_mode {
+            sixng_core::outfit::RigMode::Native => {}
+            sixng_core::outfit::RigMode::BakedHelpers => {
+                args.extend(["--rig".into(), "helpers".into()]);
+            }
+            sixng_core::outfit::RigMode::Simple => {
+                args.extend(["--rig".into(), "simple".into()]);
+            }
         }
         if self.export_cloth {
             args.push("--cloth".into());
@@ -6707,8 +7040,7 @@ impl ModelView {
             ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
                 .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
             if self.loaded.as_ref().is_some_and(|l| l.source.contains("#outfit:")) {
-                ui.checkbox(&mut self.export_simple_rig, "Simple rig")
-                    .on_hover_text("Export with `--rig simple`: bakes body-shape / BM_* / GM_* into rest-pose geometry and merges helper bone weights onto a clean ~68-bone SKEL_* humanoid skeleton (for Blender Rigify, Mixamo, Unity, Unreal)");
+                rig_mode_combo_ui(ui, "mv_export_rig_mode", &mut self.export_rig_mode);
                 ui.checkbox(&mut self.export_cloth, "+Cloth")
                     .on_hover_text("Export with `--cloth`: writes a companion `.cloth.glb` with paired garment Verlet cloth surfaces, pin weights, stretch/bend constraints, and bone-attached collision hulls");
                 ui.checkbox(&mut self.export_hair_abc, "+Hair .abc")
@@ -8182,7 +8514,11 @@ impl ModelView {
                     ui.label(egui::RichText::new("Loading hair / fur grooms …").weak().small());
                 });
             }
-            self.hair_ui(ui);
+            if let Some(ped) = self.hair_ui(ui) {
+                let ctx = ui.ctx().clone();
+                self.open(&ped, 0, &ctx);
+                return;
+            }
             ui.separator();
         }
         self.animal_clip_ui(ui);
@@ -8190,6 +8526,11 @@ impl ModelView {
             self.keep_cam_once = true;
             let ctx = ui.ctx().clone();
             self.open(&q, 0, &ctx);
+            return;
+        }
+        if let Some(ped) = self.drawable_ped_users_ui(ui) {
+            let ctx = ui.ctx().clone();
+            self.open(&ped, 0, &ctx);
             return;
         }
         let Some(l) = &self.loaded else { return };
@@ -13721,8 +14062,14 @@ mod tests {
         assert!(!aall.iter().any(|x| x == "--obj"));
         assert!(!aall.iter().any(|x| x == "--rig"));
 
+        let mut mv_helpers = super::ModelView::new("", "");
+        mv_helpers.export_rig_mode = sixng_core::outfit::RigMode::BakedHelpers;
+        let (_, ahelpers) = mv_helpers.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        let hidx = ahelpers.iter().position(|x| x == "--rig").unwrap();
+        assert_eq!(ahelpers[hidx + 1], "helpers");
+
         let mut mv_simple = super::ModelView::new("", "");
-        mv_simple.export_simple_rig = true;
+        mv_simple.export_rig_mode = sixng_core::outfit::RigMode::Simple;
         mv_simple.export_cloth = true;
         mv_simple.export_hair_abc = true;
         mv_simple.export_raw_textures = true;
@@ -13734,6 +14081,84 @@ mod tests {
         assert!(asimple.iter().any(|x| x == "--raw-textures"));
         assert!(!aall.iter().any(|x| x == "--cloth"));
         assert!(!aall.iter().any(|x| x == "--hair-abc"));
+    }
+
+    #[test]
+    fn ped_user_helpers_format_named_and_unnamed_entries() {
+        use sixng_core::pedlook::PedUser;
+        let named_with_disp = PedUser {
+            name: "cs_ali".into(),
+            hash: "11223344".into(),
+            named: true,
+            display: Some("Ali".into()),
+            resource: 0x100,
+        };
+        let named_same = PedUser {
+            name: "cs_vicki".into(),
+            hash: "22334455".into(),
+            named: true,
+            display: Some("cs_vicki".into()),
+            resource: 0x200,
+        };
+        let unnamed = PedUser {
+            name: "ped_0xdeadbeef".into(),
+            hash: "deadbeef".into(),
+            named: false,
+            display: None,
+            resource: 0x300,
+        };
+        assert_eq!(super::ped_user_label(&named_with_disp), "cs_ali (Ali)");
+        assert_eq!(super::ped_user_label(&named_same), "cs_vicki");
+        assert_eq!(super::ped_user_label(&unnamed), "ped_0xdeadbeef");
+        assert_eq!(super::ped_user_open_id(&named_with_disp), "packs.rpf#outfit:cs_ali");
+        assert_eq!(super::ped_user_open_id(&unnamed), "packs.rpf#outfit:ped_0xdeadbeef");
+        assert_eq!(super::ped_users_summary(&[named_with_disp.clone()]), "1 named ped");
+        assert_eq!(super::ped_users_summary(&[unnamed.clone()]), "1 unnamed ped");
+        assert_eq!(
+            super::ped_users_summary(&[named_with_disp, named_same, unnamed]),
+            "3 peds (2 named, 1 unnamed)"
+        );
+        assert_eq!(
+            super::loaded_drawable_name("packs.rpf@1234 shirt_fr1_000", &serde_json::json!({})),
+            Some("shirt_fr1_000".into())
+        );
+        assert_eq!(
+            super::loaded_drawable_name("packs.rpf@1234", &serde_json::json!({"name": "head_mr1_000"})),
+            Some("head_mr1_000".into())
+        );
+        assert_eq!(
+            super::loaded_drawable_name("packs.rpf#outfit:cs_ali", &serde_json::json!({"name": "cs_ali"})),
+            None
+        );
+    }
+
+    #[test]
+    fn ped_users_and_rig_mode_widgets_render_headlessly() {
+        use sixng_core::outfit::RigMode;
+        use sixng_core::pedlook::PedUser;
+        let mut peds: Vec<PedUser> = (0..65)
+            .map(|i| PedUser {
+                name: if i == 0 { "cs_ali".into() } else { format!("ped_0x{i:08x}") },
+                hash: format!("{i:08x}"),
+                named: i == 0,
+                display: (i == 0).then(|| "Ali".into()),
+                resource: i as u64,
+            })
+            .collect();
+        peds.sort_by(|a, b| (!a.named).cmp(&!b.named).then_with(|| a.name.cmp(&b.name)));
+        let mut show_all = false;
+        let mut mode = RigMode::BakedHelpers;
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
+                super::rig_mode_combo_ui(ui, "test_rig_combo", &mut mode);
+                let clicked = super::ped_users_links_ui(ui, "test_ped_links", &peds, &mut show_all, 180.0);
+                assert!(clicked.is_none());
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(mode, RigMode::BakedHelpers);
+        assert!(!show_all);
     }
 
     #[test]
