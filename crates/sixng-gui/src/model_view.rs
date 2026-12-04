@@ -3995,6 +3995,30 @@ impl ModelView {
         Some((file, args))
     }
 
+    /// Build a lightweight animation-only (`--anim-only`) export command for one
+    /// or more clips on the currently viewed character or animal.
+    /// Writes to `<out>/animations/<model>/<clip_stem>.glb` (skeleton + animation
+    /// tracks only, no meshes or textures), honoring `in place`, character `Rig:`
+    /// mode, active `--look`, `--body-shape`, and `--pose`.
+    pub(crate) fn clip_export(
+        &self,
+        out_root: &str,
+        clips: &[String],
+        batch_label: Option<&str>,
+    ) -> Option<(String, Vec<String>)> {
+        let l = self.loaded.as_ref()?;
+        build_clip_export_for_loaded(
+            l,
+            out_root,
+            clips,
+            batch_label,
+            self.ped_clip.in_place,
+            self.export_rig_mode,
+            &self.body_shape_shown,
+            &self.ped_pose,
+        )
+    }
+
     /// True when the 3D viewer currently shows the vehicle model `name` (with
     /// or without `_hi` / `_mid`).
     pub(crate) fn shows_vehicle(&self, name: &str) -> bool {
@@ -4547,6 +4571,12 @@ impl ModelView {
     fn animal_clip_ui(&mut self, ui: &mut egui::Ui) {
         let Some(l) = self.loaded.as_ref().filter(|l| l.look.is_none() && l.takes_clips()) else { return };
         let fit = sixng_core::anim::ClipFit::Animal(l.source.clone());
+        let out_root = if self.out.trim().is_empty() {
+            Path::new(&self.work).join("out").display().to_string()
+        } else {
+            self.out.trim().to_string()
+        };
+        let mut req: Option<(String, Vec<String>)> = None;
         egui::CollapsingHeader::new("Animation").default_open(true).show(ui, |ui| {
             if self.clip_picker.ui(ui, &mut self.ped_clip.want, fit, &self.game, &self.work) {
                 self.ped_clip.playing = !self.ped_clip.want.trim().is_empty();
@@ -4560,11 +4590,26 @@ impl ModelView {
                     ui.checkbox(&mut self.ped_clip.in_place, "in place").on_hover_text("Leave out the clip's own movement over the ground (its mover tracks), so the animal stays where it is.");
                 });
             }
+            if let Some(r) = clip_export_buttons_ui(
+                ui,
+                l,
+                &out_root,
+                &self.ped_clip,
+                &self.clip_picker,
+                self.export_rig_mode,
+                &self.body_shape_shown,
+                &self.ped_pose,
+            ) {
+                req = Some(r);
+            }
             if !self.ped_clip.status.is_empty() {
                 ui.label(egui::RichText::new(&self.ped_clip.status).weak().small());
             }
             ui.label(egui::RichText::new("A clip of anim.rpf on this animal's skeleton. A dictionary alone plays its move or idle clip; some dictionaries hold clips whose animation data is stored elsewhere and is not decoded. Fur uses the groom's stored bone weights (falling back to nearest skin where absent).").weak().small());
         });
+        if req.is_some() {
+            self.export_request = req;
+        }
     }
 
     fn look_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
@@ -4780,6 +4825,12 @@ impl ModelView {
             });
             ui.label(egui::RichText::new("Angles on the main bones of the shared skeleton (collar bone, upper arm, forearm, hand, thigh, calf, foot, spine, neck and head); zero is the stored pose. The limits are a person's rough range, not from the game. Drag a value or type it.").weak().small());
         });
+        let mut clip_export_req: Option<(String, Vec<String>)> = None;
+        let out_root = if self.out.trim().is_empty() {
+            Path::new(&self.work).join("out").display().to_string()
+        } else {
+            self.out.trim().to_string()
+        };
         egui::CollapsingHeader::new("Animation").default_open(true).show(ui, |ui| {
             let female = look.model.is_empty() || l.parts.iter().any(|p| l.selected.contains(&p.off) && p.name.contains("_fr1_"));
             if self.clip_picker.ui(ui, &mut self.ped_clip.want, sixng_core::anim::ClipFit::Person, &self.game, &self.work) {
@@ -4798,6 +4849,18 @@ impl ModelView {
                     ui.add(egui::Slider::new(&mut self.ped_clip.pos, 0.0..=1.0).show_value(false));
                     ui.checkbox(&mut self.ped_clip.in_place, "in place").on_hover_text("Leave out the clip's own movement over the ground (its mover tracks), so the character stays where it is.");
                 });
+            }
+            if let Some(r) = clip_export_buttons_ui(
+                ui,
+                l,
+                &out_root,
+                &self.ped_clip,
+                &self.clip_picker,
+                self.export_rig_mode,
+                &self.body_shape_shown,
+                &self.ped_pose,
+            ) {
+                clip_export_req = Some(r);
             }
             if !self.ped_clip.status.is_empty() {
                 ui.label(egui::RichText::new(&self.ped_clip.status).weak().small());
@@ -4834,6 +4897,9 @@ impl ModelView {
         }
         if !unplaced.is_empty() {
             ui.label(egui::RichText::new(format!("Strand hair with no grooms placed: {}", unplaced.join(", "))).weak().small());
+        }
+        if clip_export_req.is_some() {
+            self.export_request = clip_export_req;
         }
         ui.separator();
         reload
@@ -14223,6 +14289,209 @@ pub(crate) fn export_sanitize(s: &str) -> String {
         .collect()
 }
 
+/// Build a bounded, collision-free file stem for an exported animation clip or
+/// clip dictionary (e.g. `gameplay@locomotion@..._walk/move` -> short readable
+/// tail with an 8-hex hash prefix when the sanitized name would exceed 96 chars).
+pub(crate) fn clip_export_stem(clip_spec: &str, suffix: &str) -> String {
+    let trimmed = clip_spec.trim();
+    let base = match trimmed.rsplit_once('/') {
+        Some((d, c)) if !c.is_empty() => format!("{}__{}", export_sanitize(d), export_sanitize(c)),
+        _ => export_sanitize(trimmed),
+    };
+    let clean = base.trim_matches(['_', '.']);
+    let clean = if clean.is_empty() { "clip" } else { clean };
+    const MAX_LEN: usize = 96;
+    let max_body = MAX_LEN.saturating_sub(suffix.len());
+    if clean.len() <= max_body {
+        return format!("{clean}{suffix}");
+    }
+    let h = sixng_core::meta7a::joaat(trimmed);
+    let prefix = format!("{h:08x}_");
+    let keep = max_body.saturating_sub(prefix.len());
+    let tail: String = clean
+        .chars()
+        .rev()
+        .take(keep)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail = tail.trim_start_matches('_');
+    format!("{prefix}{tail}{suffix}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_clip_export_for_loaded(
+    l: &Loaded,
+    out_root: &str,
+    clips: &[String],
+    batch_label: Option<&str>,
+    in_place: bool,
+    rig_mode: sixng_core::outfit::RigMode,
+    body_shape: &BodyShape,
+    ped_pose: &PedPose,
+) -> Option<(String, Vec<String>)> {
+    let clean_clips: Vec<String> = clips
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_clips.is_empty() {
+        return None;
+    }
+    let (archive, prefix, is_character) = if let Some((arch, pref)) = l.base.split_once("#outfit:") {
+        let pref = pref.split('#').next().unwrap_or(pref).trim();
+        if pref.is_empty() {
+            return None;
+        }
+        (arch.to_string(), pref.to_string(), true)
+    } else if let Some(look) = &l.look {
+        if look.model.trim().is_empty() {
+            return None;
+        }
+        ("packs.rpf".to_string(), look.model.trim().to_string(), true)
+    } else if !l.model.joints.is_empty() {
+        let first_tok = l.source.split_whitespace().next().unwrap_or("");
+        let archive = first_tok
+            .split_once('@')
+            .map(|(a, _)| a)
+            .filter(|a| !a.is_empty())
+            .unwrap_or("packs.rpf");
+        let name_tok = l.source.split_whitespace().nth(1).unwrap_or(first_tok);
+        let root = sixng_core::partskin::animal_root(name_tok)
+            .map(str::to_string)
+            .unwrap_or_else(|| name_tok.to_string());
+        if !sixng_core::outfit::is_animal(&root) {
+            return None;
+        }
+        (archive.to_string(), root, false)
+    } else {
+        return None;
+    };
+
+    let stem = match batch_label {
+        Some(dict) => clip_export_stem(dict, "_all"),
+        None => clip_export_stem(&clean_clips[0], ""),
+    };
+    let file = format!("{stem}.glb");
+    let out = Path::new(out_root)
+        .join("animations")
+        .join(export_sanitize(&prefix))
+        .join(&file);
+
+    let mut args: Vec<String> = vec![
+        "outfit".into(),
+        prefix,
+        "--archive".into(),
+        archive,
+        "-o".into(),
+        out.display().to_string(),
+        "--anim-only".into(),
+    ];
+    for c in &clean_clips {
+        args.extend(["--clip".into(), c.clone()]);
+    }
+    if in_place {
+        args.push("--in-place".into());
+    }
+    if is_character {
+        if let Some(li) = &l.look {
+            args.extend(["--look".into(), li.current.to_string()]);
+            args.extend(["--body-shape".into(), body_shape_spec(body_shape)]);
+        }
+        match rig_mode {
+            sixng_core::outfit::RigMode::Native => {}
+            sixng_core::outfit::RigMode::BakedHelpers => {
+                args.extend(["--rig".into(), "helpers".into()]);
+            }
+            sixng_core::outfit::RigMode::Simple => {
+                args.extend(["--rig".into(), "simple".into()]);
+            }
+        }
+        if !ped_pose.is_zero() {
+            args.extend(["--pose".into(), ped_pose.spec()]);
+        }
+    }
+    Some((file, args))
+}
+
+/// Quick one-click animation export buttons (`Export clip (.glb)` + `Export dict (N)`)
+/// rendered inside both Character and Animal Animation panels.
+#[allow(clippy::too_many_arguments)]
+fn clip_export_buttons_ui(
+    ui: &mut egui::Ui,
+    l: &Loaded,
+    out_root: &str,
+    ped_clip: &PedClip,
+    clip_picker: &crate::clip_picker::ClipPicker,
+    rig_mode: sixng_core::outfit::RigMode,
+    body_shape: &BodyShape,
+    ped_pose: &PedPose,
+) -> Option<(String, Vec<String>)> {
+    let want = ped_clip.want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let single = build_clip_export_for_loaded(
+        l,
+        out_root,
+        &[want.to_string()],
+        None,
+        ped_clip.in_place,
+        rig_mode,
+        body_shape,
+        ped_pose,
+    );
+    let dict_batch = clip_picker
+        .playable_clips_in_dict(want)
+        .filter(|(_, clips)| clips.len() > 1)
+        .and_then(|(dict, clips)| {
+            let n = clips.len();
+            build_clip_export_for_loaded(
+                l,
+                out_root,
+                &clips,
+                Some(&dict),
+                ped_clip.in_place,
+                rig_mode,
+                body_shape,
+                ped_pose,
+            )
+            .map(|res| (dict, n, res))
+        });
+    if single.is_none() && dict_batch.is_none() {
+        return None;
+    }
+    let mut queued = None;
+    ui.horizontal_wrapped(|ui| {
+        if let Some((file, args)) = single {
+            let tip = format!(
+                "Queue `sixng outfit --anim-only` for `{want}` -> {out_root}/animations/<model>/{file} (skeleton + animation tracks only, honoring `in place` and `Rig:` mode)."
+            );
+            if ui
+                .add_enabled(!ped_clip.loading, egui::Button::new("⬇ Export clip (.glb)"))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                queued = Some((format!("export clip {file}"), args));
+            }
+        }
+        if let Some((dict, n, (file, args))) = dict_batch {
+            let tip = format!(
+                "Queue `sixng outfit --anim-only` exporting all {n} playable clips in `{dict}` into one multi-animation GLB: {out_root}/animations/<model>/{file}."
+            );
+            if ui
+                .button(format!("⬇ Export dict ({n})"))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                queued = Some((format!("export dict {file}"), args));
+            }
+        }
+    });
+    queued
+}
+
 /// Entry ids of the parts an animal root or a character outfit is put
 /// together from (None for ordinary models).
 pub(crate) fn assembly_ids(
@@ -14511,6 +14780,158 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(mode, RigMode::BakedHelpers);
         assert!(!show_all);
+    }
+
+    #[test]
+    fn clip_export_stem_is_readable_bounded_and_collision_free() {
+        assert_eq!(super::clip_export_stem("anim@demo/walk", ""), "anim_demo__walk");
+        assert_eq!(super::clip_export_stem("anim@demo", "_all"), "anim_demo_all");
+        assert_eq!(super::clip_export_stem("cin@intro_scene", ""), "cin_intro_scene");
+        let long_a = "gameplay@locomotion@female_character@kat@normal@standing@walk@stance_neutral@very_long_branch_alpha/move_forward_loop";
+        let long_b = "gameplay@locomotion@female_character@kat@normal@standing@walk@stance_neutral@very_long_branch_bravo/move_forward_loop";
+        let stem_a = super::clip_export_stem(long_a, "");
+        let stem_b = super::clip_export_stem(long_b, "");
+        assert!(stem_a.len() <= 96, "stem too long: {}", stem_a.len());
+        assert!(stem_b.len() <= 96, "stem too long: {}", stem_b.len());
+        assert!(stem_a.ends_with("__move_forward_loop"));
+        assert_ne!(stem_a, stem_b);
+    }
+
+    #[test]
+    fn clip_export_builds_anim_only_args_for_character_animal_cutscene_and_dict() {
+        use sixng_core::outfit::RigMode;
+
+        // Character clip export (single + batch dict + cutscene, honoring rig/in-place/look/body-shape/pose)
+        let mut mv = super::ModelView::new("", "");
+        mv.export_rig_mode = RigMode::BakedHelpers;
+        mv.ped_clip.in_place = true;
+        mv.ped_pose.head = [10.0, -5.0, 0.0];
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                images: Vec::new(),
+                joints: vec![crate::glb::Joint {
+                    name: "SKEL_ROOT".into(),
+                    parent: None,
+                    local: glam::Mat4::IDENTITY.to_cols_array(),
+                    ibm: glam::Mat4::IDENTITY.to_cols_array(),
+                }],
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: Vec::new(),
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "packs.rpf#outfit:cs_vicki".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf#outfit:cs_vicki#look=2".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: Some(super::LookInfo {
+                model: "cs_vicki".into(),
+                labels: vec!["A".into(), "B".into(), "C".into()],
+                current: 2,
+                ..Default::default()
+            }),
+            hair_bounds: None,
+        });
+
+        let (file, args) = mv
+            .clip_export("/tmp/out", &["anim@demo/walk".into()], None)
+            .expect("character clip export");
+        assert_eq!(file, "anim_demo__walk.glb");
+        assert_eq!(args[0], "outfit");
+        assert_eq!(args[1], "cs_vicki");
+        assert!(args.iter().any(|a| a == "--anim-only"));
+        assert!(args.iter().any(|a| a == "--in-place"));
+        let out_idx = args.iter().position(|a| a == "-o").unwrap();
+        let expected_out = std::path::Path::new("/tmp/out")
+            .join("animations")
+            .join("cs_vicki")
+            .join("anim_demo__walk.glb")
+            .display()
+            .to_string();
+        assert_eq!(args[out_idx + 1], expected_out);
+        let rig_idx = args.iter().position(|a| a == "--rig").unwrap();
+        assert_eq!(args[rig_idx + 1], "helpers");
+        let look_idx = args.iter().position(|a| a == "--look").unwrap();
+        assert_eq!(args[look_idx + 1], "2");
+        assert!(args.iter().any(|a| a == "--body-shape"));
+        assert!(args.iter().any(|a| a == "--pose"));
+
+        // Batch dictionary export with multiple clips
+        let (dfile, dargs) = mv
+            .clip_export(
+                "/tmp/out",
+                &["anim@demo/idle".into(), "anim@demo/walk".into()],
+                Some("anim@demo"),
+            )
+            .expect("batch dict export");
+        assert_eq!(dfile, "anim_demo_all.glb");
+        let clip_vals: Vec<&str> = dargs
+            .windows(2)
+            .filter(|w| w[0] == "--clip")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(clip_vals, vec!["anim@demo/idle", "anim@demo/walk"]);
+
+        // Cutscene clip export (`cin@<scene>`)
+        let (cfile, cargs) = mv
+            .clip_export("/tmp/out", &["cin@intro_scene".into()], None)
+            .expect("cutscene clip export");
+        assert_eq!(cfile, "cin_intro_scene.glb");
+        assert!(cargs.windows(2).any(|w| w == ["--clip", "cin@intro_scene"]));
+
+        // Animal clip export (non-outfit Loaded with joints -> extracts animal root)
+        let mut mv_animal = super::ModelView::new("", "");
+        mv_animal.ped_clip.in_place = false;
+        mv_animal.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                images: Vec::new(),
+                joints: vec![crate::glb::Joint {
+                    name: "SKEL_ROOT".into(),
+                    parent: None,
+                    local: glam::Mat4::IDENTITY.to_cols_array(),
+                    ibm: glam::Mat4::IDENTITY.to_cols_array(),
+                }],
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: Vec::new(),
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "packs.rpf@1234 crb_eagle_bald_m_00_body".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf@1234".into(),
+            fur: Some(Err(String::new())),
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: None,
+            hair_bounds: None,
+        });
+        let (afile, aargs) = mv_animal
+            .clip_export("/tmp/out", &["creatures@eagle@move/glide".into()], None)
+            .expect("animal clip export");
+        assert_eq!(afile, "creatures_eagle_move__glide.glb");
+        assert_eq!(aargs[0], "outfit");
+        assert_eq!(aargs[1], "crb_eagle_bald_m_00");
+        assert!(aargs.iter().any(|a| a == "--anim-only"));
+        assert!(!aargs.iter().any(|a| a == "--in-place"));
+        assert!(!aargs.iter().any(|a| a == "--rig"));
     }
 
     #[test]

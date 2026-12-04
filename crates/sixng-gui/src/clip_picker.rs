@@ -93,6 +93,26 @@ impl ClipPicker {
         self.all_loading || self.clips_loading.is_some()
     }
 
+    /// Playable clip specs (`<dict>/<clip>`) in the currently loaded dictionary,
+    /// when `want` names an `anim.rpf` dictionary whose clip list has finished loading.
+    pub fn playable_clips_in_dict(&self, want: &str) -> Option<(String, Vec<String>)> {
+        let (dict, _) = split(want);
+        if dict.is_empty() || listed_elsewhere(dict) {
+            return None;
+        }
+        let (key, clips) = self
+            .clips
+            .get_key_value(dict)
+            .or_else(|| self.clips.iter().find(|(k, _)| k.eq_ignore_ascii_case(dict)))?;
+        let clips = clips.as_ref().ok()?;
+        let list: Vec<String> = clips
+            .iter()
+            .filter(|c| c.playable)
+            .map(|c| format!("{key}/{}", c.name))
+            .collect();
+        (!list.is_empty()).then_some((key.clone(), list))
+    }
+
     /// Take in what the worker threads have read, and start reading what
     /// is missing.
     fn poll(&mut self, ctx: &egui::Context, game: &str, work: &str, dict: &str) {
@@ -241,5 +261,24 @@ mod tests {
         assert_eq!(tail("abc", 5), "abc");
         assert_eq!(tail("abcdefgh", 5), "…efgh");
         assert_eq!(tail("abcdefgh", 5).chars().count(), 5);
+    }
+
+    #[test]
+    fn playable_clips_in_dict_filters_unplayable_and_ignores_cutscenes() {
+        let mut p = ClipPicker::default();
+        p.clips.insert(
+            "anim@demo".into(),
+            Ok(vec![
+                ClipInfo { name: "idle".into(), duration: 1.5, playable: true },
+                ClipInfo { name: "empty".into(), duration: 0.0, playable: false },
+                ClipInfo { name: "walk".into(), duration: 2.0, playable: true },
+            ]),
+        );
+        let (d, clips) = p.playable_clips_in_dict("anim@demo/idle").unwrap();
+        assert_eq!(d, "anim@demo");
+        assert_eq!(clips, vec!["anim@demo/idle", "anim@demo/walk"]);
+        assert!(p.playable_clips_in_dict("ANIM@DEMO").is_some());
+        assert!(p.playable_clips_in_dict("cin@some_scene").is_none());
+        assert!(p.playable_clips_in_dict("").is_none());
     }
 }
