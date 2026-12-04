@@ -359,9 +359,9 @@ pub const SLOTS: &[(&str, &str)] = &[
     ("84c69350", "normal (BC5, DirectX green)"),
     ("58b6e707", "normal (BC5, DirectX green)"),
     ("4d56d7fe", "normal atlas (vehicle, BC1)"),
-    ("2bb2ede8", "normal atlas (vehicle, BC1)"),
+    ("2bb2ede8", "packed layer-0 material data (lyr0materialatex, linear: vehicle metal/rough blend + B occlusion; world 2-layer R metallic, G roughness)"),
     ("739e3d0d", "packed material data, linear (meaning depends on the shader; channel order unverified for most)"),
-    ("c6f46e79", "packed material data, linear (G/B near 0.5: likely detail-normal or mask pair)"),
+    ("c6f46e79", "packed material data (speculartex, linear: R metallic, G linear roughness on standard*/ped_standard*; shader-specific on skin/MUV/eye/weapon/foliage)"),
     ("0df47048", "secondary colour / detail albedo (sRGB)"),
     ("7485dafb", "colour with opacity in alpha (sRGB)"),
     ("f151c063", "vehicle decal layer (RGBA)"),
@@ -418,9 +418,13 @@ pub const SHADER_SLOTS: &[(&str, &str, &str)] = &[
     // ped eye tear-meniscus decal (`ped_standard_eye_cap_decal`, `PS_DeferredPedDecalTextured`):
     ("0b220a0d", "c8e8c282", "tear-meniscus overlay colour (sRGB RGB) and straight-alpha blend opacity (A)"),
     ("0b220a0d", "c6f46e79", "tear-meniscus spec map (speculartex, linear): R metalness, G wetness roughness, B porosity/cavity"),
-    // ped head (`ped_standard_head`, `PS_DeferredPedTexturedNC`):
+    // ped head (`ped_standard_head`, `ped_standard_lod_head`, `PS_DeferredPedTexturedNC`):
     ("379efcef", "12f4ebeb", "head material-C map (materialctexture): B is Photoshop Overlay micro-cavity contrast on diffusetex (0.5 = identity), R * lerp(1, G, s) modulates SSS/cavity"),
     ("379efcef", "0814a7fc", "head 3-channel dynamic wrinkle stretch/compression bloodflow mask (RGB paired with the 3 active wrinkle normal slices)"),
+    ("379efcef", "c6f46e79", "skin spec map (speculartex) from the wardrobe material asset, linear, read from the skin pixel program: R translucency mask (sat(R - constant) goes to a G-buffer target of its own; non-zero only on thin parts such as fingers), G roughness (stored as 1 - roughness after overlays, detail and specular anti-aliasing), B occlusion (lerp(1, B, strength), 6 bits in the G-buffer)"),
+    ("379efcef", "739e3d0d", "skin detail map (speculartex2) from the wardrobe material asset, linear: R detail strength mask, G skin region (high nibble, 0-15) that picks the detail-normal / detail-control atlas layer through a per-draw table"),
+    ("3f0e68ce", "c6f46e79", "skin spec map (speculartex) from the wardrobe material asset, linear, read from the skin pixel program: R translucency mask (sat(R - constant) goes to a G-buffer target of its own; non-zero only on thin parts such as fingers), G roughness (stored as 1 - roughness after overlays, detail and specular anti-aliasing), B occlusion (lerp(1, B, strength), 6 bits in the G-buffer)"),
+    ("3f0e68ce", "739e3d0d", "skin detail map (speculartex2) from the wardrobe material asset, linear: R detail strength mask, G skin region (high nibble, 0-15) that picks the detail-normal / detail-control atlas layer through a per-draw table"),
     // ped skin (`ped_standard_skin`, `ped_standard_lod_skin`): the two spec
     // maps of the wardrobe material asset (see `skinspec`), channels as the
     // skin pixel program (`PS_DeferredPedTexturedNC`) reads them.
@@ -438,6 +442,82 @@ pub const SHADER_SLOTS: &[(&str, &str, &str)] = &[
     // vehicle glass (`standard_vehicle_glass`, `fa9cc069`):
     ("fa9cc069", "f151c063", "windshield wiper-arc dirt/mud/splatter map (R heavy mud cleared inside wiper sweep fans, G residual wiper-blade streak arcs, B outer wiper-arc mud/water ridge)"),
 ];
+
+/// Texture parameter slot (`c6f46e79` `speculartex`, or `2bb2ede8`
+/// `lyr0materialatex` on non-vehicle two-layer shaders) carrying verified
+/// `R = metallic, G = linear roughness` (`dmask:0x3`) for automatic glTF 2.0
+/// `metallicRoughnessTexture` repacking (`R = 255, G = roughness, B = metallic`).
+///
+/// Excludes shaders whose `speculartex` / `lyr0materialatex` has a different
+/// channel layout (skin/head SSS+roughness+AO, eye/eye-cap, MUV clothing
+/// wear/curvature/abrasion, layered weapon wear, vehicle body/parts/glass,
+/// foliage translucency, water, 3/4-layer terrain, LOD wetness, or unknown
+/// shaders).
+pub fn rg_pbr_spec_slot(shader_hash: &str) -> Option<&'static str> {
+    if crate::skinspec::is_skin_shader(shader_hash)
+        || crate::skinspec::is_eye_or_cap_shader(shader_hash)
+        || crate::fabric::is_muv_shader(shader_hash)
+    {
+        return None;
+    }
+    let fam_name = FAMILIES.iter().find(|f| f.0 == shader_hash).map(|f| f.1);
+    let owned_name;
+    let sname: &str = match fam_name {
+        Some(n) => n,
+        None => {
+            owned_name = crate::names::shader(shader_hash)?;
+            owned_name.as_str()
+        }
+    };
+    if sname.contains("vehicle")
+        || sname.contains("windshield")
+        || sname.contains("_muv")
+        || sname.contains("_skin")
+        || sname.contains("_head")
+        || sname.contains("_eye")
+        || sname.contains("_garment_")
+        || sname.contains("face_mask")
+        || sname.contains("water")
+        || sname.contains("liquid")
+        || sname.contains("blur_transmission")
+        || sname.contains("looking_glass")
+        || sname.contains("particle")
+        || sname.contains("haze")
+        || sname.contains("_3lyr")
+        || sname.contains("_4lyr")
+        || sname.contains("uber_4lyr")
+        || sname.contains("terrain_lod")
+        || sname.contains("structure_lod")
+        || sname.contains("_slod")
+        || sname.starts_with("trees_")
+        || sname.starts_with("grass_")
+        || sname.starts_with("trunk_")
+        || sname == "weapon"
+        || sname.starts_with("weapon_muv")
+        || sname.starts_with("weapon_garment")
+        || sname.starts_with("weapon_slod")
+    {
+        return None;
+    }
+    if sname.starts_with("standard_2lyr")
+        || sname.starts_with("prop_2lyr")
+        || sname.starts_with("prop_batch_2lyr")
+        || sname.starts_with("prop_batch_standard_2lyr")
+    {
+        return Some("2bb2ede8");
+    }
+    if sname == "standard"
+        || sname.starts_with("standard_")
+        || sname == "ped_standard"
+        || sname.starts_with("ped_standard_")
+        || sname.starts_with("prop_batch")
+        || sname.starts_with("weapon_standard")
+        || sname.starts_with("terrain_decal")
+    {
+        return Some("c6f46e79");
+    }
+    None
+}
 
 /// Slot role for a slot as one shader uses it, else the generic role.
 pub fn slot_role_in(shader_hash: &str, param_hash: &str) -> Option<&'static str> {
@@ -467,6 +547,13 @@ pub fn slot_role_in(shader_hash: &str, param_hash: &str) -> Option<&'static str>
             }
             _ => {}
         }
+    }
+    if rg_pbr_spec_slot(shader_hash) == Some(param_hash) {
+        return match param_hash {
+            "c6f46e79" => Some("PBR material map (speculartex, linear): R = metallic, G = linear roughness (B/A unused; BC5 Z ignored)"),
+            "2bb2ede8" => Some("layer-0 PBR material map (lyr0materialatex, linear): R = metallic, G = linear roughness (B unused)"),
+            _ => slot_role(param_hash),
+        };
     }
     slot_role(param_hash)
 }
@@ -2093,5 +2180,49 @@ mod paint_tests {
         apply_pbr_extensions(&sh_peafowl, &classify("07a9e517", &[0, 0, 0, 0, 8, 0, 0, 0]), &[], &mut g);
         assert_eq!(g["extensions"]["KHR_materials_iridescence"]["iridescenceThicknessMaximum"], 1600.0);
         assert!((g["extras"]["iridescence_exponent"].as_f64().unwrap() - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rg_pbr_spec_slot_covers_verified_standard_and_ped_and_excludes_special() {
+        // Single-layer standard & non-skin/non-MUV ped shaders -> speculartex (c6f46e79)
+        assert_eq!(rg_pbr_spec_slot("7574b09b"), Some("c6f46e79")); // ped_standard
+        assert_eq!(rg_pbr_spec_slot("7dd2a845"), Some("c6f46e79")); // ped_standard_cloth
+        assert_eq!(rg_pbr_spec_slot("a9dfb1e7"), Some("c6f46e79")); // ped_standard_cutout
+        assert_eq!(rg_pbr_spec_slot("1f747353"), Some("c6f46e79")); // ped_standard_alpha
+        assert_eq!(rg_pbr_spec_slot("295b85a9"), Some("c6f46e79")); // ped_standard_animal
+        assert_eq!(rg_pbr_spec_slot("07a9e517"), Some("c6f46e79")); // ped_standard_sheen_iridescence
+        assert_eq!(rg_pbr_spec_slot("e3ba3129"), Some("c6f46e79")); // standard_alpha
+        assert_eq!(rg_pbr_spec_slot("a65e1613"), Some("c6f46e79")); // standard_clearcoat
+        assert_eq!(rg_pbr_spec_slot("7d49797c"), Some("c6f46e79")); // standard_anisotropy
+        assert_eq!(rg_pbr_spec_slot("f119f925"), Some("c6f46e79")); // standard_emissive_layer
+        assert_eq!(rg_pbr_spec_slot("07fbe618"), Some("c6f46e79")); // weapon_standard
+        assert_eq!(rg_pbr_spec_slot("338ef857"), Some("c6f46e79")); // standard_hair_accessory
+        // Non-vehicle two-layer world/prop shaders -> lyr0materialatex (2bb2ede8)
+        assert_eq!(rg_pbr_spec_slot("77d8ab27"), Some("2bb2ede8")); // standard_2lyr
+        assert_eq!(rg_pbr_spec_slot("89c8fe07"), Some("2bb2ede8")); // prop_2lyr_batch
+        // Excluded specialized / non-RG shaders
+        assert_eq!(rg_pbr_spec_slot("210fbc6a"), None); // ped_standard_skin
+        assert_eq!(rg_pbr_spec_slot("379efcef"), None); // ped_standard_head
+        assert_eq!(rg_pbr_spec_slot("5ab0b830"), None); // ped_standard_skin_tattoo_bake
+        assert_eq!(rg_pbr_spec_slot("89a1cf72"), None); // ped_standard_eye
+        assert_eq!(rg_pbr_spec_slot("0b220a0d"), None); // ped_standard_eye_cap_decal
+        assert_eq!(rg_pbr_spec_slot("d5ed50f4"), None); // ped_standard_muv
+        assert_eq!(rg_pbr_spec_slot("1c43a65b"), None); // ped_standard_muv_alpha
+        assert_eq!(rg_pbr_spec_slot("e68a4a98"), None); // weapon (layered wear)
+        assert_eq!(rg_pbr_spec_slot("255417c3"), None); // trees_standard_wind
+        assert_eq!(rg_pbr_spec_slot("4aa38282"), None); // standard_vehicle_2lyr
+        assert_eq!(rg_pbr_spec_slot("412da645"), None); // standard_vehicle
+        assert_eq!(rg_pbr_spec_slot("61e09df7"), None); // standard_uber_4lyr_dpm_dm_hbb
+        assert_eq!(rg_pbr_spec_slot("bd5aae59"), None); // standard_4lyr
+        assert_eq!(rg_pbr_spec_slot("7f3a6aa9"), None); // water_micro_geom
+        assert_eq!(rg_pbr_spec_slot("97596162"), None); // standard_alpha_water
+        assert_eq!(rg_pbr_spec_slot("5e1dcc16"), None); // structure_lod_wetness
+        assert_eq!(rg_pbr_spec_slot("00000000"), None); // unknown hash
+        // slot_role_in reflects verified RG layout on standard / ped_standard / 2lyr
+        assert!(slot_role_in("7574b09b", "c6f46e79").unwrap().contains("R = metallic, G = linear roughness"));
+        assert!(slot_role_in("77d8ab27", "2bb2ede8").unwrap().contains("R = metallic, G = linear roughness"));
+        // Specialized slot roles remain intact
+        assert!(slot_role_in("210fbc6a", "c6f46e79").unwrap().contains("translucency"));
+        assert!(slot_role_in("d5ed50f4", "c6f46e79").unwrap().contains("curvature"));
     }
 }

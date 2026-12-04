@@ -604,6 +604,11 @@ const VEHICLE_PALETTE: &str = "19df25d7";
 const LAYER_DETAIL: [&str; 2] = ["346394ea", "7d4f12e2"];
 /// `lyr0materialatex`: red blends metalness, green roughness.
 const LAYER_MATERIAL_A: &str = "2bb2ede8";
+/// `speculartex`: packed PBR material data (`R = metallic, G = linear roughness`
+/// on `standard*` and non-skin/non-MUV `ped_standard*`; shader-specific elsewhere).
+const SPEC_PARAM: &str = "c6f46e79";
+/// `speculartex2`: secondary packed material / tint mask / POM height map.
+const SPEC2_PARAM: &str = "739e3d0d";
 /// Vehicle bones whose meshes are not body panels (substring of the bone
 /// name): interior, lamps, mechanical parts.
 const NOT_BODY_BONES: [&str; 22] = [
@@ -649,7 +654,8 @@ const WHEEL_RIM: &str = "c5cdbdd2";
 struct ShaderTextures {
     base: Option<String>,
     normal: Option<String>,
-    /// Baked glTF 2.0 `metallicRoughnessTexture` URI (clothing `ped_standard_muv*`).
+    /// Baked or repacked glTF 2.0 `metallicRoughnessTexture` URI
+    /// (`G = roughness, B = metallic`).
     metallic_roughness: Option<String>,
     /// The `emissivetex` map, when the shader has one that decodes.
     emissive: Option<String>,
@@ -1039,9 +1045,10 @@ fn link_textures(
                 e["format"] = texture::dxgi_name(tx.dxgi_format).into();
                 e["tile_mode"] = tx.tile_mode().into();
                 let srgb = matches!(tx.dxgi_format, 29 | 72 | 75 | 78 | 91 | 99);
+                let is_packed_spec = matches!(t.param_hash.as_str(), SPEC_PARAM | SPEC2_PARAM | LAYER_MATERIAL_A);
                 let role = if ALBEDO_PARAMS.contains(&t.param_hash.as_str()) {
                     "base_color"
-                } else if NORMAL_PARAMS.contains(&t.param_hash.as_str()) || tx.dxgi_format == 83 {
+                } else if NORMAL_PARAMS.contains(&t.param_hash.as_str()) || (tx.dxgi_format == 83 && !is_packed_spec) {
                     "normal"
                 } else if t.param_hash == VEHICLE_PALETTE {
                     "palette"
@@ -1119,10 +1126,11 @@ fn link_textures(
                                     .collect()
                             });
                         }
-                        if stt.normal_like {
+                        let normal_like = stt.normal_like && !is_packed_spec;
+                        if normal_like {
                             e["looks_like_normal_map"] = true.into();
                         }
-                        if !stt.normal_like {
+                        if !normal_like {
                             if t.param_hash == EMISSIVE_PARAM && st.emissive.is_none() {
                                 st.emissive = Some(u.clone());
                             } else if t.param_hash == EMISSIVE_ANIMATED_PARAM && st.emissive_animated.is_none() {
@@ -1132,7 +1140,7 @@ fn link_textures(
                             }
                         }
                         match role {
-                            _ if stt.normal_like => {
+                            _ if normal_like => {
                                 if role == "normal" && st.normal.is_none() {
                                     st.normal = Some(u);
                                 } else if normal_fallback.is_none() {
@@ -2733,6 +2741,47 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             st.vehicle_parts = part_set.as_ref().map(|p| p.0.clone());
         }
     }
+    // Repack verified `R = metallic, G = linear roughness` `speculartex`
+    // (`c6f46e79`) and non-vehicle `lyr0materialatex` (`2bb2ede8`) maps into
+    // glTF 2.0 `metallicRoughnessTexture` (`R = 255, G = roughness, B = metallic`)
+    // for `standard*`, non-vehicle 2-layer, `prop_batch*`, `weapon_standard*`,
+    // and non-skin/non-MUV/non-eye `ped_standard*` shaders so glTF/Blender get
+    // real metallic & roughness maps instead of default matte clay.
+    if o.png {
+        let up = dir.strip_prefix(&o.out).map_or(0, |p| p.components().count());
+        let prefix = "../".repeat(up);
+        for (s, st) in info.shaders.iter().zip(shader_tex.iter_mut()) {
+            if st.metallic_roughness.is_some()
+                || is_hidden(s, st)
+                || is_paint(s, st)
+                || st.vehicle_palette.is_some()
+                || st.vehicle_parts.is_some()
+            {
+                continue;
+            }
+            let Some(slot) = crate::material::rg_pbr_spec_slot(&s.name_hash) else { continue };
+            let Some(src_png) = st.entries.iter().find_map(|e| {
+                if e["param_hash"] != slot {
+                    return None;
+                }
+                if !e["status"].as_str().is_some_and(|x| x.starts_with("ok")) {
+                    return None;
+                }
+                // Skip tiny engine-default placeholder stubs (<= 8x8), matching glb.rs.
+                if e["width"].as_u64().is_some_and(|w| w <= 8)
+                    && e["height"].as_u64().is_some_and(|h| h <= 8)
+                {
+                    return None;
+                }
+                e["png"].as_str()
+            }) else {
+                continue;
+            };
+            if let Some(mr_rel) = write_rg_mr_png(&o.out, src_png, o.force) {
+                st.metallic_roughness = Some(format!("{prefix}{mr_rel}"));
+            }
+        }
+    }
     let mats: Vec<crate::gltf::Material> = info.shaders.iter().zip(shader_tex.iter()).enumerate().map(|(si, (s, st))| crate::gltf::Material {
         name: format!("shader{:02}_{}", s.index, s.name_hash),
         // Paint: the colour slot is the engine-default white; any sRGB
@@ -2892,6 +2941,29 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         o.insert("coat".into(), coat);
     }
     BuiltDrawable { lod_groups, part_groups, materials: mats, joints: skin.joints, mesh_meta, shader_tex, part_looks, head, garment_rigs: skin.garment_rigs }
+}
+
+/// Repack a linear `R = metallic, G = roughness` map (`speculartex` or
+/// non-vehicle `lyr0materialatex`) into a glTF 2.0 `metallicRoughnessTexture`
+/// PNG (`R = 255, G = roughness, B = metallic, A = 255`) saved beside `src_rel`
+/// as `<stem>_mr.png`. Ignores source `B`/`A` (including any BC5 reconstructed Z).
+fn write_rg_mr_png(out: &Path, src_rel: &str, force: bool) -> Option<String> {
+    let mr_rel = format!("{}_mr.png", src_rel.strip_suffix(".png")?);
+    let dst = out.join(&mr_rel);
+    if !dst.exists() || (force && crate::ttpf::first_write_this_run(&dst)) {
+        let img = image::open(out.join(src_rel)).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let raw = img.as_raw();
+        let mut px = vec![255u8; raw.len()];
+        for (dst_p, src_p) in px.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+            dst_p[0] = 255;
+            dst_p[1] = src_p[1]; // G = linear roughness
+            dst_p[2] = src_p[0]; // B = metallic (from R)
+            dst_p[3] = 255;
+        }
+        texture::save_png(&dst, &px, w, h).ok()?;
+    }
+    Some(mr_rel)
 }
 
 /// Joint list of a drawable's GLB skin, and for ped clothing the joint
@@ -6927,6 +6999,25 @@ mod dictionary_tests {
         let text = std::fs::read_to_string(&manifest).unwrap();
         assert!(text.contains("\"deco_12345678\""));
         assert!(text.contains("\"garment decal\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_rg_mr_png_repacks_r_metallic_g_roughness_and_drops_bc5_z() {
+        let dir = std::env::temp_dir().join(format!("sixng_rg_mr_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tdir = dir.join("textures").join("ttpf");
+        std::fs::create_dir_all(&tdir).unwrap();
+        // Source pixel 0: full metal (R=250), smooth (G=32), fake BC5 Z (B=255)
+        // Source pixel 1: dielectric (R=0), rough (G=210), fake BC5 Z (B=240)
+        let src_px = [250u8, 32, 255, 255, 0, 210, 240, 255];
+        texture::save_png(&tdir.join("abcd1234.png"), &src_px, 2, 1).unwrap();
+        let rel_mr = write_rg_mr_png(&dir, "textures/ttpf/abcd1234.png", false).unwrap();
+        assert_eq!(rel_mr, "textures/ttpf/abcd1234_mr.png");
+        let out = image::open(dir.join(&rel_mr)).unwrap().to_rgba8();
+        assert_eq!(out.dimensions(), (2, 1));
+        assert_eq!(out.get_pixel(0, 0).0, [255, 32, 250, 255]);
+        assert_eq!(out.get_pixel(1, 0).0, [255, 210, 0, 255]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
