@@ -238,12 +238,13 @@ pub fn garment_fur_sets<'a>(
     (colour, pset, params, needs_surface_tint)
 }
 
-/// Optional direct-UV surface albedo texture attached to [`SkinTint`] when all
-/// sampled primitives of a garment share one base-color image.
+/// Direct-UV surface albedo texture attached to [`SkinTint`] for one material
+/// group of a garment (supports multi-material garments without falling back to
+/// cross-material nearest-vertex sampling).
 struct SurfaceUvTex {
     w: u32,
     h: u32,
-    rgba: Vec<u8>,
+    rgba: std::sync::Arc<Vec<u8>>,
     factor: [f32; 3],
     tint_mask: bool,
     verts: Vec<([f32; 3], [f32; 2])>,
@@ -256,16 +257,16 @@ pub struct SkinTint {
     cell: f32,
     grid: std::collections::HashMap<(i32, i32, i32), Vec<([f32; 3], [f32; 3])>>,
     all: Vec<([f32; 3], [f32; 3])>,
-    uv_tex: Option<SurfaceUvTex>,
+    uv_surfaces: Vec<SurfaceUvTex>,
 }
 
 impl SkinTint {
     /// Build a spatial colour index from raw `(pos_rage_zup, linear_rgb)` samples.
     pub fn new(samples: Vec<([f32; 3], [f32; 3])>) -> Option<Self> {
-        Self::with_uv_tex(samples, None)
+        Self::with_uv_surfaces(samples, Vec::new())
     }
 
-    fn with_uv_tex(samples: Vec<([f32; 3], [f32; 3])>, uv_tex: Option<SurfaceUvTex>) -> Option<Self> {
+    fn with_uv_surfaces(samples: Vec<([f32; 3], [f32; 3])>, uv_surfaces: Vec<SurfaceUvTex>) -> Option<Self> {
         if samples.is_empty() {
             return None;
         }
@@ -275,7 +276,7 @@ impl SkinTint {
             let key = ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32, (p[2] / cell).floor() as i32);
             grid.entry(key).or_default().push((p, c));
         }
-        Some(Self { cell, grid, all: samples, uv_tex })
+        Some(Self { cell, grid, all: samples, uv_surfaces })
     }
 
     /// Sample skin vertex linear RGB colours from an exported model GLB
@@ -297,7 +298,7 @@ impl SkinTint {
         };
         let target_lo = only_drawable.map(|d| d.to_ascii_lowercase());
         let target_stem = target_lo.as_deref().map(|d| d.trim_end_matches("_full"));
-        let mut img_cache: std::collections::HashMap<usize, Option<(u32, u32, Vec<u8>)>> = Default::default();
+        let mut img_cache: std::collections::HashMap<usize, Option<(u32, u32, std::sync::Arc<Vec<u8>>)>> = Default::default();
         let skip = ["eyes", "eyecaps", "teeth", "teeth accessory", "hair", "brows", "lashes", "beard", "body hair"];
         let mut raw_prims = Vec::new();
         let mut total_verts = 0usize;
@@ -325,9 +326,9 @@ impl SkinTint {
         }
         let step = (total_verts / 20_000).max(1);
         let mut samples = Vec::with_capacity(total_verts / step + 1);
-        let mut single_tex: Option<(usize, [f32; 3], bool)> = None;
-        let mut multi_tex = false;
-        let mut uv_verts: Vec<([f32; 3], [f32; 2])> = Vec::new();
+        type UvSurfKey = (usize, [u32; 3], bool);
+        let mut uv_groups: std::collections::HashMap<UvSurfKey, Vec<([f32; 3], [f32; 2])>> = Default::default();
+        let mut uv_group_order: Vec<UvSurfKey> = Vec::new();
         for (pos, uv, mat_idx) in raw_prims {
             let mat = mat_idx.and_then(|i| doc["materials"].get(i));
             let pbr = mat.and_then(|m| m.get("pbrMetallicRoughness"));
@@ -351,27 +352,29 @@ impl SkinTint {
                             let raw = bin.get(off..off + len)?;
                             let dec = image::load_from_memory(raw).ok()?.to_rgba8();
                             let (w, h) = dec.dimensions();
-                            return Some((w, h, dec.into_raw()));
+                            return Some((w, h, std::sync::Arc::new(dec.into_raw())));
                         }
                         let uri = img_obj["uri"].as_str()?;
                         let dir = base_dir?;
                         let dec = image::open(dir.join(uri)).ok()?.to_rgba8();
                         let (w, h) = dec.dimensions();
-                        Some((w, h, dec.into_raw()))
+                        Some((w, h, std::sync::Arc::new(dec.into_raw())))
                     })
                     .as_ref()
                     .map(|(w, h, px)| (*w, *h, px.as_slice()))
             });
-            if target_lo.is_some() {
-                match (tex_idx, decoded.is_some()) {
-                    (Some(ti), true) => match single_tex {
-                        None => single_tex = Some((ti, factor, tint_mask)),
-                        Some((prev, pf, pm)) if prev == ti && pf == factor && pm == tint_mask => {}
-                        _ => multi_tex = true,
-                    },
-                    _ => multi_tex = true,
-                }
-            }
+            let surf_key = if target_lo.is_some() {
+                tex_idx.filter(|_| decoded.is_some()).map(|ti| {
+                    let key = (ti, factor.map(f32::to_bits), tint_mask);
+                    if !uv_groups.contains_key(&key) {
+                        uv_group_order.push(key);
+                        uv_groups.insert(key, Vec::new());
+                    }
+                    key
+                })
+            } else {
+                None
+            };
             let n = pos.len() / 3;
             for vi in (0..n).step_by(step) {
                 let mut c = factor;
@@ -381,8 +384,10 @@ impl SkinTint {
                     if vi * 2 + 1 < uvs.len() && w > 0 && h > 0 {
                         let u = uvs[vi * 2];
                         let v = uvs[vi * 2 + 1];
-                        if target_lo.is_some() && !multi_tex {
-                            uv_verts.push((p, [u, v]));
+                        if let Some(key) = surf_key {
+                            if let Some(verts) = uv_groups.get_mut(&key) {
+                                verts.push((p, [u, v]));
+                            }
                         }
                         let x = ((u.rem_euclid(1.0)) * w as f32) as usize % w as usize;
                         let y = ((v.rem_euclid(1.0)) * h as f32) as usize % h as usize;
@@ -398,53 +403,83 @@ impl SkinTint {
                 samples.push((p, c.map(|v| v.clamp(0.0, 1.0))));
             }
         }
-        let uv_tex = if !multi_tex {
-            single_tex.and_then(|(ti, factor, tint_mask)| {
-                let (w, h, rgba) = img_cache.remove(&ti).flatten()?;
-                (!uv_verts.is_empty()).then_some(SurfaceUvTex { w, h, rgba, factor, tint_mask, verts: uv_verts })
-            })
-        } else {
-            None
-        };
-        Self::with_uv_tex(samples, uv_tex)
+        let mut uv_surfaces = Vec::new();
+        for key in uv_group_order {
+            let (ti, fb, tint_mask) = key;
+            let Some(verts) = uv_groups.remove(&key).filter(|v| !v.is_empty()) else { continue };
+            let Some((w, h, rgba)) = img_cache.get(&ti).and_then(|o| o.as_ref()) else { continue };
+            uv_surfaces.push(SurfaceUvTex {
+                w: *w,
+                h: *h,
+                rgba: rgba.clone(),
+                factor: fb.map(f32::from_bits),
+                tint_mask,
+                verts,
+            });
+        }
+        Self::with_uv_surfaces(samples, uv_surfaces)
     }
 
-    /// True when `self` holds a single garment base-color texture and the
-    /// groom's guide `root_uv` coordinates align with the garment mesh's
-    /// `TEXCOORD_0` (median error `< 0.05` UV units).
-    pub fn uv_matches_groom(&self, g: &Groom) -> bool {
-        let Some(ut) = self.uv_tex.as_ref() else { return false };
+    /// Find the best-matching garment UV material surface whose `TEXCOORD_0`
+    /// aligns with `g.root_uv` modulo 1.0 (median wrapped UV error `< 0.05`,
+    /// tie-breaking by closest median 3D root distance). Supports UDIM `[0, 2]`
+    /// garments and multi-material garments without nearest-vertex bleed.
+    pub fn matching_uv_surface(&self, g: &Groom) -> Option<usize> {
         let k = g.points_per_strand;
-        if k == 0 || g.root_uv.len() != g.strands || g.strands == 0 || ut.verts.is_empty() {
-            return false;
+        if k == 0 || g.root_uv.len() != g.strands || g.strands == 0 || self.uv_surfaces.is_empty() {
+            return None;
         }
         let step = (g.strands / 64).max(1);
-        let mut errs = Vec::with_capacity(64);
-        for s in (0..g.strands).step_by(step) {
-            let Some(&r) = g.points.get(s * k) else { break };
-            let best = ut
-                .verts
-                .iter()
-                .min_by(|a, b| {
-                    let da = (a.0[0] - r[0]).powi(2) + (a.0[1] - r[1]).powi(2) + (a.0[2] - r[2]).powi(2);
-                    let db = (b.0[0] - r[0]).powi(2) + (b.0[1] - r[1]).powi(2) + (b.0[2] - r[2]).powi(2);
-                    da.total_cmp(&db)
-                });
-            if let Some((_, muv)) = best {
-                let guv = g.root_uv[s];
-                errs.push(((muv[0] - guv[0]).powi(2) + (muv[1] - guv[1]).powi(2)).sqrt());
+        let mut best_surf: Option<(usize, f32, f32)> = None;
+        for (si, ut) in self.uv_surfaces.iter().enumerate() {
+            if ut.verts.is_empty() {
+                continue;
+            }
+            let mut errs = Vec::with_capacity(64);
+            let mut d2s = Vec::with_capacity(64);
+            for s in (0..g.strands).step_by(step) {
+                let Some(&r) = g.points.get(s * k) else { break };
+                let best = ut
+                    .verts
+                    .iter()
+                    .map(|&(p, uv)| {
+                        let d2 = (p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2) + (p[2] - r[2]).powi(2);
+                        (d2, uv)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((d2, muv)) = best {
+                    let guv = g.root_uv[s];
+                    let du = (muv[0] - guv[0]) - (muv[0] - guv[0]).round();
+                    let dv = (muv[1] - guv[1]) - (muv[1] - guv[1]).round();
+                    errs.push((du * du + dv * dv).sqrt());
+                    d2s.push(d2);
+                }
+            }
+            if errs.is_empty() {
+                continue;
+            }
+            errs.sort_by(f32::total_cmp);
+            d2s.sort_by(f32::total_cmp);
+            let med_err = errs[errs.len() / 2];
+            let med_d2 = d2s[d2s.len() / 2];
+            if med_err < 0.05
+                && best_surf.is_none_or(|(_, be, bd)| med_err < be - 1e-4 || ((med_err - be).abs() <= 1e-4 && med_d2 < bd))
+            {
+                best_surf = Some((si, med_err, med_d2));
             }
         }
-        if errs.is_empty() {
-            return false;
-        }
-        errs.sort_by(f32::total_cmp);
-        errs[errs.len() / 2] < 0.05
+        best_surf.map(|(si, _, _)| si)
     }
 
-    /// Sample the garment base-color texture directly at `(u, v)` (linear RGB).
-    pub fn sample_uv(&self, uv: [f32; 2]) -> Option<[f32; 3]> {
-        let ut = self.uv_tex.as_ref()?;
+    /// True when `self` holds a garment base-color UV surface matching the
+    /// groom's guide `root_uv` coordinates modulo 1.0 (median error `< 0.05`).
+    pub fn uv_matches_groom(&self, g: &Groom) -> bool {
+        self.matching_uv_surface(g).is_some()
+    }
+
+    /// Sample garment UV surface `surface` directly at `(u, v)` (linear RGB).
+    pub fn sample_uv_surface(&self, surface: usize, uv: [f32; 2]) -> Option<[f32; 3]> {
+        let ut = self.uv_surfaces.get(surface)?;
         if ut.w == 0 || ut.h == 0 {
             return None;
         }
@@ -460,6 +495,11 @@ impl SkinTint {
         }
         let rgb = if ut.tint_mask { [ut.rgba[o + 1]; 3] } else { [ut.rgba[o], ut.rgba[o + 1], ut.rgba[o + 2]] };
         Some([0, 1, 2].map(|ch| (ut.factor[ch] * lin(rgb[ch])).clamp(0.0, 1.0)))
+    }
+
+    /// Sample the first garment base-color texture directly at `(u, v)` (linear RGB).
+    pub fn sample_uv(&self, uv: [f32; 2]) -> Option<[f32; 3]> {
+        self.sample_uv_surface(0, uv)
     }
 
     /// Nearest linear RGB skin colour to RAGE Z-up position `p`.
@@ -518,7 +558,7 @@ fn prim(g: &Groom, name: String, k: usize, points: &[[f32; 3]], uv: &[[f32; 2]],
     let kk = if o.points >= 2 { o.points } else { k };
     let has_colour = colour.is_some() || skin.is_some();
     let tw = g.tint_weight.clamp(0.0, 1.0);
-    let use_skin_uv = skin.is_some_and(|sk| !uv.is_empty() && sk.uv_matches_groom(g));
+    let skin_uv_surf = skin.and_then(|sk| (!uv.is_empty()).then(|| sk.matching_uv_surface(g)).flatten());
     let mut pos = Vec::with_capacity(n * kk);
     let (mut width, mut uvs, mut cl, mut var) = (Vec::with_capacity(n * kk), Vec::with_capacity(n * kk), Vec::with_capacity(n * kk), Vec::with_capacity(n * kk));
     let mut col = Vec::with_capacity(if has_colour { n * kk } else { 0 });
@@ -530,8 +570,8 @@ fn prim(g: &Groom, name: String, k: usize, points: &[[f32; 3]], uv: &[[f32; 2]],
             pos.extend(resample(src, kk));
         }
         let skin_rgb = skin.map(|sk| {
-            if use_skin_uv {
-                uv.get(s).and_then(|&u| sk.sample_uv(u)).unwrap_or_else(|| sk.nearest(src[0]))
+            if let Some(si) = skin_uv_surf {
+                uv.get(s).and_then(|&u| sk.sample_uv_surface(si, u)).unwrap_or_else(|| sk.nearest(src[0]))
             } else {
                 sk.nearest(src[0])
             }
@@ -646,6 +686,28 @@ pub fn piece_with_skin_and_mat_map(
     mat_map: Option<&MatMap>,
     extras: Value,
 ) -> (Vec<StrandPrim>, Value) {
+    piece_with_skin_mat_map_and_deform(g, name, o, colour, skin, params, colliders, hat, mat_map, None, extras)
+}
+
+/// Like [`piece_with_skin_and_mat_map`], optionally applying `post_skin_rage`
+/// (RAGE Z-up bind-to-posed bone skin matrices keyed by `meta7a::joaat`) to
+/// the output strand positions after `colliders` / `skin` sampling in bind
+/// pose (used by CLI `Native` rig exports where the GLB stores neutral mesh
+/// vertices and body-shape transforms on the skeleton).
+#[allow(clippy::too_many_arguments)]
+pub fn piece_with_skin_mat_map_and_deform(
+    g: &Groom,
+    name: &str,
+    o: &Options,
+    colour: Option<&HairColour>,
+    skin: Option<&SkinTint>,
+    params: Option<&[crate::hairtone::ParamRamp; 4]>,
+    colliders: Option<&Colliders>,
+    hat: Option<&Shell>,
+    mat_map: Option<&MatMap>,
+    post_skin_rage: Option<&std::collections::HashMap<u32, glam::Mat4>>,
+    extras: Value,
+) -> (Vec<StrandPrim>, Value) {
     let k = g.points_per_strand;
     let mut out = Vec::new();
     let mut pressed = 0;
@@ -682,15 +744,27 @@ pub fn piece_with_skin_and_mat_map(
     ex["grown"] = json!(grown);
     if grown {
         ex["share"] = json!(sh);
-        out.push(prim(g, name.to_string(), k, &coat.points, &coat_uvs(g, &coat), &coat.clumps, &coat.variants, colour, skin, params, o, ex));
+        let mut sp = prim(g, name.to_string(), k, &coat.points, &coat_uvs(g, &coat), &coat.clumps, &coat.variants, colour, skin, params, o, ex);
+        if let Some(sk) = post_skin_rage {
+            deform_coat_prim_by_skin(&mut sp, g, &coat, sk);
+        }
+        out.push(sp);
     } else {
         // nothing stored to grow from: the guides are the hair
-        out.push(prim(g, name.to_string(), k, &g.points, &g.root_uv, &[], &[], colour, skin, params, o, ex));
+        let mut sp = prim(g, name.to_string(), k, &g.points, &g.root_uv, &[], &[], colour, skin, params, o, ex);
+        if let Some(sk) = post_skin_rage {
+            deform_guide_prim_by_skin(&mut sp, g, sk);
+        }
+        out.push(sp);
     }
     if o.guides && grown {
         let mut ex = extras;
         ex["guides"] = json!(true);
-        out.push(prim(g, format!("{name}_guides"), k, &g.points, &g.root_uv, &[], &[], None, None, params, o, ex));
+        let mut sp = prim(g, format!("{name}_guides"), k, &g.points, &g.root_uv, &[], &[], None, None, params, o, ex);
+        if let Some(sk) = post_skin_rage {
+            deform_guide_prim_by_skin(&mut sp, g, sk);
+        }
+        out.push(sp);
     }
     let summary = json!({"name": name, "written": if grown { coat.guides.len() } else { g.strands }, "stored": g.stored_strands(), "guides": g.strands,
         "points_per_strand": if o.points >= 2 { o.points } else { k }, "grown": grown, "settled": settled, "colliders": colliders.is_some(), "hat_pressed": hat.map(|_| pressed), "lifted_out_of_body": lifted});
@@ -1679,6 +1753,374 @@ pub fn piece_skin_transform(
     (mat.is_finite() && !mat.abs_diff_eq(glam::Mat4::IDENTITY, 1e-4)).then_some(m)
 }
 
+/// Convert glTF Y-up joint skinning matrices (keyed by joint name, e.g. from
+/// [`glb_joint_skins`]) to RAGE Z-up `Mat4` keyed by `meta7a::joaat(name)`.
+/// Duplicate-renamed garment bones (`Name.2`) also register their base name if
+/// absent so groom A4/A5 hashes still resolve.
+pub fn skin_mats_yup_to_hash_rage(
+    skins_yup: &std::collections::HashMap<String, [f32; 16]>,
+) -> std::collections::HashMap<u32, glam::Mat4> {
+    let c = crate::hairsim::rage_to_yup_mat();
+    let ct = c.transpose();
+    let mut out = std::collections::HashMap::with_capacity(skins_yup.len());
+    for (name, arr) in skins_yup {
+        let m_yup = glam::Mat4::from_cols_array(arr);
+        if !m_yup.is_finite() || m_yup.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5) {
+            continue;
+        }
+        let m_rage = ct * m_yup * c;
+        if !m_rage.is_finite() {
+            continue;
+        }
+        out.insert(crate::meta7a::joaat(name), m_rage);
+        if let Some((base, _)) = name.split_once('.') {
+            out.entry(crate::meta7a::joaat(base)).or_insert(m_rage);
+        }
+    }
+    out
+}
+
+/// Blended 4x4 RAGE-space skinning matrix for guide strand `s` using all 8
+/// A4/A5 influences in `g.skin_bones` / `g.skin_weights`, falling back to a
+/// single-bone groom's sole bone when A4/A5 is absent or unmapped.
+fn guide_skin_mat_rage(
+    g: &Groom,
+    s: usize,
+    skin_by_hash_rage: &std::collections::HashMap<u32, glam::Mat4>,
+) -> Option<glam::Mat4> {
+    if let (Some(bi), Some(bw)) = (g.skin_bones.get(s), g.skin_weights.get(s)) {
+        let mut cols = [glam::Vec4::ZERO; 4];
+        let mut wsum = 0.0f32;
+        let mut any_non_id = false;
+        for k in 0..8 {
+            let w = bw[k] as f32;
+            if w <= 0.0 {
+                continue;
+            }
+            let Some(&bh) = g.bones.get(bi[k] as usize) else { continue };
+            let m = match skin_by_hash_rage.get(&bh) {
+                Some(&m) => {
+                    any_non_id = true;
+                    m
+                }
+                None => glam::Mat4::IDENTITY,
+            };
+            cols[0] += m.x_axis * w;
+            cols[1] += m.y_axis * w;
+            cols[2] += m.z_axis * w;
+            cols[3] += m.w_axis * w;
+            wsum += w;
+        }
+        if any_non_id && wsum > 0.0 {
+            let inv = 1.0 / wsum;
+            let m = glam::Mat4::from_cols(cols[0] * inv, cols[1] * inv, cols[2] * inv, cols[3] * inv);
+            return (m.is_finite() && !m.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5)).then_some(m);
+        }
+        if wsum > 0.0 {
+            return None;
+        }
+    }
+    if g.bones.len() == 1 {
+        let m = *skin_by_hash_rage.get(&g.bones[0])?;
+        return (m.is_finite() && !m.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5)).then_some(m);
+    }
+    None
+}
+
+/// Deform a groom's guide strands in RAGE Z-up space by per-bone skinning
+/// matrices (`skin_by_hash_rage`, keyed by `meta7a::joaat(bone_name)`), using
+/// each guide's A4/A5 weights (all 8 influences) with single-bone fallback.
+/// Updates `g.points`, `g.lengths`, `g.sim.rest` (so settling preserves scaled
+/// lengths), `g.root_box`, and `g.group_box`. Returns `true` if any guide moved.
+pub fn deform_groom_by_skin(
+    g: &mut Groom,
+    skin_by_hash_rage: &std::collections::HashMap<u32, glam::Mat4>,
+) -> bool {
+    let k = g.points_per_strand;
+    if skin_by_hash_rage.is_empty()
+        || k == 0
+        || g.strands == 0
+        || g.points.len() < g.strands * k
+        || skin_by_hash_rage.values().all(|m| m.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5))
+    {
+        return false;
+    }
+    let mut any_moved = false;
+    let mut rmin = [f32::INFINITY; 3];
+    let mut rmax = [f32::NEG_INFINITY; 3];
+    let mut shift_sum = glam::Vec3::ZERO;
+    let mut scale_sum = 0.0f32;
+    for s in 0..g.strands {
+        let base = s * k;
+        if let Some(m) = guide_skin_mat_rage(g, s, skin_by_hash_rage) {
+            let old_pts: Vec<glam::Vec3> = (0..k).map(|j| glam::Vec3::from_array(g.points[base + j])).collect();
+            let mut old_len = 0.0f32;
+            let mut new_len = 0.0f32;
+            let mut new_pts: Vec<glam::Vec3> = Vec::with_capacity(k);
+            for (j, &op) in old_pts.iter().enumerate() {
+                let np = m.transform_point3(op);
+                let np = if np.is_finite() { np } else { op };
+                if j > 0 {
+                    old_len += (op - old_pts[j - 1]).length();
+                    new_len += (np - new_pts[j - 1]).length();
+                }
+                new_pts.push(np);
+                g.points[base + j] = np.to_array();
+            }
+            let ratio = if old_len > 1e-6 && new_len > 1e-6 { (new_len / old_len).clamp(0.1, 10.0) } else { 1.0 };
+            if let Some(l) = g.lengths.get_mut(s) {
+                *l *= ratio;
+            }
+            if let Some(sim) = g.sim.as_mut() {
+                if sim.rest.len() == g.points.len() {
+                    for j in 1..k {
+                        let oseg = (old_pts[j] - old_pts[j - 1]).length();
+                        let nseg = (new_pts[j] - new_pts[j - 1]).length();
+                        let sr = if oseg > 1e-6 && nseg > 1e-6 { (nseg / oseg).clamp(0.1, 10.0) } else { ratio };
+                        sim.rest[base + j] *= sr;
+                    }
+                }
+            }
+            shift_sum += new_pts[0] - old_pts[0];
+            scale_sum += ratio;
+            any_moved = true;
+        } else {
+            scale_sum += 1.0;
+        }
+        let rn = g.points[base];
+        for axis in 0..3 {
+            rmin[axis] = rmin[axis].min(rn[axis]);
+            rmax[axis] = rmax[axis].max(rn[axis]);
+        }
+    }
+    if any_moved && rmin[0].is_finite() {
+        g.root_box = [rmin, rmax];
+        if let Some(gb) = g.group_box.as_mut() {
+            let n = g.strands.max(1) as f32;
+            let avg_shift = shift_sum / n;
+            let avg_scale = (scale_sum / n).clamp(0.1, 10.0);
+            let old_c = (glam::Vec3::from_array(gb[0]) + glam::Vec3::from_array(gb[1])) * 0.5;
+            let half = (glam::Vec3::from_array(gb[1]) - glam::Vec3::from_array(gb[0])) * (0.5 * avg_scale);
+            let new_c = old_c + avg_shift;
+            *gb = [(new_c - half).to_array(), (new_c + half).to_array()];
+        }
+    }
+    any_moved
+}
+
+/// Rigidly/affinely deform every guide strand of `g` by one RAGE Z-up `Mat4`
+/// (fallback when a garment was moved by `transform_part(head_shape)` rather
+/// than skinned bones).
+pub fn deform_groom_by_mat4(g: &mut Groom, mat_rage: glam::Mat4) -> bool {
+    let k = g.points_per_strand;
+    if k == 0 || g.strands == 0 || g.points.len() < g.strands * k || !mat_rage.is_finite() || mat_rage.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5) {
+        return false;
+    }
+    let mut rmin = [f32::INFINITY; 3];
+    let mut rmax = [f32::NEG_INFINITY; 3];
+    for s in 0..g.strands {
+        let base = s * k;
+        let old_pts: Vec<glam::Vec3> = (0..k).map(|j| glam::Vec3::from_array(g.points[base + j])).collect();
+        let mut old_len = 0.0f32;
+        let mut new_len = 0.0f32;
+        let mut new_pts: Vec<glam::Vec3> = Vec::with_capacity(k);
+        for (j, &op) in old_pts.iter().enumerate() {
+            let np = mat_rage.transform_point3(op);
+            let np = if np.is_finite() { np } else { op };
+            if j > 0 {
+                old_len += (op - old_pts[j - 1]).length();
+                new_len += (np - new_pts[j - 1]).length();
+            }
+            new_pts.push(np);
+            g.points[base + j] = np.to_array();
+        }
+        let ratio = if old_len > 1e-6 && new_len > 1e-6 { (new_len / old_len).clamp(0.1, 10.0) } else { 1.0 };
+        if let Some(l) = g.lengths.get_mut(s) {
+            *l *= ratio;
+        }
+        if let Some(sim) = g.sim.as_mut() {
+            if sim.rest.len() == g.points.len() {
+                for j in 1..k {
+                    sim.rest[base + j] *= ratio;
+                }
+            }
+        }
+        let rn = g.points[base];
+        for axis in 0..3 {
+            rmin[axis] = rmin[axis].min(rn[axis]);
+            rmax[axis] = rmax[axis].max(rn[axis]);
+        }
+    }
+    if rmin[0].is_finite() {
+        g.root_box = [rmin, rmax];
+        if let Some(gb) = g.group_box.as_mut() {
+            let mut gmin = glam::Vec3::splat(f32::INFINITY);
+            let mut gmax = glam::Vec3::splat(f32::NEG_INFINITY);
+            for cx in [gb[0][0], gb[1][0]] {
+                for cy in [gb[0][1], gb[1][1]] {
+                    for cz in [gb[0][2], gb[1][2]] {
+                        let q = mat_rage.transform_point3(glam::Vec3::new(cx, cy, cz));
+                        gmin = gmin.min(q);
+                        gmax = gmax.max(q);
+                    }
+                }
+            }
+            if gmin.is_finite() && gmax.is_finite() {
+                *gb = [gmin.to_array(), gmax.to_array()];
+            }
+        }
+    }
+    true
+}
+
+/// Fallback deformer for unskinned `Wrap`-deformed garments: shifts each guide
+/// strand by the inverse-distance-weighted displacement `(shaped - neutral)` of
+/// its nearest neutral garment vertices in RAGE Z-up metres.
+pub fn deform_groom_by_vertex_deltas(g: &mut Groom, deltas_rage: &[([f32; 3], [f32; 3])]) -> bool {
+    let k = g.points_per_strand;
+    if k == 0 || g.strands == 0 || g.points.len() < g.strands * k || deltas_rage.is_empty() {
+        return false;
+    }
+    if deltas_rage.iter().all(|(_, d)| d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1e-10) {
+        return false;
+    }
+    const CELL: f32 = 0.04;
+    const SOFT2: f32 = 0.02 * 0.02;
+    let key = |p: [f32; 3]| ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32);
+    let mut grid: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = Default::default();
+    for (i, (p, _)) in deltas_rage.iter().enumerate() {
+        grid.entry(key(*p)).or_default().push(i);
+    }
+    let mut rmin = [f32::INFINITY; 3];
+    let mut rmax = [f32::NEG_INFINITY; 3];
+    let mut shift_sum = glam::Vec3::ZERO;
+    for s in 0..g.strands {
+        let base = s * k;
+        let r = g.points[base];
+        let ck = key(r);
+        let mut cands: Vec<(f32, usize)> = Vec::new();
+        for rad in [1i32, 3, 6] {
+            cands.clear();
+            for dx in -rad..=rad {
+                for dy in -rad..=rad {
+                    for dz in -rad..=rad {
+                        if let Some(list) = grid.get(&(ck.0 + dx, ck.1 + dy, ck.2 + dz)) {
+                            for &i in list {
+                                let p = deltas_rage[i].0;
+                                let d2 = (p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2) + (p[2] - r[2]).powi(2);
+                                cands.push((d2, i));
+                            }
+                        }
+                    }
+                }
+            }
+            if cands.len() >= 8 {
+                break;
+            }
+        }
+        if cands.is_empty() {
+            for (i, (p, _)) in deltas_rage.iter().enumerate() {
+                let d2 = (p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2) + (p[2] - r[2]).powi(2);
+                cands.push((d2, i));
+            }
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cands.truncate(8);
+        let (mut off, mut wsum) = ([0.0f32; 3], 0.0f32);
+        for (d2, i) in cands {
+            let w = 1.0 / (d2 + SOFT2);
+            let d = deltas_rage[i].1;
+            for c in 0..3 {
+                off[c] += d[c] * w;
+            }
+            wsum += w;
+        }
+        if wsum > 0.0 {
+            let off = off.map(|x| x / wsum);
+            shift_sum += glam::Vec3::from_array(off);
+            for j in 0..k {
+                for c in 0..3 {
+                    g.points[base + j][c] += off[c];
+                }
+            }
+        }
+        let rn = g.points[base];
+        for axis in 0..3 {
+            rmin[axis] = rmin[axis].min(rn[axis]);
+            rmax[axis] = rmax[axis].max(rn[axis]);
+        }
+    }
+    if rmin[0].is_finite() {
+        g.root_box = [rmin, rmax];
+        if let Some(gb) = g.group_box.as_mut() {
+            let avg = (shift_sum / g.strands.max(1) as f32).to_array();
+            for corner in gb.iter_mut() {
+                for axis in 0..3 {
+                    corner[axis] += avg[axis];
+                }
+            }
+        }
+    }
+    true
+}
+
+fn deform_coat_prim_by_skin(
+    sp: &mut StrandPrim,
+    g: &Groom,
+    coat: &Coat,
+    skin_by_hash_rage: &std::collections::HashMap<u32, glam::Mat4>,
+) {
+    let kk = sp.k;
+    if kk == 0 || skin_by_hash_rage.is_empty() || sp.positions.len() != coat.guides.len() * kk {
+        return;
+    }
+    let guide_mats: Vec<glam::Mat4> = (0..g.strands)
+        .map(|s| guide_skin_mat_rage(g, s, skin_by_hash_rage).unwrap_or(glam::Mat4::IDENTITY))
+        .collect();
+    for (s, &(gd, wt)) in coat.guides.iter().enumerate() {
+        let m0 = guide_mats.get(gd[0] as usize).copied().unwrap_or(glam::Mat4::IDENTITY);
+        let m1 = guide_mats.get(gd[1] as usize).copied().unwrap_or(glam::Mat4::IDENTITY);
+        let m2 = guide_mats.get(gd[2] as usize).copied().unwrap_or(glam::Mat4::IDENTITY);
+        let m = glam::Mat4::from_cols(
+            m0.x_axis * wt[0] + m1.x_axis * wt[1] + m2.x_axis * wt[2],
+            m0.y_axis * wt[0] + m1.y_axis * wt[1] + m2.y_axis * wt[2],
+            m0.z_axis * wt[0] + m1.z_axis * wt[1] + m2.z_axis * wt[2],
+            m0.w_axis * wt[0] + m1.w_axis * wt[1] + m2.w_axis * wt[2],
+        );
+        if !m.is_finite() || m.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5) {
+            continue;
+        }
+        let base = s * kk;
+        for j in 0..kk {
+            let p = m.transform_point3(glam::Vec3::from_array(sp.positions[base + j]));
+            if p.is_finite() {
+                sp.positions[base + j] = p.to_array();
+            }
+        }
+    }
+}
+
+fn deform_guide_prim_by_skin(
+    sp: &mut StrandPrim,
+    g: &Groom,
+    skin_by_hash_rage: &std::collections::HashMap<u32, glam::Mat4>,
+) {
+    let kk = sp.k;
+    if kk == 0 || skin_by_hash_rage.is_empty() || sp.positions.len() != g.strands * kk {
+        return;
+    }
+    for s in 0..g.strands {
+        let Some(m) = guide_skin_mat_rage(g, s, skin_by_hash_rage) else { continue };
+        let base = s * kk;
+        for j in 0..kk {
+            let p = m.transform_point3(glam::Vec3::from_array(sp.positions[base + j]));
+            if p.is_finite() {
+                sp.positions[base + j] = p.to_array();
+            }
+        }
+    }
+}
+
 /// One bone-attached body/garment/animal collision piece (`fragphys::body_pieces`)
 /// ready to be placed in any animated skeleton pose in RAGE model space (Z-up).
 #[derive(Debug, Clone)]
@@ -2380,5 +2822,139 @@ mod tests {
         assert_eq!(piece_skin_transform("beltattachmentnovelty", &["BM_pelvis".to_string()], &skins), Some(moved));
         // Human hair slot still resolves BM_Head even with multiple bones
         assert_eq!(piece_skin_transform("hair", &multi, &skins), Some(moved));
+    }
+
+    #[test]
+    fn deform_groom_by_skin_blends_weights_scales_lengths_and_updates_box() {
+        let bh0 = crate::meta7a::joaat("BM_Head");
+        let bh1 = crate::meta7a::joaat("BM_Neck1");
+        let mut g = Groom {
+            strands: 2,
+            points_per_strand: 2,
+            points: vec![
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.1],
+                [0.1, 0.0, 1.0],
+                [0.1, 0.0, 1.1],
+            ],
+            w: vec![0.1; 4],
+            roots: Vec::new(),
+            lengths: vec![0.1, 0.1],
+            root_uv: vec![[0.25, 0.25], [0.75, 0.75]],
+            bones: vec![bh0, bh1],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0, 0, 0]],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0], [128, 127, 0, 0, 0, 0, 0, 0]],
+            root_box: [[0.0, 0.0, 1.0], [0.1, 0.0, 1.0]],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.0004,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        let mut skins = std::collections::HashMap::new();
+        // BM_Head: uniform 1.25x scale about origin; BM_Neck1: translate +0.04 in Z
+        skins.insert(bh0, glam::Mat4::from_scale(glam::Vec3::splat(1.25)));
+        skins.insert(bh1, glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.04)));
+
+        assert!(deform_groom_by_skin(&mut g, &skins));
+        // Strand 0 is 100% BM_Head -> scaled 1.25x
+        assert!((g.points[0][2] - 1.25).abs() < 1e-5);
+        assert!((g.points[1][2] - 1.375).abs() < 1e-5);
+        assert!((g.lengths[0] - 0.125).abs() < 1e-5);
+        // Strand 1 is ~50% BM_Head (1.25) + 50% BM_Neck1 (1.04) -> ~1.145
+        assert!((g.points[2][2] - 1.1454118).abs() < 1e-4);
+        assert!((g.root_box[0][2] - 1.1454118).abs() < 1e-4);
+        assert!((g.root_box[1][2] - 1.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn skin_tint_matching_uv_surface_wraps_udim_and_separates_materials() {
+        // Two 2x2 RGBA surfaces: surf 0 is bright orange (255, 128, 0), surf 1 is olive green (128, 128, 64)
+        let orange = std::sync::Arc::new(vec![255, 128, 0, 255].repeat(4));
+        let olive = std::sync::Arc::new(vec![128, 128, 64, 255].repeat(4));
+        let s0 = SurfaceUvTex {
+            w: 2,
+            h: 2,
+            rgba: orange,
+            factor: [1.0; 3],
+            tint_mask: false,
+            verts: vec![([0.0, 0.0, 0.5], [0.25, 0.5]), ([0.1, 0.0, 0.5], [0.75, 0.5])],
+        };
+        let s1 = SurfaceUvTex {
+            w: 2,
+            h: 2,
+            rgba: olive,
+            factor: [1.0; 3],
+            tint_mask: false,
+            verts: vec![([0.0, 0.0, 0.501], [0.9, 0.9]), ([0.1, 0.0, 0.501], [0.1, 0.1])],
+        };
+        let tint = SkinTint::with_uv_surfaces(
+            vec![([0.0, 0.0, 0.5], [1.0, 0.5, 0.0]), ([0.0, 0.0, 0.501], [0.5, 0.5, 0.25])],
+            vec![s0, s1],
+        )
+        .unwrap();
+        // Groom has UDIM-wrapped u = 1.25 and 1.75 matching surface 0's u = 0.25 and 0.75 modulo 1.0
+        let g = Groom {
+            strands: 2,
+            points_per_strand: 2,
+            points: vec![[0.0, 0.0, 0.5], [0.0, 0.0, 0.52], [0.1, 0.0, 0.5], [0.1, 0.0, 0.52]],
+            w: vec![0.1; 4],
+            roots: Vec::new(),
+            lengths: vec![0.02; 2],
+            root_uv: vec![[1.25, 0.5], [1.75, 0.5]],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.0, 0.0, 0.5], [0.1, 0.0, 0.5]],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.0004,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        assert_eq!(tint.matching_uv_surface(&g), Some(0));
+        assert!(tint.uv_matches_groom(&g));
+        let rgb = tint.sample_uv_surface(0, [1.25, 0.5]).unwrap();
+        assert!(rgb[0] > 0.95 && rgb[1] > 0.15 && rgb[1] < 0.3 && rgb[2] < 0.01);
     }
 }

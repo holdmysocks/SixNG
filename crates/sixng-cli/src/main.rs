@@ -2970,6 +2970,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let multi_lod = target_lods.len() > 1;
             let mut results = Vec::with_capacity(target_lods.len());
             let mut first_glb = glb.clone();
+            let mut baked_skin_by_hash_rage = std::collections::HashMap::new();
             for (li, &lod_level) in target_lods.iter().enumerate() {
                 let mut hidden_lod: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = Default::default();
                 for (i, p) in hide_parts.iter().enumerate() {
@@ -2984,7 +2985,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     first_glb = target_path.clone();
                 }
                 let cloth_path = (*cloth && !*anim_only && li == 0).then(|| target_path.with_extension("cloth.glb"));
-                let r = sixng_core::outfit::export_outfit_lod_complete(
+                let r = sixng_core::outfit::export_outfit_lod_complete_with_baked_skins(
                     &a,
                     Some(&ix),
                     &sel,
@@ -3001,6 +3002,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     rig_mode,
                     cloth_path.as_deref().map(|p| (ws.work.as_path(), p)),
                     &skin_overlay_layers,
+                    (li == 0 && (*hair || *hair_abc)).then_some(&mut baked_skin_by_hash_rage),
                 )?;
                 results.push(r);
             }
@@ -3075,6 +3077,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     }
                     // body-shape / pose skinning transforms of the model's bones, placed on each hair node
                     let joint_skins = model.as_deref().map(sixng_core::hairexport::glb_joint_skins).unwrap_or_default();
+                    let joint_skins_rage = sixng_core::hairexport::skin_mats_yup_to_hash_rage(&joint_skins);
                     let glb_dir = first_glb.parent();
                     // animal fur blends strand colour tables with the animal's baked skin colours
                     let skin_tint = if animal {
@@ -3219,7 +3222,23 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                     ex["mat_map_texture"] = json!(tex);
                                 }
                             }
-                            let (mut p, mut sum) = sixng_core::hairexport::piece_with_skin_and_mat_map(
+                            let is_garment_fur = !animal && !is_strand_part;
+                            let mut body_shape_deformed = false;
+                            if is_garment_fur && !baked_skin_by_hash_rage.is_empty() {
+                                // `Simple` / `BakedHelpers` baked body-shape into `first_glb` vertices:
+                                // deform garment fur into the same shaped space BEFORE SkinTint/colliders.
+                                body_shape_deformed = sixng_core::hairexport::deform_groom_by_skin(&mut g, &baked_skin_by_hash_rage);
+                            }
+                            let rigid_xform = sixng_core::hairexport::piece_skin_transform(slot, &bones, &joint_skins);
+                            let post_skin_rage = (is_garment_fur && rigid_xform.is_none() && !joint_skins_rage.is_empty())
+                                .then_some(&joint_skins_rage);
+                            if post_skin_rage.is_some() {
+                                body_shape_deformed = true;
+                            }
+                            if body_shape_deformed {
+                                ex["body_shape_deformed"] = json!(true);
+                            }
+                            let (mut p, mut sum) = sixng_core::hairexport::piece_with_skin_mat_map_and_deform(
                                 &g,
                                 &name,
                                 &o,
@@ -3229,12 +3248,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 colliders.as_ref().map(|c| &c.0),
                                 hat.as_ref().filter(|_| slot == "hair"),
                                 mat_map,
+                                post_skin_rage,
                                 ex,
                             );
                             if let (true, Some(br)) = (is_head_hair, baked_head_rage.as_ref()) {
                                 sixng_core::outfit::bake_head_skin_into_strands(&mut p, br);
                             }
-                            if let Some(xform) = sixng_core::hairexport::piece_skin_transform(slot, &bones, &joint_skins) {
+                            if let Some(xform) = rigid_xform {
                                 for sp in &mut p {
                                     sp.transform = Some(xform);
                                 }

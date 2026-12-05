@@ -1576,6 +1576,11 @@ pub struct SimpleRigReport {
     pub baked_body_shape: bool,
     pub baked_head_skin_rage: Option<[f32; 16]>,
     pub baked_head_skin_gltf: Option<[f32; 16]>,
+    /// All non-identity bind-to-pose skinning matrices (`P_i * B_i^-1`, RAGE
+    /// Z-up) baked out by [`simplify_rig_with`], keyed by `meta7a::joaat(name)`
+    /// (with duplicate `.N` suffixes also registered under their base name).
+    /// Used by `--hair` to deform multi-bone garment fur into the baked shape.
+    pub baked_skin_by_hash_rage: std::collections::HashMap<u32, [f32; 16]>,
     pub remapped_primitives: usize,
 }
 
@@ -1837,6 +1842,18 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
         .filter(|m| !m.abs_diff_eq(Mat4::IDENTITY, 1e-4))
         .map(|m| m.to_cols_array());
     let baked_head_skin_gltf = baked_head_skin_rage.map(|m| crate::gltf::yup_mat(&m));
+    let mut baked_skin_by_hash_rage: std::collections::HashMap<u32, [f32; 16]> = Default::default();
+    if any_delta {
+        for (j, s) in joints.iter().zip(skin_mats.iter()) {
+            if s.is_finite() && !s.abs_diff_eq(Mat4::IDENTITY, 1e-5) {
+                let arr = s.to_cols_array();
+                baked_skin_by_hash_rage.insert(crate::meta7a::joaat(&j.name), arr);
+                if let Some((base, _)) = j.name.split_once('.') {
+                    baked_skin_by_hash_rage.entry(crate::meta7a::joaat(base)).or_insert(arr);
+                }
+            }
+        }
+    }
 
     // Bake skin_mats into geometry + morph deltas and merge weights onto kept SKEL_* joints.
     let mut remapped_primitives = 0usize;
@@ -1998,6 +2015,7 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
         baked_body_shape: any_delta,
         baked_head_skin_rage,
         baked_head_skin_gltf,
+        baked_skin_by_hash_rage,
         remapped_primitives,
     })
 }
@@ -2134,6 +2152,32 @@ pub fn export_outfit_lod_complete(
     rig: RigMode,
     cloth_out: Option<(&Path, &Path)>,
     skin_overlays: &[(u8, crate::skinoverlay::OverlayLayer)],
+) -> Result<serde_json::Value> {
+    export_outfit_lod_complete_with_baked_skins(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, under, rig, cloth_out, skin_overlays, None)
+}
+
+/// Like [`export_outfit_lod_complete`], optionally writing all non-identity
+/// RAGE-space body-shape skinning matrices baked out by `Simple` / `BakedHelpers`
+/// into `baked_skins_out` (for `--hair` multi-bone garment fur deformation).
+#[allow(clippy::too_many_arguments)]
+pub fn export_outfit_lod_complete_with_baked_skins(
+    a: &ArchiveInfo,
+    ix: Option<&ArchiveIndex>,
+    parts: &[&Entry],
+    lod: usize,
+    name: &str,
+    out: &Path,
+    o: &ExportOptions,
+    clips: &[(&crate::anim::ClipDictionary, &crate::anim::Clip)],
+    anim_only: bool,
+    in_place: bool,
+    pose: Option<&crate::pedpose::PedPose>,
+    expr: &[(String, f32)],
+    under: &[crate::hairtone::UnderPaint],
+    rig: RigMode,
+    cloth_out: Option<(&Path, &Path)>,
+    skin_overlays: &[(u8, crate::skinoverlay::OverlayLayer)],
+    baked_skins_out: Option<&mut std::collections::HashMap<u32, glam::Mat4>>,
 ) -> Result<serde_json::Value> {
     if parts.is_empty() {
         bail!("no parts selected");
@@ -2403,6 +2447,11 @@ pub fn export_outfit_lod_complete(
             let rep = simplify_rig_with(&mut groups, &mut joints, rig);
             if rep.is_none() {
                 warnings.push(format!("rig={}: no core SKEL_* humanoid bones found; native skeleton kept", rig.as_str()));
+            }
+            if let (Some(sr), Some(dst)) = (rep.as_ref(), baked_skins_out) {
+                for (&h, arr) in &sr.baked_skin_by_hash_rage {
+                    dst.insert(h, glam::Mat4::from_cols_array(arr));
+                }
             }
             rep
         }

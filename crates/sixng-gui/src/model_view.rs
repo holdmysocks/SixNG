@@ -89,17 +89,39 @@ impl Loaded {
     }
 }
 
-/// Baked/tinted surface colour sampler for a clothing-with-fur garment
-/// (costume, novelty mask, gloves, shoes, tail, fuzzy sliders). Supports
-/// pixel-exact direct `root_uv` texture lookup when the groom's `root_uv`
-/// matches the garment mesh's `TEXCOORD_0`, with nearest-vertex fallback.
+/// One material group's baked base-color texture and sampled `(pos_rage, uv0)`
+/// vertices for direct `root_uv` garment fur sampling.
+#[derive(Clone)]
+pub struct GarmentUvSurface {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Arc<Vec<u8>>,
+    pub srgb: bool,
+    pub factor: [f32; 3],
+    pub tint_mask: bool,
+    pub verts: Vec<([f32; 3], [f32; 2])>,
+}
+
+/// Baked/tinted surface colour sampler and body-shape deformer for a
+/// clothing-with-fur garment (costume, novelty mask, gloves, shoes, tail,
+/// fuzzy sliders). Supports pixel-exact per-material `root_uv` texture lookup
+/// (with modulo-1 UDIM wrapping) and nearest-vertex fallback, plus per-garment
+/// RAGE-space body-shape skinning matrices captured before `rig_character`
+/// resets joints to neutral bind pose.
 #[derive(Clone, Default)]
 pub struct GarmentSurface {
-    /// `(pos_rage_zup, linear_rgb_u8)` samples across the garment mesh.
+    /// `(pos_rage_zup, linear_rgb_u8)` samples across the (shaped) garment mesh.
     pub samples: Vec<([f32; 3], [u8; 3])>,
-    /// Single baked base-color texture `(w, h, rgba, srgb, factor, tint_mask, verts_pos_uv)`
-    /// for direct `root_uv` sampling when all primitives of the garment share one image.
-    pub uv_tex: Option<(u32, u32, Arc<Vec<u8>>, bool, [f32; 3], bool, Vec<([f32; 3], [f32; 2])>)>,
+    /// Per-material baked base-color textures for direct `root_uv` sampling.
+    pub uv_surfaces: Vec<GarmentUvSurface>,
+    /// Per-garment posed RAGE-space body-shape skin matrices (`joaat(bone) -> Mat4`)
+    /// from the garment's own skeleton (including `GM_*`/`BM_*`/`MH_*`/`SKEL_*`).
+    pub skin_by_hash_rage: HashMap<u32, glam::Mat4>,
+    /// Rigid/scale RAGE-space transform when moved via `transform_part` (e.g. `head_shape`).
+    pub rigid_xform_rage: Option<glam::Mat4>,
+    /// Neutral-to-shaped `(neutral_pos_rage, delta_rage)` vertex deltas when
+    /// deformed via unskinned `Wrap::apply`.
+    pub wrap_deltas_rage: Vec<([f32; 3], [f32; 3])>,
 }
 
 impl GarmentSurface {
@@ -111,28 +133,31 @@ impl GarmentSurface {
         let total: usize = m.meshes.iter().map(|me| me.verts.len()).sum();
         let step = (total / 20_000).max(1);
         let mut samples = Vec::with_capacity(total / step + 1);
-        let mut single_img: Option<(usize, [f32; 3], bool)> = None;
-        let mut multi_img = false;
-        let mut uv_verts: Vec<([f32; 3], [f32; 2])> = Vec::new();
+        type UvSurfKey = (usize, [u32; 3], bool);
+        let mut uv_groups: HashMap<UvSurfKey, Vec<([f32; 3], [f32; 2])>> = HashMap::new();
+        let mut uv_group_order: Vec<UvSurfKey> = Vec::new();
         for me in &m.meshes {
             let Some(mat) = me.material.and_then(|i| m.materials.get(i)) else { continue };
+            let factor = [mat.base_factor[0], mat.base_factor[1], mat.base_factor[2]];
             let img = mat
                 .base
                 .and_then(|i| m.images.get(i).and_then(|im| im.mips.first().filter(|l| l.2.len() >= (l.0 * l.1 * 4) as usize).map(|l| (i, l, im.srgb))));
-            match img {
-                Some((idx, _, _)) => match single_img {
-                    None => single_img = Some((idx, [mat.base_factor[0], mat.base_factor[1], mat.base_factor[2]], mat.tint_mask)),
-                    Some((prev, pf, pm)) if prev == idx && pf == [mat.base_factor[0], mat.base_factor[1], mat.base_factor[2]] && pm == mat.tint_mask => {}
-                    _ => multi_img = true,
-                },
-                None => multi_img = true,
-            }
+            let surf_key = img.map(|(idx, _, _)| {
+                let key = (idx, factor.map(f32::to_bits), mat.tint_mask);
+                if !uv_groups.contains_key(&key) {
+                    uv_group_order.push(key);
+                    uv_groups.insert(key, Vec::new());
+                }
+                key
+            });
             for v in me.verts.iter().step_by(step) {
                 let p = [v.pos[0], -v.pos[2], v.pos[1]];
-                let mut c = [mat.base_factor[0], mat.base_factor[1], mat.base_factor[2]];
+                let mut c = factor;
                 if let Some((_, (w, h, px), srgb)) = img {
-                    if !multi_img {
-                        uv_verts.push((p, v.uv0));
+                    if let Some(key) = surf_key {
+                        if let Some(verts) = uv_groups.get_mut(&key) {
+                            verts.push((p, v.uv0));
+                        }
                     }
                     let x = ((v.uv0[0].rem_euclid(1.0)) * *w as f32) as usize % *w as usize;
                     let y = ((v.uv0[1].rem_euclid(1.0)) * *h as f32) as usize % *h as usize;
@@ -150,65 +175,122 @@ impl GarmentSurface {
                 samples.push((p, c.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)));
             }
         }
-        let uv_tex = if !multi_img {
-            single_img.and_then(|(idx, factor, tint_mask)| {
-                let im = m.images.get(idx)?;
-                let (w, h, px) = im.mips.first()?;
-                (!uv_verts.is_empty() && px.len() >= (*w * *h * 4) as usize)
-                    .then(|| (*w, *h, Arc::new(px.clone()), im.srgb, factor, tint_mask, uv_verts))
-            })
-        } else {
-            None
-        };
-        GarmentSurface { samples, uv_tex }
+        let mut img_arcs: HashMap<usize, (u32, u32, Arc<Vec<u8>>, bool)> = HashMap::new();
+        let mut uv_surfaces = Vec::new();
+        for key in uv_group_order {
+            let (idx, fb, tint_mask) = key;
+            let Some(verts) = uv_groups.remove(&key).filter(|v| !v.is_empty()) else { continue };
+            let entry = img_arcs.entry(idx).or_insert_with(|| {
+                let im = &m.images[idx];
+                let (w, h, px) = &im.mips[0];
+                (*w, *h, Arc::new(px.clone()), im.srgb)
+            });
+            uv_surfaces.push(GarmentUvSurface {
+                w: entry.0,
+                h: entry.1,
+                rgba: entry.2.clone(),
+                srgb: entry.3,
+                factor: fb.map(f32::from_bits),
+                tint_mask,
+                verts,
+            });
+        }
+        GarmentSurface {
+            samples,
+            uv_surfaces,
+            skin_by_hash_rage: HashMap::new(),
+            rigid_xform_rage: None,
+            wrap_deltas_rage: Vec::new(),
+        }
     }
 
-    fn uv_matches_groom(&self, g: &sixng_core::groom::Groom) -> bool {
-        let Some((_, _, _, _, _, _, verts)) = self.uv_tex.as_ref() else { return false };
-        let k = g.points_per_strand;
-        if k == 0 || g.root_uv.len() != g.strands || g.strands == 0 || verts.is_empty() {
-            return false;
+    /// Deform a garment-fur groom from neutral bind pose into this garment's
+    /// active body-shape pose (using per-garment skeletal skinning, falling
+    /// back to `head_shape`/attached rigid transform or `Wrap` vertex deltas).
+    fn deform_groom(&self, g: &mut sixng_core::groom::Groom) -> bool {
+        if !self.skin_by_hash_rage.is_empty() && sixng_core::hairexport::deform_groom_by_skin(g, &self.skin_by_hash_rage) {
+            return true;
         }
-        let step = (g.strands / 64).max(1);
-        let mut errs = Vec::with_capacity(64);
-        for s in (0..g.strands).step_by(step) {
-            let Some(&r) = g.points.get(s * k) else { break };
-            let best = verts.iter().min_by(|a, b| {
-                let da = (a.0[0] - r[0]).powi(2) + (a.0[1] - r[1]).powi(2) + (a.0[2] - r[2]).powi(2);
-                let db = (b.0[0] - r[0]).powi(2) + (b.0[1] - r[1]).powi(2) + (b.0[2] - r[2]).powi(2);
-                da.total_cmp(&db)
-            });
-            if let Some((_, muv)) = best {
-                let guv = g.root_uv[s];
-                errs.push(((muv[0] - guv[0]).powi(2) + (muv[1] - guv[1]).powi(2)).sqrt());
+        if let Some(m) = self.rigid_xform_rage {
+            if sixng_core::hairexport::deform_groom_by_mat4(g, m) {
+                return true;
             }
         }
-        if errs.is_empty() {
-            return false;
+        if !self.wrap_deltas_rage.is_empty() && sixng_core::hairexport::deform_groom_by_vertex_deltas(g, &self.wrap_deltas_rage) {
+            return true;
         }
-        errs.sort_by(f32::total_cmp);
-        errs[errs.len() / 2] < 0.05
+        false
     }
 
-    fn sample_uv_u8(&self, uv: [f32; 2]) -> Option<[u8; 3]> {
-        let (w, h, px, srgb, factor, tint_mask, _) = self.uv_tex.as_ref()?;
-        if *w == 0 || *h == 0 {
+    /// Find the best-matching material UV surface whose `TEXCOORD_0` aligns
+    /// with `g.root_uv` modulo 1.0 (median wrapped UV error `< 0.05`,
+    /// tie-breaking by closest median 3D root distance).
+    fn matching_uv_surface(&self, g: &sixng_core::groom::Groom) -> Option<usize> {
+        let k = g.points_per_strand;
+        if k == 0 || g.root_uv.len() != g.strands || g.strands == 0 || self.uv_surfaces.is_empty() {
+            return None;
+        }
+        let step = (g.strands / 64).max(1);
+        let mut best_surf: Option<(usize, f32, f32)> = None;
+        for (si, ut) in self.uv_surfaces.iter().enumerate() {
+            if ut.verts.is_empty() {
+                continue;
+            }
+            let mut errs = Vec::with_capacity(64);
+            let mut d2s = Vec::with_capacity(64);
+            for s in (0..g.strands).step_by(step) {
+                let Some(&r) = g.points.get(s * k) else { break };
+                let best = ut
+                    .verts
+                    .iter()
+                    .map(|&(p, uv)| {
+                        let d2 = (p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2) + (p[2] - r[2]).powi(2);
+                        (d2, uv)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((d2, muv)) = best {
+                    let guv = g.root_uv[s];
+                    let du = (muv[0] - guv[0]) - (muv[0] - guv[0]).round();
+                    let dv = (muv[1] - guv[1]) - (muv[1] - guv[1]).round();
+                    errs.push((du * du + dv * dv).sqrt());
+                    d2s.push(d2);
+                }
+            }
+            if errs.is_empty() {
+                continue;
+            }
+            errs.sort_by(f32::total_cmp);
+            d2s.sort_by(f32::total_cmp);
+            let med_err = errs[errs.len() / 2];
+            let med_d2 = d2s[d2s.len() / 2];
+            if med_err < 0.05
+                && best_surf.is_none_or(|(_, be, bd)| med_err < be - 1e-4 || ((med_err - be).abs() <= 1e-4 && med_d2 < bd))
+            {
+                best_surf = Some((si, med_err, med_d2));
+            }
+        }
+        best_surf.map(|(si, _, _)| si)
+    }
+
+    fn sample_uv_surface_u8(&self, surface: usize, uv: [f32; 2]) -> Option<[u8; 3]> {
+        let ut = self.uv_surfaces.get(surface)?;
+        if ut.w == 0 || ut.h == 0 {
             return None;
         }
         let lin = |v: u8| {
             let c = v as f32 / 255.0;
             if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
         };
-        let x = ((uv[0].rem_euclid(1.0)) * *w as f32) as usize % *w as usize;
-        let y = ((uv[1].rem_euclid(1.0)) * *h as f32) as usize % *h as usize;
-        let o = (y * *w as usize + x) * 4;
-        if o + 2 >= px.len() {
+        let x = ((uv[0].rem_euclid(1.0)) * ut.w as f32) as usize % ut.w as usize;
+        let y = ((uv[1].rem_euclid(1.0)) * ut.h as f32) as usize % ut.h as usize;
+        let o = (y * ut.w as usize + x) * 4;
+        if o + 2 >= ut.rgba.len() {
             return None;
         }
-        let t = if *tint_mask { [px[o + 1]; 3] } else { [px[o], px[o + 1], px[o + 2]] };
+        let t = if ut.tint_mask { [ut.rgba[o + 1]; 3] } else { [ut.rgba[o], ut.rgba[o + 1], ut.rgba[o + 2]] };
         Some([0, 1, 2].map(|k| {
-            let ch = if *srgb { lin(t[k]) } else { t[k] as f32 / 255.0 };
-            ((factor[k] * ch).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            let ch = if ut.srgb { lin(t[k]) } else { t[k] as f32 / 255.0 };
+            ((ut.factor[k] * ch).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
         }))
     }
 
@@ -219,6 +301,61 @@ impl GarmentSurface {
             .min_by(|a, b| d(&a.0).total_cmp(&d(&b.0)))
             .map_or([255; 3], |x| x.1)
     }
+}
+
+/// FNV-1a fingerprint of a `BodyShape` for `Hair::want_key` invalidation when
+/// body-shape sliders or presets change on outfits with garment fur.
+fn body_shape_hash(shape: &BodyShape) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in shape {
+        for b in v.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Extract all non-identity joint skinning matrices (`world * ibm`, converted
+/// from glTF Y-up to RAGE Z-up) from a part's posed skeleton, keyed by
+/// `meta7a::joaat(joint.name)` (plus base name before `.` for renamed duplicates).
+fn joint_skins_hash_rage(m: &glb::Model) -> HashMap<u32, glam::Mat4> {
+    use glam::Mat4;
+    let n = m.joints.len();
+    if n == 0 {
+        return HashMap::new();
+    }
+    let mut world: Vec<Option<Mat4>> = vec![None; n];
+    fn w(i: usize, js: &[glb::Joint], out: &mut Vec<Option<glam::Mat4>>, depth: usize) -> glam::Mat4 {
+        if let Some(x) = out[i] {
+            return x;
+        }
+        let l = glam::Mat4::from_cols_array(&js[i].local);
+        let x = match js[i].parent.filter(|&p| p < js.len() && p != i && depth < 256) {
+            Some(p) => w(p, js, out, depth + 1) * l,
+            None => l,
+        };
+        out[i] = Some(x);
+        x
+    }
+    let c = sixng_core::hairsim::rage_to_yup_mat();
+    let ct = c.transpose();
+    let mut out = HashMap::new();
+    for (i, j) in m.joints.iter().enumerate() {
+        let s_yup = w(i, &m.joints, &mut world, 0) * Mat4::from_cols_array(&j.ibm);
+        if !s_yup.is_finite() || s_yup.abs_diff_eq(Mat4::IDENTITY, 1e-5) {
+            continue;
+        }
+        let s_rage = ct * s_yup * c;
+        if !s_rage.is_finite() {
+            continue;
+        }
+        out.insert(sixng_core::meta7a::joaat(&j.name), s_rage);
+        if let Some((base, _)) = j.name.split_once('.') {
+            out.entry(sixng_core::meta7a::joaat(base)).or_insert(s_rage);
+        }
+    }
+    out
 }
 
 pub struct Loaded {
@@ -2019,6 +2156,7 @@ pub struct Hair {
     fitting: bool,
     skin: SkinColours,
     garment_skins: Arc<HashMap<String, GarmentSurface>>,
+    garment_shape_key: u64,
 }
 
 impl Default for Hair {
@@ -2083,6 +2221,7 @@ impl Default for Hair {
             fitting: false,
             skin: Default::default(),
             garment_skins: Default::default(),
+            garment_shape_key: 0,
         }
     }
 }
@@ -2124,7 +2263,7 @@ impl Hair {
         tones.sort();
         let mut own: Vec<(u64, [u32; 3])> = self.groom_colours().iter().map(|(g, c)| (*g, c.0.map(f32::to_bits))).collect();
         own.sort();
-        format!("{tones:?}|{own:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{}", self.selected, self.fur_pick, self.width_mm, self.colour, self.skin_colour && !self.skin.is_empty(), self.full_coat, self.density, self.hat.as_ref().map(|h| h.id), self.collide.as_ref().map(|c| c.id), self.rig.as_ref().map(|r| (r.verts.len(), r.joints.len())), self.garment_skins.len())
+        format!("{tones:?}|{own:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{:016x}", self.selected, self.fur_pick, self.width_mm, self.colour, self.skin_colour && !self.skin.is_empty(), self.full_coat, self.density, self.hat.as_ref().map(|h| h.id), self.collide.as_ref().map(|c| c.id), self.rig.as_ref().map(|r| (r.verts.len(), r.joints.len())), self.garment_skins.len(), self.garment_shape_key)
     }
     pub fn settled(&self) -> bool {
         !self.loading && !self.listing && !self.exporting && self.key == self.want_key()
@@ -2648,6 +2787,15 @@ impl ModelView {
                 let mut drawn = 0;
                 let mut out = Vec::new();
                 for (off, mut g) in grooms {
+                    let garment_surf: Option<&GarmentSurface> = groom_garment
+                        .get(&off)
+                        .and_then(|ph| garment_skins.get(ph).or_else(|| garment_skins.get(ph.trim_end_matches("_full"))));
+                    if let Some(gs) = garment_surf {
+                        // Deform clothing-with-fur guides into the garment's active
+                        // body-shape pose BEFORE rest_pts, settling, UV/surface colour
+                        // lookup, coat growth, and Pose/Animation rig binding.
+                        gs.deform_groom(&mut g);
+                    }
                     if let (Some((he, hname, pfx)), Some(ph)) = (&head_entry, groom_placeholder.get(&off)) {
                         if let Some(gcls) = sixng_core::hairexport::shared_groom_rig_class(ph, hname, pfx) {
                             let hc = head_conforms.entry(gcls.clone()).or_insert_with(|| {
@@ -2681,9 +2829,6 @@ impl ModelView {
                         let d = |p: &[f32; 3]| (p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2) + (p[2] - r[2]).powi(2);
                         skin.iter().min_by(|a, b| d(&a.0).total_cmp(&d(&b.0))).map_or([255; 3], |x| x.1)
                     };
-                    let garment_surf: Option<&GarmentSurface> = groom_garment
-                        .get(&off)
-                        .and_then(|ph| garment_skins.get(ph).or_else(|| garment_skins.get(ph.trim_end_matches("_full"))));
                     let mut lod: Option<glb::StrandLod> = None;
                     let mut built_coat: Option<sixng_core::groom::Coat> = None;
                     let glb_bytes = if coat_on && g.stored_strands() > 0 {
@@ -2773,16 +2918,16 @@ impl ModelView {
                                 None => fallback,
                             }
                         };
-                        let garment_uv_ok = garment_surf.is_some_and(|gs| gs.uv_matches_groom(&g));
-                        let coat_uvs: Vec<[f32; 2]> = if garment_uv_ok {
+                        let garment_uv_surf = garment_surf.and_then(|gs| gs.matching_uv_surface(&g));
+                        let coat_uvs: Vec<[f32; 2]> = if garment_uv_surf.is_some() {
                             sixng_core::hairexport::coat_uvs(&g, &coat)
                         } else {
                             Vec::new()
                         };
                         let garment_rgb = |s: usize| -> [u8; 3] {
                             let Some(gs) = garment_surf else { return [255; 3] };
-                            if garment_uv_ok {
-                                if let Some(c) = coat_uvs.get(s).and_then(|&u| gs.sample_uv_u8(u)) {
+                            if let Some(si) = garment_uv_surf {
+                                if let Some(c) = coat_uvs.get(s).and_then(|&u| gs.sample_uv_surface_u8(si, u)) {
                                     return c;
                                 }
                             }
@@ -2872,7 +3017,14 @@ impl ModelView {
                         bytes
                     } else if let Some(gs) = garment_surf {
                         let k = g.points_per_strand.max(1);
-                        let cols: Vec<[u8; 3]> = (0..g.strands).map(|s| gs.nearest_u8(g.points[s * k])).collect();
+                        let surf_i = gs.matching_uv_surface(&g);
+                        let cols: Vec<[u8; 3]> = (0..g.strands)
+                            .map(|s| {
+                                surf_i
+                                    .and_then(|si| g.root_uv.get(s).and_then(|&u| gs.sample_uv_surface_u8(si, u)))
+                                    .unwrap_or_else(|| gs.nearest_u8(g.points[s * k]))
+                            })
+                            .collect();
                         g.ribbon_glb_coloured(&format!("groom_{off:x}"), hw, &cols, serde_json::json!({}))
                     } else if let Some(t) = tones.get(&off) {
                         g.ribbon_glb_coloured(&format!("groom_{off:x}"), hw, &t.strands(&g), serde_json::json!({}))
@@ -5346,6 +5498,11 @@ impl ModelView {
                 self.window_tint_applied = None;
                 self.hair.on_loaded(&l.fur, &l.fur_skin, &l.source);
                 self.hair.garment_skins = l.garment_skins.clone();
+                self.hair.garment_shape_key = if l.garment_skins.is_empty() {
+                    0
+                } else {
+                    body_shape_hash(&l.look.as_ref().and_then(|lk| lk.body_used).unwrap_or(NEUTRAL_BODY))
+                };
                 let has_garment_fur = l.look.as_ref().is_some_and(|lk| lk.hair.iter().any(|h| h.garment_fur));
                 self.hair.rig = ((l.look.is_none() && l.fur.is_some()) || has_garment_fur).then(|| FurRig::of(&l.model)).flatten().map(Arc::new);
                 self.hair.bounds = l.hair_bounds.clone();
@@ -9229,6 +9386,7 @@ fn load_parts(
         sixng_core::bodyshape::head_mouth_teeth_controls(&sixng_core::export::game_root(a), &names)
     };
     let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
+    let mut skeletal_fur_skins: HashMap<u64, HashMap<u32, glam::Mat4>> = HashMap::new();
     let mut field: Vec<([f32; 3], [f32; 3])> = Vec::new();
     // how the shape moves BM_Head (head scale): head accessories without
     // their own head-scale rig and the strand hair follow it
@@ -9244,6 +9402,9 @@ fn load_parts(
                         if let Some(s) = joint_skin(m, "BM_Head").filter(|s| !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5)) {
                             head_shape = Some(s);
                         }
+                    }
+                    if f.has_fur {
+                        skeletal_fur_skins.insert(e.off, joint_skins_hash_rage(m));
                     }
                     let before: Vec<[f32; 3]> = m.meshes.iter().flat_map(|me| me.verts.iter().map(|v| v.pos)).collect();
                     apply_pose(m);
@@ -9306,29 +9467,58 @@ fn load_parts(
                 }
                 let mut attached = None;
                 let mut pre: Option<Vec<Vec<[f32; 3]>>> = None;
+                let mut part_skins_rage: HashMap<u32, glam::Mat4> = skeletal_fur_skins.remove(&e.off).unwrap_or_default();
+                let mut part_rigid_rage: Option<glam::Mat4> = None;
+                let mut part_wrap_deltas_rage: Vec<([f32; 3], [f32; 3])> = Vec::new();
                 if let Some(f) = f {
                     if !f.skeletal {
                         attached = place_attached(&mut m);
                         if shape != NEUTRAL_BODY {
+                            let c_mat = sixng_core::hairsim::rage_to_yup_mat();
+                            let ct_mat = c_mat.transpose();
                             if let Some(at) = attached {
                                 let s = joint_skin_at(&m, at);
                                 if !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5) {
                                     transform_part(&mut m, s);
+                                    if f.has_fur {
+                                        part_rigid_rage = Some(ct_mat * s * c_mat);
+                                    }
                                 } else if let Some(hs) = head_shape.filter(|_| under_head(&m, at)) {
                                     transform_part(&mut m, hs);
+                                    if f.has_fur {
+                                        part_rigid_rage = Some(ct_mat * hs * c_mat);
+                                    }
                                 }
                             } else if m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty() {
                                 pre = Some(m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect()).collect());
                                 let head_only = on_head(&m);
+                                if f.has_fur {
+                                    part_skins_rage = joint_skins_hash_rage(&m);
+                                }
                                 let moved = apply_pose(&mut m);
                                 if !moved {
+                                    part_skins_rage.clear();
                                     if let Some(hs) = head_shape.filter(|_| head_only) {
                                         transform_part(&mut m, hs);
+                                        if f.has_fur {
+                                            part_rigid_rage = Some(ct_mat * hs * c_mat);
+                                        }
                                     }
                                 }
                             } else if let Some(w) = &wrap {
                                 pre = Some(m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect()).collect());
                                 w.apply(&mut m);
+                                if f.has_fur {
+                                    if let Some(pre_meshes) = pre.as_ref() {
+                                        for (pm, me) in pre_meshes.iter().zip(m.meshes.iter()) {
+                                            for (bp, v) in pm.iter().zip(me.verts.iter()) {
+                                                let br = [bp[0], -bp[2], bp[1]];
+                                                let sr = [v.pos[0], -v.pos[2], v.pos[1]];
+                                                part_wrap_deltas_rage.push((br, [sr[0] - br[0], sr[1] - br[1], sr[2] - br[2]]));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -9375,7 +9565,11 @@ fn load_parts(
                 }
                 if f.is_some_and(|f| f.has_fur) {
                     if let Some(n) = e.name.as_deref() {
-                        garment_skins.insert(n.to_ascii_lowercase(), GarmentSurface::from_model(&m));
+                        let mut gs = GarmentSurface::from_model(&m);
+                        gs.skin_by_hash_rage = part_skins_rage;
+                        gs.rigid_xform_rage = part_rigid_rage;
+                        gs.wrap_deltas_rage = part_wrap_deltas_rage;
+                        garment_skins.insert(n.to_ascii_lowercase(), gs);
                     }
                 }
                 let mat0 = model.as_ref().map_or(0, |into| into.materials.len());
@@ -12168,7 +12362,7 @@ fn load_query_sel(
                 let head_cells: std::collections::HashSet<(i32, i32, i32)> = skin.iter().filter(|(n, _)| is_head(n)).flat_map(|(_, pts)| pts.iter().map(key)).collect();
                 let all_cells: std::collections::HashSet<(i32, i32, i32)> = skin.iter().filter(|(n, _)| is_head(n) || n.starts_with("hand_") || n.starts_with("feet_")).flat_map(|(_, pts)| pts.iter().map(key)).collect();
                 if !head_cells.is_empty() {
-                    for h in l.hair.iter_mut().filter(|h| !h.exact) {
+                    for h in l.hair.iter_mut().filter(|h| !h.exact && !h.garment_fur) {
                         let cells = if h.slot == "body hair" { &all_cells } else { &head_cells };
                         let all = h.grooms.len();
                         h.grooms.retain(|&off| {
@@ -15632,6 +15826,93 @@ mod tests {
         // with the exact same head_shape matrix; invalidation must force re-applying `head`.
         cache.invalidate();
         assert!(cache.needs_apply(head, 7));
+    }
+
+    #[test]
+    fn garment_surface_deforms_groom_and_matches_udim_multi_material_uv() {
+        let bh = sixng_core::meta7a::joaat("BM_Head");
+        let s_yup = Mat4::from_scale(Vec3::splat(1.25));
+        let c = sixng_core::hairsim::rage_to_yup_mat();
+        let s_rage = c.transpose() * s_yup * c;
+        let orange = Arc::new(vec![255, 128, 0, 255].repeat(4));
+        let olive = Arc::new(vec![128, 128, 64, 255].repeat(4));
+        // Shaped 1.25x garment surface (two materials: orange outer fur, olive inner ear)
+        let mut gs = GarmentSurface {
+            samples: vec![([0.0, 0.0, 1.25], [255, 60, 0]), ([0.125, 0.0, 1.25], [255, 60, 0])],
+            uv_surfaces: vec![
+                GarmentUvSurface {
+                    w: 2,
+                    h: 2,
+                    rgba: orange,
+                    srgb: true,
+                    factor: [1.0; 3],
+                    tint_mask: false,
+                    verts: vec![([0.0, 0.0, 1.25], [0.25, 0.5]), ([0.125, 0.0, 1.25], [0.75, 0.5])],
+                },
+                GarmentUvSurface {
+                    w: 2,
+                    h: 2,
+                    rgba: olive,
+                    srgb: true,
+                    factor: [1.0; 3],
+                    tint_mask: false,
+                    verts: vec![([0.0, 0.0, 1.251], [0.9, 0.9]), ([0.125, 0.0, 1.251], [0.1, 0.1])],
+                },
+            ],
+            skin_by_hash_rage: HashMap::from([(bh, s_rage)]),
+            rigid_xform_rage: None,
+            wrap_deltas_rage: Vec::new(),
+        };
+        let mut g = sixng_core::groom::Groom {
+            strands: 2,
+            points_per_strand: 2,
+            points: vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.05], [0.1, 0.0, 1.0], [0.1, 0.0, 1.05]],
+            w: vec![0.1; 4],
+            roots: Vec::new(),
+            lengths: vec![0.05; 2],
+            // UDIM u in [1, 2] matching surface 0 modulo 1.0
+            root_uv: vec![[1.25, 0.5], [1.75, 0.5]],
+            bones: vec![bh],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0]; 2],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]; 2],
+            root_box: [[0.0, 0.0, 1.0], [0.1, 0.0, 1.0]],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.0004,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        assert!(gs.deform_groom(&mut g));
+        assert!((g.points[0][2] - 1.25).abs() < 1e-5);
+        assert_eq!(gs.matching_uv_surface(&g), Some(0));
+        let px = gs.sample_uv_surface_u8(0, [1.25, 0.5]).unwrap();
+        assert!(px[0] == 255 && px[1] > 40 && px[1] < 80 && px[2] == 0);
+        // Body shape fingerprint changes whenever any slider moves
+        let mut big = NEUTRAL_BODY;
+        big[0] = 0.6;
+        assert_ne!(body_shape_hash(&NEUTRAL_BODY), body_shape_hash(&big));
+        gs.skin_by_hash_rage.clear();
+        assert!(!gs.deform_groom(&mut g));
     }
 
     #[test]
