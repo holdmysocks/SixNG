@@ -9524,6 +9524,7 @@ fn load_parts(
     // per outfit part: its meshes, its joint list and the joint an attached
     // accessory was moved onto
     let mut rig_parts: Vec<(std::ops::Range<usize>, Vec<glb::Joint>, Option<usize>)> = Vec::new();
+    let mut rig_skin2: Vec<Vec<glb::ExtraSkin>> = Vec::new();
     let mut named_parts: Vec<(std::ops::Range<usize>, Vec<glb::Joint>)> = Vec::new();
     // per garment: its meshes and how far out it is worn (`levels`)
     let mut layered: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
@@ -9541,7 +9542,7 @@ fn load_parts(
         let names: Vec<&str> = parts.iter().filter_map(|e| e.name.as_deref()).collect();
         sixng_core::bodyshape::head_mouth_teeth_controls(&sixng_core::export::game_root(a), &names)
     };
-    let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
+    let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
     let mut skeletal_fur_skins: HashMap<u64, HashMap<u32, glam::Mat4>> = HashMap::new();
     let mut field: Vec<([f32; 3], [f32; 3])> = Vec::new();
     // how the shape moves BM_Head (head scale): head accessories without
@@ -9553,7 +9554,7 @@ fn load_parts(
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
             let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &mouth_teeth, &f.tex_remap, fx_export_tint(f));
             if f.skeletal {
-                if let Ok((m, _, _)) = &mut r {
+                if let Ok((m, skin2, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
                         if let Some(s) = joint_skin(m, "BM_Head").filter(|s| !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5)) {
                             head_shape = Some(s);
@@ -9563,7 +9564,7 @@ fn load_parts(
                         skeletal_fur_skins.insert(e.off, joint_skins_hash_rage(m));
                     }
                     let before: Vec<[f32; 3]> = m.meshes.iter().flat_map(|me| me.verts.iter().map(|v| v.pos)).collect();
-                    apply_pose(m);
+                    apply_pose(m, skin2);
                     if f.body || f.head {
                         field.extend(before.iter().zip(m.meshes.iter().flat_map(|me| me.verts.iter())).map(|(b, v)| (*b, [v.pos[0] - b[0], v.pos[1] - b[1], v.pos[2] - b[2]])));
                     }
@@ -9591,8 +9592,8 @@ fn load_parts(
             let Some(f) = fx.get(&e.off) else { continue };
             let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &mouth_teeth, &f.tex_remap, fx_export_tint(f));
             if f.skeletal {
-                if let Ok((m, _, _)) = &mut r {
-                    apply_pose(m);
+                if let Ok((m, skin2, _, _)) = &mut r {
+                    apply_pose(m, skin2);
                 }
             }
             posed.insert(e.off, r);
@@ -9617,7 +9618,7 @@ fn load_parts(
             ),
         };
         match r {
-            Ok((mut m, lods, _)) => {
+            Ok((mut m, skin2, lods, _)) => {
                 if first.is_empty() {
                     first = lods;
                 }
@@ -9628,7 +9629,7 @@ fn load_parts(
                 let mut part_wrap_deltas_rage: Vec<([f32; 3], [f32; 3])> = Vec::new();
                 if let Some(f) = f {
                     if !f.skeletal {
-                        attached = place_attached(&mut m);
+                        attached = place_attached(&mut m, &skin2);
                         if shape != NEUTRAL_BODY {
                             let c_mat = sixng_core::hairsim::rage_to_yup_mat();
                             let ct_mat = c_mat.transpose();
@@ -9647,11 +9648,11 @@ fn load_parts(
                                 }
                             } else if m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty() {
                                 pre = Some(m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect()).collect());
-                                let head_only = on_head(&m);
+                                let head_only = on_head(&m, &skin2);
                                 if f.has_fur {
                                     part_skins_rage = joint_skins_hash_rage(&m);
                                 }
-                                let moved = apply_pose(&mut m);
+                                let moved = apply_pose(&mut m, &skin2);
                                 if !moved {
                                     part_skins_rage.clear();
                                     if let Some(hs) = head_shape.filter(|_| head_only) {
@@ -9745,6 +9746,7 @@ fn load_parts(
                 }
                 if f.is_some() {
                     rig_parts.push((mesh0..mesh0 + m.meshes.len(), m.joints.iter().map(|j| glb::Joint { name: j.name.clone(), parent: j.parent, local: j.local, ibm: j.ibm }).collect(), attached));
+                    rig_skin2.push(skin2);
                 } else {
                     // an animal's part: its own joint list, to bind and merge
                     // extra head/facial bones onto the root's skeleton by name
@@ -9922,7 +9924,7 @@ fn load_parts(
         }
     }
     if let (Some(m), false) = (&mut model, rig_parts.is_empty()) {
-        if rig_character(m, &rig_parts, &skin_meshes) {
+        if rig_character(m, &rig_parts, &rig_skin2, &skin_meshes) {
             notes.push("Rig: every part is bound to the shared skeleton, so the Pose controls move the body with its clothes. A part's own helper bones follow the body bone they hang from (the game drives them with data that is not decoded), and the first four of a vertex's eight bone weights are used, so joints bend more simply than in the game.".to_string());
             if let Some(n) = teeth_follow_jaw(m).filter(|&n| n > 0) {
                 notes.push(format!("Jaw: the teeth, tongue and inner mouth take {n} of the head's shape keys that move the jaw (open, forward, back, sideways), fitted on the chin as a turn about the jaw bone or a shift, so they open with the mouth in the Expression panel. The game turns the jaw in code; the angle here is fitted from the skin."));
@@ -10779,17 +10781,29 @@ fn bare_tint(m: &mut glb::Model, colour: impl Fn([u8; 4]) -> [u8; 3]) -> bool {
 /// moves the root onto an attach bone; do the same in the bind pose, so the
 /// part sits on the body in the merged model. Parts modelled in place
 /// (their vertices are near the bones that move them) are left alone.
-fn place_attached(m: &mut glb::Model) -> Option<usize> {
+fn place_attached(m: &mut glb::Model, skin2: &[glb::ExtraSkin]) -> Option<usize> {
     use glam::{Mat4, Vec3};
     if m.joints.is_empty() || m.meshes.iter().any(|me| !me.skinned) {
         return None;
     }
     let mut used = vec![false; m.joints.len()];
-    for v in m.meshes.iter().flat_map(|me| &me.verts) {
-        for k in 0..4 {
-            if v.weights[k] > 0 {
-                if let Some(u) = used.get_mut(v.joints[k] as usize) {
-                    *u = true;
+    for (mi, me) in m.meshes.iter().enumerate() {
+        let ex = skin2.get(mi);
+        for (vi, v) in me.verts.iter().enumerate() {
+            for k in 0..4 {
+                if v.weights[k] > 0 {
+                    if let Some(u) = used.get_mut(v.joints[k] as usize) {
+                        *u = true;
+                    }
+                }
+            }
+            if let Some((j1, w1)) = ex.and_then(|e| e.for_vert(vi)) {
+                for k in 0..4 {
+                    if w1[k] > 0 {
+                        if let Some(u) = used.get_mut(j1[k] as usize) {
+                            *u = true;
+                        }
+                    }
                 }
             }
         }
@@ -10915,7 +10929,12 @@ fn rig_by_name(m: &mut glb::Model, parts: &[(std::ops::Range<usize>, Vec<glb::Jo
     bound
 }
 
-fn rig_character(m: &mut glb::Model, parts: &[(std::ops::Range<usize>, Vec<glb::Joint>, Option<usize>)], skin: &[std::ops::Range<usize>]) -> bool {
+fn rig_character(
+    m: &mut glb::Model,
+    parts: &[(std::ops::Range<usize>, Vec<glb::Joint>, Option<usize>)],
+    parts_skin2: &[Vec<glb::ExtraSkin>],
+    skin: &[std::ops::Range<usize>],
+) -> bool {
     use glam::Mat4;
     // the shared skeleton: the shortest full-size joint list, where the
     // other parts' lists begin with the same names
@@ -10935,7 +10954,8 @@ fn rig_character(m: &mut glb::Model, parts: &[(std::ops::Range<usize>, Vec<glb::
     }
     // vertices that hang mostly on a part's own helper bones: (mesh, vertex)
     let mut helper: Vec<(usize, usize)> = Vec::new();
-    for (range, pj, attached) in parts {
+    for (pi, (range, pj, attached)) in parts.iter().enumerate() {
+        let part_s2 = parts_skin2.get(pi);
         let same = pj.len() >= n && (0..n).all(|i| pj[i].name == joints[i].name);
         if std::env::var_os("SIXNG_DEBUG_RIG").is_some() {
             let first = (0..n.min(pj.len())).find(|&i| pj[i].name != joints[i].name);
@@ -11000,29 +11020,64 @@ fn rig_character(m: &mut glb::Model, parts: &[(std::ops::Range<usize>, Vec<glb::
         let fixed = attached.map(|a| up(a));
         for mi in range.clone() {
             let Some(me) = m.meshes.get_mut(mi) else { continue };
+            let ex = part_s2.and_then(|s| s.get(mi - range.start));
             for (vi, v) in me.verts.iter_mut().enumerate() {
                 if let Some(a) = fixed {
                     v.joints = [a, 0, 0, 0];
                     v.weights = [255, 0, 0, 0];
                     continue;
                 }
-                let tot: u32 = v.weights.iter().map(|w| *w as u32).sum();
+                let (j1, w1) = ex.and_then(|e| e.for_vert(vi)).unwrap_or(([0; 4], [0; 4]));
+                let mut tot: u32 = 0;
+                let mut own: u32 = 0;
+                let mut on_face: u32 = 0;
+                // Remap all 8 influences onto the shared skeleton, combining
+                // duplicate shared bones before keeping the top 4 for GPU skinning.
+                let mut merged: [(u16, u32); 8] = [(0, 0); 8];
+                let mut mlen: usize = 0;
+                for (j, w) in v.joints.into_iter().zip(v.weights).chain(j1.into_iter().zip(w1)) {
+                    if w == 0 {
+                        continue;
+                    }
+                    let wu = w as u32;
+                    tot += wu;
+                    let ji = j as usize;
+                    if ji >= n {
+                        own += wu;
+                        if face(ji) {
+                            on_face += wu;
+                        }
+                    }
+                    let sj = to_shared(ji);
+                    if let Some(slot) = merged[..mlen].iter_mut().find(|x| x.0 == sj) {
+                        slot.1 += wu;
+                    } else if mlen < merged.len() {
+                        merged[mlen] = (sj, wu);
+                        mlen += 1;
+                    }
+                }
                 if tot == 0 {
                     // an unskinned vertex stays with the root
                     v.joints = [0; 4];
                     v.weights = [255, 0, 0, 0];
                     continue;
                 }
-                let own: u32 = (0..4).filter(|&k| v.joints[k] as usize >= n).map(|k| v.weights[k] as u32).sum();
-                let on_face: u32 = (0..4).filter(|&k| v.joints[k] as usize >= n && face(v.joints[k] as usize)).map(|k| v.weights[k] as u32).sum();
                 if own * 2 >= tot && on_face * 2 < own {
                     helper.push((mi, vi));
                 }
-                let mut w: [u32; 4] = std::array::from_fn(|k| v.weights[k] as u32 * 255 / tot);
+                merged[..mlen].sort_by(|a, b| b.1.cmp(&a.1));
+                let keep = mlen.min(4);
+                let kept_tot: u32 = merged[..keep].iter().map(|x| x.1).sum::<u32>().max(1);
+                let mut w: [u32; 4] = [0; 4];
+                let mut js: [u16; 4] = [0; 4];
+                for k in 0..keep {
+                    js[k] = merged[k].0;
+                    w[k] = merged[k].1 * 255 / kept_tot;
+                }
                 let rest = 255 - w.iter().sum::<u32>();
                 w[0] += rest;
                 for k in 0..4 {
-                    v.joints[k] = if w[k] > 0 { to_shared(v.joints[k] as usize) } else { 0 };
+                    v.joints[k] = if w[k] > 0 { js[k] } else { 0 };
                     v.weights[k] = w[k] as u8;
                 }
             }
@@ -11772,9 +11827,10 @@ impl Wrap {
 
 /// Skin a part's vertices to the pose its GLB stores (the body shape: the
 /// joints' node transforms against their inverse bind matrices), so the
-/// merged, unskinned model shows it. Uses the first four influences.
+/// merged, unskinned model shows it. Evaluates all 8 influences when `skin2`
+/// carries `JOINTS_1` / `WEIGHTS_1`.
 /// Returns true if any vertex used a joint with a non-identity skin matrix.
-fn apply_pose(m: &mut glb::Model) -> bool {
+fn apply_pose(m: &mut glb::Model, skin2: &[glb::ExtraSkin]) -> bool {
     use glam::{Mat4, Vec3};
     let n = m.joints.len();
     if n == 0 {
@@ -11800,20 +11856,25 @@ fn apply_pose(m: &mut glb::Model) -> bool {
     let non_id: Vec<bool> = skin.iter().map(|s| !s.abs_diff_eq(Mat4::IDENTITY, 1e-5)).collect();
     let mut moved = false;
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    for me in m.meshes.iter_mut().filter(|me| me.skinned) {
+    for (mi, me) in m.meshes.iter_mut().enumerate() {
+        if !me.skinned {
+            continue;
+        }
+        let ex = skin2.get(mi);
         let mut sum = Vec3::ZERO;
-        for v in &mut me.verts {
-            let tot: f32 = v.weights.iter().map(|x| *x as f32).sum();
+        for (vi, v) in me.verts.iter_mut().enumerate() {
+            let (j1, w1) = ex.and_then(|e| e.for_vert(vi)).unwrap_or(([0; 4], [0; 4]));
+            let tot: f32 = v.weights.iter().chain(w1.iter()).map(|x| *x as f32).sum();
             if tot <= 0.0 {
                 continue;
             }
             let (p0, n0) = (Vec3::from(v.pos), Vec3::from(v.nrm));
             let (mut p, mut nr) = (Vec3::ZERO, Vec3::ZERO);
-            for k in 0..4 {
-                let idx = v.joints[k] as usize;
-                let Some(s) = skin.get(idx).filter(|_| v.weights[k] > 0) else { continue };
+            for (j, wv) in v.joints.into_iter().zip(v.weights).chain(j1.into_iter().zip(w1)) {
+                let idx = j as usize;
+                let Some(s) = skin.get(idx).filter(|_| wv > 0) else { continue };
                 moved |= non_id[idx];
-                let wt = v.weights[k] as f32 / tot;
+                let wt = wv as f32 / tot;
                 p += s.transform_point3(p0) * wt;
                 nr += s.transform_vector3(n0) * wt;
             }
@@ -11873,17 +11934,24 @@ fn under_head(m: &glb::Model, mut i: usize) -> bool {
 
 /// Whether every bone a part's vertices use hangs under `SKEL_Head` (an
 /// earring, glasses): such a part follows the head's own shaping.
-fn on_head(m: &glb::Model) -> bool {
+fn on_head(m: &glb::Model, skin2: &[glb::ExtraSkin]) -> bool {
     let under = |i: usize| under_head(m, i);
     let mut any = false;
-    for v in m.meshes.iter().filter(|me| me.skinned).flat_map(|me| &me.verts) {
-        for k in 0..4 {
-            if v.weights[k] > 0 {
-                let j = v.joints[k] as usize;
-                if j >= m.joints.len() || !under(j) {
-                    return false;
+    for (mi, me) in m.meshes.iter().enumerate() {
+        if !me.skinned {
+            continue;
+        }
+        let ex = skin2.get(mi);
+        for (vi, v) in me.verts.iter().enumerate() {
+            let (j1, w1) = ex.and_then(|e| e.for_vert(vi)).unwrap_or(([0; 4], [0; 4]));
+            for (j, w) in v.joints.into_iter().zip(v.weights).chain(j1.into_iter().zip(w1)) {
+                if w > 0 {
+                    let ji = j as usize;
+                    if ji >= m.joints.len() || !under(ji) {
+                        return false;
+                    }
+                    any = true;
                 }
-                any = true;
             }
         }
     }
@@ -14433,6 +14501,7 @@ fn export_load_skin(
     decorations: (&[u32], u32),
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
     export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None)
+        .map(|(m, _, lods, info)| (m, lods, info))
 }
 
 /// `export_load_skin` with a body shape (`BodyShape`) and optional direct rig
@@ -14451,7 +14520,7 @@ fn export_load_shaped(
     extra_rig: &[(String, f32)],
     tex_remap: &[(u64, u64)],
     ped_tint: Option<(u32, [u8; 3])>,
-) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
+) -> anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)> {
     // a content-pack part of an outfit is read from its own archive
     let a = &*sixng_core::packparts::archive_of(a, e);
     let shaped = shape != NEUTRAL_BODY || !extra_rig.is_empty();
@@ -14588,9 +14657,9 @@ fn export_load_shaped(
             ));
         }
     }
-    let mut model = glb::load(&lods[lod], cache)?;
+    let (mut model, skin2) = glb::load_with_skin2(&lods[lod], cache)?;
     crate::assemble::mark_missing_colour(&mut model);
-    Ok((model, lods, info))
+    Ok((model, skin2, lods, info))
 }
 
 trait CloneWith {
@@ -16701,5 +16770,136 @@ mod vehicle_lamp_tests {
         // Ribbon width encoding in tan.w must be preserved verbatim.
         assert_eq!(out[0].tan[3], 2.5);
         assert_eq!(out[1].tan[3], -2.5);
+    }
+
+    #[test]
+    fn apply_pose_uses_all_eight_influences() {
+        use glam::{Mat4, Vec3};
+        let id = Mat4::IDENTITY.to_cols_array();
+        // 6 joints: bones 0..4 stay at identity, bone 4 translates +0.10 in Z,
+        // bone 5 scales 2x in X/Y/Z.
+        let joints = vec![
+            crate::glb::Joint { name: "b0".into(), parent: None, local: id, ibm: id },
+            crate::glb::Joint { name: "b1".into(), parent: Some(0), local: id, ibm: id },
+            crate::glb::Joint { name: "b2".into(), parent: Some(0), local: id, ibm: id },
+            crate::glb::Joint { name: "b3".into(), parent: Some(0), local: id, ibm: id },
+            crate::glb::Joint {
+                name: "b4".into(),
+                parent: Some(0),
+                local: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.10)).to_cols_array(),
+                ibm: id,
+            },
+            crate::glb::Joint {
+                name: "b5".into(),
+                parent: Some(0),
+                local: Mat4::from_scale(Vec3::splat(2.0)).to_cols_array(),
+                ibm: id,
+            },
+        ];
+        // Vertex at (0, 0, 0.10): 50% on bones 0..3 (total 128), 25% on b4 (64), 25% on b5 (64).
+        // Exact 8-bone LBS z = 0.50*0.10 + 0.25*(0.10 + 0.10) + 0.25*(2.0*0.10) = 0.150.
+        // 4-bone truncation would leave it stuck at 0.100 (50 mm error!).
+        let v = crate::glb::Vertex {
+            pos: [0.0, 0.0, 0.10],
+            nrm: [0.0, 0.0, 1.0],
+            joints: [0, 1, 2, 3],
+            weights: [32, 32, 32, 32],
+            ..Default::default()
+        };
+        let mut m = crate::glb::Model {
+            path: std::path::PathBuf::new(),
+            meshes: vec![crate::glb::Mesh {
+                name: "eight_bone_mesh".into(),
+                verts: vec![v],
+                indices: vec![],
+                material: None,
+                skinned: true,
+                has_tangents: false,
+                uv_sets: 0,
+                centre: [0.0; 3],
+                strand_lod: None,
+                region2: Vec::new(),
+                morphs: Vec::new(),
+            }],
+            materials: Vec::new(),
+            joints,
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 1,
+            extras: serde_json::Value::Null,
+        };
+        let skin2 = vec![crate::glb::ExtraSkin {
+            joints1: vec![[4, 5, 0, 0]],
+            weights1: vec![[64, 64, 0, 0]],
+        }];
+        let moved = super::apply_pose(&mut m, &skin2);
+        assert!(moved, "apply_pose should detect motion from joints1/weights1");
+        assert!((m.meshes[0].verts[0].pos[2] - 0.15).abs() < 1e-5, "got {:?}", m.meshes[0].verts[0].pos);
+    }
+
+    #[test]
+    fn rig_character_merges_eight_influences_onto_shared_skeleton() {
+        let id = glam::Mat4::IDENTITY.to_cols_array();
+        // Shared skeleton of 400 joints plus 2 part-own helper joints (400, 401) parented to joint 10.
+        let mut pj: Vec<crate::glb::Joint> = (0..400)
+            .map(|i| crate::glb::Joint {
+                name: format!("SKEL_{i}"),
+                parent: (i > 0).then_some(0),
+                local: id,
+                ibm: id,
+            })
+            .collect();
+        pj.push(crate::glb::Joint { name: "GM_Helper_A".into(), parent: Some(10), local: id, ibm: id });
+        pj.push(crate::glb::Joint { name: "GM_Helper_B".into(), parent: Some(10), local: id, ibm: id });
+        // Vertex has 4 shared bones in slots 0..3 (total 160) plus 2 helpers under joint 10 in slots 4..5 (48 + 47 = 95).
+        // Merging all 8 onto the shared skeleton should combine GM_Helper_A + GM_Helper_B into joint 10 (weight 95 -> top slot!).
+        let v = crate::glb::Vertex {
+            pos: [0.0, 0.0, 0.0],
+            nrm: [0.0, 0.0, 1.0],
+            joints: [1, 2, 3, 4],
+            weights: [60, 45, 35, 20],
+            ..Default::default()
+        };
+        let mut m = crate::glb::Model {
+            path: std::path::PathBuf::new(),
+            meshes: vec![crate::glb::Mesh {
+                name: "garment".into(),
+                verts: vec![v],
+                indices: vec![],
+                material: None,
+                skinned: true,
+                has_tangents: false,
+                uv_sets: 0,
+                centre: [0.0; 3],
+                strand_lod: None,
+                region2: Vec::new(),
+                morphs: Vec::new(),
+            }],
+            materials: Vec::new(),
+            joints: Vec::new(),
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 1,
+            extras: serde_json::Value::Null,
+        };
+        let shared_only: Vec<crate::glb::Joint> = pj[..400]
+            .iter()
+            .map(|j| crate::glb::Joint { name: j.name.clone(), parent: j.parent, local: j.local, ibm: j.ibm })
+            .collect();
+        let parts = vec![(0..0, shared_only, None), (0..1, pj, None)];
+        let parts_skin2 = vec![
+            Vec::new(),
+            vec![crate::glb::ExtraSkin {
+                joints1: vec![[400, 401, 0, 0]],
+                weights1: vec![[48, 47, 0, 0]],
+            }],
+        ];
+        assert!(super::rig_character(&mut m, &parts, &parts_skin2, &[]));
+        let out = m.meshes[0].verts[0];
+        assert_eq!(out.joints[0], 10, "merged helper weight (95) must become top shared bone, got {:?}", out.joints);
+        assert_eq!(out.weights.iter().map(|&w| w as u32).sum::<u32>(), 255);
+        assert!(out.weights[0] > out.weights[1], "weights should be sorted descending: {:?}", out.weights);
     }
 }

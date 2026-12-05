@@ -689,6 +689,27 @@ pub struct Joint {
     pub ibm: [f32; 16],
 }
 
+/// Optional second set of skin influences (`JOINTS_1` / `WEIGHTS_1`) for one
+/// mesh, stored parallel to `Model::meshes` so `Mesh` / `Vertex` stay unchanged.
+/// Both vectors are empty when the mesh uses at most 4 influences per vertex.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtraSkin {
+    pub joints1: Vec<[u16; 4]>,
+    pub weights1: Vec<[u8; 4]>,
+}
+
+impl ExtraSkin {
+    pub fn is_empty(&self) -> bool {
+        self.joints1.is_empty() || self.weights1.is_empty()
+    }
+
+    pub fn for_vert(&self, vi: usize) -> Option<([u16; 4], [u8; 4])> {
+        let j = *self.joints1.get(vi)?;
+        let w = *self.weights1.get(vi)?;
+        Some((j, w))
+    }
+}
+
 pub struct Image {
     pub key: String,
     /// mip chain RGBA8, level 0 first
@@ -887,6 +908,25 @@ impl<'a> Doc<'a> {
         Ok((0..n)
             .map(|i| self.bin[off + 4 * i..off + 4 * i + 4].try_into().unwrap())
             .collect())
+    }
+    /// WEIGHTS_0 / WEIGHTS_1 as u8 x 4 (componentType 5121, 5123, or 5126).
+    fn weights4(&self, acc: usize) -> Result<Vec<[u8; 4]>> {
+        let a = &self.j["accessors"][acc];
+        match a["componentType"].as_u64() {
+            Some(5121) => self.u8x4(acc),
+            Some(5123) => Ok(self
+                .joints4(acc)?
+                .into_iter()
+                .map(|c| c.map(|x| ((x as u32 * 255 + 32767) / 65535) as u8))
+                .collect()),
+            Some(5126) => {
+                let (f, _) = self.floats(acc)?;
+                Ok(f.chunks_exact(4)
+                    .map(|c| [0, 1, 2, 3].map(|k| (c[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
+                    .collect())
+            }
+            _ => self.u8x4(acc),
+        }
     }
 }
 
@@ -2072,6 +2112,12 @@ pub fn load(path: &Path, out_root: &Path) -> Result<Model> {
     load_with(path, out_root, &LoadOpts::default())
 }
 
+/// Like `load`, but also returns each mesh's optional `JOINTS_1` / `WEIGHTS_1`
+/// influences parallel to `Model::meshes` for exact 8-bone CPU body-shape posing.
+pub fn load_with_skin2(path: &Path, out_root: &Path) -> Result<(Model, Vec<ExtraSkin>)> {
+    load_inner(path, out_root, &LoadOpts::default(), sixng_core::ttpf::try_global(), true)
+}
+
 pub fn load_with(path: &Path, out_root: &Path, opts: &LoadOpts) -> Result<Model> {
     load_with_ttpf(path, out_root, opts, sixng_core::ttpf::try_global())
 }
@@ -2098,6 +2144,16 @@ pub fn load_with_ttpf(
     opts: &LoadOpts,
     ttpf: Option<&sixng_core::ttpf::TtpfSet>,
 ) -> Result<Model> {
+    load_inner(path, out_root, opts, ttpf, false).map(|(m, _)| m)
+}
+
+fn load_inner(
+    path: &Path,
+    out_root: &Path,
+    opts: &LoadOpts,
+    ttpf: Option<&sixng_core::ttpf::TtpfSet>,
+    capture_skin2: bool,
+) -> Result<(Model, Vec<ExtraSkin>)> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let (j, bin) = split_glb(&bytes)?;
     let d = Doc { j, bin };
@@ -2181,6 +2237,7 @@ pub fn load_with_ttpf(
         })
         .unwrap_or_default();
     let mut meshes = Vec::new();
+    let mut extra_skins = Vec::new();
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     let mut tris = 0;
@@ -2338,12 +2395,29 @@ pub fn load_with_ttpf(
                 (skinned, at["JOINTS_0"].as_u64(), at["WEIGHTS_0"].as_u64())
             {
                 let js = d.joints4(a as usize)?;
-                let ws = d.u8x4(w as usize)?;
-                for i in 0..n.min(js.len()) {
+                let ws = d.weights4(w as usize)?;
+                for i in 0..n.min(js.len()).min(ws.len()) {
                     v[i].joints = js[i];
                     v[i].weights = ws[i];
                 }
             }
+            let extra_skin = if capture_skin2 && skinned && !joints.is_empty() {
+                if let (Some(a), Some(w)) = (at["JOINTS_1"].as_u64(), at["WEIGHTS_1"].as_u64()) {
+                    let mut js = d.joints4(a as usize)?;
+                    let mut ws = d.weights4(w as usize)?;
+                    if js.len() >= n && ws.len() >= n && ws.iter().take(n).any(|x| *x != [0; 4]) {
+                        js.truncate(n);
+                        ws.truncate(n);
+                        ExtraSkin { joints1: js, weights1: ws }
+                    } else {
+                        ExtraSkin::default()
+                    }
+                } else {
+                    ExtraSkin::default()
+                }
+            } else {
+                ExtraSkin::default()
+            };
             let indices = match p["indices"].as_u64() {
                 Some(a) => d.u32s(a as usize)?,
                 None => (0..n as u32).collect(),
@@ -2413,6 +2487,7 @@ pub fn load_with_ttpf(
                 uv_sets,
                 centre: c,
             });
+            extra_skins.push(extra_skin);
         }
     }
     // Sticker zones are a matter of the body, glass and vehicle-alpha
@@ -2428,17 +2503,20 @@ pub fn load_with_ttpf(
         lo = [-1.0; 3];
         hi = [1.0; 3];
     }
-    Ok(Model {
-        path: path.to_path_buf(),
-        meshes,
-        materials,
-        joints,
-        images,
-        bbox: [lo, hi],
-        triangles: tris,
-        vertices: nverts,
-        extras: d.j["scenes"][0]["extras"].clone(),
-    })
+    Ok((
+        Model {
+            path: path.to_path_buf(),
+            meshes,
+            materials,
+            joints,
+            images,
+            bbox: [lo, hi],
+            triangles: tris,
+            vertices: nverts,
+            extras: d.j["scenes"][0]["extras"].clone(),
+        },
+        extra_skins,
+    ))
 }
 
 /// Append another model's meshes, materials and images (for animals and
@@ -3225,5 +3303,79 @@ mod slot_status_tests {
             assert_eq!(&strip[off..off + 4], &[(f as u8) * 40, 100, 200, 255]);
         }
         assert!(stitch_cubemap_strip_rgba(&faces[..5], 256).is_none());
+    }
+
+    #[test]
+    fn load_with_skin2_reads_second_four_influences() {
+        let id = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let joints: Vec<sixng_core::gltf::Joint> = (0..6)
+            .map(|i| sixng_core::gltf::Joint {
+                name: format!("bone_{i}"),
+                parent: (i > 0).then_some(0),
+                bind: id,
+                pose: None,
+            })
+            .collect();
+        let prim8 = sixng_core::gltf::TriPrim {
+            name: "eight_bone".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: Some(vec![[0, 1, 2, 3]; 3]),
+            weights: Some(vec![[60, 50, 40, 35]; 3]),
+            joints1: Some(vec![[4, 5, 0, 0]; 3]),
+            weights1: Some(vec![[40, 30, 0, 0]; 3]),
+            morphs: vec![],
+        };
+        let prim4 = sixng_core::gltf::TriPrim {
+            name: "four_bone".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: Some(vec![[0, 1, 0, 0]; 3]),
+            weights: Some(vec![[200, 55, 0, 0]; 3]),
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let groups = vec![sixng_core::gltf::NodeGroup {
+            name: "g".into(),
+            prims: vec![prim8, prim4],
+        }];
+        let bytes = sixng_core::gltf::mesh_glb_with(
+            "m8",
+            &groups,
+            &[],
+            &joints,
+            serde_json::json!({}),
+            &Default::default(),
+        );
+        let tmp = std::env::temp_dir().join("sixng_skin2_roundtrip_test.glb");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let (m, skin2) = load_with_skin2(&tmp, Path::new(".")).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(m.meshes.len(), 2);
+        assert_eq!(skin2.len(), 2);
+        assert!(!skin2[0].is_empty());
+        assert_eq!(skin2[0].for_vert(0), Some(([4, 5, 0, 0], [40, 30, 0, 0])));
+        assert_eq!(m.meshes[0].verts[0].joints, [0, 1, 2, 3]);
+        assert_eq!(m.meshes[0].verts[0].weights, [60, 50, 40, 35]);
+        assert!(skin2[1].is_empty());
     }
 }
