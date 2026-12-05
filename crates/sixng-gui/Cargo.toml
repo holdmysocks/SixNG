@@ -31,15 +31,24 @@ rayon.workspace = true
 rfd = "0.15"
 regex = "1.13.2"
 serde_json.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 rodio = { version = "0.20", default-features = false }
 egui-mtl4 = { path = "../egui-mtl4", optional = true }
 
 [dev-dependencies]
 # shader checks in unit tests (the version wgpu uses)
 naga = { version = "30", features = ["wgsl-in"] }
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Performance"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tar = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

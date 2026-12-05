@@ -61,6 +61,7 @@ mod render3d_metal4;
 mod frame_presentation_mtl4;
 mod texture_view;
 mod thumbs;
+mod updater;
 mod vehicle_db;
 
 /// Command-line automation (verification screenshots):
@@ -116,6 +117,10 @@ struct AppSettings {
     thumb_budget_mb: Option<u64>,
     /// the first-run setup was finished or skipped
     setup_done: bool,
+    /// opt-in self-updater preference (default: Off — zero network traffic)
+    update_mode: updater::UpdateMode,
+    /// whether the user has already chosen an update preference
+    updates_prompted: bool,
 }
 
 /// The exe's folder for portable installs; None inside a macOS .app bundle,
@@ -261,6 +266,9 @@ pub(crate) const METAL4_BUILD: bool = cfg!(all(target_os = "macos", feature = "m
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if !cli.has("bake-map") && !cli.has("bake-model-cache") {
+        updater::cleanup_old_binaries();
+    }
     #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
     if cli.has("metal4-window") || cli.args.is_empty() {
         match metal4_app::is_available() {
@@ -659,6 +667,14 @@ struct App {
     palette: pages::Palette,
     thumb_budget_mb: u64,
     setup_done: bool,
+    update_mode: updater::UpdateMode,
+    updates_prompted: bool,
+    updater: updater::Updater,
+    update_startup_checked: bool,
+    update_banner_dismissed: Option<String>,
+    update_confirm_restart: Option<PathBuf>,
+    update_apply_err: Option<String>,
+    update_self_replace_status: Result<(), String>,
 }
 
 impl App {
@@ -746,6 +762,15 @@ impl App {
             palette: pages::Palette::default(),
             thumb_budget_mb,
             setup_done: st.setup_done,
+            update_mode: st.update_mode,
+            updates_prompted: st.updates_prompted,
+            updater: updater::Updater::new(),
+            update_startup_checked: false,
+            update_banner_dismissed: None,
+            update_confirm_restart: None,
+            update_apply_err: None,
+            update_self_replace_status: updater::can_self_replace_current()
+                .map_err(|e| format!("{e:#}")),
             model: model_view::ModelView::new(&game, &work),
             map2d: map2d::Map2D::new(&game, &work),
             map3d: map3d::Map3D::new(&game, &work),
@@ -1140,6 +1165,224 @@ impl App {
         if self.jobs.active_count() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        // Opt-in startup update check: strictly disabled unless prompted + opted in,
+        // never runs during automated CLI invocations (e.g. --screenshot / --exit).
+        if !self.update_startup_checked
+            && self.updates_prompted
+            && !self.setup.open
+            && self.cli.args.is_empty()
+        {
+            self.update_startup_checked = true;
+            match self.update_mode {
+                updater::UpdateMode::Off => {}
+                updater::UpdateMode::Notify => self.updater.check_now(false, ctx.clone()),
+                updater::UpdateMode::AutoDownload => self.updater.check_now(true, ctx.clone()),
+            }
+        }
+        if self.updater.is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    pub(crate) fn has_active_work(&self) -> bool {
+        let model_baking = {
+            #[cfg(all(target_os = "macos", feature = "metal4-poc"))]
+            {
+                self.model_bake.running()
+            }
+            #[cfg(not(all(target_os = "macos", feature = "metal4-poc")))]
+            {
+                false
+            }
+        };
+        self.jobs.active_count() > 0 || self.bake.running() || self.busy() || model_baking
+    }
+
+    pub(crate) fn request_restart_update(&mut self, staged_dir: PathBuf, ctx: &egui::Context) {
+        if self.has_active_work() {
+            self.update_confirm_restart = Some(staged_dir);
+        } else {
+            self.execute_restart_update(&staged_dir, ctx);
+        }
+    }
+
+    pub(crate) fn execute_restart_update(&mut self, staged_dir: &Path, ctx: &egui::Context) {
+        match self.updater.apply_and_relaunch(staged_dir) {
+            Ok(()) => {
+                self.update_apply_err = None;
+                self.update_confirm_restart = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.update_apply_err = Some(format!("{e:#}"));
+                self.update_confirm_restart = None;
+            }
+        }
+    }
+
+    fn update_banner_ui(&mut self, ui: &mut egui::Ui) {
+        let state = self.updater.state();
+        let ctx = ui.ctx().clone();
+        match state {
+            updater::UpdateState::Available(info) => {
+                let key = format!("avail:{}", info.tag);
+                if self.update_banner_dismissed.as_deref() == Some(key.as_str()) {
+                    return;
+                }
+                egui::Panel::top("update_banner").show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(120, 200, 255),
+                            format!(
+                                "Update available: {} (current: {})",
+                                info.tag,
+                                updater::current_version_tag()
+                            ),
+                        );
+                        if self.update_self_replace_status.is_ok() {
+                            if ui.button("Download & stage").clicked() {
+                                self.updater.download_release(info.clone(), ctx.clone());
+                            }
+                        } else if ui.button("Open release").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                        }
+                        if ui.button("Release notes").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            self.update_banner_dismissed = Some(key);
+                        }
+                    });
+                });
+            }
+            updater::UpdateState::ReadyToRestart {
+                version,
+                staged_dir,
+                release_url,
+            } => {
+                let key = format!("ready:{version}");
+                if self.update_banner_dismissed.as_deref() == Some(key.as_str())
+                    && self.update_apply_err.is_none()
+                {
+                    return;
+                }
+                egui::Panel::top("update_banner").show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(120, 210, 140),
+                            format!("Update {version} is verified and ready to install."),
+                        );
+                        if ui.button("Restart & Update").clicked() {
+                            self.request_restart_update(staged_dir.clone(), &ctx);
+                        }
+                        if ui.button("Release notes").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(&release_url));
+                        }
+                        if ui.button("Later").clicked() {
+                            self.update_banner_dismissed = Some(key);
+                        }
+                        if let Some(err) = &self.update_apply_err {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(235, 130, 110),
+                                format!("Update failed: {err}"),
+                            );
+                        }
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn update_modals_ui(&mut self, ctx: &egui::Context) {
+        // One-time opt-in prompt for existing users upgrading to a version with the updater.
+        // Strictly suppressed during setup wizard and automated CLI invocations.
+        if !self.updates_prompted && !self.setup.open && self.cli.args.is_empty() {
+            egui::Window::new("Check for updates?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "SixNG Extractor stays offline by default. Would you like it to check \
+                         GitHub Releases for newer versions on startup?",
+                    );
+                    ui.add_space(4.0);
+                    ui.weak(
+                        "Only stable releases from github.com/holdmysocks/SixNG are checked. \
+                         All downloads are verified with SHA-256 before extraction. You can \
+                         change this anytime in Settings -> Updates.",
+                    );
+                    ui.add_space(10.0);
+                    let mut picked: Option<updater::UpdateMode> = None;
+                    if ui
+                        .button("Notify me about new updates")
+                        .on_hover_text("Check once on startup and show a banner when a release is available.")
+                        .clicked()
+                    {
+                        picked = Some(updater::UpdateMode::Notify);
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .button("Download & install automatically (restart when ready)")
+                        .on_hover_text(
+                            "Download and SHA-256 verify updates in the background, then prompt to restart.",
+                        )
+                        .clicked()
+                    {
+                        picked = Some(updater::UpdateMode::AutoDownload);
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .button("No thanks — stay offline")
+                        .on_hover_text("Never make automatic network requests.")
+                        .clicked()
+                    {
+                        picked = Some(updater::UpdateMode::Off);
+                    }
+                    if let Some(mode) = picked {
+                        self.update_mode = mode;
+                        self.updates_prompted = true;
+                        self.update_startup_checked = true;
+                        let st = self.settings();
+                        let _ = save_settings(&st);
+                        match mode {
+                            updater::UpdateMode::Off => {}
+                            updater::UpdateMode::Notify => {
+                                self.updater.check_now(false, ctx.clone());
+                            }
+                            updater::UpdateMode::AutoDownload => {
+                                self.updater.check_now(true, ctx.clone());
+                            }
+                        }
+                    }
+                });
+        }
+
+        // Confirmation modal when the user clicks "Restart & Update" while background jobs run.
+        if let Some(staged_dir) = self.update_confirm_restart.clone() {
+            egui::Window::new("Background tasks are still running")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "Active background jobs or a map bake are currently running. \
+                         Restarting now will interrupt them.",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Restart & Update anyway").clicked() {
+                            self.execute_restart_update(&staged_dir, ctx);
+                        }
+                        if ui.button("Wait until done").clicked() {
+                            self.update_confirm_restart = None;
+                        }
+                    });
+                });
+        }
     }
 
     fn ui_inner(
@@ -1286,7 +1529,9 @@ impl App {
                 });
             });
         });
+        self.update_banner_ui(ui);
         self.palette_ui(&ctx);
+        self.update_modals_ui(&ctx);
         self.window_shot(&ctx);
         match self.tab {
             Tab::Library => {

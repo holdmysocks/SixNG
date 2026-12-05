@@ -160,6 +160,8 @@ impl App {
             out,
             thumb_budget_mb: Some(self.thumb_budget_mb),
             setup_done: self.setup_done,
+            update_mode: self.update_mode,
+            updates_prompted: self.updates_prompted,
         }
     }
 
@@ -359,6 +361,27 @@ impl App {
         if !self.jobs.cli_found() {
             ui.colored_label(egui::Color32::from_rgb(230, 150, 90), "sixng.exe was not found next to this app, so jobs cannot run. Keep both exes in the same folder.");
         }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong("Updates (optional — offline by default)");
+        ui.weak("Only contacts GitHub Releases if you opt in. Change anytime in Settings -> Updates.");
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(
+                &mut self.update_mode,
+                crate::updater::UpdateMode::Off,
+                "Off (stay offline)",
+            );
+            ui.radio_value(
+                &mut self.update_mode,
+                crate::updater::UpdateMode::Notify,
+                "Notify me",
+            );
+            ui.radio_value(
+                &mut self.update_mode,
+                crate::updater::UpdateMode::AutoDownload,
+                "Auto-download & stage",
+            );
+        });
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.button("◀ Back").clicked() {
@@ -429,6 +452,7 @@ impl App {
 
     fn finish_setup(&mut self) {
         self.setup_done = true;
+        self.updates_prompted = true;
         self.setup.open = false;
         let st = self.settings();
         let _ = save_settings(&st);
@@ -632,6 +656,9 @@ impl App {
                     }
                 });
             }
+            ui.add_space(10.0);
+            ui.separator();
+            self.updates_settings_ui(ui);
             ui.add_space(6.0);
             ui.weak(format!(
                 "Settings file: {}",
@@ -640,6 +667,163 @@ impl App {
                     .unwrap_or_else(|| "(none)".into())
             ));
             ui.weak("The command-line tool (sixng.exe) reads the same game folder.");
+        });
+    }
+
+    fn updates_settings_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::updater::{self, UpdateMode, UpdateState};
+        let ctx = ui.ctx().clone();
+
+        ui.heading("Updates");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Current version: {}", updater::current_version_tag()));
+            ui.weak(format!("(source: github.com/{})", updater::REPO_SLUG));
+        });
+        ui.weak(
+            "Offline by default. Automatic checks only run when enabled below; \
+             all downloads are SHA-256 verified before extraction.",
+        );
+        ui.add_space(4.0);
+
+        let prev_mode = self.update_mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut self.update_mode, UpdateMode::Off, UpdateMode::Off.label());
+            ui.radio_value(
+                &mut self.update_mode,
+                UpdateMode::Notify,
+                UpdateMode::Notify.label(),
+            );
+            ui.radio_value(
+                &mut self.update_mode,
+                UpdateMode::AutoDownload,
+                UpdateMode::AutoDownload.label(),
+            );
+        });
+        if self.update_mode != prev_mode {
+            self.updates_prompted = true;
+            let st = self.settings();
+            let _ = save_settings(&st);
+        }
+
+        if let Err(reason) = &self.update_self_replace_status {
+            ui.add_space(4.0);
+            ui.weak(format!("Note: {reason}"));
+        }
+
+        ui.add_space(6.0);
+        let state = self.updater.state();
+        match &state {
+            UpdateState::Idle => {
+                ui.weak(if self.update_mode == UpdateMode::Off {
+                    "Automatic update checks are off."
+                } else {
+                    "Not checked yet this session."
+                });
+            }
+            UpdateState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking GitHub Releases…");
+                });
+            }
+            UpdateState::UpToDate { checked_version } => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 200, 120),
+                    format!("Up to date (latest stable release: {checked_version})."),
+                );
+            }
+            UpdateState::Available(info) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(120, 200, 255),
+                        format!(
+                            "Update available: {} ({})",
+                            info.tag,
+                            updater::format_bytes(info.size)
+                        ),
+                    );
+                    if self.update_self_replace_status.is_ok() {
+                        if ui.button("Download & stage").clicked() {
+                            self.updater.download_release(info.clone(), ctx.clone());
+                        }
+                    } else if ui.button("Open release page").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                    }
+                    if ui.button("Release notes").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(&info.release_url));
+                    }
+                });
+            }
+            UpdateState::Downloading {
+                version,
+                bytes_done,
+                bytes_total,
+            } => {
+                let frac = bytes_total
+                    .filter(|&t| t > 0)
+                    .map(|t| (*bytes_done as f32 / t as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let text = match bytes_total {
+                    Some(t) if *t > 0 => format!(
+                        "Downloading {version}: {} / {}",
+                        updater::format_bytes(*bytes_done),
+                        updater::format_bytes(*t)
+                    ),
+                    _ => format!("Downloading {version}: {}", updater::format_bytes(*bytes_done)),
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(360.0)
+                        .text(text),
+                );
+            }
+            UpdateState::ReadyToRestart {
+                version,
+                staged_dir,
+                release_url,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(120, 210, 140),
+                        format!("Update {version} verified and staged. Restart to finish updating."),
+                    );
+                    if ui.button("Restart & Update").clicked() {
+                        self.request_restart_update(staged_dir.clone(), &ctx);
+                    }
+                    if ui.button("Release notes").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(release_url));
+                    }
+                });
+            }
+            UpdateState::Error(msg) => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 130, 110),
+                    format!("Update check failed: {msg}"),
+                );
+            }
+        }
+        if let Some(err) = &self.update_apply_err {
+            ui.colored_label(
+                egui::Color32::from_rgb(235, 130, 110),
+                format!("Could not apply update: {err}"),
+            );
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let busy = self.updater.is_busy();
+            if ui
+                .add_enabled(!busy, egui::Button::new("Check now"))
+                .clicked()
+            {
+                self.update_banner_dismissed = None;
+                self.update_apply_err = None;
+                self.updater
+                    .check_now(self.update_mode == UpdateMode::AutoDownload, ctx.clone());
+            }
+            if ui.button("Open releases page").clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab(updater::RELEASES_PAGE_URL));
+            }
         });
     }
 
