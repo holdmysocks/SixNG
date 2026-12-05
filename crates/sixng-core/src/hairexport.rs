@@ -689,6 +689,24 @@ pub fn piece_with_skin_and_mat_map(
     piece_with_skin_mat_map_and_deform(g, name, o, colour, skin, params, colliders, hat, mat_map, None, extras)
 }
 
+/// Options for exporting a groom as a game-ready skinned triangle ribbon
+/// (hair-card) mesh instead of `LINE_STRIP` curves (`--hair-ribbons`).
+pub struct RibbonOptions<'a> {
+    /// Explicit ribbon half-width in metres (`None` or `<= 0.0` = automatic
+    /// density-aware width scaled from the groom's strand width).
+    pub half_width_m: Option<f32>,
+    /// Target skeleton (`glb_skeleton`) for A4/A5 `JOINTS_0`/`WEIGHTS_0`
+    /// skinning (empty = unskinned triangle mesh).
+    pub skeleton: &'a [crate::gltf::Joint],
+    /// Preferred attachment bone names when A4/A5 weights are absent or their
+    /// bones were stripped by `--rig simple` / `--rig helpers`.
+    pub fallback_bones: &'a [String],
+    /// True when `skeleton` itself carries unbaked `Joint.pose` transforms
+    /// (`Native` rig): keeps ribbon vertices in neutral bind pose so glTF
+    /// skinning applies body-shape once without double-transforming.
+    pub skeleton_has_pose: bool,
+}
+
 /// Like [`piece_with_skin_and_mat_map`], optionally applying `post_skin_rage`
 /// (RAGE Z-up bind-to-posed bone skin matrices keyed by `meta7a::joaat`) to
 /// the output strand positions after `colliders` / `skin` sampling in bind
@@ -708,6 +726,40 @@ pub fn piece_with_skin_mat_map_and_deform(
     post_skin_rage: Option<&std::collections::HashMap<u32, glam::Mat4>>,
     extras: Value,
 ) -> (Vec<StrandPrim>, Value) {
+    let (prims, _, sum) = piece_with_ribbons(
+        g,
+        name,
+        o,
+        colour,
+        skin,
+        params,
+        colliders,
+        hat,
+        mat_map,
+        post_skin_rage,
+        None,
+        extras,
+    );
+    (prims, sum)
+}
+
+/// Like [`piece_with_skin_mat_map_and_deform`], also building a game-ready
+/// skinned triangle ribbon (`TriPrim`) when `ribbon` is `Some(...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn piece_with_ribbons(
+    g: &Groom,
+    name: &str,
+    o: &Options,
+    colour: Option<&HairColour>,
+    skin: Option<&SkinTint>,
+    params: Option<&[crate::hairtone::ParamRamp; 4]>,
+    colliders: Option<&Colliders>,
+    hat: Option<&Shell>,
+    mat_map: Option<&MatMap>,
+    post_skin_rage: Option<&std::collections::HashMap<u32, glam::Mat4>>,
+    ribbon: Option<&RibbonOptions<'_>>,
+    extras: Value,
+) -> (Vec<StrandPrim>, Option<crate::gltf::TriPrim>, Value) {
     let k = g.points_per_strand;
     let mut out = Vec::new();
     let mut pressed = 0;
@@ -742,9 +794,17 @@ pub fn piece_with_skin_mat_map_and_deform(
     let grown = !coat.guides.is_empty();
     let mut ex = extras.clone();
     ex["grown"] = json!(grown);
+    let mut ribbon_prim = None;
     if grown {
         ex["share"] = json!(sh);
         let mut sp = prim(g, name.to_string(), k, &coat.points, &coat_uvs(g, &coat), &coat.clumps, &coat.variants, colour, skin, params, o, ex);
+        if let Some(ro) = ribbon {
+            let mut rp = build_ribbon_prim(g, &sp, Some(&coat), sh, ro);
+            if let Some(sk) = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty()) {
+                deform_ribbon_prim_by_skin(&mut rp, g, Some(&coat), sp.k, sk);
+            }
+            ribbon_prim = Some(rp);
+        }
         if let Some(sk) = post_skin_rage {
             deform_coat_prim_by_skin(&mut sp, g, &coat, sk);
         }
@@ -752,6 +812,13 @@ pub fn piece_with_skin_mat_map_and_deform(
     } else {
         // nothing stored to grow from: the guides are the hair
         let mut sp = prim(g, name.to_string(), k, &g.points, &g.root_uv, &[], &[], colour, skin, params, o, ex);
+        if let Some(ro) = ribbon {
+            let mut rp = build_ribbon_prim(g, &sp, None, 1.0, ro);
+            if let Some(sk) = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty()) {
+                deform_ribbon_prim_by_skin(&mut rp, g, None, sp.k, sk);
+            }
+            ribbon_prim = Some(rp);
+        }
         if let Some(sk) = post_skin_rage {
             deform_guide_prim_by_skin(&mut sp, g, sk);
         }
@@ -766,9 +833,555 @@ pub fn piece_with_skin_mat_map_and_deform(
         }
         out.push(sp);
     }
-    let summary = json!({"name": name, "written": if grown { coat.guides.len() } else { g.strands }, "stored": g.stored_strands(), "guides": g.strands,
+    let mut summary = json!({"name": name, "written": if grown { coat.guides.len() } else { g.strands }, "stored": g.stored_strands(), "guides": g.strands,
         "points_per_strand": if o.points >= 2 { o.points } else { k }, "grown": grown, "settled": settled, "colliders": colliders.is_some(), "hat_pressed": hat.map(|_| pressed), "lifted_out_of_body": lifted});
-    (out, summary)
+    if let Some(rp) = &ribbon_prim {
+        summary["ribbon_vertices"] = json!(rp.positions.len());
+        summary["ribbon_triangles"] = json!(rp.indices.len() / 3);
+    }
+    (out, ribbon_prim, summary)
+}
+
+/// Extract the full skeleton (`Vec<gltf::Joint>`, RAGE Z-up) from a model GLB's
+/// first skin so companion ribbon meshes can share the exact same joint indices,
+/// bind matrices, and rest poses.
+pub fn glb_skeleton(b: &[u8]) -> Vec<crate::gltf::Joint> {
+    use glam::{Mat4, Quat, Vec3};
+    let Some((doc, bin)) = glb_parts(b) else { return Vec::new() };
+    let Some(nodes) = doc["nodes"].as_array() else { return Vec::new() };
+    let skin = &doc["skins"][0];
+    let Some(joints) = skin["joints"].as_array() else { return Vec::new() };
+    let ibm = glb_floats(&doc, bin, &skin["inverseBindMatrices"]).unwrap_or_default();
+
+    let n = nodes.len();
+    let mut parent = vec![None::<usize>; n];
+    for (pi, node) in nodes.iter().enumerate() {
+        for c in node["children"].as_array().into_iter().flatten() {
+            if let Some(ci) = c.as_u64().map(|x| x as usize).filter(|&ci| ci < n) {
+                parent[ci] = Some(pi);
+            }
+        }
+    }
+    let locals: Vec<Mat4> = nodes
+        .iter()
+        .map(|node| {
+            if let Some(arr) = node["matrix"].as_array().filter(|a| a.len() == 16) {
+                let mut m = [0.0f32; 16];
+                for (dst, v) in m.iter_mut().zip(arr) {
+                    *dst = v.as_f64().unwrap_or(0.0) as f32;
+                }
+                return Mat4::from_cols_array(&m);
+            }
+            let t = node["translation"]
+                .as_array()
+                .filter(|a| a.len() == 3)
+                .map(|a| Vec3::new(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32))
+                .unwrap_or(Vec3::ZERO);
+            let r = node["rotation"]
+                .as_array()
+                .filter(|a| a.len() == 4)
+                .map(|a| Quat::from_xyzw(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32, a[3].as_f64().unwrap_or(1.0) as f32).normalize())
+                .unwrap_or(Quat::IDENTITY);
+            let s = node["scale"]
+                .as_array()
+                .filter(|a| a.len() == 3)
+                .map(|a| Vec3::new(a[0].as_f64().unwrap_or(1.0) as f32, a[1].as_f64().unwrap_or(1.0) as f32, a[2].as_f64().unwrap_or(1.0) as f32))
+                .unwrap_or(Vec3::ONE);
+            Mat4::from_scale_rotation_translation(s, r, t)
+        })
+        .collect();
+
+    let mut worlds: Vec<Option<Mat4>> = vec![None; n];
+    let mut visiting = vec![false; n];
+    fn world_of(i: usize, parent: &[Option<usize>], locals: &[Mat4], worlds: &mut [Option<Mat4>], visiting: &mut [bool]) -> Mat4 {
+        if let Some(w) = worlds[i] {
+            return w;
+        }
+        if visiting[i] {
+            return locals[i];
+        }
+        visiting[i] = true;
+        let w = match parent[i] {
+            Some(p) => world_of(p, parent, locals, worlds, visiting) * locals[i],
+            None => locals[i],
+        };
+        visiting[i] = false;
+        worlds[i] = Some(w);
+        w
+    }
+
+    let mut node_to_joint: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(joints.len());
+    for (ji, j) in joints.iter().enumerate() {
+        if let Some(ni) = j.as_u64().map(|x| x as usize).filter(|&ni| ni < n) {
+            node_to_joint.insert(ni, ji);
+        }
+    }
+
+    let c = crate::hairsim::rage_to_yup_mat();
+    let ct = c.transpose();
+    let mut out = Vec::with_capacity(joints.len());
+    for (ji, j) in joints.iter().enumerate() {
+        let Some(ni) = j.as_u64().map(|x| x as usize).filter(|&ni| ni < n) else { continue };
+        let name = nodes[ni]["name"].as_str().unwrap_or("joint").to_string();
+        let j_parent = parent[ni].and_then(|pi| node_to_joint.get(&pi).copied());
+        let ibm_m = ibm
+            .get(ji * 16..ji * 16 + 16)
+            .and_then(|s| <[f32; 16]>::try_from(s).ok())
+            .map(|a| Mat4::from_cols_array(&a))
+            .unwrap_or(Mat4::IDENTITY);
+        let bind_yup = if ibm_m.determinant().abs() > 1e-12 {
+            ibm_m.inverse()
+        } else {
+            world_of(ni, &parent, &locals, &mut worlds, &mut visiting)
+        };
+        let pose_yup = world_of(ni, &parent, &locals, &mut worlds, &mut visiting);
+        let bind_rage = ct * bind_yup * c;
+        let pose_rage = ct * pose_yup * c;
+        let pose = (!pose_rage.abs_diff_eq(bind_rage, 1e-4) && pose_rage.is_finite()).then_some(pose_rage.to_cols_array());
+        out.push(crate::gltf::Joint {
+            name,
+            parent: j_parent,
+            bind: if bind_rage.is_finite() { bind_rage.to_cols_array() } else { Mat4::IDENTITY.to_cols_array() },
+            pose,
+        });
+    }
+    out
+}
+
+/// Apply one RAGE Z-up 4x4 transform to a ribbon `TriPrim`'s positions and normals
+/// (e.g. baking `BM_Head` head scale into head hair ribbons for `--rig simple` /
+/// `--rig helpers`).
+pub fn transform_ribbon_prim_rage(p: &mut crate::gltf::TriPrim, mat_rage: &[f32; 16]) {
+    let m = glam::Mat4::from_cols_array(mat_rage);
+    if !m.is_finite() || m.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5) {
+        return;
+    }
+    for v in &mut p.positions {
+        let q = m.transform_point3(glam::Vec3::from_array(*v));
+        if q.is_finite() {
+            *v = q.to_array();
+        }
+    }
+    if let Some(norms) = &mut p.normals {
+        let m3 = glam::Mat3::from_mat4(m);
+        let nmat = if m3.determinant().abs() > 1e-12 {
+            m3.inverse().transpose()
+        } else {
+            m3
+        };
+        for n in norms {
+            let v = nmat * glam::Vec3::from_array(*n);
+            let len = v.length();
+            if len > 1e-6 && v.is_finite() {
+                *n = (v / len).to_array();
+            }
+        }
+    }
+}
+
+/// Apply one glTF Y-up 4x4 transform (e.g. `piece_skin_transform`) to a
+/// RAGE Z-up ribbon `TriPrim`.
+pub fn transform_ribbon_prim_yup(p: &mut crate::gltf::TriPrim, mat_yup: &[f32; 16]) {
+    let c = crate::hairsim::rage_to_yup_mat();
+    let m_rage = c.transpose() * glam::Mat4::from_cols_array(mat_yup) * c;
+    transform_ribbon_prim_rage(p, &m_rage.to_cols_array());
+}
+
+/// Write a game-ready double-sided skinned triangle-ribbon hair/fur GLB using
+/// `gltf::mesh_glb` (zero changes to `glb::Material`).
+pub fn ribbons_glb(
+    name: &str,
+    prims: Vec<crate::gltf::TriPrim>,
+    skeleton: &[crate::gltf::Joint],
+    extras: Value,
+) -> Vec<u8> {
+    let mat = crate::gltf::Material {
+        name: "hair_ribbons".into(),
+        base_color_uri: None,
+        normal_uri: None,
+        gltf: json!({
+            "doubleSided": true,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.55
+            }
+        }),
+        extras: json!({"note": "game-ready skinned hair/fur ribbons; linear COLOR_0 vertex colours"}),
+    };
+    let groups: Vec<crate::gltf::NodeGroup> = prims
+        .into_iter()
+        .filter(|p| !p.positions.is_empty() && !p.indices.is_empty())
+        .map(|mut p| {
+            p.material = Some(0);
+            let gname = p.name.clone();
+            crate::gltf::NodeGroup { name: gname, prims: vec![p] }
+        })
+        .collect();
+    crate::gltf::mesh_glb(name, &groups, &[mat], skeleton, extras)
+}
+
+fn quantize_top4_skin(raw: &mut [(u16, f32)]) -> ([u16; 4], [u8; 4]) {
+    raw.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut merged: Vec<(u16, f32)> = Vec::with_capacity(4);
+    for &(j, w) in raw.iter() {
+        if w <= 0.0 {
+            continue;
+        }
+        if let Some(slot) = merged.iter_mut().find(|x| x.0 == j) {
+            slot.1 += w;
+        } else if merged.len() < 4 {
+            merged.push((j, w));
+        }
+    }
+    let total: f32 = merged.iter().map(|x| x.1).sum();
+    if total <= 0.0 {
+        return ([0, 0, 0, 0], [255, 0, 0, 0]);
+    }
+    let mut js = [0u16; 4];
+    let mut ws = [0u8; 4];
+    let mut sum = 0u32;
+    let k = merged.len();
+    for i in 0..k {
+        js[i] = merged[i].0;
+        let q = ((merged[i].1 / total) * 255.0).floor() as u32;
+        ws[i] = q.min(255) as u8;
+        sum += ws[i] as u32;
+    }
+    let mut rem = 255u32.saturating_sub(sum);
+    let mut idx = 0;
+    while rem > 0 && k > 0 {
+        let s = idx % k;
+        if ws[s] < 255 {
+            ws[s] += 1;
+            rem -= 1;
+        }
+        idx += 1;
+    }
+    (js, ws)
+}
+
+fn build_ribbon_prim(
+    g: &Groom,
+    sp: &StrandPrim,
+    coat: Option<&Coat>,
+    effective_share: f32,
+    ro: &RibbonOptions<'_>,
+) -> crate::gltf::TriPrim {
+    use glam::Vec3;
+    let kk = sp.k;
+    let n = if kk < 2 { 0 } else { sp.positions.len() / kk };
+    if n == 0 {
+        return crate::gltf::TriPrim {
+            name: sp.name.clone(),
+            positions: Vec::new(),
+            normals: Some(Vec::new()),
+            tangents: None,
+            uvs: vec![Vec::new()],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: Some(Vec::new()),
+            indices: Vec::new(),
+            material: Some(0),
+            joints: (!ro.skeleton.is_empty()).then(Vec::new),
+            weights: (!ro.skeleton.is_empty()).then(Vec::new),
+            joints1: None,
+            weights1: None,
+            morphs: Vec::new(),
+        };
+    }
+
+    let widths: Option<&[f32]> = sp.attrs.iter().find(|(k, _)| k == "_WIDTH").map(|(_, v)| v.as_slice());
+    let has_col = sp.colour.len() == sp.positions.len();
+
+    // Root centroid for consistent outward card orientation.
+    let mut csum = Vec3::ZERO;
+    for s in 0..n {
+        csum += Vec3::from_array(sp.positions[s * kk]);
+    }
+    let centroid = csum / n as f32;
+
+    // Density-aware width multiplier when automatic width is requested:
+    // sparser strands widen smoothly (up to 4.5x, capped at 4.5 mm half-width)
+    // so low-poly game-ready strands keep full visual coverage.
+    let explicit_hw = ro.half_width_m.filter(|&w| w > 0.0);
+    let density_boost = (1.0 / effective_share.max(0.02).sqrt()).clamp(1.0, 4.5);
+
+    // Build skeleton hash lookup + fallback joint list.
+    let has_skel = !ro.skeleton.is_empty();
+    let mut skel_by_hash: std::collections::HashMap<u32, u16> = std::collections::HashMap::with_capacity(ro.skeleton.len() * 2);
+    let mut skel_positions: Vec<(u16, Vec3, bool)> = Vec::with_capacity(ro.skeleton.len());
+    for (i, j) in ro.skeleton.iter().enumerate() {
+        let ji = i as u16;
+        skel_by_hash.entry(crate::meta7a::joaat(&j.name)).or_insert(ji);
+        if let Some((base, _)) = j.name.split_once('.') {
+            skel_by_hash.entry(crate::meta7a::joaat(base)).or_insert(ji);
+        }
+        let pos = Vec3::new(j.bind[12], j.bind[13], j.bind[14]);
+        let is_core = j.name.starts_with("SKEL_");
+        skel_positions.push((ji, pos, is_core));
+    }
+    let fallback_joint: Option<u16> = ro
+        .fallback_bones
+        .iter()
+        .find_map(|b| skel_by_hash.get(&crate::meta7a::joaat(b)).copied())
+        .or_else(|| {
+            (g.bones.len() == 1)
+                .then(|| skel_by_hash.get(&g.bones[0]).copied())
+                .flatten()
+        });
+    let nearest_joint = |root: Vec3| -> u16 {
+        let mut best_core: Option<(u16, f32)> = None;
+        let mut best_any: Option<(u16, f32)> = None;
+        for &(ji, pos, is_core) in &skel_positions {
+            let d2 = (root - pos).length_squared();
+            if is_core && best_core.is_none_or(|b| d2 < b.1) {
+                best_core = Some((ji, d2));
+            }
+            if best_any.is_none_or(|b| d2 < b.1) {
+                best_any = Some((ji, d2));
+            }
+        }
+        best_core.or(best_any).map(|x| x.0).unwrap_or(0)
+    };
+
+    let strand_skin = |s: usize, root: Vec3| -> ([u16; 4], [u8; 4]) {
+        if !has_skel {
+            return ([0; 4], [255, 0, 0, 0]);
+        }
+        let mut raw: Vec<(u16, f32)> = Vec::with_capacity(12);
+        let mut push_guide = |gi: usize, gw: f32| {
+            if gw <= 0.0 {
+                return;
+            }
+            if let (Some(bi), Some(bw)) = (g.skin_bones.get(gi), g.skin_weights.get(gi)) {
+                for slot in 0..8 {
+                    let w = bw[slot] as f32;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    if let Some(&bh) = g.bones.get(bi[slot] as usize) {
+                        if let Some(&ji) = skel_by_hash.get(&bh) {
+                            raw.push((ji, w * gw));
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(c) = coat {
+            if let Some(&(tri, w)) = c.guides.get(s) {
+                for m in 0..3 {
+                    push_guide(tri[m] as usize, w[m]);
+                }
+            }
+        } else {
+            push_guide(s, 1.0);
+        }
+        if !raw.is_empty() {
+            return quantize_top4_skin(&mut raw);
+        }
+        let ji = fallback_joint.unwrap_or_else(|| nearest_joint(root));
+        ([ji, 0, 0, 0], [255, 0, 0, 0])
+    };
+
+    let vcount = n * kk * 2;
+    let icount = n * (kk - 1) * 6;
+    let mut positions = Vec::with_capacity(vcount);
+    let mut normals = Vec::with_capacity(vcount);
+    let mut uvs = Vec::with_capacity(vcount);
+    let mut tint = Vec::with_capacity(vcount);
+    let mut joints = if has_skel { Vec::with_capacity(vcount) } else { Vec::new() };
+    let mut weights = if has_skel { Vec::with_capacity(vcount) } else { Vec::new() };
+    let mut indices = Vec::with_capacity(icount);
+
+    for s in 0..n {
+        let base_pt = s * kk;
+        let root = Vec3::from_array(sp.positions[base_pt]);
+        let (j4, w4) = strand_skin(s, root);
+        let base_v = positions.len() as u32;
+        let mut prev_side = Vec3::ZERO;
+        let mut strand_len = 0.0f32;
+        for j in 1..kk {
+            strand_len += (Vec3::from_array(sp.positions[base_pt + j])
+                - Vec3::from_array(sp.positions[base_pt + j - 1]))
+            .length();
+        }
+        let len_floor = (strand_len * 0.06).max(0.00018);
+        let len_cap = (strand_len * 0.10).max(0.00035).min(0.0045);
+
+        for j in 0..kk {
+            let pi = base_pt + j;
+            let p = Vec3::from_array(sp.positions[pi]);
+            let t = j as f32 / (kk - 1) as f32;
+            let dir_raw = if j == 0 {
+                Vec3::from_array(sp.positions[base_pt + 1]) - p
+            } else if j + 1 == kk {
+                p - Vec3::from_array(sp.positions[pi - 1])
+            } else {
+                Vec3::from_array(sp.positions[pi + 1]) - Vec3::from_array(sp.positions[pi - 1])
+            };
+            let dir = if dir_raw.length_squared() > 1e-12 {
+                dir_raw.normalize()
+            } else {
+                Vec3::Z
+            };
+            let mut side = if prev_side.length_squared() > 1e-6 {
+                prev_side - dir * prev_side.dot(dir)
+            } else {
+                let radial = root - centroid;
+                let s0 = dir.cross(radial);
+                if s0.length_squared() > 1e-10 {
+                    s0
+                } else {
+                    let alt = if dir.x.abs() < 0.85 { Vec3::X } else { Vec3::Y };
+                    dir.cross(alt)
+                }
+            };
+            if side.length_squared() <= 1e-12 {
+                let alt = if dir.x.abs() < 0.85 { Vec3::X } else { Vec3::Y };
+                side = dir.cross(alt);
+            }
+            side = side.normalize();
+            prev_side = side;
+
+            let nrm_raw = side.cross(dir);
+            let nrm = if nrm_raw.length_squared() > 1e-12 {
+                nrm_raw.normalize()
+            } else {
+                Vec3::Z
+            };
+
+            let taper = 1.0 - 0.72 * t;
+            let hw = match explicit_hw {
+                Some(w) => w * taper,
+                None => {
+                    let pt_w = widths.and_then(|ws| ws.get(pi).copied()).unwrap_or(g.width);
+                    let base_hw = (pt_w * 0.5).max(0.00055).min(len_floor);
+                    (base_hw * density_boost * taper).min(len_cap)
+                }
+            };
+
+            let rgba = if has_col {
+                let c = sp.colour[pi];
+                [
+                    (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255u8,
+                ]
+            } else {
+                [255, 255, 255, 255]
+            };
+
+            positions.push((p - side * hw).to_array());
+            positions.push((p + side * hw).to_array());
+            normals.push(nrm.to_array());
+            normals.push(nrm.to_array());
+            uvs.push([0.0, t]);
+            uvs.push([1.0, t]);
+            tint.push(rgba);
+            tint.push(rgba);
+            if has_skel {
+                joints.push(j4);
+                joints.push(j4);
+                weights.push(w4);
+                weights.push(w4);
+            }
+        }
+
+        for j in 0..(kk - 1) as u32 {
+            let a = base_v + j * 2;
+            let b = a + 1;
+            let c = a + 2;
+            let d = a + 3;
+            indices.extend_from_slice(&[a, b, c, b, d, c]);
+        }
+    }
+
+    crate::gltf::TriPrim {
+        name: sp.name.clone(),
+        positions,
+        normals: Some(normals),
+        tangents: None,
+        uvs: vec![uvs],
+        colors: None,
+        colors1: None,
+        regions: None,
+        tint: Some(tint),
+        indices,
+        material: Some(0),
+        joints: has_skel.then_some(joints),
+        weights: has_skel.then_some(weights),
+        joints1: None,
+        weights1: None,
+        morphs: Vec::new(),
+    }
+}
+
+fn deform_ribbon_prim_by_skin(
+    rp: &mut crate::gltf::TriPrim,
+    g: &Groom,
+    coat: Option<&Coat>,
+    kk: usize,
+    skin_by_hash_rage: &std::collections::HashMap<u32, glam::Mat4>,
+) {
+    if kk < 2 || skin_by_hash_rage.is_empty() {
+        return;
+    }
+    let vps = kk * 2;
+    let n = rp.positions.len() / vps;
+    for s in 0..n {
+        let m = if let Some(c) = coat {
+            let Some(&(tri, w)) = c.guides.get(s) else { continue };
+            let mut cols = [glam::Vec4::ZERO; 4];
+            let mut any = false;
+            for idx in 0..3 {
+                let gi = tri[idx] as usize;
+                let gm = match guide_skin_mat_rage(g, gi, skin_by_hash_rage) {
+                    Some(x) => {
+                        any = true;
+                        x
+                    }
+                    None => glam::Mat4::IDENTITY,
+                };
+                cols[0] += gm.x_axis * w[idx];
+                cols[1] += gm.y_axis * w[idx];
+                cols[2] += gm.z_axis * w[idx];
+                cols[3] += gm.w_axis * w[idx];
+            }
+            if !any {
+                continue;
+            }
+            glam::Mat4::from_cols(cols[0], cols[1], cols[2], cols[3])
+        } else {
+            let Some(gm) = guide_skin_mat_rage(g, s, skin_by_hash_rage) else { continue };
+            gm
+        };
+        if !m.is_finite() {
+            continue;
+        }
+        let m3 = glam::Mat3::from_mat4(m);
+        let nmat = if m3.determinant().abs() > 1e-12 {
+            m3.inverse().transpose()
+        } else {
+            m3
+        };
+        let start = s * vps;
+        for vi in start..start + vps {
+            let q = m.transform_point3(glam::Vec3::from_array(rp.positions[vi]));
+            if q.is_finite() {
+                rp.positions[vi] = q.to_array();
+            }
+            if let Some(norms) = &mut rp.normals {
+                let nv = nmat * glam::Vec3::from_array(norms[vi]);
+                let len = nv.length();
+                if len > 1e-6 && nv.is_finite() {
+                    norms[vi] = (nv / len).to_array();
+                }
+            }
+        }
+    }
 }
 
 /// The fur groom pieces of an animal root (e.g. `crm_bear_blackamerican_m_00`,
@@ -2956,5 +3569,126 @@ mod tests {
         assert!(tint.uv_matches_groom(&g));
         let rgb = tint.sample_uv_surface(0, [1.25, 0.5]).unwrap();
         assert!(rgb[0] > 0.95 && rgb[1] > 0.15 && rgb[1] < 0.3 && rgb[2] < 0.01);
+    }
+
+    #[test]
+    fn glb_skeleton_and_piece_with_ribbons_build_skinned_cards_without_double_deform() {
+        use glam::{Mat4, Vec3};
+        let root_bind = Mat4::IDENTITY;
+        let head_bind = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.60));
+        let head_pose = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.62)) * Mat4::from_scale(Vec3::splat(1.25));
+        let skel = vec![
+            crate::gltf::Joint { name: "SKEL_ROOT".into(), parent: None, bind: root_bind.to_cols_array(), pose: None },
+            crate::gltf::Joint { name: "SKEL_Head".into(), parent: Some(0), bind: head_bind.to_cols_array(), pose: Some(head_pose.to_cols_array()) },
+        ];
+        let dummy = crate::gltf::TriPrim {
+            name: "dummy".into(),
+            positions: vec![[0.0, 0.0, 1.6], [0.1, 0.0, 1.6], [0.0, 0.1, 1.6]],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+            tangents: None,
+            uvs: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: Some(0),
+            joints: Some(vec![[1, 0, 0, 0]; 3]),
+            weights: Some(vec![[255, 0, 0, 0]; 3]),
+            joints1: None,
+            weights1: None,
+            morphs: Vec::new(),
+        };
+        let glb_bytes = ribbons_glb("test_skel", vec![dummy], &skel, json!({}));
+        let rt_skel = glb_skeleton(&glb_bytes);
+        assert_eq!(rt_skel.len(), 2);
+        assert_eq!(rt_skel[0].name, "SKEL_ROOT");
+        assert_eq!(rt_skel[1].name, "SKEL_Head");
+        assert_eq!(rt_skel[1].parent, Some(0));
+        assert!(rt_skel[0].pose.is_none());
+        let rt_pose = Mat4::from_cols_array(&rt_skel[1].pose.expect("head pose preserved"));
+        assert!((rt_pose.w_axis.z - 1.62).abs() < 1e-4);
+        assert!((rt_pose.x_axis.length() - 1.25).abs() < 1e-4);
+
+        let bh_head = crate::meta7a::joaat("SKEL_Head");
+        let bh_bm = crate::meta7a::joaat("BM_Head");
+        let g = Groom {
+            strands: 2,
+            points_per_strand: 4,
+            points: vec![
+                [0.05, 0.0, 1.65], [0.06, 0.0, 1.67], [0.07, 0.0, 1.69], [0.08, 0.0, 1.71],
+                [-0.05, 0.0, 1.65], [-0.06, 0.0, 1.67], [-0.07, 0.0, 1.69], [-0.08, 0.0, 1.71],
+            ],
+            w: vec![0.1; 8],
+            roots: Vec::new(),
+            lengths: vec![0.065; 2],
+            root_uv: vec![[0.2, 0.3], [0.8, 0.3]],
+            bones: vec![bh_head, bh_bm],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0, 0]],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0]],
+            root_box: [[-0.05, 0.0, 1.65], [0.05, 0.0, 1.65]],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.001,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        let mut post_skin = std::collections::HashMap::new();
+        post_skin.insert(bh_head, Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)));
+
+        // Native rig (`skeleton_has_pose = true`): must NOT bake `post_skin` into ribbon vertices
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro_native = RibbonOptions {
+            half_width_m: Some(0.002),
+            skeleton: &rt_skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: true,
+        };
+        let opts = Options { density: 0.25, max_strands: 0, points: 4, guides: false, settle: false };
+        let (_, rp_opt, _) = piece_with_ribbons(&g, "test_fur", &opts, None, None, None, None, None, None, Some(&post_skin), Some(&ro_native), json!({}));
+        let rp = rp_opt.expect("ribbon prim built");
+        // 2 strands * 4 points * 2 verts = 16 verts; 2 strands * 3 quads * 6 indices = 36 indices (12 tris)
+        assert_eq!(rp.positions.len(), 16);
+        assert_eq!(rp.indices.len(), 36);
+        // Root midpoint stays at neutral z ~ 1.65 (NOT shifted +0.5 by post_skin!)
+        let root_mid_z = 0.5 * (rp.positions[0][2] + rp.positions[1][2]);
+        assert!((root_mid_z - 1.65).abs() < 1e-3, "unexpected double-deform z={root_mid_z}");
+        // Explicit half_width_m = 0.002 -> root width = 0.004 m, tip width = 0.004 * 0.28 = 0.00112 m
+        let root_w = (Vec3::from_array(rp.positions[1]) - Vec3::from_array(rp.positions[0])).length();
+        let tip_w = (Vec3::from_array(rp.positions[7]) - Vec3::from_array(rp.positions[6])).length();
+        assert!((root_w - 0.004).abs() < 1e-4, "root_w={root_w}");
+        assert!((tip_w - 0.00112).abs() < 1e-4, "tip_w={tip_w}");
+        // Skinning: strand 0 mapped directly to SKEL_Head (1); strand 1 had stripped BM_Head -> fallback SKEL_Head (1)
+        let js = rp.joints.as_ref().unwrap();
+        let ws = rp.weights.as_ref().unwrap();
+        assert_eq!(js.len(), 16);
+        for i in 0..16 {
+            assert_eq!(js[i][0], 1);
+            let wsum: u32 = ws[i].iter().map(|&x| x as u32).sum();
+            assert_eq!(wsum, 255);
+        }
+        // Serializes cleanly to a valid GLB with TRIANGLES + JOINTS_0 + COLOR_0
+        let out_glb = ribbons_glb("out_ribbons", vec![rp], &rt_skel, json!({}));
+        assert!(out_glb.starts_with(b"glTF"));
     }
 }

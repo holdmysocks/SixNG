@@ -2066,6 +2066,43 @@ type HairBuildResult = Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usiz
 
 /// Strand hair / fur shown with the model: grooms picked from the packs
 /// catalog (no groom-to-ped link is stored), drawn as crossed ribbons.
+/// Export quality preset for character hair/fur (`sixng outfit --hair`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HairExportPreset {
+    /// Full-detail `LINE_STRIP` curves (default for Blender Hair Curves / Cycles).
+    #[default]
+    FullCurves,
+    /// Low-poly skinned triangle ribbons (`--hair-ribbons --hair-density 0.25
+    /// --hair-max 12000 --hair-points 4 --hair-no-guides`) ready for game mods.
+    GameRibbons,
+    /// User-customized density, strand cap, points/strand, and ribbon settings.
+    Custom,
+}
+
+impl HairExportPreset {
+    pub const ALL: [HairExportPreset; 3] = [
+        HairExportPreset::FullCurves,
+        HairExportPreset::GameRibbons,
+        HairExportPreset::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HairExportPreset::FullCurves => "Full curves",
+            HairExportPreset::GameRibbons => "Game-ready ribbons",
+            HairExportPreset::Custom => "Custom",
+        }
+    }
+
+    pub fn hover(self) -> &'static str {
+        match self {
+            HairExportPreset::FullCurves => "Default full-density LINE_STRIP curves for Blender Hair Curves (`scripts/blender_hair_curves.py`) and UE5 Alembic.",
+            HairExportPreset::GameRibbons => "Optimized low-poly skinned triangle ribbons (`--hair-ribbons --hair-density 0.25 --hair-max 12000 --hair-points 4 --hair-no-guides`) with auto density-aware width, baked COLOR_0, and skeleton skin weights — ready for game mods.",
+            HairExportPreset::Custom => "Customize ribbons/curves mode, ribbon half-width (0 = auto), density, max strands per piece, points per strand, and guide strands.",
+        }
+    }
+}
+
 pub struct Hair {
     /// The character outfit the selection was made for (`model#outfit`).
     pub look_key: String,
@@ -2093,6 +2130,18 @@ pub struct Hair {
     pub export_full: bool,
     /// Also write UE5 / MetaHuman Groom v1.5 Alembic (`.abc`) beside each `.glb`.
     pub export_abc: bool,
+    /// Character `--hair` export preset (`FullCurves` / `GameRibbons` / `Custom`).
+    pub export_preset: HairExportPreset,
+    /// Character `--hair`: export skinned triangle ribbons (`--hair-ribbons`).
+    pub export_ribbons: bool,
+    /// Character `--hair-ribbons`: explicit half-width in mm (`0.0` = automatic).
+    pub export_ribbon_width_mm: f32,
+    /// Character `--hair-max`: max strands per piece (`0` = no cap).
+    pub export_max_strands: usize,
+    /// Character `--hair-points`: points per strand (`0` = as stored).
+    pub export_points: usize,
+    /// Character `--hair-no-guides`: omit guide strands.
+    pub export_no_guides: bool,
     exporting: bool,
     export_done: Arc<Mutex<Option<String>>>,
     export_status: String,
@@ -2178,6 +2227,12 @@ impl Default for Hair {
             tables: None,
             export_full: true,
             export_abc: true,
+            export_preset: HairExportPreset::FullCurves,
+            export_ribbons: false,
+            export_ribbon_width_mm: 0.0,
+            export_max_strands: 0,
+            export_points: 0,
+            export_no_guides: false,
             exporting: false,
             export_done: Arc::new(Mutex::new(None)),
             export_status: String::new(),
@@ -2227,6 +2282,29 @@ impl Default for Hair {
 }
 
 impl Hair {
+    /// Apply a character `--hair` export preset to the export settings.
+    pub fn apply_export_preset(&mut self, preset: HairExportPreset) {
+        self.export_preset = preset;
+        match preset {
+            HairExportPreset::FullCurves => {
+                self.export_ribbons = false;
+                self.export_ribbon_width_mm = 0.0;
+                self.export_max_strands = 0;
+                self.export_points = 0;
+                self.export_no_guides = false;
+            }
+            HairExportPreset::GameRibbons => {
+                self.export_ribbons = true;
+                self.export_ribbon_width_mm = 0.0;
+                self.density = 0.25;
+                self.export_max_strands = 12_000;
+                self.export_points = 4;
+                self.export_no_guides = true;
+            }
+            HairExportPreset::Custom => {}
+        }
+    }
+
     /// The piece whose colour piece `i` takes: itself, or the one it links to.
     fn resolve(&self, mut i: usize) -> usize {
         for _ in 0..self.pieces.len() {
@@ -3579,6 +3657,69 @@ impl ModelView {
                 if !self.hair.export_status.is_empty() {
                     ui.label(egui::RichText::new(&self.hair.export_status).weak().small());
                 }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Character export:");
+                    let mut chosen = self.hair.export_preset;
+                    egui::ComboBox::from_id_salt("hair_export_preset")
+                        .selected_text(chosen.label())
+                        .width(142.0)
+                        .show_ui(ui, |ui| {
+                            for p in HairExportPreset::ALL {
+                                ui.selectable_value(&mut chosen, p, p.label())
+                                    .on_hover_text(p.hover());
+                            }
+                        })
+                        .response
+                        .on_hover_text(chosen.hover());
+                    if chosen != self.hair.export_preset {
+                        self.hair.apply_export_preset(chosen);
+                    }
+                });
+                if self.hair.export_preset != HairExportPreset::FullCurves {
+                    let mut edited = false;
+                    ui.horizontal_wrapped(|ui| {
+                        edited |= ui
+                            .checkbox(&mut self.hair.export_ribbons, "ribbons (game mesh)")
+                            .on_hover_text("Export skinned triangle ribbons (`--hair-ribbons`) with baked COLOR_0 and skeleton skin weights instead of LINE_STRIP curves.")
+                            .changed();
+                        if self.hair.export_ribbons {
+                            edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.hair.export_ribbon_width_mm)
+                                        .range(0.0..=10.0)
+                                        .speed(0.05)
+                                        .suffix(" mm")
+                                        .prefix("width "),
+                                )
+                                .on_hover_text("Ribbon half-width in mm (`0` = automatic density-aware width scaling).")
+                                .changed();
+                        }
+                        edited |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.hair.export_max_strands)
+                                    .range(0..=200_000)
+                                    .speed(250.0)
+                                    .prefix("max "),
+                            )
+                            .on_hover_text("Maximum strands per piece (`--hair-max`; `0` = no cap).")
+                            .changed();
+                        edited |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.hair.export_points)
+                                    .range(0..=32)
+                                    .prefix("pts "),
+                            )
+                            .on_hover_text("Resampled points per strand (`--hair-points`; `0` = as stored; `3–5` for game mods).")
+                            .changed();
+                        edited |= ui
+                            .checkbox(&mut self.hair.export_no_guides, "no guides")
+                            .on_hover_text("Omit extra guide-strand overlays (`--hair-no-guides`).")
+                            .changed();
+                    });
+                    if edited {
+                        self.hair.export_preset = HairExportPreset::Custom;
+                    }
+                }
                 // Real-time guide-strand hair & fur physics (XPBD/Verlet + retail HairContextSetupDatabase + live bone colliders)
                 let sim_count = self.hair.sims.iter().filter(|s| s.is_some()).count();
                 let total_count = self.hair.gpu.len();
@@ -4135,8 +4276,23 @@ impl ModelView {
                 if !slots.is_empty() {
                     args.push("--hair".into());
                     args.extend(["--hair-slots".into(), slots.join(",")]);
+                    if self.hair.export_ribbons {
+                        args.push("--hair-ribbons".into());
+                        if self.hair.export_ribbon_width_mm > 0.0 {
+                            args.push(format!("{:.2}", self.hair.export_ribbon_width_mm));
+                        }
+                    }
                     if (self.hair.density - 1.0).abs() > 1e-3 {
                         args.extend(["--hair-density".into(), format!("{:.3}", self.hair.density.clamp(0.05, 1.0))]);
+                    }
+                    if self.hair.export_max_strands > 0 {
+                        args.extend(["--hair-max".into(), self.hair.export_max_strands.to_string()]);
+                    }
+                    if self.hair.export_points >= 2 {
+                        args.extend(["--hair-points".into(), self.hair.export_points.to_string()]);
+                    }
+                    if self.hair.export_no_guides {
+                        args.push("--hair-no-guides".into());
                     }
                     if let Some(style) = self.auto.hair_style.as_deref().filter(|s| !s.trim().is_empty()) {
                         args.extend(["--hair-style".into(), style.trim().to_string()]);
@@ -15126,6 +15282,85 @@ mod tests {
         assert!(aargs.iter().any(|a| a == "--anim-only"));
         assert!(!aargs.iter().any(|a| a == "--in-place"));
         assert!(!aargs.iter().any(|a| a == "--rig"));
+    }
+
+    #[test]
+    fn hair_export_presets_forward_ribbons_density_max_points_and_no_guides() {
+        let mut mv = super::ModelView::new("", "");
+        let look = super::LookInfo {
+            model: "cs_ali".into(),
+            current: 0,
+            hair: vec![super::HairPick {
+                slot: "hair".into(),
+                placeholder: "cs_ali_hair".into(),
+                confidence: 1.0,
+                exact: true,
+                grooms: vec![0x100],
+                off_head: 0,
+                shown: true,
+                colour: None,
+                tone: None,
+                mat_map_preset: None,
+                garment_fur: false,
+            }],
+            ..Default::default()
+        };
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: vec![],
+                materials: vec![],
+                images: vec![],
+                joints: vec![],
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: vec![],
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "cs_ali".into(),
+            info: serde_json::Value::Null,
+            parts: vec![],
+            selected: vec![],
+            base: "packs.rpf#outfit:cs_ali#look=0".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: Some(look),
+            hair_bounds: None,
+        });
+        mv.hair.show = true;
+        mv.hair.selected = vec![0x100];
+
+        // Default FullCurves omits ribbon/cap/point/no-guides flags
+        let (_, a_full) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert!(a_full.iter().any(|x| x == "--hair"));
+        assert!(!a_full.iter().any(|x| x == "--hair-ribbons"));
+        assert!(!a_full.iter().any(|x| x == "--hair-max"));
+        assert!(!a_full.iter().any(|x| x == "--hair-points"));
+        assert!(!a_full.iter().any(|x| x == "--hair-no-guides"));
+
+        // GameRibbons preset forwards auto-width ribbons + low-poly budget flags
+        mv.hair.apply_export_preset(super::HairExportPreset::GameRibbons);
+        let (_, a_game) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        fn val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+            args.iter().position(|x| x == flag).map(|i| args[i + 1].as_str())
+        }
+        let ridx = a_game.iter().position(|x| x == "--hair-ribbons").unwrap();
+        // Auto width (`0.0`) emits bare `--hair-ribbons` followed by the next `--*` flag
+        assert!(a_game.get(ridx + 1).is_none_or(|s| s.starts_with("--")));
+        assert_eq!(val(&a_game, "--hair-density"), Some("0.250"));
+        assert_eq!(val(&a_game, "--hair-max"), Some("12000"));
+        assert_eq!(val(&a_game, "--hair-points"), Some("4"));
+        assert!(a_game.iter().any(|x| x == "--hair-no-guides"));
+
+        // Explicit ribbon width in Custom mode emits `--hair-ribbons <MM>`
+        mv.hair.export_preset = super::HairExportPreset::Custom;
+        mv.hair.export_ribbon_width_mm = 1.75;
+        let (_, a_cust) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(val(&a_cust, "--hair-ribbons"), Some("1.75"));
     }
 
     #[test]

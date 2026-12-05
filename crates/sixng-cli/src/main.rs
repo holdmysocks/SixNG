@@ -1753,6 +1753,11 @@ enum Cmd {
         /// to `SIXNG_ABC_OFFSET_CM` env when omitted).
         #[arg(long, allow_hyphen_values = true)]
         abc_offset: Option<String>,
+        /// With --hair: export hair/fur as a game-ready skinned triangle ribbon
+        /// (hair-card) mesh GLB instead of LINE_STRIP curves. Optional half-width
+        /// in mm (omit or `0` for automatic density-aware width scaling).
+        #[arg(long, num_args = 0..=1, default_missing_value = "0.0", value_name = "MM")]
+        hair_ribbons: Option<f32>,
         /// With --hair / --hair-abc: share of the stored strands to write, 0 to 1.
         #[arg(long, default_value_t = 1.0)]
         hair_density: f32,
@@ -2525,7 +2530,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures } => {
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let items: Vec<_> = presets
@@ -3007,7 +3012,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 results.push(r);
             }
             let mut hair_report = serde_json::Value::Null;
-            if (*hair || *hair_abc) && !*anim_only {
+            if (*hair || *hair_abc || hair_ribbons.is_some()) && !*anim_only {
                 // the strand pieces of the outfit (human hair or animal fur), then any extra styles
                 let slots: Vec<String> = if hair_slots.iter().any(|s| s == "all") { Vec::new() } else { hair_slots.clone() };
                 let ped = if animal { Err(String::new()) } else { sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix) };
@@ -3058,9 +3063,15 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 } else {
                     let cat = sixng_core::groom::catalog_cached(&ws.work, &a, &ix.entries)?;
                     let o = sixng_core::hairexport::Options { density: *hair_density, max_strands: *hair_max, points: *hair_points, guides: !*hair_no_guides, settle: !*hair_no_settle };
-                    let (mut prims, mut rows) = (Vec::new(), Vec::new());
+                    let (mut prims, mut ribbon_prims, mut rows) = (Vec::new(), Vec::new(), Vec::new());
                     // the head as written, to find which of its UV sets the root UVs are in
                     let model = std::fs::read(&first_glb).ok();
+                    let ribbon_skeleton = if hair_ribbons.is_some() {
+                        model.as_deref().map(sixng_core::hairexport::glb_skeleton).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let ribbon_skel_has_pose = ribbon_skeleton.iter().any(|j| j.pose.is_some());
                     let mut head = model.as_deref().and_then(sixng_core::hairexport::head_from_glb);
                     let baked_head_rage: Option<[f32; 16]> = results
                         .first()
@@ -3238,7 +3249,26 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             if body_shape_deformed {
                                 ex["body_shape_deformed"] = json!(true);
                             }
-                            let (mut p, mut sum) = sixng_core::hairexport::piece_with_skin_mat_map_and_deform(
+                            let ribbon_fallback: Vec<String> = if is_head_hair {
+                                if ribbon_skel_has_pose {
+                                    let mut v = vec!["BM_Head".to_string(), "SKEL_Head".to_string()];
+                                    v.extend(bones.iter().cloned());
+                                    v
+                                } else {
+                                    let mut v = vec!["SKEL_Head".to_string()];
+                                    v.extend(bones.iter().cloned());
+                                    v
+                                }
+                            } else {
+                                bones.clone()
+                            };
+                            let ribbon_opts = hair_ribbons.map(|mm| sixng_core::hairexport::RibbonOptions {
+                                half_width_m: (mm > 0.0).then_some(mm * 0.001),
+                                skeleton: &ribbon_skeleton,
+                                fallback_bones: &ribbon_fallback,
+                                skeleton_has_pose: ribbon_skel_has_pose,
+                            });
+                            let (mut p, mut rp, mut sum) = sixng_core::hairexport::piece_with_ribbons(
                                 &g,
                                 &name,
                                 &o,
@@ -3249,14 +3279,23 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 hat.as_ref().filter(|_| slot == "hair"),
                                 mat_map,
                                 post_skin_rage,
+                                ribbon_opts.as_ref(),
                                 ex,
                             );
                             if let (true, Some(br)) = (is_head_hair, baked_head_rage.as_ref()) {
                                 sixng_core::outfit::bake_head_skin_into_strands(&mut p, br);
+                                if let Some(ref mut rprim) = rp {
+                                    sixng_core::hairexport::transform_ribbon_prim_rage(rprim, br);
+                                }
                             }
                             if let Some(xform) = rigid_xform {
                                 for sp in &mut p {
                                     sp.transform = Some(xform);
+                                }
+                                if let Some(ref mut rprim) = rp {
+                                    if ribbon_skeleton.is_empty() || !ribbon_skel_has_pose {
+                                        sixng_core::hairexport::transform_ribbon_prim_yup(rprim, &xform);
+                                    }
                                 }
                             }
                             sum["head_uv_set"] = json!(uv_set);
@@ -3272,16 +3311,45 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             }
                             rows.push(sum);
                             prims.extend(p);
+                            if let Some(rprim) = rp {
+                                ribbon_prims.push(rprim);
+                            }
                         }
                     }
                     let mut rep = json!({"pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
-                    if *hair {
+                    if let Some(mm) = *hair_ribbons {
+                        let file = glb.with_extension("hair.glb");
+                        let total_verts: usize = ribbon_prims.iter().map(|p| p.positions.len()).sum();
+                        let total_tris: usize = ribbon_prims.iter().map(|p| p.indices.len() / 3).sum();
+                        let bytes = sixng_core::hairexport::ribbons_glb(
+                            &format!("{prefix}_hair"),
+                            ribbon_prims,
+                            &ribbon_skeleton,
+                            json!({
+                                "character": prefix,
+                                "format": "ribbons",
+                                "ribbon_width_mm": mm,
+                                "skinned": !ribbon_skeleton.is_empty(),
+                                "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"
+                            }),
+                        );
+                        let size = bytes.len();
+                        sixng_core::atomic::write(&file, bytes)?;
+                        rep["file"] = json!(file);
+                        rep["bytes"] = json!(size);
+                        rep["format"] = json!("ribbons");
+                        rep["ribbon_width_mm"] = json!(mm);
+                        rep["vertices"] = json!(total_verts);
+                        rep["triangles"] = json!(total_tris);
+                        rep["skinned"] = json!(!ribbon_skeleton.is_empty());
+                    } else if *hair {
                         let file = glb.with_extension("hair.glb");
                         let bytes = sixng_core::gltf::strands_glb(&format!("{prefix}_hair"), &prims, json!({"character": prefix, "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"}));
                         let size = bytes.len();
                         sixng_core::atomic::write(&file, bytes)?;
                         rep["file"] = json!(file);
                         rep["bytes"] = json!(size);
+                        rep["format"] = json!("curves");
                     }
                     if *hair_abc {
                         let space = sixng_core::alembic::AbcSpace::parse(abc_space).map_err(|e| anyhow!(e))?;
@@ -3310,7 +3378,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         rep["abc_space"] = json!(space.as_str());
                         rep["abc_origin"] = json!(abc_origin);
                         rep["abc_offset_cm"] = json!(offset_cm);
-                        if !*hair {
+                        if !*hair && hair_ribbons.is_none() {
                             rep["file"] = json!(abc_file);
                             rep["bytes"] = json!(abc_size);
                         }
