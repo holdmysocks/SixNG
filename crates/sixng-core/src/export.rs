@@ -2860,12 +2860,13 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 mm["tint_applied"] = false.into();
             }
         }
-    } else if o.png {
-        // Non-preset MUV accessories (e.g. bracelets/jewellery) that received
-        // Asset.Albedo/Normal + Asset.Material spec map (`R = metallic`,
-        // `G = roughness`): pack into glTF `metallicRoughnessTexture` (`G` =
-        // roughness, `B` = metallic) so metallic jewellery renders metallic
-        // instead of default matte clay.
+    }
+    if o.png {
+        // MUV wearables (non-preset jewellery/accessories or sRGB-painted
+        // garments whose `bake_fabric` was skipped) that received an
+        // Asset.Material spec map (`R = metallic`, `G = roughness`): pack into
+        // glTF `metallicRoughnessTexture` (`G` = roughness, `B` = metallic)
+        // when no metallicRoughness map is bound yet.
         if let Some(spec_h) = head
             .as_ref()
             .and_then(|(_, rec)| rec["muv_pbr_spec"].as_str())
@@ -3309,7 +3310,7 @@ fn bake_fabric(
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
         let key = crate::meta7a::joaat(&format!(
-            "v6:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
+            "v7:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
@@ -4000,7 +4001,8 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         // (`skinspec`). Inject them into `speculartex` + `bumptex` so both
         // `bake_ped_tint` and glTF PBR metallicRoughness render them cleanly.
         let low_name = name.to_ascii_lowercase();
-        if any_muv && !o.part_presets.contains_key(&low_name) {
+        let has_preset = o.part_presets.contains_key(&low_name);
+        if any_muv && !shaders.iter().any(|s| crate::skinspec::is_skin_shader(&s.name_hash)) {
             let slot_is_placeholder = |s: &crate::drawable::Shader, param: &str| {
                 s.textures
                     .iter()
@@ -4009,73 +4011,107 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     .and_then(|h| set.get(h))
                     .is_none_or(|(_, t)| t.width <= 8 && t.height <= 8)
             };
+            let is_srgb_painted_tex = |h: u64| {
+                !crate::clothskin::is_placeholder_albedo(h)
+                    && set.get(h).is_some_and(|(_, t)| {
+                        crate::clothskin::is_srgb_format(t.dxgi_format) && t.width > 8 && t.height > 8
+                    })
+            };
             let needs_muv_inject = |s: &crate::drawable::Shader| {
                 crate::fabric::is_muv_shader(&s.name_hash)
                     && (slot_is_placeholder(s, "1e77bf4c") || slot_is_placeholder(s, crate::skinspec::SLOT_SPEC))
             };
-            let real_skin = list
-                .iter()
-                .find(|&&(alb, _)| !crate::clothskin::is_placeholder_albedo(alb) && set.get(alb).is_some());
-            if let (Some(&(alb, _)), true) = (real_skin, shaders.iter().any(needs_muv_inject)) {
-                // Child states often override `Albedo` with `Normal = 0`,
-                // inheriting the BC5 normal map from their parent state entry.
-                let nrm = list
-                    .iter()
-                    .find(|s| s.0 == alb && !crate::clothskin::is_placeholder_normal(s.1) && set.get(s.1).is_some())
-                    .or_else(|| list.iter().find(|s| !crate::clothskin::is_placeholder_normal(s.1) && set.get(s.1).is_some()))
-                    .map_or(0, |s| s.1);
-                let is_srgb = set.get(alb).is_some_and(|(_, t)| crate::clothskin::is_srgb_format(t.dxgi_format));
-                let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
-                let sh = shaders
-                    .iter()
-                    .map(|s| {
-                        let mut s = s.clone();
-                        if needs_muv_inject(&s) {
-                            if is_srgb {
-                                // Ready-painted sRGB albedo (e.g. novelty masks):
-                                // bind directly as `diffusetex` rather than tint-masking.
-                                s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
-                                s.textures.push(tex(ALBEDO_PARAMS[0], alb));
-                                if let Some(sp) = spec {
-                                    if sp.spec != 0 && set.get(sp.spec).is_some() {
-                                        s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
-                                        s.textures.push(tex(crate::skinspec::SLOT_SPEC, sp.spec));
-                                    }
-                                    if sp.spec2 != 0 && set.get(sp.spec2).is_some() {
-                                        s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
-                                        s.textures.push(tex(crate::skinspec::SLOT_SPEC2, sp.spec2));
-                                    }
-                                }
-                            } else {
-                                s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
-                                s.textures.push(tex(crate::skinspec::SLOT_SPEC, alb));
-                            }
-                            if nrm != 0 && set.get(nrm).is_some() && slot_is_placeholder(&s, "1e77bf4c") {
-                                s.textures.retain(|t| t.param_hash != "1e77bf4c");
-                                s.textures.push(tex("1e77bf4c", nrm));
-                            }
-                        }
-                        s
-                    })
-                    .collect();
-                let mut rec = serde_json::json!({
-                    "source": "outfit item (muv accessory)",
-                    "group": "",
-                    "index": 0,
-                    "count": 1,
-                    "albedo": format!("{alb:016x}"),
-                    "normal": format!("{nrm:016x}"),
-                    "srgb_painted": is_srgb,
-                });
-                if let Some(sp) = spec.filter(|sp| sp.spec != 0 && set.get(sp.spec).is_some()) {
-                    rec["muv_pbr_spec"] = format!("{:016x}", sp.spec).into();
-                    rec["spec"] = serde_json::json!({
-                        "material": format!("{:016x}", sp.material),
-                        "speculartex": format!("{:016x}", sp.spec),
-                        "speculartex2": format!("{:016x}", sp.spec2),
-                    });
+            // Preset MUV wearables: inspect only the item's own `skins[0]`
+            // (never parent fallback `skins[1..]`) and bind only a stored
+            // `*_SRGB > 8x8` ready-painted diffuse (e.g. novelty mascot heads).
+            // Non-preset MUV wearables: bind a stored `*_SRGB > 8x8` diffuse
+            // directly even when `bumptex`/`speculartex` are non-placeholders
+            // (e.g. patterned underwear/lingerie with `GarmentPreset == 0`), or
+            // fall back to linear packed shade/alpha injection (`needs_muv_inject`)
+            // for engraved jewellery/bracelets.
+            let srgb_skin = if has_preset {
+                list.first().filter(|&&(alb, _)| is_srgb_painted_tex(alb))
+            } else {
+                list.iter().find(|&&(alb, _)| is_srgb_painted_tex(alb))
+            };
+            let real_skin = if let Some(s) = srgb_skin {
+                Some((s, true))
+            } else if !has_preset {
+                list.iter()
+                    .find(|&&(alb, _)| !crate::clothskin::is_placeholder_albedo(alb) && set.get(alb).is_some())
+                    .map(|s| (s, false))
+            } else {
+                None
+            };
+            let target_shader = |s: &crate::drawable::Shader, is_srgb: bool| {
+                if is_srgb {
+                    crate::fabric::is_muv_shader(&s.name_hash) && !has_albedo(s)
+                } else {
+                    needs_muv_inject(s)
                 }
-                return Some((sh, rec));
+            };
+            if let Some((&(alb, _), is_srgb)) = real_skin {
+                if shaders.iter().any(|s| target_shader(s, is_srgb)) {
+                    // Child states often override `Albedo` with `Normal = 0`,
+                    // inheriting the BC5 normal map from their parent state entry.
+                    let nrm = list
+                        .iter()
+                        .find(|s| s.0 == alb && !crate::clothskin::is_placeholder_normal(s.1) && set.get(s.1).is_some())
+                        .or_else(|| list.iter().find(|s| !crate::clothskin::is_placeholder_normal(s.1) && set.get(s.1).is_some()))
+                        .map_or(0, |s| s.1);
+                    let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
+                    let sh = shaders
+                        .iter()
+                        .map(|s| {
+                            let mut s = s.clone();
+                            if target_shader(&s, is_srgb) {
+                                if is_srgb {
+                                    // Ready-painted sRGB albedo (e.g. novelty masks,
+                                    // non-preset patterned garments): bind directly as
+                                    // `diffusetex` rather than tint-masking or fabric-baking.
+                                    s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
+                                    s.textures.push(tex(ALBEDO_PARAMS[0], alb));
+                                    if let Some(sp) = spec {
+                                        if sp.spec != 0 && set.get(sp.spec).is_some() && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC) {
+                                            s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                                            s.textures.push(tex(crate::skinspec::SLOT_SPEC, sp.spec));
+                                        }
+                                        if sp.spec2 != 0 && set.get(sp.spec2).is_some() && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC2) {
+                                            s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
+                                            s.textures.push(tex(crate::skinspec::SLOT_SPEC2, sp.spec2));
+                                        }
+                                    }
+                                } else {
+                                    s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                                    s.textures.push(tex(crate::skinspec::SLOT_SPEC, alb));
+                                }
+                                if nrm != 0 && set.get(nrm).is_some() && slot_is_placeholder(&s, "1e77bf4c") {
+                                    s.textures.retain(|t| t.param_hash != "1e77bf4c");
+                                    s.textures.push(tex("1e77bf4c", nrm));
+                                }
+                            }
+                            s
+                        })
+                        .collect();
+                    let mut rec = serde_json::json!({
+                        "source": if has_preset { "outfit item (muv painted albedo)" } else { "outfit item (muv accessory)" },
+                        "group": "",
+                        "index": 0,
+                        "count": 1,
+                        "albedo": format!("{alb:016x}"),
+                        "normal": format!("{nrm:016x}"),
+                        "srgb_painted": is_srgb,
+                    });
+                    if let Some(sp) = spec.filter(|sp| sp.spec != 0 && set.get(sp.spec).is_some()) {
+                        rec["muv_pbr_spec"] = format!("{:016x}", sp.spec).into();
+                        rec["spec"] = serde_json::json!({
+                            "material": format!("{:016x}", sp.material),
+                            "speculartex": format!("{:016x}", sp.spec),
+                            "speculartex2": format!("{:016x}", sp.spec2),
+                        });
+                    }
+                    return Some((sh, rec));
+                }
             }
             return None;
         }

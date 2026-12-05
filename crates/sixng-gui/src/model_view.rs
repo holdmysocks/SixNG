@@ -10607,7 +10607,7 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                     &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h),
                     detail,
                 ) {
-                    m.images[i].key = format!("{}#fabric2_{:08x}{}", m.images[i].key, preset_id, if main.is_some() { "d" } else { "" });
+                    m.images[i].key = format!("{}#fabric3_{:08x}{}", m.images[i].key, preset_id, if main.is_some() { "d" } else { "" });
                     if let Some((tile, scale, rot)) = main.and_then(|s| fab.detail(s)) {
                         let (w, h, px) = tile.rgba();
                         m.images.push(glb::Image { key: format!("{}#tile", m.images[i].key), mips: glb::mip_chain(w, h, px), srgb: false, bc: None });
@@ -12257,11 +12257,23 @@ fn load_query_sel(
                                 Vec::new()
                             };
                             let skin_part = p.slot == "head" || body;
-                            let part_skins: Vec<(u64, u64)> = if (skin_part || p.preset.is_none()) && !p.skins.is_empty() {
-                                p.skins
-                                    .iter()
+                            let part_skins: Vec<(u64, u64)> = if !p.skins.is_empty() {
+                                let src: &[(String, String)] = if skin_part || p.preset.is_none() { &p.skins } else { &p.skins[..1] };
+                                src.iter()
                                     .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
-                                    .filter(|&(a, _)| skin_part || !matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2))
+                                    .filter(|&(a, _)| {
+                                        if skin_part {
+                                            true
+                                        } else if matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2) {
+                                            false
+                                        } else if p.preset.is_some() {
+                                            sixng_core::ttpf::global(&ws.game)
+                                                .get(a)
+                                                .is_some_and(|(_, t)| sixng_core::clothskin::is_srgb_format(t.dxgi_format) && t.width > 8 && t.height > 8)
+                                        } else {
+                                            true
+                                        }
+                                    })
                                     .collect()
                             } else {
                                 Vec::new()

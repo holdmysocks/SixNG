@@ -969,17 +969,19 @@ pub struct StitchAtlas {
 }
 
 impl StitchAtlas {
-    /// Bilinear sample with `AddressU = CLAMP` (`[0, 1]`, keeping out-of-range
-    /// non-seam `U2 < 0` / `U2 > 1` vertices on the empty atlas borders) and
-    /// `AddressV = WRAP` (so stitch strips tile seamlessly along seams).
+    /// Bilinear sample with `AddressU = WRAP` and `AddressV = WRAP` (matching
+    /// `ped_standard_muv`'s retail D3D12 samplers `0x52`/`0x4b`, both `01 01 01`
+    /// `WRAP`): garments place symmetrical seam strips in adjacent UDIM tiles
+    /// (`u < 0` / `u > 1`), and `ped_stitches_d`'s right edge `x = w - 1` is
+    /// opaque piping rather than empty padding.
     fn sample(px: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
         let (wf, hf) = (w as f32, h as f32);
-        let (x, y) = (u.clamp(0.0, 1.0) * wf - 0.5, v * hf - 0.5);
+        let (x, y) = (u * wf - 0.5, v * hf - 0.5);
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let (wi, hi) = (w as i64, h as i64);
         let at = |dx: i64, dy: i64| -> [f32; 4] {
-            let ix = (x0 as i64 + dx).clamp(0, wi - 1) as usize;
+            let ix = (x0 as i64 + dx).rem_euclid(wi) as usize;
             let iy = (y0 as i64 + dy).rem_euclid(hi) as usize;
             let o = (iy * w as usize + ix) * 4;
             [px[o] as f32 / 255.0, px[o + 1] as f32 / 255.0, px[o + 2] as f32 / 255.0, px[o + 3] as f32 / 255.0]
@@ -1701,20 +1703,48 @@ mod tests {
         let mut diff_s = vec![20, 40, 120, 255].repeat(8 * 8);
         assert_eq!(bake_stitches(8, 8, &mut diff_s, None, None, &shrunk, &atlas, &params), 0);
 
-        // Out-of-range U2 < 0 clamps to U=0 border (transparent alpha=0) instead of wrapping onto stitch columns.
-        let mut border_diff = vec![0u8; 4 * 4 * 4];
+        // Adjacent-UDIM seam strips (`U2 > 1` and `U2 < 0`, e.g. denim shorts
+        // fly/pockets) wrap cleanly (`AddressU = WRAP`) onto the matching atlas
+        // column instead of clamping onto an opaque right-edge piping column
+        // (`x = w - 1`) or dropping to `x = 0`.
+        let mut wrap_diff = vec![0u8; 8 * 4 * 4];
+        let mut wrap_ma = vec![0u8; 8 * 4 * 4];
+        let mut wrap_nrm = vec![128, 128, 255, 255].repeat(8 * 4);
         for y in 0..4 {
-            for x in 1..3 {
-                let o = (y * 4 + x) * 4;
-                border_diff[o..o + 4].copy_from_slice(&[0, 128, 0, 255]);
+            // Columns x=3,4 (`u in [0.375, 0.625)`): gold stitch strip;
+            // Columns x=1,2 (`u in [0.125, 0.375)`): empty interior gap;
+            // Column x=7 (`u = 1.0` right border): solid opaque piping (alpha=255) like retail `ped_stitches_d`.
+            for x in [3usize, 4] {
+                let o = (y * 8 + x) * 4;
+                wrap_diff[o..o + 4].copy_from_slice(&[0, 128, 0, 255]);
+                wrap_ma[o..o + 4].copy_from_slice(&[0, 200, 0, 255]);
+                wrap_nrm[o..o + 4].copy_from_slice(&[220, 128, 255, 255]);
             }
+            let o7 = (y * 8 + 7) * 4;
+            wrap_diff[o7..o7 + 4].copy_from_slice(&[0, 255, 0, 255]);
         }
-        let border_atlas = StitchAtlas { w: 4, h: 4, diffuse: border_diff, ma: atlas.ma.clone(), normal: atlas.normal.clone() };
-        let neg_u = vec![
-            StitchTri { uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], uv2: [[-2.6, 0.0], [-2.5, 0.0], [-2.6, 10.0]] },
+        let wrap_atlas = StitchAtlas { w: 8, h: 4, diffuse: wrap_diff, ma: wrap_ma, normal: wrap_nrm };
+        // `u in [1.18, 1.30]` wraps to `[0.18, 0.30]` (empty columns x=1..2): must NOT clamp to opaque x=7!
+        let pos_empty = vec![
+            StitchTri { uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], uv2: [[1.18, 0.0], [1.30, 0.0], [1.18, 1.0]] },
+            StitchTri { uv0: [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv2: [[1.30, 0.0], [1.30, 1.0], [1.18, 1.0]] },
         ];
-        let mut diff_n = vec![20, 40, 120, 255].repeat(8 * 8);
-        assert_eq!(bake_stitches(8, 8, &mut diff_n, None, None, &neg_u, &border_atlas, &params), 0);
+        let mut diff_pe = vec![20, 40, 120, 255].repeat(8 * 8);
+        assert_eq!(bake_stitches(8, 8, &mut diff_pe, None, None, &pos_empty, &wrap_atlas, &params), 0);
+        // `u in [1.45, 1.55]` and `u in [-0.55, -0.45]` both wrap to `[0.45, 0.55]` (stitch columns x=3..4): both paint gold stitches.
+        let pos_stitch = vec![
+            StitchTri { uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], uv2: [[1.45, 0.0], [1.55, 0.0], [1.45, 1.0]] },
+            StitchTri { uv0: [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv2: [[1.55, 0.0], [1.55, 1.0], [1.45, 1.0]] },
+        ];
+        let mut diff_ps = vec![20, 40, 120, 255].repeat(8 * 8);
+        assert_eq!(bake_stitches(8, 8, &mut diff_ps, None, None, &pos_stitch, &wrap_atlas, &params), 64);
+        let neg_stitch = vec![
+            StitchTri { uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], uv2: [[-0.55, 0.0], [-0.45, 0.0], [-0.55, 1.0]] },
+            StitchTri { uv0: [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv2: [[-0.45, 0.0], [-0.45, 1.0], [-0.55, 1.0]] },
+        ];
+        let mut diff_ns = vec![20, 40, 120, 255].repeat(8 * 8);
+        assert_eq!(bake_stitches(8, 8, &mut diff_ns, None, None, &neg_stitch, &wrap_atlas, &params), 64);
+        assert_eq!(diff_ps, diff_ns, "symmetrical +1 / -1 UDIM stitch strips must wrap identically");
     }
 
     #[test]

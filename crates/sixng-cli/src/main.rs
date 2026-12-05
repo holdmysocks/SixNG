@@ -2865,15 +2865,28 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         eo.tex_remap.entry(k).or_insert(v);
                     }
                 }
-                // a head's face, a body item's painted skin, or a non-preset
-                // MUV accessory's wardrobe Asset textures (e.g. bracelets/jewellery)
+                // a head's face, a body item's painted skin, a non-preset MUV
+                // accessory's wardrobe Asset textures, or a preset garment's
+                // own ready-painted sRGB `skins[0]` albedo (e.g. novelty mascot heads)
                 let skin_part = matches!(p.slot.as_str(), "head" | "body upper" | "body lower") || sixng_core::pedlook::is_skin_insert(&p.slot);
-                if (skin_part || p.preset.is_none()) && !p.skins.is_empty() {
-                    let pairs: Vec<(u64, u64)> = p
-                        .skins
+                if !p.skins.is_empty() {
+                    let src: &[(String, String)] = if skin_part || p.preset.is_none() { &p.skins } else { &p.skins[..1] };
+                    let pairs: Vec<(u64, u64)> = src
                         .iter()
                         .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
-                        .filter(|&(a, _)| skin_part || !matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2))
+                        .filter(|&(a, _)| {
+                            if skin_part {
+                                true
+                            } else if matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2) {
+                                false
+                            } else if p.preset.is_some() {
+                                sixng_core::ttpf::global(&ws.game)
+                                    .get(a)
+                                    .is_some_and(|(_, t)| sixng_core::clothskin::is_srgb_format(t.dxgi_format) && t.width > 8 && t.height > 8)
+                            } else {
+                                true
+                            }
+                        })
                         .collect();
                     if !pairs.is_empty() {
                         eo.part_skins.entry(key.clone()).or_insert(pairs);

@@ -57,6 +57,10 @@ pub const SKIN_BASE: u32 = 0x2452_6cbf;
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 
 const VERSION: u32 = 2;
+/// Bake algorithm version mixed into [`fingerprint`] so changes to compositing
+/// math refresh baked `*_skinov_<fp>.png` caches without rebuilding
+/// `<work>/index/skin_overlays.json` when the JSON schema is unchanged.
+const BAKE_VERSION: u32 = 3;
 
 fn one_f32() -> f32 {
     1.0
@@ -660,7 +664,7 @@ pub fn fingerprint(layers: &[OverlayLayer], base_chromo: [f32; 3]) -> u64 {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
     };
-    mix(&VERSION.to_le_bytes());
+    mix(&BAKE_VERSION.to_le_bytes());
     for c in base_chromo {
         mix(&c.to_bits().to_le_bytes());
     }
@@ -813,17 +817,26 @@ pub fn bake_rgba_with(
     let mut painted_layers = 0usize;
     let mut dirty_diffuse = vec![false; w * h];
 
-    // 1. Pre-LUT chromophore modes (Modes 4 & 5: areolae, skin tone shifts, etc.).
-    let mut chromo_layers: Vec<&OverlayLayer> = layers.iter().filter(|l| matches!(l.mode, 4 | 5) && l.opacity > 0.0).collect();
-    if !chromo_layers.is_empty() {
+    // 1. Pre-LUT chromophore modes (Modes 4 & 5: blush/tan, areolae, skin mottling).
+    // Matches RDNA2 `PS_DeferredPedTexturedNC` (`L1317-1367`, `L1438-1517`, `L2006-2018`):
+    // - Mode 4 runs first, shifting `base_m4` (`v72, v70, v77`) directly and multiplying `v69 *= (1 - w4)`.
+    // - Mode 5 starts from `cur = base_m4`, updates `cur = mix(cur, base_m4 + delta, w)`
+    //   and multiplies `v69 *= (1 - w)`.
+    // - Post-LUT (`L2006-2018`) blends `final = mix(lut(cur), lut(base_m4), saturate(v69))`,
+    //   so low-opacity Mode 5 layers (e.g. subtle skin mottling at 0.12) attenuate smoothly
+    //   while full-strength centers (`w = 1.0`, `v69 = 0.0`, e.g. areolae/moles) keep full shift.
+    let mode4_layers: Vec<(usize, &OverlayLayer)> = layers.iter().enumerate().filter(|(_, l)| l.mode == 4 && l.opacity > 0.0).collect();
+    let mode5_layers: Vec<(usize, &OverlayLayer)> = layers.iter().enumerate().filter(|(_, l)| l.mode == 5 && l.opacity > 0.0).collect();
+    if !mode4_layers.is_empty() || !mode5_layers.is_empty() {
         if let Some(lut) = lut {
             let base_rgb = lut.sample(2.0 * base_chromo[0], base_chromo[1], base_chromo[2]);
-            let mut layer_hit = vec![false; chromo_layers.len()];
+            let mut layer_hit = vec![false; layers.len()];
             for i in 0..w * h {
                 let Some(u2) = uv2_map[i] else { continue };
-                let mut cur = base_chromo;
-                let mut any = false;
-                for (li, l) in chromo_layers.iter().enumerate() {
+                let mut base_m4 = base_chromo;
+                let mut v69 = 1.0f32;
+                let mut any_m4 = false;
+                for &(li, l) in &mode4_layers {
                     let m_raw = if l.mask != 0 {
                         match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
                             Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
@@ -836,45 +849,85 @@ pub fn bake_rgba_with(
                     if m <= 1e-4 {
                         continue;
                     }
-                    let weight = if l.mode == 5 {
-                        let t_raw = if l.tile != 0 {
-                            match tex_cache.get(&l.tile).and_then(|o| o.as_ref()) {
-                                Some(t) => {
-                                    let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
-                                    t.sample(tuv[0], tuv[1], true)[0].clamp(0.0, 1.0)
-                                }
-                                None => 1.0,
-                            }
-                        } else {
-                            1.0
-                        };
-                        let t_val = (t_raw * l.tile_scale).clamp(0.0, 1.0);
-                        let t_shaped = shape_tile_weight(l, m, t_val, true);
-                        (l.opacity * m * t_shaped).clamp(0.0, 1.0)
-                    } else {
-                        (l.opacity * l.layer_opacity * m).clamp(0.0, 1.0)
-                    };
+                    let weight = (l.opacity * l.layer_opacity * m).clamp(0.0, 1.0);
                     if weight <= 1e-4 {
                         continue;
                     }
                     for c in 0..3 {
-                        cur[c] = (cur[c] + l.delta_chromo[c] * weight).clamp(0.0, 1.0);
+                        base_m4[c] += l.delta_chromo[c] * weight;
                     }
+                    v69 *= 1.0 - weight;
                     layer_hit[li] = true;
-                    any = true;
+                    any_m4 = true;
                 }
-                if any {
-                    let sh_rgb = lut.sample(2.0 * cur[0], cur[1], cur[2]);
+                let mut cur = base_m4;
+                let mut any_m5 = false;
+                for &(li, l) in &mode5_layers {
+                    let m_raw = if l.mask != 0 {
+                        match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
+                            Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
+                            None => continue,
+                        }
+                    } else {
+                        1.0
+                    };
+                    let m = (m_raw * l.mask_scale).clamp(0.0, 1.0);
+                    if m <= 1e-4 {
+                        continue;
+                    }
+                    let t_raw = if l.tile != 0 {
+                        match tex_cache.get(&l.tile).and_then(|o| o.as_ref()) {
+                            Some(t) => {
+                                let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
+                                t.sample(tuv[0], tuv[1], true)[0].clamp(0.0, 1.0)
+                            }
+                            None => 1.0,
+                        }
+                    } else {
+                        1.0
+                    };
+                    let t_val = (t_raw * l.tile_scale).clamp(0.0, 1.0);
+                    let t_shaped = shape_tile_weight(l, m, t_val, true);
+                    let weight = (l.opacity * m * t_shaped).clamp(0.0, 1.0);
+                    if weight <= 1e-4 {
+                        continue;
+                    }
                     for c in 0..3 {
-                        let ratio = if base_rgb[c] > 1e-5 { (sh_rgb[c] / base_rgb[c]).clamp(0.0, 4.0) } else { 1.0 };
+                        cur[c] += weight * ((base_m4[c] + l.delta_chromo[c]) - cur[c]);
+                    }
+                    v69 *= 1.0 - weight;
+                    layer_hit[li] = true;
+                    any_m5 = true;
+                }
+                if any_m4 || any_m5 {
+                    let unshifted_rgb = if any_m4 {
+                        lut.sample(
+                            (2.0 * base_m4[0]).clamp(0.0, 1.0),
+                            base_m4[1].clamp(0.0, 1.0),
+                            base_m4[2].clamp(0.0, 1.0),
+                        )
+                    } else {
+                        base_rgb
+                    };
+                    let final_rgb = if any_m5 {
+                        let shifted_rgb = lut.sample(
+                            (2.0 * cur[0]).clamp(0.0, 1.0),
+                            cur[1].clamp(0.0, 1.0),
+                            cur[2].clamp(0.0, 1.0),
+                        );
+                        let k = v69.clamp(0.0, 1.0);
+                        [0, 1, 2].map(|c| shifted_rgb[c] + k * (unshifted_rgb[c] - shifted_rgb[c]))
+                    } else {
+                        unshifted_rgb
+                    };
+                    for c in 0..3 {
+                        let ratio = if base_rgb[c] > 1e-5 { (final_rgb[c] / base_rgb[c]).clamp(0.0, 4.0) } else { 1.0 };
                         albedo_lin[i][c] *= ratio;
                     }
                     dirty_diffuse[i] = true;
                 }
             }
             painted_layers += layer_hit.iter().filter(|&&b| b).count();
-        } else {
-            chromo_layers.clear();
         }
     }
 
@@ -1519,7 +1572,7 @@ mod tests {
         });
         assert_eq!(n2, 1);
         assert_eq!(&px2[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3], &[190, 150, 125], "sub-threshold noise must stay untouched");
-        assert!(px2[(4 * w + 6) * 4 + 1] < 145, "above-threshold freckle peak must tint");
+        assert!(px2[(4 * w + 6) * 4 + 1] < 150, "above-threshold freckle peak must tint, got {:?}", &px2[(4 * w + 6) * 4..(4 * w + 6) * 4 + 3]);
     }
 
     #[test]
@@ -1566,5 +1619,63 @@ mod tests {
         assert!(text.contains("\"skin overlay zone 1\""));
         assert!(text.contains("\"mode2_slot1\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_mode5_post_lut_v69_blend_attenuates_low_opacity_mottling_and_keeps_full_peaks() {
+        let lut = synthetic_lut();
+        let (w, h) = (4, 4);
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mask_px = vec![255u8; w * h * 4];
+        // Subtle noise tile scaled by 15.0 (peaks clip to 1.0, matching `cs_mandy` Mode 5 depigmentation).
+        let tile_px = vec![30u8; w * h * 4];
+        let mk_layer = |opacity: f32, delta_chromo: [f32; 3]| OverlayLayer {
+            mode: 5,
+            slot: 15,
+            opacity,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 15.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo,
+            normal_strength: 0.0,
+            use_gradient: false,
+            tint: 0,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.0,
+            bright_range: 0.0,
+            use_threshold: false,
+        };
+        let load = |hash: u64| match hash {
+            1 => Some(Tex { w, h, px: mask_px.clone() }),
+            2 => Some(Tex { w, h, px: tile_px.clone() }),
+            _ => None,
+        };
+
+        // Low opacity (0.12) depigmentation: post-LUT `v69 = 1 - 0.12 = 0.88` mix keeps shift subtle (<= 4 sRGB counts),
+        // preventing bright white vitiligo blotches.
+        let mut px_low = vec![178, 138, 123, 255].repeat(w * h);
+        let m5_low = mk_layer(0.12, [-0.5, 0.0, -0.5]);
+        assert_eq!(bake_rgba_with(&mut px_low, None, w, h, true, &uv0, &uv0, &idx, &[m5_low], DEFAULT_CHROMOPHORE, Some(&lut), load), 1);
+        let p_low = &px_low[0..3];
+        assert!(p_low[0] >= 178 && p_low[0] <= 183, "low-opacity Mode 5 R shift should be subtle, got {p_low:?}");
+        assert!(p_low[2] >= 123 && p_low[2] <= 129, "low-opacity Mode 5 B shift should be subtle, got {p_low:?}");
+
+        // Full opacity (1.0) peak (`v69 = 0.0`): keeps full chromophore shift (e.g. areola center / moles).
+        let mut px_full = vec![178, 138, 123, 255].repeat(w * h);
+        let m5_full = mk_layer(1.0, [0.35, 0.0, 0.25]);
+        assert_eq!(bake_rgba_with(&mut px_full, None, w, h, true, &uv0, &uv0, &idx, &[m5_full], DEFAULT_CHROMOPHORE, Some(&lut), load), 1);
+        let p_full = &px_full[0..3];
+        assert!(p_full[0] < 130 && p_full[1] < 100, "full-opacity Mode 5 peak must keep full darkening, got {p_full:?}");
     }
 }
