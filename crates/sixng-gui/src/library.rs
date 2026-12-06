@@ -881,12 +881,18 @@ impl Library {
                             })
                             .response
                             .on_hover_text("LOD level to export (0 = highest detail, 3 = lowest poly for older engines; All LODs writes one GLB per available level).");
-                        crate::model_view::rig_mode_combo_ui(ui, "lib_char_export_rig_mode", &mut mv.export_rig_mode);
                         ui.checkbox(&mut self.export_obj, "+ OBJ")
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                         crate::model_view::tex_format_combo_ui(ui, "lib_char_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
+                        crate::model_view::outfit_export_options_ui(
+                            ui,
+                            "lib_char_export",
+                            &mut mv.export_rig_mode,
+                            &mut mv.export_cloth,
+                            &mut mv.export_hair_abc,
+                        );
                     });
                 } else if it.is_some_and(|i| i.cat == Cat::Vehicles) && {
                     let _ = mv.vehicles.get(&mv.game, &mv.work, ui.ctx());

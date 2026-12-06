@@ -387,6 +387,16 @@ pub struct Loaded {
     pub hair_bounds: Option<Arc<sixng_core::hairsim::LiveBoundRig>>,
 }
 
+impl Loaded {
+    /// True when this loaded model is an assembled character outfit (`sixng outfit`),
+    /// matching `ModelView::current_export`.
+    /// Note: `source` is formatted as `"<prefix> (outfit, N parts)"`, while `base`
+    /// holds `"<archive>#outfit:<prefix>[#look=N]"` and `look` is `Some(...)`.
+    pub(crate) fn is_outfit(&self) -> bool {
+        self.look.is_some() || self.base.contains("#outfit:") || self.source.contains("#outfit:")
+    }
+}
+
 /// A game animation clip on the character's skeleton.
 #[derive(Default)]
 pub struct PedClip {
@@ -1663,20 +1673,34 @@ pub(crate) fn rig_mode_combo_ui(
     mode: &mut sixng_core::outfit::RigMode,
 ) {
     use sixng_core::outfit::RigMode;
-    ui.horizontal(|ui| {
-        ui.label("Rig:");
-        egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(rig_mode_label(*mode))
-            .width(118.0)
-            .show_ui(ui, |ui| {
-                for choice in [RigMode::Native, RigMode::BakedHelpers, RigMode::Simple] {
-                    ui.selectable_value(mode, choice, rig_mode_label(choice))
-                        .on_hover_text(rig_mode_hover(choice));
-                }
-            })
-            .response
-            .on_hover_text(rig_mode_hover(*mode));
-    });
+    ui.label("Rig:");
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(rig_mode_label(*mode))
+        .width(118.0)
+        .show_ui(ui, |ui| {
+            for choice in [RigMode::Native, RigMode::BakedHelpers, RigMode::Simple] {
+                ui.selectable_value(mode, choice, rig_mode_label(choice))
+                    .on_hover_text(rig_mode_hover(choice));
+            }
+        })
+        .response
+        .on_hover_text(rig_mode_hover(*mode));
+}
+
+/// Outfit-only export options (`Rig:`, `+Cloth`, `+Hair .abc`) shared by the
+/// Model Viewer export bar and the Library character export row.
+pub(crate) fn outfit_export_options_ui(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
+    rig_mode: &mut sixng_core::outfit::RigMode,
+    cloth: &mut bool,
+    hair_abc: &mut bool,
+) {
+    rig_mode_combo_ui(ui, (id_prefix, "rig_mode"), rig_mode);
+    ui.checkbox(cloth, "+Cloth")
+        .on_hover_text("Export with `--cloth`: writes a companion `.cloth.glb` with paired garment Verlet cloth surfaces, pin weights, stretch/bend constraints, and bone-attached collision hulls");
+    ui.checkbox(hair_abc, "+Hair .abc")
+        .on_hover_text("Export with `--hair-abc`: writes a companion `.hair.abc` Unreal Engine 5 / MetaHuman Groom v1.5 Alembic file (UE5 Z-up cm: imports upright in UE 5.8 with default Rotation=(0,0,0), Scale=(1,1,1); groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_color, groom_id) for hair, beard, brows & lashes");
 }
 
 /// Texture output format choice for queued GUI model exports (`--tex png|both|dds`).
@@ -1732,24 +1756,22 @@ pub(crate) fn tex_format_combo_ui(
 ) {
     let mut fmt = TexExportFormat::from_flags(*png, *dds);
     let mut picked = false;
-    ui.horizontal(|ui| {
-        ui.label("Tex:");
-        egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(fmt.label())
-            .width(86.0)
-            .show_ui(ui, |ui| {
-                for choice in TexExportFormat::ALL {
-                    let resp = ui
-                        .selectable_value(&mut fmt, choice, choice.label())
-                        .on_hover_text(choice.hover());
-                    if resp.clicked() {
-                        picked = true;
-                    }
+    ui.label("Tex:");
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(fmt.label())
+        .width(86.0)
+        .show_ui(ui, |ui| {
+            for choice in TexExportFormat::ALL {
+                let resp = ui
+                    .selectable_value(&mut fmt, choice, choice.label())
+                    .on_hover_text(choice.hover());
+                if resp.clicked() {
+                    picked = true;
                 }
-            })
-            .response
-            .on_hover_text(fmt.hover());
-    });
+            }
+        })
+        .response
+        .on_hover_text(fmt.hover());
     if picked {
         (*png, *dds) = fmt.to_flags();
     }
@@ -1843,7 +1865,7 @@ pub(crate) fn ped_users_links_ui(
 
 /// Extract the drawable name for a loaded non-outfit model (`Loaded.source` or `Loaded.info["name"]`).
 pub(crate) fn loaded_drawable_name(source: &str, info: &serde_json::Value) -> Option<String> {
-    if source.contains("#outfit:") {
+    if source.contains("#outfit:") || source.contains("(outfit,") {
         return None;
     }
     let from_src = source
@@ -3717,7 +3739,7 @@ impl ModelView {
         let Some(l) = &self.loaded else {
             return None;
         };
-        if self.game.is_empty() {
+        if self.game.is_empty() || l.is_outfit() {
             return None;
         }
         let Some(name) = loaded_drawable_name(&l.source, &l.info) else {
@@ -7918,56 +7940,6 @@ impl ModelView {
                 }
             }
             ui.separator();
-            let out_root = if self.out.trim().is_empty() {
-                Path::new(&self.work).join("out").display().to_string()
-            } else {
-                self.out.trim().to_string()
-            };
-            let can_export = !self.loading
-                && self.loaded.as_ref().is_some_and(|l| {
-                    l.look.is_some()
-                        || l.source
-                            .split_whitespace()
-                            .next()
-                            .is_some_and(|s| s.contains('@'))
-                });
-            if ui
-                .add_enabled(can_export, egui::Button::new("⬇ Export"))
-                .on_hover_text(format!(
-                    "Queue export of the currently viewed model (at its active LOD with all viewer customizations) to {out_root}"
-                ))
-                .clicked()
-            {
-                if let Some((label, args)) = self.current_export(&out_root, self.export_obj) {
-                    self.export_request = Some((format!("export {label}"), args));
-                }
-            }
-            if !self.loading {
-                if let Some((int_label, int_args)) = self.current_interior_export(&out_root, self.export_obj) {
-                    if ui
-                        .button("🏠 Assembled")
-                        .on_hover_text(format!(
-                            "Queue `sixng interior-export`: exports the full assembled MLO interior (shell + all placed props) to {out_root}/interiors/"
-                        ))
-                        .clicked()
-                    {
-                        self.export_request = Some((format!("export interior {int_label}"), int_args));
-                    }
-                }
-            }
-            ui.checkbox(&mut self.export_obj, "+OBJ")
-                .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
-            ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
-                .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
-            tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
-            if self.loaded.as_ref().is_some_and(|l| l.source.contains("#outfit:")) {
-                rig_mode_combo_ui(ui, "mv_export_rig_mode", &mut self.export_rig_mode);
-                ui.checkbox(&mut self.export_cloth, "+Cloth")
-                    .on_hover_text("Export with `--cloth`: writes a companion `.cloth.glb` with paired garment Verlet cloth surfaces, pin weights, stretch/bend constraints, and bone-attached collision hulls");
-                ui.checkbox(&mut self.export_hair_abc, "+Hair .abc")
-                    .on_hover_text("Export with `--hair-abc`: writes a companion `.hair.abc` Unreal Engine 5 / MetaHuman Groom v1.5 Alembic file (UE5 Z-up cm: imports upright in UE 5.8 with default Rotation=(0,0,0), Scale=(1,1,1); groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_color, groom_id) for hair, beard, brows & lashes");
-            }
-            ui.separator();
             if ui.button("📷 Screenshot").clicked() {
                 let name = self
                     .loaded
@@ -8009,6 +7981,60 @@ impl ModelView {
                 } else {
                     crate::framegen::FrameGenMode::Off
                 };
+            }
+        });
+        // Dedicated export bar (wrapped so all outfit & texture export options stay visible on narrow windows).
+        ui.horizontal_wrapped(|ui| {
+            let out_root = if self.out.trim().is_empty() {
+                Path::new(&self.work).join("out").display().to_string()
+            } else {
+                self.out.trim().to_string()
+            };
+            let can_export = !self.loading
+                && self.loaded.as_ref().is_some_and(|l| {
+                    l.is_outfit()
+                        || l.source
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|s| s.contains('@'))
+                });
+            if ui
+                .add_enabled(can_export, egui::Button::new("⬇ Export"))
+                .on_hover_text(format!(
+                    "Queue export of the currently viewed model (at its active LOD with all viewer customizations) to {out_root}"
+                ))
+                .clicked()
+            {
+                if let Some((label, args)) = self.current_export(&out_root, self.export_obj) {
+                    self.export_request = Some((format!("export {label}"), args));
+                }
+            }
+            if !self.loading {
+                if let Some((int_label, int_args)) = self.current_interior_export(&out_root, self.export_obj) {
+                    if ui
+                        .button("🏠 Assembled")
+                        .on_hover_text(format!(
+                            "Queue `sixng interior-export`: exports the full assembled MLO interior (shell + all placed props) to {out_root}/interiors/"
+                        ))
+                        .clicked()
+                    {
+                        self.export_request = Some((format!("export interior {int_label}"), int_args));
+                    }
+                }
+            }
+            ui.checkbox(&mut self.export_obj, "+OBJ")
+                .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
+            ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
+                .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
+            tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
+            if self.loaded.as_ref().is_some_and(Loaded::is_outfit) {
+                outfit_export_options_ui(
+                    ui,
+                    "mv_export",
+                    &mut self.export_rig_mode,
+                    &mut self.export_cloth,
+                    &mut self.export_hair_abc,
+                );
             }
         });
         if self.status.starts_with("error:") {
@@ -15872,6 +15898,47 @@ mod tests {
             super::loaded_drawable_name("packs.rpf#outfit:cs_ali", &serde_json::json!({"name": "cs_ali"})),
             None
         );
+        assert_eq!(
+            super::loaded_drawable_name("cs_ali (outfit, 13 parts)", &serde_json::json!({"name": "cs_ali"})),
+            None
+        );
+    }
+
+    #[test]
+    fn loaded_is_outfit_matches_formatted_outfit_source_and_base() {
+        let mut l = super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                images: Vec::new(),
+                joints: Vec::new(),
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: Vec::new(),
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "cs_ali (outfit, 13 parts)".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf#outfit:cs_ali#look=0".into(),
+            fur: None,
+            fur_skin: std::sync::Arc::default(),
+            garment_skins: std::sync::Arc::default(),
+            look: None,
+            hair_bounds: None,
+        };
+        // Real runtime outfits format `source` without `#outfit:`; `base` carries it.
+        assert!(l.is_outfit());
+
+        // Non-outfit standalone drawable must not show outfit-only export options.
+        l.source = "packs.rpf@1234 shirt_fr1_000".into();
+        l.base = "packs.rpf@1234".into();
+        assert!(!l.is_outfit());
     }
 
     #[test]
@@ -15890,16 +15957,22 @@ mod tests {
         peds.sort_by(|a, b| (!a.named).cmp(&!b.named).then_with(|| a.name.cmp(&b.name)));
         let mut show_all = false;
         let mut mode = RigMode::BakedHelpers;
+        let mut cloth = true;
+        let mut hair_abc = true;
         let ctx = eframe::egui::Context::default();
         let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
             eframe::egui::CentralPanel::default().show(ui, |ui| {
-                super::rig_mode_combo_ui(ui, "test_rig_combo", &mut mode);
+                ui.horizontal_wrapped(|ui| {
+                    super::outfit_export_options_ui(ui, "test_outfit_opts", &mut mode, &mut cloth, &mut hair_abc);
+                });
                 let clicked = super::ped_users_links_ui(ui, "test_ped_links", &peds, &mut show_all, 180.0);
                 assert!(clicked.is_none());
             });
         });
         out.textures_delta.clear();
         assert_eq!(mode, RigMode::BakedHelpers);
+        assert!(cloth);
+        assert!(hair_abc);
         assert!(!show_all);
     }
 
