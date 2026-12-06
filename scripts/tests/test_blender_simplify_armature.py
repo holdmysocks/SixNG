@@ -1,0 +1,252 @@
+"""Pure-Python unit tests for scripts/blender_simplify_armature.py (no Blender required)."""
+
+import math
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import blender_simplify_armature as bsa
+
+
+def _sample_rage_hierarchy() -> dict[str, str | None]:
+    """Representative GTA VI RAGE ped skeleton hierarchy covering SKEL/BM/GM/MH/RB/FACIAL."""
+    return {
+        "SKEL_ROOT": None,
+        "SKEL_Pelvis": "SKEL_ROOT",
+        "BM_Pelvis": "SKEL_Pelvis",
+        "GM_L01_C_Spine0_CF": "BM_Pelvis",
+        "SKEL_Spine0": "SKEL_Pelvis",
+        "BM_Spine0": "SKEL_Spine0",
+        "SKEL_Head": "SKEL_Spine0",
+        "BM_Head": "SKEL_Head",
+        "FACIAL_C_Jaw": "BM_Head",
+        "FB_L_Eye": "FACIAL_C_Jaw",
+        "SKEL_L_Clavicle": "SKEL_Spine0",
+        "SKEL_L_Acromion": "SKEL_L_Clavicle",
+        "SKEL_L_Scapula": "SKEL_L_Clavicle",
+        "SKEL_L_Collarbone": "SKEL_L_Clavicle",
+        "SKEL_L_UpperArm": "SKEL_L_Clavicle",
+        "MH_L_Elbow": "SKEL_L_UpperArm",
+        "RB_L_ArmRoll": "SKEL_L_UpperArm",
+        "SKEL_L_Foot": "SKEL_Pelvis",
+        "SKEL_L_Toe0": "SKEL_L_Foot",
+        "SKEL_L_Toe10": "SKEL_L_Foot",
+        "SKEL_L_Toe20": "SKEL_L_Foot",
+        "SKEL_R_Foot": "SKEL_Pelvis",
+        "SKEL_R_Toe0": "SKEL_R_Foot",
+        "SKEL_R_Toe10": "SKEL_R_Foot",
+        "SKEL_R_Toe20": "SKEL_R_Foot",
+        "PH_L_Hand": "SKEL_L_UpperArm",
+    }
+
+
+class TestBlenderSimplifyArmature(unittest.TestCase):
+    def test_parse_args_full(self):
+        opts = bsa.parse_args(
+            [
+                "char.glb",
+                "--mode",
+                "helpers",
+                "--duplicate",
+                "--max-influences",
+                "6",
+                "--name",
+                "Char_Clean",
+                "--save",
+                "out.blend",
+                "--export-glb",
+                "out.glb",
+            ]
+        )
+        self.assertEqual(opts["model"], "char.glb")
+        self.assertEqual(opts["mode"], "helpers")
+        self.assertTrue(opts["duplicate"])
+        self.assertEqual(opts["max_influences"], 6)
+        self.assertEqual(opts["name"], "Char_Clean")
+        self.assertEqual(opts["save"], "out.blend")
+        self.assertEqual(opts["export_glb"], "out.glb")
+
+    def test_parse_args_defaults_and_aliases(self):
+        opts = bsa.parse_args([])
+        self.assertIsNone(opts["model"])
+        self.assertEqual(opts["mode"], "simple")
+        self.assertFalse(opts["duplicate"])
+        self.assertIsNone(opts["max_influences"])
+
+        self.assertEqual(bsa.normalize_mode("SKEL"), "simple")
+        self.assertEqual(bsa.normalize_mode("humanoid"), "simple")
+        self.assertEqual(bsa.normalize_mode("baked-helpers"), "helpers")
+        self.assertEqual(bsa.normalize_mode("simple_helpers"), "helpers")
+        self.assertEqual(bsa.normalize_mode("both"), "both")
+        self.assertEqual(bsa.normalize_mode("all"), "both")
+
+    def test_parse_args_rejects_invalid(self):
+        for bad in (
+            ["--bogus"],
+            ["--mode", "native"],
+            ["--mode"],
+            ["--max-influences", "0"],
+            ["--max-influences", "abc"],
+            ["a.glb", "b.glb"],
+        ):
+            with self.assertRaises(SystemExit):
+                bsa.parse_args(bad)
+
+    def test_bone_predicates_match_outfit_rs(self):
+        self.assertTrue(bsa.is_simple_skel_bone("SKEL_ROOT"))
+        self.assertTrue(bsa.is_simple_skel_bone("SKEL_Head"))
+        self.assertTrue(bsa.is_simple_skel_bone("SKEL_L_Toe0"))
+        for excluded in (
+            "SKEL_L_Acromion",
+            "SKEL_R_Acromion",
+            "SKEL_L_Scapula",
+            "SKEL_R_Scapula",
+            "SKEL_L_Collarbone",
+            "SKEL_R_Collarbone",
+            "SKEL_L_Toe10",
+            "SKEL_L_Toe20",
+            "SKEL_R_Toe10",
+            "SKEL_R_Toe20",
+        ):
+            self.assertFalse(bsa.is_simple_skel_bone(excluded))
+            self.assertTrue(bsa.is_baked_helper_bone(excluded))
+
+        for helper in ("MH_L_Elbow", "RB_L_ArmRoll", "FACIAL_C_Jaw", "FB_L_Eye", "PH_L_Hand"):
+            self.assertFalse(bsa.is_simple_skel_bone(helper))
+            self.assertTrue(bsa.is_baked_helper_bone(helper))
+
+        for morph in ("BM_Head", "BM_Pelvis", "GM_L01_C_Spine0_CF"):
+            self.assertFalse(bsa.is_simple_skel_bone(morph))
+            self.assertFalse(bsa.is_baked_helper_bone(morph))
+
+    def test_build_collapse_map_simple_mode(self):
+        hier = _sample_rage_hierarchy()
+        kept, old_to_kept, kept_parents = bsa.build_collapse_map(hier, "simple")
+
+        self.assertEqual(
+            set(kept),
+            {
+                "SKEL_ROOT",
+                "SKEL_Pelvis",
+                "SKEL_Spine0",
+                "SKEL_Head",
+                "SKEL_L_Clavicle",
+                "SKEL_L_UpperArm",
+                "SKEL_L_Foot",
+                "SKEL_L_Toe0",
+                "SKEL_R_Foot",
+                "SKEL_R_Toe0",
+            },
+        )
+        # Collapsed morphs/helpers walk up to nearest kept SKEL_* ancestor
+        self.assertEqual(old_to_kept["BM_Head"], "SKEL_Head")
+        self.assertEqual(old_to_kept["FACIAL_C_Jaw"], "SKEL_Head")
+        self.assertEqual(old_to_kept["FB_L_Eye"], "SKEL_Head")
+        self.assertEqual(old_to_kept["GM_L01_C_Spine0_CF"], "SKEL_Pelvis")
+        self.assertEqual(old_to_kept["MH_L_Elbow"], "SKEL_L_UpperArm")
+        self.assertEqual(old_to_kept["RB_L_ArmRoll"], "SKEL_L_UpperArm")
+        self.assertEqual(old_to_kept["SKEL_L_Acromion"], "SKEL_L_Clavicle")
+        # Secondary toes fold onto SKEL_{L,R}_Toe0 even though parented to Foot
+        self.assertEqual(old_to_kept["SKEL_L_Toe10"], "SKEL_L_Toe0")
+        self.assertEqual(old_to_kept["SKEL_L_Toe20"], "SKEL_L_Toe0")
+        self.assertEqual(old_to_kept["SKEL_R_Toe10"], "SKEL_R_Toe0")
+        self.assertEqual(old_to_kept["SKEL_R_Toe20"], "SKEL_R_Toe0")
+        # Kept hierarchy preserved cleanly
+        self.assertIsNone(kept_parents["SKEL_ROOT"])
+        self.assertEqual(kept_parents["SKEL_Head"], "SKEL_Spine0")
+
+    def test_build_collapse_map_helpers_mode(self):
+        hier = _sample_rage_hierarchy()
+        kept, old_to_kept, kept_parents = bsa.build_collapse_map(hier, "helpers")
+        kept_set = set(kept)
+
+        # BM_* and GM_* removed; all helpers & FACIAL_* kept
+        self.assertNotIn("BM_Head", kept_set)
+        self.assertNotIn("BM_Pelvis", kept_set)
+        self.assertNotIn("GM_L01_C_Spine0_CF", kept_set)
+        for bone in ("FACIAL_C_Jaw", "FB_L_Eye", "MH_L_Elbow", "RB_L_ArmRoll", "SKEL_L_Acromion", "SKEL_L_Toe10"):
+            self.assertIn(bone, kept_set)
+            self.assertEqual(old_to_kept[bone], bone)
+
+        # FACIAL_C_Jaw reparents past collapsed BM_Head straight onto SKEL_Head
+        self.assertEqual(kept_parents["FACIAL_C_Jaw"], "SKEL_Head")
+        self.assertEqual(kept_parents["FB_L_Eye"], "FACIAL_C_Jaw")
+        self.assertEqual(old_to_kept["BM_Head"], "SKEL_Head")
+        self.assertEqual(old_to_kept["GM_L01_C_Spine0_CF"], "SKEL_Pelvis")
+
+    def test_build_collapse_map_rejects_non_humanoid(self):
+        with self.assertRaises(ValueError):
+            bsa.build_collapse_map({"chassis": None, "wheel_lf": "chassis"}, "simple")
+        with self.assertRaises(ValueError):
+            bsa.build_collapse_map({}, "helpers")
+
+    def test_merge_vertex_weights_sums_limits_and_normalizes(self):
+        old_to_kept = {
+            "BM_Head": "SKEL_Head",
+            "FACIAL_C_Jaw": "SKEL_Head",
+            "SKEL_Head": "SKEL_Head",
+            "B1": "K1",
+            "B2": "K2",
+            "B3": "K3",
+            "B4": "K4",
+            "B5": "K5",
+        }
+        # Colliding influences on SKEL_Head sum together cleanly
+        merged = bsa.merge_vertex_weights(
+            [("BM_Head", 0.3), ("FACIAL_C_Jaw", 0.2), ("SKEL_Head", 0.1), ("B1", 0.4)],
+            old_to_kept,
+            max_influences=4,
+        )
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0][0], "SKEL_Head")
+        self.assertAlmostEqual(merged[0][1], 0.6, places=6)
+        self.assertEqual(merged[1][0], "K1")
+        self.assertAlmostEqual(merged[1][1], 0.4, places=6)
+
+        # Top-4 limit drops smallest weight and renormalizes sum to 1.0
+        top4 = bsa.merge_vertex_weights(
+            [("B1", 0.5), ("B2", 0.2), ("B3", 0.15), ("B4", 0.1), ("B5", 0.05)],
+            old_to_kept,
+            max_influences=4,
+        )
+        self.assertEqual([n for n, _ in top4], ["K1", "K2", "K3", "K4"])
+        self.assertAlmostEqual(sum(w for _, w in top4), 1.0, places=6)
+
+        # Top-8 limit preserves all 5
+        top8 = bsa.merge_vertex_weights(
+            [("B1", 0.5), ("B2", 0.2), ("B3", 0.15), ("B4", 0.1), ("B5", 0.05)],
+            old_to_kept,
+            max_influences=8,
+        )
+        self.assertEqual(len(top8), 5)
+        self.assertAlmostEqual(sum(w for _, w in top8), 1.0, places=6)
+
+        # Fallback when all weights are zero
+        fb = bsa.merge_vertex_weights([("BM_Head", 0.0)], old_to_kept, max_influences=4, fallback_bone="SKEL_ROOT")
+        self.assertEqual(fb, [("SKEL_ROOT", 1.0)])
+
+    def test_orthonormalize_columns_unit_scale_and_right_handed(self):
+        # Scaled and sheared basis vectors
+        ex, ey, ez = bsa.orthonormalize_columns((2.0, 0.0, 0.0), (0.6, 1.5, 0.0))
+        for vec in (ex, ey, ez):
+            self.assertAlmostEqual(math.sqrt(bsa._dot3(vec, vec)), 1.0, places=6)
+        self.assertAlmostEqual(bsa._dot3(ex, ey), 0.0, places=6)
+        self.assertAlmostEqual(bsa._dot3(ex, ez), 0.0, places=6)
+        self.assertAlmostEqual(bsa._dot3(ey, ez), 0.0, places=6)
+        # Right-handed (det = +1)
+        det = bsa._dot3(bsa._cross3(ex, ey), ez)
+        self.assertAlmostEqual(det, 1.0, places=6)
+
+        # Degenerate collinear vectors still produce a valid orthonormal frame
+        ex2, ey2, ez2 = bsa.orthonormalize_columns((0.0, 0.0, 0.0), (1.0, 0.0, 0.0))
+        self.assertAlmostEqual(bsa._dot3(bsa._cross3(ex2, ey2), ez2), 1.0, places=6)
+
+    def test_variant_export_path(self):
+        self.assertEqual(bsa.variant_export_path("out/char.glb", "simple"), "out/char_simple.glb")
+        self.assertEqual(bsa.variant_export_path("out/char.glb", "helpers"), "out/char_helpers.glb")
+        self.assertEqual(bsa.variant_export_path("out/char", "simple"), "out/char_simple.glb")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -274,6 +274,8 @@ exits with code 1.
 # A character with its strand hair (hair, brows, lashes, beard) in jason.hair.glb, then as Blender hair curves
 .\target\release\sixng.exe outfit player_story000_01 --look 0 --hair -o work\out\jason.glb
 blender --python scripts\blender_hair_curves.py -- work\out\jason.hair.glb --model work\out\jason.glb
+# Simplify an already-exported native character armature inside Blender (matching --rig simple / --rig helpers without re-exporting; --mode both keeps the raw rig and creates Helpers + Simple copies)
+blender --background --python scripts\blender_simplify_armature.py -- work\out\jason.glb --mode both --save work\out\jason_rigs.blend
 # A character made only of shared items (no parts named after it) exports its first outfit; ped-parts lists all its parts
 .\target\release\sixng.exe outfit cs_mandy --hair -o work\out\mandy.glb
 # Game text: all text tables to JSON, or one label's string in every language
