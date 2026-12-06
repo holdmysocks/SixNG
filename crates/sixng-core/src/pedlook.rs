@@ -1811,6 +1811,336 @@ pub fn peds_using_drawable(game_root: &Path, drawable_name: &str) -> Result<Vec<
     Ok(resolve_ped_users(&rev.by_resource, names, &resources))
 }
 
+/// One ped model and the outfit / variation labels within it that wear a given
+/// [`DrawableVariant`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DrawableVariantUser {
+    pub ped: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    pub named: bool,
+    /// Human-readable 1-based outfit/variation labels (e.g. `"Outfit 1"`, `"Var 34"`).
+    pub outfits: Vec<String>,
+}
+
+/// One visually distinct texture / preset / tint / decoration variation of a
+/// standalone clothing or accessory drawable across the peds that wear it.
+#[derive(Clone, Debug, Serialize)]
+pub struct DrawableVariant {
+    /// Resolved `LookPart` carrying all styling channels (`skins`, `decorations`,
+    /// `tint`, `preset`, `preset_colours`, `colour`, `colour_tag`, `tex_remap`).
+    pub part: LookPart,
+    /// Peds wearing this exact visual variation (named peds first).
+    pub users: Vec<DrawableVariantUser>,
+    /// Compact summary of the active styling channels (e.g. `"tint fcef23e3:0.0.0 · 1 decal"`).
+    pub summary: String,
+    /// Compact picker label combining the primary ped, outfit range, extra ped
+    /// count, and styling summary.
+    pub label: String,
+}
+
+/// Deduplicated variation set for a standalone drawable across its `Used by` peds.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DrawableVariantSet {
+    pub variants: Vec<DrawableVariant>,
+    pub scanned_resources: usize,
+    pub total_resources: usize,
+}
+
+/// Maximum number of unique wardrobe `0x7a` resources scanned per standalone
+/// drawable to keep background discovery under ~1 second even on generic
+/// undershirts worn by hundreds of peds.
+const MAX_VARIANT_RESOURCES: usize = 48;
+
+fn drawable_stem(name: &str) -> &str {
+    if let Some(s) = name.strip_suffix("_full") {
+        return s;
+    }
+    if let Some((s, tail)) = name.rsplit_once("_cull_") {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return s;
+        }
+    }
+    name
+}
+
+/// Whether two lowercase drawable names refer to the same piece or its
+/// `_full` / `_cull_NN` twin.
+pub(crate) fn same_or_cull_twin_name(a: &str, b: &str) -> bool {
+    let al = normalize_drawable_query(a);
+    let bl = normalize_drawable_query(b);
+    al == bl || drawable_stem(&al) == drawable_stem(&bl)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VariantSig {
+    skins: Vec<(String, String)>,
+    decorations: Vec<String>,
+    tint: Option<(String, [u8; 3])>,
+    preset: Option<String>,
+    preset_colours: Vec<Option<[u8; 3]>>,
+    colour: Option<[u8; 4]>,
+    colour_tag: Option<&'static str>,
+    tex_remap: Vec<(String, String)>,
+}
+
+fn variant_signature(p: &LookPart) -> VariantSig {
+    let mut decorations = p.decorations.clone();
+    decorations.sort();
+    decorations.dedup();
+    let mut tex_remap = p.tex_remap.clone();
+    tex_remap.sort();
+    VariantSig {
+        skins: p.skins.clone(),
+        decorations,
+        tint: p.tint.as_ref().map(|t| (t.palette.clone(), t.rows)),
+        preset: p.preset.clone(),
+        preset_colours: p.preset_colours.clone(),
+        colour: p.colour,
+        colour_tag: p.colour_tag,
+        tex_remap,
+    }
+}
+
+fn variant_has_styling(p: &LookPart) -> bool {
+    !p.skins.is_empty()
+        || !p.decorations.is_empty()
+        || p.tint.is_some()
+        || p.preset.is_some()
+        || p.preset_colours.iter().any(Option::is_some)
+        || p.colour.is_some()
+        || !p.tex_remap.is_empty()
+}
+
+/// Short human-readable summary of a `LookPart`'s active styling channels.
+pub fn variant_summary(p: &LookPart) -> String {
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(tag) = p.colour_tag {
+        bits.push(tag.to_string());
+    } else if let Some(c) = p.colour {
+        bits.push(format!("#{:02x}{:02x}{:02x}", c[1], c[2], c[3]));
+    }
+    if let Some(t) = &p.tint {
+        bits.push(format!("tint {}", t.spec));
+    }
+    if let Some(pr) = &p.preset {
+        bits.push(format!("preset {pr}"));
+    }
+    if let Some((alb, _)) = p.skins.iter().find(|(a, _)| a.chars().any(|ch| ch != '0')) {
+        let short = &alb[..alb.len().min(8)];
+        bits.push(format!("skin {short}…"));
+    }
+    if !p.decorations.is_empty() {
+        let n = p.decorations.len();
+        bits.push(if n == 1 { "1 decal".into() } else { format!("{n} decals") });
+    }
+    if !p.tex_remap.is_empty() {
+        let n = p.tex_remap.len();
+        bits.push(if n == 1 { "1 tex remap".into() } else { format!("{n} tex remaps") });
+    }
+    if bits.is_empty() {
+        "default material".into()
+    } else {
+        bits.join(" · ")
+    }
+}
+
+fn compact_outfit_labels(labels: &[String]) -> String {
+    if labels.is_empty() {
+        return String::new();
+    }
+    let mut outfit_nums: Vec<usize> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for l in labels {
+        if let Some(n) = l.strip_prefix("Outfit ").and_then(|s| s.parse::<usize>().ok()) {
+            if !outfit_nums.contains(&n) {
+                outfit_nums.push(n);
+            }
+        } else if !other.contains(&l.as_str()) {
+            other.push(l.as_str());
+        }
+    }
+    outfit_nums.sort_unstable();
+    let mut parts: Vec<String> = Vec::new();
+    if !outfit_nums.is_empty() {
+        let mut ranges: Vec<String> = Vec::new();
+        let mut start = outfit_nums[0];
+        let mut prev = start;
+        for &n in &outfit_nums[1..] {
+            if n == prev + 1 {
+                prev = n;
+            } else {
+                ranges.push(if start == prev { format!("{start}") } else { format!("{start}–{prev}") });
+                start = n;
+                prev = n;
+            }
+        }
+        ranges.push(if start == prev { format!("{start}") } else { format!("{start}–{prev}") });
+        let prefix = if outfit_nums.len() == 1 { "outfit" } else { "outfits" };
+        parts.push(format!("{prefix} {}", ranges.join(",")));
+    }
+    if !other.is_empty() {
+        if other.len() <= 2 {
+            parts.push(other.join(", "));
+        } else {
+            parts.push(format!("{}, +{} vars", other[0], other.len() - 1));
+        }
+    }
+    parts.join(", ")
+}
+
+/// Pure deduplicator for [`drawable_variants`]: given `(ped_users_sharing_resource,
+/// matched_parts_with_outfit_labels)` rows, merges identical visual signatures
+/// across all peds, sorts named peds first, and builds compact display labels.
+pub(crate) fn collect_drawable_variants_from(
+    rows: Vec<(Vec<PedUser>, Vec<(String, LookPart)>)>,
+    scanned_resources: usize,
+    total_resources: usize,
+) -> DrawableVariantSet {
+    let mut by_sig: HashMap<VariantSig, (LookPart, Vec<DrawableVariantUser>)> = HashMap::new();
+    let mut order: Vec<VariantSig> = Vec::new();
+    for (peds, matches) in rows {
+        if peds.is_empty() || matches.is_empty() {
+            continue;
+        }
+        // Group matched outfit labels by visual signature within this resource
+        let mut per_res: Vec<(VariantSig, LookPart, Vec<String>)> = Vec::new();
+        for (outfit_label, part) in matches {
+            if !variant_has_styling(&part) {
+                continue;
+            }
+            let sig = variant_signature(&part);
+            if let Some((_, _, labels)) = per_res.iter_mut().find(|(s, _, _)| *s == sig) {
+                if !labels.contains(&outfit_label) {
+                    labels.push(outfit_label);
+                }
+            } else {
+                per_res.push((sig, part, vec![outfit_label]));
+            }
+        }
+        for (sig, part, labels) in per_res {
+            let entry = by_sig.entry(sig.clone()).or_insert_with(|| {
+                order.push(sig.clone());
+                (part, Vec::new())
+            });
+            for ped in &peds {
+                if let Some(existing) = entry.1.iter_mut().find(|u| u.ped == ped.name) {
+                    for l in &labels {
+                        if !existing.outfits.contains(l) {
+                            existing.outfits.push(l.clone());
+                        }
+                    }
+                } else {
+                    entry.1.push(DrawableVariantUser {
+                        ped: ped.name.clone(),
+                        display: ped.display.clone(),
+                        named: ped.named,
+                        outfits: labels.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let mut variants: Vec<DrawableVariant> = order
+        .into_iter()
+        .filter_map(|sig| by_sig.remove(&sig))
+        .map(|(part, mut users)| {
+            users.sort_by(|a, b| b.named.cmp(&a.named).then_with(|| a.ped.cmp(&b.ped)));
+            let summary = variant_summary(&part);
+            let primary = &users[0];
+            let ped_lbl = match &primary.display {
+                Some(d) => format!("{d} ({})", primary.ped),
+                None => primary.ped.clone(),
+            };
+            let outfit_str = compact_outfit_labels(&primary.outfits);
+            let extra = if users.len() > 1 { format!(" +{} peds", users.len() - 1) } else { String::new() };
+            let where_str = if outfit_str.is_empty() {
+                format!("{ped_lbl}{extra}")
+            } else {
+                format!("{ped_lbl} ({outfit_str}){extra}")
+            };
+            let label = format!("{where_str} · {summary}");
+            DrawableVariant { part, users, summary, label }
+        })
+        .collect();
+    // Deterministic ordering: named-ped variants first, then more widely used variants, then label
+    variants.sort_by(|a, b| {
+        let an = a.users.first().is_some_and(|u| u.named);
+        let bn = b.users.first().is_some_and(|u| u.named);
+        bn.cmp(&an)
+            .then_with(|| b.users.len().cmp(&a.users.len()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    DrawableVariantSet { variants, scanned_resources, total_resources }
+}
+
+/// Collect all distinct texture / preset / tint / decoration variations of a
+/// standalone clothing or accessory drawable across the peds that wear it.
+///
+/// Groups `peds_using_drawable` by unique wardrobe `0x7a` resource offset first
+/// (scanning up to [`MAX_VARIANT_RESOURCES`] unique resources in parallel) so
+/// shared clothing/badge pieces resolve quickly without rescanning identical
+/// wardrobes.
+pub fn drawable_variants(
+    game_root: &Path,
+    a: &ArchiveInfo,
+    ix: &ArchiveIndex,
+    drawable_name: &str,
+) -> Result<DrawableVariantSet, String> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, DrawableVariantSet>>> = OnceLock::new();
+    let target = normalize_drawable_query(drawable_name);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&target).cloned() {
+        return Ok(hit);
+    }
+    let peds = peds_using_drawable(game_root, drawable_name)?;
+    if peds.is_empty() {
+        return Ok(DrawableVariantSet::default());
+    }
+    let mut by_res: BTreeMap<u64, Vec<PedUser>> = BTreeMap::new();
+    for p in peds {
+        by_res.entry(p.resource).or_default().push(p);
+    }
+    let mut groups: Vec<(u64, Vec<PedUser>)> = by_res.into_iter().collect();
+    // Prioritize resources owned by named story characters first, then by user count.
+    groups.sort_by(|a, b| {
+        let an = a.1.iter().any(|u| u.named);
+        let bn = b.1.iter().any(|u| u.named);
+        bn.cmp(&an).then_with(|| b.1.len().cmp(&a.1.len())).then_with(|| a.0.cmp(&b.0))
+    });
+    let total_resources = groups.len();
+    groups.truncate(MAX_VARIANT_RESOURCES);
+    let scanned_resources = groups.len();
+    let rows: Vec<(Vec<PedUser>, Vec<(String, LookPart)>)> = groups
+        .into_par_iter()
+        .filter_map(|(_, users)| {
+            let rep = users.iter().find(|u| u.named).or_else(|| users.first())?;
+            let l = look(game_root, a, ix, &rep.name).ok()?;
+            let mut matches: Vec<(String, LookPart)> = Vec::new();
+            for (oi, o) in l.outfits.into_iter().enumerate() {
+                let lbl = format!("Outfit {}", oi + 1);
+                for p in o.parts {
+                    if !p.strands && same_or_cull_twin_name(&p.drawable, &target) {
+                        matches.push((lbl.clone(), p));
+                    }
+                }
+            }
+            for (vi, o) in l.other_variations.into_iter().enumerate() {
+                let lbl = format!("Var {}", vi + 1);
+                for p in o.parts {
+                    if !p.strands && same_or_cull_twin_name(&p.drawable, &target) {
+                        matches.push((lbl.clone(), p));
+                    }
+                }
+            }
+            (!matches.is_empty()).then_some((users, matches))
+        })
+        .collect();
+    let out = collect_drawable_variants_from(rows, scanned_resources, total_resources);
+    cache.lock().unwrap().insert(target, out.clone());
+    Ok(out)
+}
+
 /// Every ped model (named and unnamed `ped_0x<hash>`) that uses a given 64-bit
 /// `.ttpf` texture hash — checking both direct wardrobe-item texture references
 /// (`wardrobe_textures.json`: skin, eyes, wardrobe overrides) and drawable-bound
@@ -4328,5 +4658,71 @@ mod tests {
         res.sort_unstable();
         res.dedup();
         assert_eq!(res, vec![0x1000, 0x2000, 0x3000]);
+    }
+
+    #[test]
+    fn drawable_variants_deduplicates_across_peds_and_formats_labels() {
+        assert!(same_or_cull_twin_name("badge_f_000_full", "badge_f_000_cull_00"));
+        assert!(!same_or_cull_twin_name("badge_f_000_full", "badge_f_001_full"));
+        assert_eq!(compact_outfit_labels(&["Outfit 1".into(), "Outfit 2".into(), "Outfit 3".into(), "Outfit 5".into()]), "outfits 1–3,5");
+
+        let mk_part = |skin: &str, deco: Option<&str>, tint_spec: Option<(&str, [u8; 3])>| LookPart {
+            slot: "badge".into(),
+            drawable: "badge_f_000_full".into(),
+            item: "1".into(),
+            strands: false,
+            guid: None,
+            tint: tint_spec.map(|(pal, rows)| crate::wardrobe::PartTint {
+                spec: format!("{pal}:{}.{}.{}", rows[0], rows[1], rows[2]),
+                palette: pal.into(),
+                palette_name: None,
+                rows,
+                from_item: "1".into(),
+                default_palette: false,
+            }),
+            colour: None,
+            colour_tag: None,
+            hair_preset: None,
+            hair_colour_set: None,
+            material_map_preset: None,
+            layer_set: None,
+            preset_colours: vec![],
+            preset: None,
+            tex_remap: vec![],
+            skins: vec![(skin.into(), "0".into())],
+            decorations: deco.map(|d| vec![d.into()]).unwrap_or_default(),
+            skin_tone: None,
+            skin_overlays: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+            found_by: "test",
+            category: None,
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            hair_state: None,
+            skin_from: None,
+            state_guids: vec![],
+        };
+        let ped_a = PedUser { name: "ped_0x11111111".into(), hash: "11111111".into(), named: false, display: None, resource: 0x100 };
+        let ped_b = PedUser { name: "cs_officer".into(), hash: "22222222".into(), named: true, display: Some("Officer".into()), resource: 0x200 };
+        let v1 = mk_part("aaaa111122223333", None, Some(("11223344", [0, 0, 0])));
+        let v2 = mk_part("bbbb444455556666", Some("99887766"), None);
+        let set = collect_drawable_variants_from(
+            vec![
+                (vec![ped_a], vec![("Outfit 1".into(), v1.clone()), ("Outfit 2".into(), v1.clone())]),
+                (vec![ped_b], vec![("Outfit 1".into(), v1.clone()), ("Outfit 3".into(), v2)]),
+            ],
+            2,
+            2,
+        );
+        assert_eq!(set.variants.len(), 2);
+        // Both variants are used by named `cs_officer`, so variant 0 (shared by 2 peds) sorts first.
+        assert_eq!(set.variants[0].users.len(), 2);
+        assert_eq!(set.variants[0].users[0].ped, "cs_officer");
+        assert!(set.variants[0].label.contains("Officer (cs_officer)"));
+        assert!(set.variants[0].label.contains("+1 peds"));
+        assert!(set.variants[0].summary.contains("tint 11223344:0.0.0"));
+        assert!(set.variants[1].summary.contains("1 decal"));
     }
 }

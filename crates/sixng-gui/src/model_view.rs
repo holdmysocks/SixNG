@@ -1614,6 +1614,15 @@ pub struct ModelView {
     drawable_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
     drawable_ped_users_slot: PedUsersSlot<String>,
     drawable_ped_users_show_all: bool,
+    /// Async deduplicated wardrobe variations (`skins`, `tint`, `preset`, `colour`,
+    /// `tex_remap`, `decorations`) for the currently loaded standalone clothing/accessory drawable.
+    drawable_variants_key: Option<String>,
+    drawable_variants: Option<Result<sixng_core::pedlook::DrawableVariantSet, String>>,
+    drawable_variants_slot: Arc<Mutex<Option<(String, Result<sixng_core::pedlook::DrawableVariantSet, String>)>>>,
+    /// Active standalone variation index (`None` = Default, `Some(i)` = `variants[i]`).
+    drawable_variant_pick: Option<usize>,
+    /// Active standalone variation styling override (`(label, PartFx)`), cleared when opening a different model.
+    standalone_fx: Option<(String, PartFx)>,
     /// Async reverse ped-usage lookup for the currently selected grooms in `hair_ui`.
     groom_ped_users_key: Vec<u64>,
     groom_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
@@ -2707,6 +2716,11 @@ impl ModelView {
             drawable_ped_users: None,
             drawable_ped_users_slot: Arc::new(Mutex::new(None)),
             drawable_ped_users_show_all: false,
+            drawable_variants_key: None,
+            drawable_variants: None,
+            drawable_variants_slot: Arc::new(Mutex::new(None)),
+            drawable_variant_pick: None,
+            standalone_fx: None,
             groom_ped_users_key: Vec::new(),
             groom_ped_users: None,
             groom_ped_users_slot: Arc::new(Mutex::new(None)),
@@ -3735,6 +3749,7 @@ impl ModelView {
             });
         }
         let mut clicked = None;
+        let mut picked_change: Option<Option<usize>> = None;
         match &self.drawable_ped_users {
             None => {
                 ui.horizontal(|ui| {
@@ -3746,6 +3761,45 @@ impl ModelView {
             Some(Err(_)) => {}
             Some(Ok(peds)) if peds.is_empty() => {}
             Some(Ok(peds)) => {
+                // Discover deduplicated wardrobe variations (skins, presets,
+                // tints, colours, decals, texture remaps) across the peds that
+                // wear this standalone piece so users can preview them directly
+                // without switching away from the item.
+                if let Some((done_key, res)) = self.drawable_variants_slot.lock().unwrap().take() {
+                    if done_key == name {
+                        self.drawable_variants = Some(res);
+                    }
+                }
+                if self.drawable_variants_key.as_deref() != Some(name.as_str()) {
+                    self.drawable_variants_key = Some(name.clone());
+                    self.drawable_variants = None;
+                    let ws = Workspace::new(&self.game, &self.work);
+                    let idx = self.indexes.clone();
+                    let slot = self.drawable_variants_slot.clone();
+                    let ctx = ui.ctx().clone();
+                    let req = name.clone();
+                    std::thread::spawn(move || {
+                        let res = index_for(&ws, "packs.rpf", &idx)
+                            .map_err(|e| format!("{e:#}"))
+                            .and_then(|(a, ix)| sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, &req));
+                        *slot.lock().unwrap() = Some((req, res));
+                        ctx.request_repaint();
+                    });
+                }
+                match &self.drawable_variants {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("loading outfit variations …");
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                    Some(Err(_)) => {}
+                    Some(Ok(vset)) if !vset.variants.is_empty() => {
+                        picked_change = standalone_variant_stepper_ui(ui, &name, vset, self.drawable_variant_pick);
+                    }
+                    Some(Ok(_)) => {}
+                }
                 let summary = ped_users_summary(peds);
                 egui::CollapsingHeader::new(format!("Used by {summary}"))
                     .id_salt(("mv_drawable_ped_users", &name))
@@ -3761,6 +3815,9 @@ impl ModelView {
                     });
                 ui.separator();
             }
+        }
+        if let Some(new_pick) = picked_change {
+            self.apply_standalone_variant(new_pick, ui.ctx());
         }
         clicked
     }
@@ -4247,9 +4304,20 @@ impl ModelView {
 
     /// Open by entry id, name regex or .glb path, on a worker thread.
     pub fn open(&mut self, query: &str, lod: usize, ctx: &egui::Context) {
+        let (clean_q, want_var) = split_variant(query);
+        let same_model = self
+            .loaded
+            .as_ref()
+            .is_some_and(|l| split_variant(&l.base).0 == clean_q);
+        if !same_model {
+            self.standalone_fx = None;
+            self.drawable_variant_pick = want_var;
+        } else if want_var.is_some() {
+            self.drawable_variant_pick = want_var;
+        }
         self.query = query.to_string();
         if query.contains('@') && !query.contains("#parts=") {
-            self.picker.opened(query.trim());
+            self.picker.opened(clean_q.trim());
         }
         self.loading = true;
         *HEAD_SKIN_SEEN.lock().unwrap() = None;
@@ -4262,8 +4330,43 @@ impl ModelView {
         let (gen, latest) = self.next_load();
         let idx = self.indexes.clone();
         let ctx = ctx.clone();
+        let fx_pass = if same_model && want_var.is_none() { self.standalone_fx.clone() } else { None };
         std::thread::spawn(move || {
-            let r = load_query(&ws, &cache, &q, lod, &idx).map_err(|e| format!("{e:#}"));
+            let r = load_query_with_standalone_fx(&ws, &cache, &q, lod, &idx, fx_pass.as_ref().map(|(l, f)| (l.as_str(), f)))
+                .map_err(|e| format!("{e:#}"));
+            finish_load(&slot, &latest, gen, r);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Apply (or reset to `None` = Default) a wardrobe variation on the currently
+    /// loaded standalone clothing/accessory drawable without losing camera angle.
+    fn apply_standalone_variant(&mut self, pick: Option<usize>, ctx: &egui::Context) {
+        let Some(l) = self.loaded.as_ref() else { return };
+        let base_q = split_variant(&l.base).0.to_string();
+        let lod = l.lod;
+        let fx_opt = pick.and_then(|i| {
+            let vset = self.drawable_variants.as_ref()?.as_ref().ok()?;
+            let v = vset.variants.get(i)?;
+            Some((v.label.clone(), part_fx_from_look_part(&v.part)))
+        });
+        self.drawable_variant_pick = pick.filter(|_| fx_opt.is_some());
+        self.standalone_fx = fx_opt.clone();
+        self.keep_cam_once = true;
+        self.loading = true;
+        self.status = match &fx_opt {
+            Some((lbl, _)) => format!("applying variation {lbl} …"),
+            None => format!("reloading default {base_q} …"),
+        };
+        let ws = Workspace::new(&self.game, &self.work);
+        let cache = self.cache_dir();
+        let slot = self.pending.clone();
+        let (gen, latest) = self.next_load();
+        let idx = self.indexes.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = load_query_with_standalone_fx(&ws, &cache, &base_q, lod, &idx, fx_opt.as_ref().map(|(l, f)| (l.as_str(), f)))
+                .map_err(|e| format!("{e:#}"));
             finish_load(&slot, &latest, gen, r);
             ctx.request_repaint();
         });
@@ -9613,6 +9716,124 @@ pub fn index_for(
     Ok((a, ix))
 }
 
+/// Split an optional `#variant=<1-based N>` suffix from a standalone model query.
+fn split_variant(q: &str) -> (&str, Option<usize>) {
+    if let Some((head, tail)) = q.rsplit_once("#variant=") {
+        if let Ok(n) = tail.trim().parse::<usize>() {
+            if n >= 1 {
+                return (head, Some(n - 1));
+            }
+        }
+    }
+    (q, None)
+}
+
+/// Build a [`PartFx`] carrying all 6 wardrobe styling channels (`skins`,
+/// `decorations`, `tint`, `preset` + `preset_colours`, `colour`, `tex_remap`)
+/// for previewing a standalone clothing or accessory variation.
+fn part_fx_from_look_part(p: &sixng_core::pedlook::LookPart) -> PartFx {
+    let skins: Vec<(u64, u64)> = p
+        .skins
+        .iter()
+        .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
+        .collect();
+    let tex_remap: Vec<(u64, u64)> = p
+        .tex_remap
+        .iter()
+        .filter_map(|(a, b)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)))
+        .collect();
+    PartFx {
+        tint: p
+            .tint
+            .as_ref()
+            .and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows)))
+            .filter(|t| t.1[0] != 255),
+        tex_remap,
+        colour: p.colour.map(|c| [c[1], c[2], c[3]]),
+        tag: p.colour_tag,
+        subs: p.preset_colours.clone(),
+        preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()),
+        decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(),
+        skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0),
+        skins,
+        ..Default::default()
+    }
+}
+
+/// Compact `<` / `>` stepper + dropdown for previewing wardrobe variations on a
+/// standalone clothing or accessory drawable right above `"Used by …"`.
+/// Returns `Some(new_pick)` when the user selects a different variation (`None` = Default).
+pub(crate) fn standalone_variant_stepper_ui(
+    ui: &mut egui::Ui,
+    drawable_name: &str,
+    vset: &sixng_core::pedlook::DrawableVariantSet,
+    current: Option<usize>,
+) -> Option<Option<usize>> {
+    let n = vset.variants.len();
+    if n == 0 {
+        return None;
+    }
+    let current = current.filter(|&i| i < n);
+    let mut changed: Option<Option<usize>> = None;
+    let total_slots = n + 1; // 0 = Default, 1..=n = variants[i-1]
+    let cur_slot = current.map_or(0, |i| i + 1);
+    let selected_text = match current {
+        None => format!("Default ({n} outfit variation{})", if n == 1 { "" } else { "s" }),
+        Some(i) => format!("#{}/{n} · {}", i + 1, vset.variants[i].label),
+    };
+    ui.horizontal(|ui| {
+        ui.label("Variation");
+        if ui
+            .small_button("<")
+            .on_hover_text("Previous ped/outfit variation")
+            .clicked()
+        {
+            let prev = if cur_slot == 0 { total_slots - 1 } else { cur_slot - 1 };
+            changed = Some(prev.checked_sub(1));
+        }
+        egui::ComboBox::from_id_salt(("mv_standalone_variant", drawable_name))
+            .width(205.0)
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current.is_none(), "Default (standalone drawable)").clicked() && current.is_some() {
+                    changed = Some(None);
+                }
+                for (i, v) in vset.variants.iter().enumerate() {
+                    let lbl = format!("#{} · {}", i + 1, v.label);
+                    if ui.selectable_label(current == Some(i), lbl).clicked() && current != Some(i) {
+                        changed = Some(Some(i));
+                    }
+                }
+            });
+        if ui
+            .small_button(">")
+            .on_hover_text("Next ped/outfit variation")
+            .clicked()
+        {
+            let next = (cur_slot + 1) % total_slots;
+            changed = Some(next.checked_sub(1));
+        }
+        if current.is_some()
+            && ui
+                .small_button("Reset")
+                .on_hover_text("Return to default standalone drawable")
+                .clicked()
+        {
+            changed = Some(None);
+        }
+    });
+    if let Some(i) = current {
+        let v = &vset.variants[i];
+        ui.weak(format!("Active: {}", v.summary));
+    } else if vset.total_resources > vset.scanned_resources {
+        ui.weak(format!(
+            "Showing {n} unique variations from top {} of {} wardrobes.",
+            vset.scanned_resources, vset.total_resources
+        ));
+    }
+    changed
+}
+
 pub(crate) fn load_query(
     ws: &Workspace,
     cache: &Path,
@@ -9620,9 +9841,21 @@ pub(crate) fn load_query(
     lod: usize,
     idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
 ) -> anyhow::Result<Loaded> {
-    let (q, sel) = split_parts(q);
-    let mut l = load_query_sel(ws, cache, q, sel, lod, idx)?;
-    l.base = q.to_string();
+    load_query_with_standalone_fx(ws, cache, q, lod, idx, None)
+}
+
+fn load_query_with_standalone_fx(
+    ws: &Workspace,
+    cache: &Path,
+    q: &str,
+    lod: usize,
+    idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
+    standalone_fx: Option<(&str, &PartFx)>,
+) -> anyhow::Result<Loaded> {
+    let (q_clean, want_variant) = split_variant(q);
+    let (q_clean, sel) = split_parts(q_clean);
+    let mut l = load_query_sel(ws, cache, q_clean, sel, lod, idx, want_variant, standalone_fx)?;
+    l.base = q_clean.to_string();
     Ok(l)
 }
 
@@ -12433,6 +12666,8 @@ fn load_query_sel(
     sel: Option<Vec<u64>>,
     lod: usize,
     idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
+    want_variant: Option<usize>,
+    standalone_fx: Option<(&str, &PartFx)>,
 ) -> anyhow::Result<Loaded> {
     let (q, finish) = split_finish(q);
     if q.to_lowercase().ends_with(".glb") {
@@ -13035,7 +13270,41 @@ fn load_query_sel(
         .map(|name| export::member_entry(e, name))
         .transpose()?;
     let e = selected.as_ref().unwrap_or(e);
-    let (model, lods, mut info) = export_load(&a, e, cache, lod)?;
+    let resolved_fx: Option<(String, PartFx)> = if let Some((lbl, f)) = standalone_fx {
+        Some((lbl.to_string(), f.clone()))
+    } else if let Some(vi) = want_variant {
+        e.name.as_deref().and_then(|dname| {
+            let vset = sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, dname).ok()?;
+            let v = vset.variants.get(vi)?;
+            Some((v.label.clone(), part_fx_from_look_part(&v.part)))
+        })
+    } else {
+        None
+    };
+    let (model, lods, mut info) = if let Some((lbl, f)) = &resolved_fx {
+        let (mut m, _, lods, mut info) = export_load_shaped(
+            &a,
+            e,
+            cache,
+            lod,
+            &f.skins,
+            (&[], 0),
+            NEUTRAL_BODY,
+            &[],
+            &f.tex_remap,
+            fx_export_tint(f),
+        )?;
+        let _ = colour_part(&mut m, f, &ws.game, cache);
+        if !f.decorations.is_empty() {
+            let _ = bake_garment_decorations(&mut m, &f.decorations, &ws.game);
+        }
+        if let Some(o) = info.as_object_mut() {
+            o.insert("standalone_variant".into(), serde_json::json!(lbl));
+        }
+        (m, lods, info)
+    } else {
+        export_load(&a, e, cache, lod)?
+    };
     let level = lod;
     let lod = lod_index(&lods, level);
     // animals: the fragment is a skeleton with a placeholder plane; add the textured parts
@@ -14882,10 +15151,57 @@ fn export_load_skin(
         .map(|(m, _, lods, info)| (m, lods, info))
 }
 
+/// Deterministic FNV-1a 64-bit cache key for per-variation export overrides
+/// (`skins`, `decorations` + `skin_tone`, `tex_remap`, `ped_tint`).
+/// Returns `None` when all inputs are empty/neutral so default unstyled models
+/// keep using the base cache directory unchanged.
+pub(crate) fn variant_cache_key(
+    skins: &[(u64, u64)],
+    (decorations, skin_tone): (&[u32], u32),
+    tex_remap: &[(u64, u64)],
+    ped_tint: Option<(u32, [u8; 3])>,
+) -> Option<u64> {
+    if skins.is_empty() && decorations.is_empty() && tex_remap.is_empty() && ped_tint.is_none() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&mut h, &(skins.len() as u32).to_le_bytes());
+    for &(a, n) in skins {
+        mix(&mut h, &a.to_le_bytes());
+        mix(&mut h, &n.to_le_bytes());
+    }
+    mix(&mut h, &(decorations.len() as u32).to_le_bytes());
+    for &d in decorations {
+        mix(&mut h, &d.to_le_bytes());
+    }
+    mix(&mut h, &skin_tone.to_le_bytes());
+    mix(&mut h, &(tex_remap.len() as u32).to_le_bytes());
+    for &(old, new) in tex_remap {
+        mix(&mut h, &old.to_le_bytes());
+        mix(&mut h, &new.to_le_bytes());
+    }
+    if let Some((pal, rows)) = ped_tint {
+        mix(&mut h, &[1]);
+        mix(&mut h, &pal.to_le_bytes());
+        mix(&mut h, &rows);
+    } else {
+        mix(&mut h, &[0]);
+    }
+    Some(h)
+}
+
 /// `export_load_skin` with a body shape (`BodyShape`) and optional direct rig
 /// float inputs (e.g. per-head `Mouth_Shapes_*` / `Teeth_Shapes_Male` presets),
 /// per-part texture remaps (`tex_remap`), and optional non-preset 3-row tint.
-/// Shaped exports go to their own folder, so the cached neutral models stay neutral.
+/// Shaped exports go to their own folder, and styled variations go to a
+/// variant-hashed folder (`variant_<hash>`) so switching variations never
+/// collides with or overwrites the cached neutral model or another variation.
 #[allow(clippy::too_many_arguments)]
 fn export_load_shaped(
     a: &sixng_core::game::ArchiveInfo,
@@ -14906,10 +15222,16 @@ fn export_load_shaped(
     let animal_coat = if is_animal { ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
     let shaped_dir = cache.join("shaped");
     let coat_dir = cache.join(format!("coat_{animal_coat}"));
+    let variant_dir = (!shaped && animal_coat == 0)
+        .then(|| variant_cache_key(skins, (decorations, skin_tone), tex_remap, ped_tint))
+        .flatten()
+        .map(|k| cache.join(format!("variant_{k:016x}")));
     let cache = if shaped {
         shaped_dir.as_path()
     } else if animal_coat > 0 {
         coat_dir.as_path()
+    } else if let Some(vd) = &variant_dir {
+        vd.as_path()
     } else {
         cache
     };
@@ -14990,7 +15312,7 @@ fn export_load_shaped(
         png: true,
         dds: false,
         raw: false,
-        force: head || shaped || !skins.is_empty() || !decorations.is_empty() || !tex_remap.is_empty() || ped_tint.is_some() || stale_deco || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
+        force: head || shaped || (variant_dir.is_none() && (!skins.is_empty() || !decorations.is_empty() || !tex_remap.is_empty() || ped_tint.is_some() || stale_deco)) || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
         skip_embedded_textures: false,
         lod: export::LodSelection::Default,
         obj: false,
@@ -15025,14 +15347,16 @@ fn export_load_shaped(
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    if let Some(h) = info.get("head_skin") {
-        let n = h["count"].as_u64().unwrap_or(0) as usize;
-        if n > 0 {
-            *HEAD_SKIN_SEEN.lock().unwrap() = Some((
-                h["index"].as_u64().unwrap_or(0) as usize,
-                n,
-                h["source"].as_str().unwrap_or("").to_string(),
-            ));
+    if head {
+        if let Some(h) = info.get("head_skin") {
+            let n = h["count"].as_u64().unwrap_or(0) as usize;
+            if n > 0 {
+                *HEAD_SKIN_SEEN.lock().unwrap() = Some((
+                    h["index"].as_u64().unwrap_or(0) as usize,
+                    n,
+                    h["source"].as_str().unwrap_or("").to_string(),
+                ));
+            }
         }
     }
     let (mut model, skin2) = glb::load_with_skin2(&lods[lod], cache)?;
@@ -17456,5 +17780,84 @@ mod vehicle_lamp_tests {
         })
         .expect("should pick active lens sub");
         assert_eq!(picked_sub2, 5);
+    }
+
+    #[test]
+    fn variant_cache_key_distinguishes_styling_channels() {
+        assert_eq!(super::variant_cache_key(&[], (&[], 0), &[], None), None);
+        let k_skin_a = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], None).unwrap();
+        let k_skin_b = super::variant_cache_key(&[(0xbbbb, 0)], (&[], 0), &[], None).unwrap();
+        let k_tint = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [0, 0, 0]))).unwrap();
+        let k_tint2 = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [1, 0, 0]))).unwrap();
+        let k_remap = super::variant_cache_key(&[], (&[], 0), &[(0x1111, 0x2222)], None).unwrap();
+        let k_deco = super::variant_cache_key(&[], (&[0x9999], 0), &[], None).unwrap();
+        assert_ne!(k_skin_a, k_skin_b);
+        assert_ne!(k_skin_a, k_tint);
+        assert_ne!(k_tint, k_tint2);
+        assert_ne!(k_skin_a, k_remap);
+        assert_ne!(k_skin_a, k_deco);
+        // Deterministic on repeat calls
+        assert_eq!(k_tint, super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [0, 0, 0]))).unwrap());
+    }
+
+    #[test]
+    fn split_variant_and_stepper_ui_render_headlessly() {
+        assert_eq!(super::split_variant("packs.rpf@1234#variant=2"), ("packs.rpf@1234", Some(1)));
+        assert_eq!(super::split_variant("packs.rpf@1234#variant=0"), ("packs.rpf@1234#variant=0", None));
+        assert_eq!(super::split_variant("packs.rpf@1234"), ("packs.rpf@1234", None));
+
+        let vset = sixng_core::pedlook::DrawableVariantSet {
+            variants: vec![sixng_core::pedlook::DrawableVariant {
+                part: sixng_core::pedlook::LookPart {
+                    slot: "badge".into(),
+                    drawable: "badge_f_000_full".into(),
+                    item: "1".into(),
+                    strands: false,
+                    guid: None,
+                    tint: None,
+                    colour: None,
+                    colour_tag: None,
+                    hair_preset: None,
+                    hair_colour_set: None,
+                    material_map_preset: None,
+                    layer_set: None,
+                    preset_colours: vec![],
+                    preset: None,
+                    tex_remap: vec![],
+                    skins: vec![("aaaa111122223333".into(), "0".into())],
+                    decorations: vec![],
+                    skin_tone: None,
+                    skin_overlays: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    found_by: "test",
+                    category: None,
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    hair_state: None,
+                    skin_from: None,
+                    state_guids: vec![],
+                },
+                users: vec![sixng_core::pedlook::DrawableVariantUser {
+                    ped: "cs_officer".into(),
+                    display: Some("Officer".into()),
+                    named: true,
+                    outfits: vec!["Outfit 1".into()],
+                }],
+                summary: "skin aaaa1111…".into(),
+                label: "Officer (cs_officer) (outfit 1) · skin aaaa1111…".into(),
+            }],
+            scanned_resources: 1,
+            total_resources: 1,
+        };
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
+                assert!(super::standalone_variant_stepper_ui(ui, "badge_f_000_full", &vset, None).is_none());
+                assert!(super::standalone_variant_stepper_ui(ui, "badge_f_000_full", &vset, Some(0)).is_none());
+            });
+        });
+        out.textures_delta.clear();
     }
 }
