@@ -619,14 +619,70 @@ pub fn tag_uv_set(g: &Groom, head: Option<&HeadUvs>, extras: &mut Value) -> Opti
     Some(set)
 }
 
-/// Root UV of every coat strand (blended from its guides).
+/// Root UV of every coat strand, blended from its three guide roots when they
+/// lie within the same UV island (including across UDIM integer tile shifts)
+/// and snapped to the dominant-weight guide across UV island seams so strands
+/// near island boundaries never sample empty/unrelated gaps between islands.
 pub fn coat_uvs(g: &Groom, c: &Coat) -> Vec<[f32; 2]> {
+    const SEAM_THRESHOLD: f32 = 0.15;
+    let dist = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
     c.guides
         .iter()
         .map(|(t, w)| {
             let at = |i: u32| g.root_uv.get(i as usize).copied().unwrap_or([0.0, 0.0]);
-            let (a, b, d) = (at(t[0]), at(t[1]), at(t[2]));
-            [a[0] * w[0] + b[0] * w[1] + d[0] * w[2], a[1] * w[0] + b[1] * w[1] + d[1] * w[2]]
+            let uvs = [at(t[0]), at(t[1]), at(t[2])];
+            let mut max_raw = 0.0f32;
+            for i in 0..3 {
+                if w[i] <= 1e-4 {
+                    continue;
+                }
+                for j in (i + 1)..3 {
+                    if w[j] <= 1e-4 {
+                        continue;
+                    }
+                    max_raw = max_raw.max(dist(uvs[i], uvs[j]));
+                }
+            }
+            if max_raw <= SEAM_THRESHOLD {
+                return [
+                    uvs[0][0] * w[0] + uvs[1][0] * w[1] + uvs[2][0] * w[2],
+                    uvs[0][1] * w[0] + uvs[1][1] * w[1] + uvs[2][1] * w[2],
+                ];
+            }
+            let mut dom = 0usize;
+            if w[1] > w[dom] {
+                dom = 1;
+            }
+            if w[2] > w[dom] {
+                dom = 2;
+            }
+            let anchor = uvs[dom];
+            let aligned = [0, 1, 2].map(|i| {
+                [
+                    uvs[i][0] - (uvs[i][0] - anchor[0]).round(),
+                    uvs[i][1] - (uvs[i][1] - anchor[1]).round(),
+                ]
+            });
+            let mut max_wrapped = 0.0f32;
+            for i in 0..3 {
+                if w[i] <= 1e-4 {
+                    continue;
+                }
+                for j in (i + 1)..3 {
+                    if w[j] <= 1e-4 {
+                        continue;
+                    }
+                    max_wrapped = max_wrapped.max(dist(aligned[i], aligned[j]));
+                }
+            }
+            if max_wrapped <= SEAM_THRESHOLD {
+                [
+                    aligned[0][0] * w[0] + aligned[1][0] * w[1] + aligned[2][0] * w[2],
+                    aligned[0][1] * w[0] + aligned[1][1] * w[1] + aligned[2][1] * w[2],
+                ]
+            } else {
+                anchor
+            }
         })
         .collect()
 }
@@ -3690,5 +3746,94 @@ mod tests {
         // Serializes cleanly to a valid GLB with TRIANGLES + JOINTS_0 + COLOR_0
         let out_glb = ribbons_glb("out_ribbons", vec![rp], &rt_skel, json!({}));
         assert!(out_glb.starts_with(b"glTF"));
+    }
+
+    #[test]
+    fn coat_uvs_handles_interior_udim_and_island_seams() {
+        let g = Groom {
+            strands: 6,
+            points_per_strand: 2,
+            points: Vec::new(),
+            w: Vec::new(),
+            roots: Vec::new(),
+            lengths: Vec::new(),
+            root_uv: vec![
+                // Interior triangle (indices 0, 1, 2)
+                [0.20, 0.30],
+                [0.24, 0.31],
+                [0.22, 0.35],
+                // UDIM-shifted triangle (indices 3, 4, 5): tile 0 vs tile 1
+                [0.02, 0.50],
+                [1.03, 0.51],
+                [1.01, 0.49],
+            ],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.0004,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        let mut g_seam = g.clone();
+        // Add two guides on distinct UV islands (v=0.78 vs v=0.35 -> dist 0.43 > 0.15)
+        g_seam.root_uv.push([0.52, 0.78]); // 6
+        g_seam.root_uv.push([0.52, 0.35]); // 7
+        g_seam.root_uv.push([0.53, 0.77]); // 8
+        g_seam.strands = 9;
+
+        let coat = Coat {
+            points: Vec::new(),
+            normals: Vec::new(),
+            k: 2,
+            stored: 3,
+            guides: vec![
+                // 0: smooth interior blend
+                ([0, 1, 2], [0.5, 0.3, 0.2]),
+                // 1: UDIM-shifted blend aligned modulo 1.0 to dominant corner (index 3)
+                ([3, 4, 5], [0.5, 0.3, 0.2]),
+                // 2: cross-island seam -> must snap to dominant-weight corner (index 6)
+                ([6, 7, 8], [0.45, 0.40, 0.15]),
+                // 3: interior edge with zero-weight distant 3rd corner -> still blends smoothly
+                ([0, 1, 7], [0.6, 0.4, 0.0]),
+            ],
+            variants: vec![0; 4],
+            clumps: Vec::new(),
+        };
+        let uvs = coat_uvs(&g_seam, &coat);
+        assert_eq!(uvs.len(), 4);
+        // Interior blend
+        assert!((uvs[0][0] - (0.20 * 0.5 + 0.24 * 0.3 + 0.22 * 0.2)).abs() < 1e-6);
+        assert!((uvs[0][1] - (0.30 * 0.5 + 0.31 * 0.3 + 0.35 * 0.2)).abs() < 1e-6);
+        // UDIM-aligned blend (aligned to anchor [0.02, 0.50] -> [0.02, 0.50], [0.03, 0.51], [0.01, 0.49])
+        assert!((uvs[1][0] - (0.02 * 0.5 + 0.03 * 0.3 + 0.01 * 0.2)).abs() < 1e-5, "udim u={}", uvs[1][0]);
+        assert!((uvs[1][1] - (0.50 * 0.5 + 0.51 * 0.3 + 0.49 * 0.2)).abs() < 1e-5, "udim v={}", uvs[1][1]);
+        // Cross-island seam snaps to dominant corner [0.52, 0.78] (not interpolated ~0.606)
+        assert!((uvs[2][0] - 0.52).abs() < 1e-6 && (uvs[2][1] - 0.78).abs() < 1e-6, "seam uv={:?}", uvs[2]);
+        // Zero-weight distant 3rd corner does not disrupt smooth 2-guide blend
+        assert!((uvs[3][0] - (0.20 * 0.6 + 0.24 * 0.4)).abs() < 1e-6);
+        assert!((uvs[3][1] - (0.30 * 0.6 + 0.31 * 0.4)).abs() < 1e-6);
     }
 }

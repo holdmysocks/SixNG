@@ -762,6 +762,19 @@ pub struct PartFx {
 
 /// The strand count rule of a piece from its hair LOD preset (a record of the parsed presets) and the first
 /// ramp of its parameter set, whose mean width the game takes: Thickness x its curve at 16 samples.
+/// Fallback per-strand material parameters for garment fur when the game's
+/// strand material tables (`hair_tables.json`) are unavailable (e.g. non-TOC
+/// installs) or do not contain a parameter set for the groom.
+/// Emits camera-facing rough, backlit fur strands (~0.36 mm default width with
+/// tip taper, `lit = 2.0`, `thick = 0.0`) instead of dropping back to wide
+/// flat un-ramped ribbons.
+fn garment_fur_fallback_params(g_width: f32, f: f32) -> [f32; 6] {
+    let base_w = if g_width > 0.0 { g_width.clamp(0.00025, 0.0006) } else { 0.00036 };
+    let f = f.clamp(0.0, 1.0);
+    let taper = if f <= 0.8 { 1.0 } else { (1.0 - (f - 0.8) / 0.2 * 0.85).clamp(0.05, 1.0) };
+    [0.78, 1.0, 0.90, base_w * taper, 2.0, 0.0]
+}
+
 fn strand_lod(lp: &serde_json::Value, ramp: &sixng_core::hairtone::ParamRamp, coat: &sixng_core::groom::Coat) -> Option<glb::StrandLod> {
     let num = |k: &str| lp[k].as_f64().map(|x| x as f32);
     let t = ((0..16).map(|i| (ramp.width * ramp.at(i as f32 / 15.0)[3]).max(1e-6)).sum::<f32>() / 16.0).min(0.0255);
@@ -3011,6 +3024,11 @@ impl ModelView {
                             }
                             blend(s)
                         };
+                        let garment_pf = |_s: usize, f: f32| {
+                            let mut pv = garment_fur_fallback_params(g.width, f);
+                            pv[3] *= share_widen;
+                            pv
+                        };
                         let bytes = match (tones.get(&off), strand_data.as_deref()) {
                             // a character's hair (or clothing-with-fur) with the game's tables:
                             // clothing-with-fur pieces whose colour set is pure white
@@ -3040,18 +3058,26 @@ impl ModelView {
                                     lod = strand_lod(lp_val, &ps[0], &coat);
                                 }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
+                                let params_fn: Option<&dyn Fn(usize, f32) -> [f32; 6]> = if ps.is_some() {
+                                    Some(&pf)
+                                } else if is_garment && garment_surf.is_some() {
+                                    Some(&garment_pf)
+                                } else {
+                                    None
+                                };
                                 let use_garment_albedo = is_garment
                                     && garment_surf.is_some()
                                     && sixng_core::hairexport::is_albedo_tinted_colour_set(cs);
                                 if use_garment_albedo {
                                     let tint_mul = |s: usize| garment_rgb(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8);
-                                    g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), tint_mul(s)), ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
+                                    g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), tint_mul(s)), params_fn, serde_json::json!({}))
                                 } else {
-                                    g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), [255; 3]), ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
+                                    g.coat_glb_ramped(&name, &coat, w, &|s, f| lin8(cs[var(s)].at(f), [255; 3]), params_fn, serde_json::json!({}))
                                 }
                             }
-                            // a clothing-with-fur piece whose asset has a parameter set but no colour set:
-                            // tint directly from the underlying garment albedo with its parameter ramp
+                            // a clothing-with-fur piece whose asset has a parameter set (or falls back
+                            // to rough camera-facing fur parameters when tables are incomplete):
+                            // tint directly from the underlying garment albedo
                             (Some(t), Some(d)) if groom_garment.contains_key(&off) && garment_surf.is_some() => {
                                 let pn = param_of(t);
                                 let ps = pn.and_then(|n| d.param_set(n));
@@ -3062,7 +3088,8 @@ impl ModelView {
                                     lod = strand_lod(lp_val, &ps[0], &coat);
                                 }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
-                                g.coat_glb_ramped(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
+                                let params_fn: &dyn Fn(usize, f32) -> [f32; 6] = if ps.is_some() { &pf } else { &garment_pf };
+                                g.coat_glb_ramped(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, Some(params_fn), serde_json::json!({}))
                             }
                             // a character's hair without them: the appearance preset of each strand's variant
                             (Some(t), _) if !groom_garment.contains_key(&off) => g.coat_glb_with(&name, &coat, w, &|s, f| t.rgb(coat.variants.get(s).copied().unwrap_or(0), f), serde_json::json!({})),
@@ -3084,10 +3111,11 @@ impl ModelView {
                                 let tint_mul = |s: usize| if skin.is_empty() { [255u8; 3] } else { blend(s).map(|m| (m as f32 * g.tint_weight + 255.0 * (1.0 - g.tint_weight) + 0.5) as u8) };
                                 g.coat_glb_ramped(&name, &coat, w, &|s, f| match cs { Some(cs) => lin8(cs[var(s)].at(f), tint_mul(s)), None => { let c = blend(s); [c[0], c[1], c[2], 255] } }, ps.map(|_| &pf as &dyn Fn(usize, f32) -> [f32; 6]), serde_json::json!({}))
                             }
-                            // clothing-with-fur without strand tables (e.g. non-TOC installs):
-                            // still sample the tinted garment texture by root_uv directly
-                            (_, None) if groom_garment.contains_key(&off) && garment_surf.is_some() => {
-                                g.coat_glb_with(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, serde_json::json!({}))
+                            // clothing-with-fur without strand tables or tones (e.g. non-TOC installs):
+                            // sample the tinted garment texture by root_uv and render with camera-facing
+                            // rough-fur fallback parameters instead of wide flat un-ramped ribbons
+                            _ if groom_garment.contains_key(&off) && garment_surf.is_some() => {
+                                g.coat_glb_ramped(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, Some(&garment_pf), serde_json::json!({}))
                             }
                             _ => g.coat_glb(&name, &coat, w, &cols, serde_json::json!({})),
                         };
@@ -16913,5 +16941,27 @@ mod vehicle_lamp_tests {
         assert_eq!(out.joints[0], 10, "merged helper weight (95) must become top shared bone, got {:?}", out.joints);
         assert_eq!(out.weights.iter().map(|&w| w as u32).sum::<u32>(), 255);
         assert!(out.weights[0] > out.weights[1], "weights should be sorted descending: {:?}", out.weights);
+    }
+
+    #[test]
+    fn garment_fur_fallback_params_are_camera_facing_rough_fur() {
+        // Zero groom width -> 0.36 mm default width, camera-facing ramped lighting (lit = 2.0, thick = 0.0)
+        let root = super::garment_fur_fallback_params(0.0, 0.0);
+        assert!((root[0] - 0.78).abs() < 1e-6);
+        assert!((root[1] - 1.0).abs() < 1e-6);
+        assert!((root[2] - 0.90).abs() < 1e-6);
+        assert!((root[3] - 0.00036).abs() < 1e-7);
+        assert!((root[4] - 2.0).abs() < 1e-6);
+        assert!((root[5] - 0.0).abs() < 1e-6);
+        // Tip tapers cleanly below root width while remaining positive
+        let tip = super::garment_fur_fallback_params(0.0, 1.0);
+        assert!(tip[3] < root[3] * 0.25 && tip[3] > 0.0);
+        // Explicit groom width is respected within [0.25 mm, 0.60 mm]
+        let wide = super::garment_fur_fallback_params(0.00055, 0.5);
+        assert!((wide[3] - 0.00055).abs() < 1e-7);
+        let clamped_hi = super::garment_fur_fallback_params(0.005, 0.0);
+        assert!((clamped_hi[3] - 0.0006).abs() < 1e-7);
+        let clamped_lo = super::garment_fur_fallback_params(0.00005, 0.0);
+        assert!((clamped_lo[3] - 0.00025).abs() < 1e-7);
     }
 }
