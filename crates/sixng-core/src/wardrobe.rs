@@ -145,6 +145,17 @@ pub struct Part {
     /// `visorhairalt`: the hair asset worn under that headwear.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub state_guids: Vec<(String, String)>,
+    /// Rig-preset hashes (`PropertyTags` key `0x179c8d5c` / `PROP_RIG_PRESETS`)
+    /// carried by the item's active state (inheriting from its base state when
+    /// the active state is an empty override), e.g. `Layer1_Neckwear` enable
+    /// presets on closed-collar tops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_presets: Vec<String>,
+    /// Auxiliary rig/deform asset GUIDs (`Asset.b70a22c1` key `0x46e1a048`,
+    /// `AssetName`) carried by the item's active state, whose `20e0f6ed`
+    /// `PROP_RIG_PRESETS` entries drive cross-layer accessory shaping rigs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_asset_guids: Vec<String>,
 }
 
 fn mask_of(v: &Value) -> String {
@@ -503,7 +514,67 @@ pub fn variations(m: &Meta, pre: &HashMap<u32, (String, String)>, tu: &TexUsers,
                     }
                 }
             }
-            parts.push(Part { layer, hides, hides_sub, state_guids, item: format!("{:08x}", it[f(0x6512_1749)].as_u64().unwrap_or(0)), category, name: name.map(|p| p.0.clone()), drawable, tex_remap, tags: tg, tint, named, guid, colour, colour_tag, hair_preset, hair_colour_set, material_map_preset, layer_set, strand_colour, preset, state: format!("{want_state:08x}"), skins, decorations, category_hash, candidates: counts });
+            // Collect state-level `PROP_RIG_PRESETS` (`0x179c8d5c`) tags and
+            // auxiliary deform/rig-preset asset GUIDs (`Asset.b70a22c1` key
+            // `0x46e1a048`), inheriting from each chain item's base state when
+            // the requested state entry carries empty `PropertyTags` / `b70a22c1`.
+            let mut rig_presets: Vec<String> = Vec::new();
+            let mut rig_asset_guids: Vec<String> = Vec::new();
+            let prop_tags_key = f(0x3297_830d);
+            let aux_assets_key = f(0xb70a_22c1);
+            let asset_name_key = f(0xc028_5c24);
+            let collect_state_rig = |s: &Value, presets: &mut Vec<String>, guids: &mut Vec<String>| {
+                let pt = s.get("PropertyTags").or_else(|| s.get(&prop_tags_key)).and_then(Value::as_array);
+                if let Some(arr) = pt {
+                    for entry in arr {
+                        if entry["Key"].as_u64() == Some(crate::bodyshape::PROP_RIG_PRESETS as u64) {
+                            for h in entry["Item"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+                                let hex = format!("{:08x}", h as u32);
+                                if !presets.contains(&hex) {
+                                    presets.push(hex);
+                                }
+                            }
+                        }
+                    }
+                }
+                let b7 = s[f(0xe7cb_9e1b)].get(&aux_assets_key).or_else(|| s[f(0xe7cb_9e1b)].get("b70a22c1")).and_then(Value::as_array);
+                if let Some(arr) = b7 {
+                    for entry in arr {
+                        if entry["Key"].as_u64() == Some(0x46e1_a048) {
+                            let item = &entry["Item"];
+                            if let Some(g) = item
+                                .get("AssetName")
+                                .or_else(|| item.get(&asset_name_key))
+                                .and_then(Value::as_str)
+                                .filter(|g| g.chars().any(|ch| ch != '0'))
+                            {
+                                let gl = g.to_ascii_lowercase();
+                                if !guids.contains(&gl) {
+                                    guids.push(gl);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            for c in &chain {
+                let Some(st) = c[f(0xebac_f18c)].as_array() else { continue };
+                let chosen = st.iter().find(|s| s["StateName"].as_u64() == Some(want_state)).or_else(|| st.first());
+                let Some(s) = chosen else { continue };
+                let before_p = rig_presets.len();
+                let before_g = rig_asset_guids.len();
+                collect_state_rig(s, &mut rig_presets, &mut rig_asset_guids);
+                // If the chosen state is an empty override stub, inherit from
+                // the item's base state (`st.first()`, typically `44e21c90`).
+                let pt_empty = s.get("PropertyTags").or_else(|| s.get(&prop_tags_key)).and_then(Value::as_array).is_none_or(Vec::is_empty);
+                let b7_empty = s[f(0xe7cb_9e1b)].get(&aux_assets_key).or_else(|| s[f(0xe7cb_9e1b)].get("b70a22c1")).and_then(Value::as_array).is_none_or(Vec::is_empty);
+                if rig_presets.len() == before_p && rig_asset_guids.len() == before_g && pt_empty && b7_empty {
+                    if let Some(base) = st.first() {
+                        collect_state_rig(base, &mut rig_presets, &mut rig_asset_guids);
+                    }
+                }
+            }
+            parts.push(Part { layer, hides, hides_sub, state_guids, rig_presets, rig_asset_guids, item: format!("{:08x}", it[f(0x6512_1749)].as_u64().unwrap_or(0)), category, name: name.map(|p| p.0.clone()), drawable, tex_remap, tags: tg, tint, named, guid, colour, colour_tag, hair_preset, hair_colour_set, material_map_preset, layer_set, strand_colour, preset, state: format!("{want_state:08x}"), skins, decorations, category_hash, candidates: counts });
         }
         let mut tags = BTreeMap::new();
         tag_words(&v, pre, &mut tags);

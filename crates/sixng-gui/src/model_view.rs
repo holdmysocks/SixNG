@@ -739,6 +739,13 @@ pub struct PartFx {
     /// A shoe with a heel (name token `sh`, `mh` or `hh`; flat ones have
     /// `fh`): the feet are posed into it.
     pub heel: bool,
+    /// Footwear (`slot == "feet"`): used to clamp footwear-sourced cross-layer
+    /// hide masks on non-skin garments to the footwear top rim.
+    pub feet: bool,
+    /// State-level rig-preset hashes (`PropertyTags` key `0x179c8d5c`).
+    pub rig_presets: Vec<u32>,
+    /// Auxiliary rig/deform asset GUIDs (`Asset.b70a22c1` key `0x46e1a048`).
+    pub rig_asset_guids: Vec<u64>,
     /// Heads: the painted hair layers of the outfit's hair items.
     pub under: Vec<UnderPaint>,
     /// The layer the item's vertex regions belong to (upper body skin
@@ -9651,11 +9658,20 @@ fn load_parts(
     // body-shape and garment rigs (`rig_sets.zmt` + `anim.rigdict`);
     // unskinned accessories fall back to following the skin under them (`Wrap`).
     let shape = if fx.is_empty() { NEUTRAL_BODY } else { *BODY_SHAPE.lock().unwrap() };
-    let mouth_teeth = if fx.is_empty() {
+    let extra_controls = if fx.is_empty() {
         Vec::new()
     } else {
+        let game_root = sixng_core::export::game_root(a);
         let names: Vec<&str> = parts.iter().filter_map(|e| e.name.as_deref()).collect();
-        sixng_core::bodyshape::head_mouth_teeth_controls(&sixng_core::export::game_root(a), &names)
+        let mut ctrl = sixng_core::bodyshape::head_mouth_teeth_controls(&game_root, &names);
+        let state_presets: Vec<u32> = parts.iter().filter_map(|e| fx.get(&e.off)).flat_map(|f| f.rig_presets.iter().copied()).collect();
+        let state_guids: Vec<u64> = parts.iter().filter_map(|e| fx.get(&e.off)).flat_map(|f| f.rig_asset_guids.iter().copied()).collect();
+        for (k, v) in sixng_core::bodyshape::outfit_accessory_controls(&game_root, &names, &state_presets, &state_guids) {
+            if !ctrl.iter().any(|(ek, _)| ek == &k) {
+                ctrl.push((k, v));
+            }
+        }
+        ctrl
     };
     let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
     let mut skeletal_fur_skins: HashMap<u64, HashMap<u32, glam::Mat4>> = HashMap::new();
@@ -9667,7 +9683,7 @@ fn load_parts(
         for e in parts {
             let Some(f) = fx.get(&e.off) else { continue };
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &mouth_teeth, &f.tex_remap, fx_export_tint(f));
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f));
             if f.skeletal {
                 if let Ok((m, skin2, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
@@ -9692,28 +9708,31 @@ fn load_parts(
         } else {
             notes.push("Body shape: the skin, head and clothes follow the game's body-shape and garment rigs (rig_sets.zmt + anim.rigdict). Unskinned accessories fall back to following the nearest skin.".to_string());
         }
-    } else if !mouth_teeth.is_empty() {
-        // Neutral body shape, but the character's head/eyes carry per-head
-        // Mouth_Shapes_* / Teeth_Shapes_Male presets: pose teeth/mouth parts
+    } else if !extra_controls.is_empty() {
+        // Neutral body shape, but the outfit carries per-head Mouth_Shapes_* /
+        // Teeth_Shapes_Male presets or cross-layer accessory presets (e.g.
+        // Layer1_Neckwear over closed-collar tops): pose only the affected parts
         // without forcing a full body/garment re-export.
+        let game_root = sixng_core::export::game_root(a);
         for e in parts {
-            let is_teeth = e.name.as_deref().is_some_and(|n| {
-                let l = n.to_ascii_lowercase();
-                l.contains("teeth") || l.contains("mouth") || l.contains("tongue")
-            });
-            if !is_teeth {
+            let dname = e.name.as_deref().unwrap_or("");
+            let l = dname.to_ascii_lowercase();
+            let is_teeth = l.contains("teeth") || l.contains("mouth") || l.contains("tongue");
+            let uses_acc = !is_teeth && sixng_core::bodyshape::drawable_uses_extra_controls(&game_root, dname, &extra_controls);
+            if !is_teeth && !uses_acc {
                 continue;
             }
             let Some(f) = fx.get(&e.off) else { continue };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &mouth_teeth, &f.tex_remap, fx_export_tint(f));
-            if f.skeletal {
-                if let Ok((m, skin2, _, _)) = &mut r {
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f));
+            if let Ok((m, skin2, _, _)) = &mut r {
+                if f.skeletal || (m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty()) {
                     apply_pose(m, skin2);
                 }
             }
             posed.insert(e.off, r);
         }
     }
+    let mut footwear_top_y: Option<f32> = None;
     let wrap = (!field.is_empty()).then(|| Wrap::new(field));
     for e in parts {
         let f = fx.get(&e.off);
@@ -9874,6 +9893,11 @@ fn load_parts(
                         unshaped.insert(mesh0 + i, v);
                     }
                 }
+                if f.is_some_and(|f| f.feet) {
+                    if let Some(top) = m.meshes.iter().flat_map(|me| &me.verts).map(|v| v.pos[1]).filter(|y| y.is_finite()).reduce(f32::max) {
+                        footwear_top_y = Some(footwear_top_y.map_or(top, |cur| cur.max(top)));
+                    }
+                }
                 if f.is_some_and(|f| f.heel) {
                     heel_meshes.push(mesh0..mesh0 + m.meshes.len());
                 }
@@ -9963,17 +9987,20 @@ fn load_parts(
             // Cross-layer hide masks (stream 13 byte 0): only the items shown
             // hide anything; `hides_sub` (3b7601de, keys 1..=3) holds LOD 1..=3
             // overrides while the viewer displays LOD 0, so `hides` applies.
-            let masks: Vec<&str> = if *layer != 0 && *layer != SELF_HIDE_LAYER {
-                fx.iter()
-                    .filter(|(o, _)| *o != off && parts.iter().any(|e| e.off == **o))
-                    .flat_map(|(_, f)| f.hides.iter())
-                    .filter(|h| h.0 == *layer)
-                    .map(|h| h.1.as_str())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let hide: Vec<bool> = (0..256u32).map(|n| n != 0 && masks.iter().any(|k| sixng_core::wardrobe::mask_has(k, n))).collect();
+            // For non-skin garments (`!is_skin`), gate footwear-sourced masks
+            // (`other.feet`) to vertices at or below `footwear_top_y` so
+            // alternate-cut trousers whose boot-cull region extends above the
+            // boot shaft do not leave a floating knee-to-boot gap.
+            let mut masks_unclamped: Vec<&str> = Vec::new();
+            let mut masks_feet: Vec<&str> = Vec::new();
+            if *layer != 0 && *layer != SELF_HIDE_LAYER {
+                for (_o, f) in fx.iter().filter(|(o, _)| *o != off && parts.iter().any(|e| e.off == **o)) {
+                    let dst = if !is_skin && f.feet { &mut masks_feet } else { &mut masks_unclamped };
+                    dst.extend(f.hides.iter().filter(|h| h.0 == *layer).map(|h| h.1.as_str()));
+                }
+            }
+            let hide: Vec<bool> = (0..256u32).map(|n| n != 0 && masks_unclamped.iter().any(|k| sixng_core::wardrobe::mask_has(k, n))).collect();
+            let hide_feet: Vec<bool> = (0..256u32).map(|n| n != 0 && masks_feet.iter().any(|k| sixng_core::wardrobe::mask_has(k, n))).collect();
             // Self-cull mask (stream 13 byte 1 / `region2`): key `0x275822c4`
             // (`joaat("self")`) from this part's OWN `hides` list only.
             let masks2: Vec<&str> = fx
@@ -9988,7 +10015,13 @@ fn load_parts(
                 let Some(me) = m.meshes.get_mut(i) else { continue };
                 let before = me.indices.len() / 3;
                 let r2 = std::mem::take(&mut me.region2);
-                let gone = |i: u32| hide[me.verts[i as usize].zone[3] as usize] || r2.get(i as usize).is_some_and(|&r| hide2[r as usize]);
+                let gone = |i: u32| {
+                    let v = &me.verts[i as usize];
+                    let reg = v.zone[3] as usize;
+                    hide[reg]
+                        || (hide_feet[reg] && footwear_top_y.is_none_or(|top| v.pos[1] <= top))
+                        || r2.get(i as usize).is_some_and(|&r| hide2[r as usize])
+                };
                 me.indices = me.indices.chunks_exact(3).filter(|t| !t.iter().all(|&i| gone(i))).flatten().copied().collect();
                 me.region2 = r2;
                 *(if is_skin { &mut skin_hidden } else { &mut cloth_hidden }) += before - me.indices.len() / 3;
@@ -12377,7 +12410,7 @@ fn load_query_sel(
         match sixng_core::pedlook::look(&ws.game, &a, &ix, prefix) {
             Ok(look) => {
                 let k = want_look.unwrap_or(0).min(look.outfits.len().saturating_sub(1));
-                let by_name = sixng_core::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
+                let by_name = sixng_core::outfit::dedupe_lod0(&a, ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
                     let n = e.name.as_ref()?.to_ascii_lowercase();
                     let in_outfits = look.outfits.iter().any(|o| o.parts.iter().any(|p| p.drawable == n));
                     let in_alt_head = look.other_variations.iter().any(|o| {
@@ -12397,7 +12430,7 @@ fn load_query_sel(
                 let by_name = {
                     let mut b = by_name;
                     if !swap.is_empty() {
-                        b.extend(sixng_core::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
+                        b.extend(sixng_core::outfit::dedupe_lod0(&a, ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
                             let n = e.name.as_ref()?.to_ascii_lowercase();
                             swap.values().any(|t| *t == n).then_some((n, e))
                         })));
@@ -12448,8 +12481,10 @@ fn load_query_sel(
                         }
                         let drawable = if oi == k { swap.get(&p.drawable).unwrap_or(&p.drawable) } else { &p.drawable };
                         let Some(e) = by_name.get(drawable) else { continue };
-                        match opts.iter_mut().find(|x| x.off == e.off) {
+                        match opts.iter_mut().find(|x| x.off == e.off || x.name.eq_ignore_ascii_case(drawable)) {
                             Some(x) => {
+                                x.off = e.off;
+                                x.id = e.id.clone();
                                 x.group = p.slot.clone();
                                 x.default |= oi == k;
                             }
@@ -12502,7 +12537,7 @@ fn load_query_sel(
                                 .iter()
                                 .filter_map(|(a, b)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)))
                                 .collect();
-                            fx.insert(e.off, PartFx { tint: p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows))).filter(|t| t.1[0] != 255), tex_remap, has_fur: false, colour: p.colour.map(|c| [c[1], c[2], c[3]]), tag: p.colour_tag, subs: p.preset_colours.clone(), preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()), head: p.slot == "head", body, insert: sixng_core::pedlook::is_skin_insert(&p.slot), skeletal: body || matches!(p.slot.as_str(), "head" | "eyes" | "teeth" | "teeth accessory"), covers: matches!(p.slot.as_str(), "top" | "outer" | "bottom" | "full" | "feet" | "gloves"), layer: match p.slot.as_str() { "outer" => 2, "top" | "bottom" | "full" => 1, _ => 0 }, heel: p.slot == "feet" && p.drawable.split('_').any(|t| matches!(t, "sh" | "mh" | "hh")), region_layer: p.layer.as_deref().and_then(|l| u32::from_str_radix(l, 16).ok()).unwrap_or(match p.slot.as_str() { "body upper" => 0xb4d9_d470, "body lower" => 0xe062_2b84, _ => 0 }), hides: p.hides.iter().filter_map(|(l, m)| Some((u32::from_str_radix(l, 16).ok()?, m.clone()))).collect(), hides_sub: p.hides_sub.iter().filter_map(|(l, k, m)| Some((u32::from_str_radix(l, 16).ok()?, *k, m.clone()))).collect(), under: Vec::new(), decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(), skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0), skin_zone, skin_overlays, skins: part_skins });
+                            fx.insert(e.off, PartFx { tint: p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t.rows))).filter(|t| t.1[0] != 255), tex_remap, has_fur: false, colour: p.colour.map(|c| [c[1], c[2], c[3]]), tag: p.colour_tag, subs: p.preset_colours.clone(), preset: p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()), head: p.slot == "head", body, insert: sixng_core::pedlook::is_skin_insert(&p.slot), skeletal: body || matches!(p.slot.as_str(), "head" | "eyes" | "teeth" | "teeth accessory"), covers: matches!(p.slot.as_str(), "top" | "outer" | "bottom" | "full" | "feet" | "gloves"), layer: match p.slot.as_str() { "outer" => 2, "top" | "bottom" | "full" => 1, _ => 0 }, heel: p.slot == "feet" && p.drawable.split('_').any(|t| matches!(t, "sh" | "mh" | "hh")), feet: p.slot == "feet", rig_presets: p.rig_presets.iter().filter_map(|s| u32::from_str_radix(s, 16).ok()).collect(), rig_asset_guids: p.rig_asset_guids.iter().filter_map(|s| u64::from_str_radix(s, 16).ok()).collect(), region_layer: p.layer.as_deref().and_then(|l| u32::from_str_radix(l, 16).ok()).unwrap_or(match p.slot.as_str() { "body upper" => 0xb4d9_d470, "body lower" => 0xe062_2b84, _ => 0 }), hides: p.hides.iter().filter_map(|(l, m)| Some((u32::from_str_radix(l, 16).ok()?, m.clone()))).collect(), hides_sub: p.hides_sub.iter().filter_map(|(l, k, m)| Some((u32::from_str_radix(l, 16).ok()?, *k, m.clone()))).collect(), under: Vec::new(), decorations: p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(), skin_tone: p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0), skin_zone, skin_overlays, skins: part_skins });
                         }
                     }
                 }

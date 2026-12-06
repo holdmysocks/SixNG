@@ -559,6 +559,12 @@ pub struct PartLayer {
     pub garment: bool,
     /// Layers this part's hide masks name.
     pub hides: Vec<String>,
+    /// Cross-layer hide masks contributed specifically by worn footwear
+    /// (`slot == "feet"`) onto this non-skin garment; gated by the footwear
+    /// top height in `outfit::cull_footwear_masks` so alternate-cut trousers
+    /// are not over-culled above the boot shaft.
+    #[serde(default)]
+    pub feet_masks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4097,6 +4103,18 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
     }
 }
 
+/// Whether `ExportOptions::part_skins` should inject/replace the albedo texture
+/// on `shader_hash` of `drawable_name`: always when the shader has no stored
+/// albedo, and also on ped eye drawables (`*_eyes*`) using `ped_standard_eye*`
+/// shaders, whose drawables bind a default iris texture that per-ped wardrobe
+/// eye items override.
+pub(crate) fn should_apply_part_skin(drawable_name: &str, shader_hash: &str, has_albedo: bool) -> bool {
+    if !has_albedo {
+        return true;
+    }
+    drawable_name.to_ascii_lowercase().contains("_eyes") && crate::skinspec::is_eye_shader(shader_hash)
+}
+
 /// Ped heads bind no textures: add the face (albedo and normal map) chosen
 /// by `headskin` to their texture-less shaders, with the choice record for
 /// model.json. None when not a head.
@@ -4262,7 +4280,8 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             }
             return None;
         }
-        if let (Some(&(alb, nrm)), true) = (list.iter().find(|s| set.get(s.0).is_some()), shaders.iter().any(|s| !has_albedo(s))) {
+        let can_apply_skin = |s: &crate::drawable::Shader| should_apply_part_skin(name, &s.name_hash, has_albedo(s));
+        if let (Some(&(alb, nrm)), true) = (list.iter().find(|s| set.get(s.0).is_some()), shaders.iter().any(can_apply_skin)) {
             // Body items list their colour texture twice, the first time
             // without a normal map: take the normal from the entry that has one.
             let nrm = list.iter().find(|s| s.0 == alb && s.1 != 0 && set.get(s.1).is_some()).map_or(nrm, |s| s.1);
@@ -4288,7 +4307,7 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                 .iter()
                 .map(|s| {
                     let mut s = s.clone();
-                    if !has_albedo(&s) {
+                    if can_apply_skin(&s) {
                         s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
                         s.textures.push(tex(ALBEDO_PARAMS[0], alb));
                         // the item's normal map over the mesh's: the mesh binds a smooth
@@ -4658,24 +4677,35 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
                     }
                 }
             }
-            if !rigs.is_empty() {
+            let has_garment_helpers = skeleton.iter().any(|b| b.parent.is_none() && b.parent_hash.is_some());
+            let mut garment_rigs_loaded = if !child {
+                crate::bodyshape::garment_rigs_for_skeleton(&root, dname, skeleton).ok().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let garment_uses_inputs = garment_rigs_loaded.iter().any(|(_, r)| r.inputs.keys().any(|h| inputs.contains_key(h)));
+            let run_garment_chain = !child && ((body_ran && (has_garment_helpers || !garment_rigs_loaded.is_empty())) || garment_uses_inputs);
+            if !rigs.is_empty() || run_garment_chain {
                 match crate::bodyshape::pose_chain(&p.bones, &rigs, &inputs) {
                     Some(posed) => {
                         j.iter_mut().zip(&posed.matrices).for_each(|(j, m)| j.pose = Some(*m));
-                        if body_ran && skeleton.iter().any(|b| b.parent.is_none() && b.parent_hash.is_some()) {
-                            match crate::bodyshape::garment_rigs_for(&root, dname) {
-                                Ok(rigs) if !rigs.is_empty() => {
-                                    let refs: Vec<&crate::bodyshape::Rig> = rigs.iter().map(|(_, r)| *r).collect();
-                                    garment = posed.garment_chain(&refs, &inputs, skeleton);
-                                    out.garment_rigs = rigs.into_iter().map(|(p, _)| p).collect();
+                        if run_garment_chain {
+                            if !garment_rigs_loaded.is_empty() {
+                                let refs: Vec<&crate::bodyshape::Rig> = garment_rigs_loaded.iter().map(|(_, r)| *r).collect();
+                                let (shared_mats, own_mats) = posed.garment_chain_full(&p.bones, &refs, &inputs, skeleton);
+                                if let Some(sm) = shared_mats {
+                                    j.iter_mut().zip(&sm).for_each(|(j, m)| j.pose = Some(*m));
                                 }
-                                _ => match crate::bodyshape::get_garment(&root, female) {
+                                garment = own_mats;
+                                out.garment_rigs = garment_rigs_loaded.drain(..).map(|(p, _)| p).collect();
+                            } else if has_garment_helpers {
+                                match crate::bodyshape::get_garment(&root, female) {
                                     Ok(g) => {
                                         garment = posed.garment_chain(&[g], &inputs, skeleton);
                                         out.garment_rigs.push(crate::bodyshape::garment_rig_path(female).to_string());
                                     }
                                     Err(err) => item.warnings.push(format!("body shape: {err}; clothing helper bones follow the body rigidly")),
-                                },
+                                }
                             }
                         }
                     }
@@ -7567,5 +7597,19 @@ mod dictionary_tests {
         assert_eq!(u32::from_le_bytes(bytes[128..132].try_into().unwrap()), 28);
         assert_eq!(&bytes[148..], &gfx[..]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_apply_part_skin_overrides_eye_shader_only() {
+        let eye_sh = crate::skinspec::EYE_SHADERS[0];
+        let cap_sh = crate::skinspec::EYE_CAP_SHADERS[0];
+        // Missing albedo always accepts part_skins
+        assert!(should_apply_part_skin("head_mr1_000_full", "some_shader", false));
+        // Existing albedo on non-eye parts is preserved
+        assert!(!should_apply_part_skin("head_mr1_000_full", eye_sh, true));
+        // Existing default iris on `*_eyes*` with eye shader is overridden by wardrobe part_skins
+        assert!(should_apply_part_skin("head_mr1_000_eyes_full", eye_sh, true));
+        // Cornea / tear-meniscus shader on `*_eyes*` is NOT overridden
+        assert!(!should_apply_part_skin("head_mr1_000_eyes_full", cap_sh, true));
     }
 }

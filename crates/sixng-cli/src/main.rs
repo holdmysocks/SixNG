@@ -2580,7 +2580,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             look_outfit = o.parts.clone();
                             look_preset = Some((o.body_shape.clone(), o.body_preset_items.clone()));
                             let ps = &o.parts;
-                            let mut by_name = sixng_core::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
+                            let mut by_name = sixng_core::outfit::dedupe_lod0(&a, ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
                                 let n = e.name.as_ref()?.to_ascii_lowercase();
                                 ps.iter().any(|p| !p.strands && p.drawable == n).then_some((n, e))
                             }));
@@ -2614,7 +2614,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     let off = match opts.iter().find(|o| re.is_match(&o.name)) {
                         Some(o) => o.off,
                         None => {
-                            let any = sixng_core::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
+                            let any = sixng_core::outfit::dedupe_lod0(&a, ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
                                 let n = e.name.as_ref()?.to_ascii_lowercase();
                                 re.is_match(&n).then_some((n, e))
                             }));
@@ -2719,12 +2719,12 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         let insert = sixng_core::pedlook::is_skin_insert(&p.slot);
                         let garment = !insert && !matches!(p.slot.as_str(), "body upper" | "body lower" | "head" | "eyes" | "teeth");
                         let hides = p.hides.iter().filter(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER).map(|h| h.0.clone()).collect();
-                        layers.insert(twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), sixng_core::export::PartLayer { layer: layer.clone(), insert, garment, hides });
+                        layers.insert(twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), sixng_core::export::PartLayer { layer: layer.clone(), insert, garment, hides, feet_masks: Vec::new() });
                     }
                 }
                 hide_parts = all;
                 hide_twins = twins.clone();
-                let twin_of = sixng_core::outfit::dedupe(ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
+                let twin_of = sixng_core::outfit::dedupe_lod0(&a, ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
                     let n = e.name.as_ref()?.to_ascii_lowercase();
                     twins.values().any(|t| *t == n).then_some((n, e))
                 }));
@@ -2921,6 +2921,16 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
             }
             eo.part_layers = layers;
+            if !animal && !hide_parts.is_empty() {
+                let dnames: Vec<&str> = sel.iter().filter_map(|e| e.name.as_deref()).collect();
+                let state_presets: Vec<u32> = hide_parts.iter().flat_map(|p| p.rig_presets.iter()).filter_map(|s| u32::from_str_radix(s, 16).ok()).collect();
+                let state_guids: Vec<u64> = hide_parts.iter().flat_map(|p| p.rig_asset_guids.iter()).filter_map(|s| u64::from_str_radix(s, 16).ok()).collect();
+                for (k, v) in sixng_core::bodyshape::outfit_accessory_controls(&ws.game, &dnames, &state_presets, &state_guids) {
+                    if !eo.body_shape.iter().any(|(ek, _)| ek == &k) {
+                        eo.body_shape.push((k, v));
+                    }
+                }
+            }
             for t in tint {
                 let (name, pal, rows) = sixng_core::pedtint::parse_spec(t).map_err(|e| anyhow!(e))?;
                 eo.ped_tints.insert(name, (pal, rows));
@@ -2995,10 +3005,22 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let mut baked_skin_by_hash_rage = std::collections::HashMap::new();
             for (li, &lod_level) in target_lods.iter().enumerate() {
                 let mut hidden_lod: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = Default::default();
+                for pl in eo.part_layers.values_mut() {
+                    pl.feet_masks.clear();
+                }
                 for (i, p) in hide_parts.iter().enumerate() {
-                    let (own, self_m) = sixng_core::pedlook::hidden_masks_for_lod(&hide_parts, i, lod_level);
+                    let (mut own, feet_m, self_m) = sixng_core::pedlook::hidden_masks_for_lod_split(&hide_parts, i, lod_level);
+                    let key = hide_twins.get(&p.drawable).unwrap_or(&p.drawable).clone();
+                    let is_garment = eo.part_layers.get(&key).is_some_and(|pl| pl.garment);
+                    if is_garment && !feet_m.is_empty() {
+                        if let Some(pl) = eo.part_layers.get_mut(&key) {
+                            pl.feet_masks = feet_m;
+                        }
+                    } else {
+                        own.extend(feet_m);
+                    }
                     if !own.is_empty() || !self_m.is_empty() {
-                        hidden_lod.insert(hide_twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), (own, self_m));
+                        hidden_lod.insert(key, (own, self_m));
                     }
                 }
                 eo.part_hidden = hidden_lod;

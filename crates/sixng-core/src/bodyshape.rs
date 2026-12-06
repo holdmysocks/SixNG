@@ -205,6 +205,7 @@ impl Rig {
                         }
                     }
                 }
+                3 => r.p(c.reg, &[floats.get(&c.hash).copied().unwrap_or(0.0)]),
                 4 => r.p(c.reg, &[controls.get(&c.hash).map_or(0.0, |v| v[0])]),
                 5 => r.p(c.reg, &[controls.get(&c.hash).map_or(0.0, |v| v[1])]),
                 _ => {}
@@ -859,46 +860,66 @@ fn pso_field_hash<'a>(v: &'a serde_json::Value, hash: u32) -> Option<&'a serde_j
         .or_else(|| v.get(format!("{hash:08x}")))
 }
 
-/// Map entries (struct 00000100) whose item is a preset (struct 890b5009):
-/// collects both high-level slider `Values` and direct float rig inputs (`f8586c9e`).
+/// Map entries (`00000100` `Key`/`Item`, lowercase `key`/`value` PSO maps, or
+/// standalone `890b5009` structs carrying self-hash `f49f3525`) whose item is a
+/// preset (struct `890b5009`): collects both high-level slider `Values` and
+/// direct float rig inputs (`f8586c9e`).
 fn preset_items_into(
     v: &serde_json::Value,
     controls: &mut HashMap<u32, Vec<(u32, f32)>>,
     rig_floats: &mut HashMap<u32, Vec<(u32, f32)>>,
 ) {
+    let record_preset = |k: u32,
+                         it: &serde_json::Value,
+                         controls: &mut HashMap<u32, Vec<(u32, f32)>>,
+                         rig_floats: &mut HashMap<u32, Vec<(u32, f32)>>| {
+        let vals = pso_field(it, "Values")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| Some((pso_field(x, "Name")?.as_u64()? as u32, pso_field(x, "Value")?.as_f64()? as f32)))
+            .collect();
+        controls.entry(k).or_insert(vals);
+        let rfs: Vec<(u32, f32)> = pso_field_hash(it, FIELD_RIG_INPUTS)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                let ty = pso_field(x, "Type")
+                    .or_else(|| pso_field_hash(x, FIELD_RIG_INPUT_TYPE))?
+                    .as_u64()? as u32;
+                if ty != RIG_INPUT_TYPE_FLOAT {
+                    return None;
+                }
+                let n = pso_field(x, "Name")?.as_u64()? as u32;
+                let val_v = pso_field(x, "Value")?;
+                let f = val_v
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(serde_json::Value::as_f64)
+                    .or_else(|| val_v.as_f64())? as f32;
+                f.is_finite().then_some((n, f))
+            })
+            .collect();
+        rig_floats.entry(k).or_insert(rfs);
+    };
     match v {
         serde_json::Value::Object(o) => {
             if let Some(it) = pso_field(v, "Item") {
                 if v["_struct"] == "00000100" && it["_struct"] == "890b5009" {
                     if let Some(k) = pso_field(v, "Key").and_then(serde_json::Value::as_u64) {
-                        let vals = pso_field(it, "Values")
-                            .and_then(serde_json::Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|x| Some((pso_field(x, "Name")?.as_u64()? as u32, pso_field(x, "Value")?.as_f64()? as f32)))
-                            .collect();
-                        controls.entry(k as u32).or_insert(vals);
-                        let rfs: Vec<(u32, f32)> = pso_field_hash(it, FIELD_RIG_INPUTS)
-                            .and_then(serde_json::Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|x| {
-                                let ty = pso_field_hash(x, FIELD_RIG_INPUT_TYPE)?.as_u64()? as u32;
-                                if ty != RIG_INPUT_TYPE_FLOAT {
-                                    return None;
-                                }
-                                let n = pso_field(x, "Name")?.as_u64()? as u32;
-                                let val_v = pso_field(x, "Value")?;
-                                let f = val_v
-                                    .as_array()
-                                    .and_then(|a| a.first())
-                                    .and_then(serde_json::Value::as_f64)
-                                    .or_else(|| val_v.as_f64())? as f32;
-                                f.is_finite().then_some((n, f))
-                            })
-                            .collect();
-                        rig_floats.entry(k as u32).or_insert(rfs);
+                        record_preset(k as u32, it, controls, rig_floats);
                     }
+                }
+            } else if let Some(it) = v.get("value") {
+                if it["_struct"] == "890b5009" {
+                    if let Some(k) = v.get("key").and_then(serde_json::Value::as_u64) {
+                        record_preset(k as u32, it, controls, rig_floats);
+                    }
+                }
+            } else if v["_struct"] == "890b5009" {
+                if let Some(k) = pso_field_hash(v, 0xf49f_3525).and_then(serde_json::Value::as_u64) {
+                    record_preset(k as u32, v, controls, rig_floats);
                 }
             }
             o.values().for_each(|x| preset_items_into(x, controls, rig_floats));
@@ -906,6 +927,29 @@ fn preset_items_into(
         serde_json::Value::Array(a) => a.iter().for_each(|x| preset_items_into(x, controls, rig_floats)),
         _ => {}
     }
+}
+
+/// Resolve direct `("rig:<8-hex>", value)` float inputs from `anim.rpf`'s
+/// `890b5009` preset table for a list of preset hashes (later items win).
+pub fn rig_floats_for_presets(game_root: &Path, preset_hashes: &[u32]) -> Vec<(String, f32)> {
+    if preset_hashes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(rig_floats) = preset_rig_floats_table(game_root) else { return Vec::new() };
+    let mut resolved: BTreeMap<u32, f32> = BTreeMap::new();
+    for pid in preset_hashes {
+        let Some(entries) = rig_floats.get(pid) else { continue };
+        for &(h, v) in entries {
+            if v.is_finite() {
+                resolved.insert(h, v);
+            }
+        }
+    }
+    resolved
+        .into_iter()
+        .filter(|&(_, v)| v != 0.0)
+        .map(|(h, v)| (format!("rig:{h:08x}"), v))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1166,6 +1210,119 @@ impl Posed {
         self.garment_chain(&[rig], &HashMap::new(), own)
     }
 
+    /// Pose clothing or accessory helper bones AND any shared-skeleton bones
+    /// written by the garment/accessory rig chain (e.g. `MH_Necklace_*` driven
+    /// by `Layer1_Neckwear_Accessory_Shapes_*`).
+    ///
+    /// Returns `(updated_shared_matrices, own_matrices)`: `updated_shared_matrices`
+    /// is `Some` when any rig modified a shared-skeleton bone in `bones`, and
+    /// `own_matrices` gives each `own` bone's posed model-space matrix when
+    /// moved by a rig or an `own`/shared ancestor.
+    pub fn garment_chain_full(
+        &self,
+        bones: &[Bone],
+        rigs: &[&Rig],
+        inputs: &HashMap<u32, f32>,
+        own: &[Bone],
+    ) -> (Option<Vec<[f32; 16]>>, Vec<Option<[f32; 16]>>) {
+        if rigs.is_empty() || (own.is_empty() && bones.is_empty()) {
+            return (None, vec![None; own.len()]);
+        }
+        let stored = |b: &Bone| -> Trs { (b.translation, b.rotation, b.scale) };
+        let own_hashes: Vec<u32> = own.iter().map(|b| joaat(&b.name)).collect();
+        let own_by_hash: HashMap<u32, usize> = own_hashes.iter().enumerate().map(|(i, &h)| (h, i)).collect();
+        let mut locals: HashMap<u32, Trs> = self.by_hash.iter().map(|(&h, &i)| (h, self.locals[i])).collect();
+        for (i, b) in own.iter().enumerate() {
+            locals.entry(own_hashes[i]).or_insert_with(|| stored(b));
+        }
+        let mut shared_locals = self.locals.clone();
+        let mut shared_touched = vec![false; bones.len()];
+        let mut touched = vec![false; own.len()];
+        for rig in rigs {
+            let outs = rig.run(&locals, inputs);
+            for (c, v) in outs {
+                if let Some(&k) = own_by_hash.get(&c.hash) {
+                    let cur = locals.entry(c.hash).or_insert_with(|| stored(&own[k]));
+                    if apply(cur, &c, &v) {
+                        touched[k] = true;
+                    }
+                } else if let Some(&bi) = self.by_hash.get(&c.hash) {
+                    if bi < shared_locals.len() && apply(&mut shared_locals[bi], &c, &v) {
+                        shared_touched[bi] = true;
+                    }
+                    if bi < shared_locals.len() {
+                        locals.insert(c.hash, shared_locals[bi]);
+                    }
+                } else if let Some(cur) = locals.get_mut(&c.hash) {
+                    // intermediate virtual/surface bone read by later rigs in the chain
+                    apply(cur, &c, &v);
+                } else {
+                    let mut cur = ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+                    apply(&mut cur, &c, &v);
+                    locals.insert(c.hash, cur);
+                }
+            }
+        }
+        let any_shared = shared_touched.iter().any(|&x| x);
+        let (shared_matrices, shared_model_owned) = if any_shared && bones.len() == self.locals.len() {
+            if let Some(binds) = bones.iter().map(|b| b.bind_matrix).collect::<Option<Vec<[f32; 16]>>>() {
+                let bm_head = self.by_hash.get(&joaat("BM_Head")).copied();
+                let mut parent: Vec<Option<usize>> = bones.iter().map(|b| b.parent.map(|p| p as usize)).collect();
+                let mut attached: HashMap<usize, Trs> = HashMap::new();
+                if let Some(h) = bm_head {
+                    for i in ["FB_Earring_L_Root", "FB_Earring_R_Root"].iter().filter_map(|n| self.by_hash.get(&joaat(n)).copied()) {
+                        if h < i && parent[i] == bones[h].parent.map(|p| p as usize) {
+                            parent[i] = Some(h);
+                            attached.insert(i, to_trs(&mul(&affine_inverse(&binds[h]), &binds[i])));
+                        }
+                    }
+                }
+                let mut out = self.matrices.clone();
+                let mut model: Vec<Trs> = binds.iter().map(to_trs).collect();
+                for i in 0..bones.len() {
+                    model[i] = match parent[i] {
+                        Some(p) if p < i => compose(model[p], attached.get(&i).copied().unwrap_or(shared_locals[i])),
+                        Some(_) => continue,
+                        None => shared_locals[i],
+                    };
+                    if shared_touched[i] || parent[i].is_some_and(|p| p < i && out[p] != self.matrices[p]) {
+                        out[i] = from_trs(model[i].0, model[i].1, model[i].2);
+                    }
+                }
+                (Some(out), Some(model))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let parent_models: &[Trs] = shared_model_owned.as_deref().unwrap_or(&self.model);
+        let mut own_model: Vec<Option<Trs>> = vec![None; own.len()];
+        let mut moved = vec![false; own.len()];
+        for (k, b) in own.iter().enumerate() {
+            let local = locals.get(&own_hashes[k]).copied().unwrap_or_else(|| stored(b));
+            let (parent_model, parent_moved) = match b.parent.map(|p| p as usize) {
+                None => match b.parent_hash.and_then(|h| self.by_hash.get(&h).copied()) {
+                    Some(pi) => (parent_models[pi], false),
+                    None => continue,
+                },
+                Some(p) if p < k => match own_model[p] {
+                    Some(pm) => (pm, moved[p]),
+                    None => continue,
+                },
+                Some(_) => continue,
+            };
+            own_model[k] = Some(compose(parent_model, local));
+            moved[k] = touched[k] || parent_moved;
+        }
+        let own_out = own_model
+            .into_iter()
+            .zip(moved)
+            .map(|(m, mv)| m.filter(|_| mv).map(|(t, q, s)| from_trs(t, q, s)))
+            .collect();
+        (shared_matrices, own_out)
+    }
+
     /// Pose clothing or accessory helper bones through a priority-ordered chain
     /// of garment rigs (`GarmentSurface*` -> `Garment_Shapes*` /
     /// `Accessory_Shapes*`): each rig reads the current bone locals (starting
@@ -1180,55 +1337,7 @@ impl Posed {
         if rigs.is_empty() || own.is_empty() {
             return vec![None; own.len()];
         }
-        let stored = |b: &Bone| -> Trs { (b.translation, b.rotation, b.scale) };
-        let own_hashes: Vec<u32> = own.iter().map(|b| joaat(&b.name)).collect();
-        let own_by_hash: HashMap<u32, usize> = own_hashes.iter().enumerate().map(|(i, &h)| (h, i)).collect();
-        let mut locals: HashMap<u32, Trs> = self.by_hash.iter().map(|(&h, &i)| (h, self.locals[i])).collect();
-        for (i, b) in own.iter().enumerate() {
-            locals.entry(own_hashes[i]).or_insert_with(|| stored(b));
-        }
-        let mut touched = vec![false; own.len()];
-        for rig in rigs {
-            let outs = rig.run(&locals, inputs);
-            for (c, v) in outs {
-                if let Some(&k) = own_by_hash.get(&c.hash) {
-                    let cur = locals.entry(c.hash).or_insert_with(|| stored(&own[k]));
-                    if apply(cur, &c, &v) {
-                        touched[k] = true;
-                    }
-                } else if let Some(cur) = locals.get_mut(&c.hash) {
-                    // intermediate virtual/surface bone read by later rigs in the chain
-                    apply(cur, &c, &v);
-                } else {
-                    let mut cur = ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
-                    apply(&mut cur, &c, &v);
-                    locals.insert(c.hash, cur);
-                }
-            }
-        }
-        let mut own_model: Vec<Option<Trs>> = vec![None; own.len()];
-        let mut moved = vec![false; own.len()];
-        for (k, b) in own.iter().enumerate() {
-            let local = locals.get(&own_hashes[k]).copied().unwrap_or_else(|| stored(b));
-            let (parent_model, parent_moved) = match b.parent.map(|p| p as usize) {
-                None => match b.parent_hash.and_then(|h| self.by_hash.get(&h).copied()) {
-                    Some(pi) => (self.model[pi], false),
-                    None => continue,
-                },
-                Some(p) if p < k => match own_model[p] {
-                    Some(pm) => (pm, moved[p]),
-                    None => continue,
-                },
-                Some(_) => continue,
-            };
-            own_model[k] = Some(compose(parent_model, local));
-            moved[k] = touched[k] || parent_moved;
-        }
-        own_model
-            .into_iter()
-            .zip(moved)
-            .map(|(m, mv)| m.filter(|_| mv).map(|(t, q, s)| from_trs(t, q, s)))
-            .collect()
+        self.garment_chain_full(&[], rigs, inputs, own).1
     }
 }
 
@@ -1609,7 +1718,7 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
                 continue;
             }
             if e.group == "identity" {
-                if e.rig.contains("Body_Shapes") {
+                if e.rig.contains("Body_Shapes") || e.rig.contains("LOD1_") || e.rig.contains("LOD2_") || e.rig.contains("LOD3_") {
                     continue;
                 }
                 if e.rig.contains("Accessory_Shapes") {
@@ -1634,7 +1743,7 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
             if e.dictionary != "generated@source" {
                 continue;
             }
-            let acc_only = !has_id_acc && e.rig.contains("Accessory_Shapes") && !e.rig.contains("LOD2_") && !e.rig.contains("Cull");
+            let acc_only = !has_id_acc && e.rig.contains("Accessory_Shapes") && !e.rig.contains("LOD1_") && !e.rig.contains("LOD2_") && !e.rig.contains("LOD3_") && !e.rig.contains("Cull");
             let muffin = e.rig.contains("MuffinDrape");
             let surface = e.rig.contains("GarmentSurface");
             let cull_shapes = e.rig.contains("Garment_Shapes") && e.rig.contains("Cull") && !e.rig.contains("SleeveRoll");
@@ -1696,6 +1805,33 @@ pub fn get_rig_by_path(game_root: &Path, path: &str) -> Result<&'static Rig, Str
     Ok(*g.entry(path.to_string()).or_insert(leaked))
 }
 
+/// Lower-body hips/waistband garment surface rig path
+/// (`HipsWaistband_Lower_GarmentSurface_<Female|Male>`).
+pub fn hips_waistband_rig_path(female: bool) -> &'static str {
+    if female {
+        "anim/rig/generated/source/ped/human/female/garment/surface/HipsWaistband_Lower_GarmentSurface_Female"
+    } else {
+        "anim/rig/generated/source/ped/human/male/garment/surface/HipsWaistband_Lower_GarmentSurface_Male"
+    }
+}
+
+/// If a garment's own helper skeleton carries lower-body waistband bones
+/// (`GM_L01_*`, e.g. tucked-in tops `_tu_` whose hem follows the pants/shorts
+/// waistband) without any `*_Lower_GarmentSurface_*` rig in its own rig sets,
+/// prepend `HipsWaistband_Lower_GarmentSurface_<Female|Male>` so the tucked
+/// waist expands with body weight instead of staying pinned at neutral bind.
+fn ensure_lower_surface_source(paths: &mut Vec<String>, has_l01: bool, female: bool) {
+    if !has_l01 {
+        return;
+    }
+    let has_lower = paths
+        .iter()
+        .any(|p| p.contains("_Lower_GarmentSurface_") || p.ends_with("/GarmentSurfaceMale") || p.ends_with("/GarmentSurfaceFemale"));
+    if !has_lower {
+        paths.insert(0, hips_waistband_rig_path(female).to_string());
+    }
+}
+
 /// Resolve the garment / accessory shaping rigs for a drawable name from
 /// `packs.rpf`'s `20e0f6ed` asset registries (`PROP_RIGSETS`) and
 /// `anim/rig_sets/rig_sets.zmt`. For `_cull_NN` variants, merges the `_full`
@@ -1703,6 +1839,14 @@ pub fn get_rig_by_path(game_root: &Path, path: &str) -> Result<&'static Rig, Str
 /// rigs copy and shape `GM_CULL_*`. Returns `(rig_path, rig)` pairs in
 /// execution priority order.
 pub fn garment_rigs_for(game_root: &Path, drawable_name: &str) -> Result<Vec<(String, &'static Rig)>, String> {
+    garment_rigs_for_skeleton(game_root, drawable_name, &[])
+}
+
+/// Like [`garment_rigs_for`], also inspecting the drawable's own helper
+/// `skeleton` so tucked garments carrying `GM_L01_*` waistband bones receive
+/// `HipsWaistband_Lower_GarmentSurface_<Female|Male>` when their own rig sets
+/// only list upper-body surface rigs.
+pub fn garment_rigs_for_skeleton(game_root: &Path, drawable_name: &str, own_bones: &[Bone]) -> Result<Vec<(String, &'static Rig)>, String> {
     if drawable_name.is_empty() {
         return Ok(Vec::new());
     }
@@ -1715,6 +1859,7 @@ pub fn garment_rigs_for(game_root: &Path, drawable_name: &str) -> Result<Vec<(St
     let mut paths = select_garment_rig_paths(table, &hashes);
     let female = crate::pedskel::is_female_name(drawable_name) || paths.iter().any(|p| p.contains("Female"));
     ensure_cull_surface_source(&mut paths, female);
+    ensure_lower_surface_source(&mut paths, own_bones.iter().any(|b| b.name.starts_with("GM_L01_")), female);
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
         if let Ok(r) = get_rig_by_path(game_root, &p) {
@@ -1856,6 +2001,136 @@ pub fn head_mouth_teeth_controls(game_root: &Path, drawable_names: &[&str]) -> V
         return Vec::new();
     }
     head_mouth_teeth_controls_from(drawable_names, asset_presets, rig_floats, &allowed)
+}
+
+/// Pure resolver for [`outfit_accessory_controls`]: given worn outfit drawable
+/// names, state-level `PROP_RIG_PRESETS` hashes (`0x179c8d5c`), state auxiliary
+/// deform/rig asset GUIDs (`Asset.b70a22c1` key `0x46e1a048`), the `20e0f6ed`
+/// `asset_rig_presets` map, the `890b5009` direct float rig-input table, and
+/// the set of allowed accessory-rig float input hashes, returns deterministic
+/// `("rig:<8-hex>", value)` controls.
+pub(crate) fn outfit_accessory_controls_from(
+    drawable_names: &[&str],
+    state_rig_presets: &[u32],
+    state_asset_guids: &[u64],
+    asset_presets: &HashMap<u64, Vec<u32>>,
+    rig_floats: &HashMap<u32, Vec<(u32, f32)>>,
+    allowed_inputs: &HashSet<u32>,
+) -> Vec<(String, f32)> {
+    if allowed_inputs.is_empty() {
+        return Vec::new();
+    }
+    // Apply presets from lowest to highest precedence so active wardrobe-state
+    // tags and child deform assets override generic `_full` / parent defaults:
+    //   1. Drawable-name `20e0f6ed` `PROP_RIG_PRESETS` (lowest precedence)
+    //   2. State auxiliary deform asset GUIDs (`Asset.b70a22c1[0x46e1a048]`,
+    //      parent -> child order, i.e. reversed from `wardrobe.rs` chain order)
+    //   3. Direct state `PropertyTags[PROP_RIG_PRESETS]` (highest precedence)
+    let mut preset_ids: Vec<u32> = Vec::new();
+    for &raw in drawable_names {
+        let low = raw.to_ascii_lowercase();
+        if let Some((stem, _)) = low.split_once("_cull_") {
+            if let Some(v) = asset_presets.get(&asset_id(&format!("{stem}_full"))) {
+                preset_ids.extend_from_slice(v);
+            }
+        } else if let Some(stem) = low.strip_suffix("_full") {
+            if let Some(v) = asset_presets.get(&asset_id(&format!("{stem}_cull_00"))) {
+                preset_ids.extend_from_slice(v);
+            }
+        }
+        if let Some(v) = asset_presets.get(&asset_id(&low)) {
+            preset_ids.extend_from_slice(v);
+        }
+    }
+    for &g in state_asset_guids.iter().rev() {
+        if let Some(v) = asset_presets.get(&g) {
+            preset_ids.extend_from_slice(v);
+        }
+    }
+    preset_ids.extend_from_slice(state_rig_presets);
+    let mut resolved: BTreeMap<u32, f32> = BTreeMap::new();
+    for pid in preset_ids {
+        let Some(entries) = rig_floats.get(&pid) else { continue };
+        for &(h, v) in entries {
+            if allowed_inputs.contains(&h) && v.is_finite() {
+                resolved.insert(h, v);
+            }
+        }
+    }
+    resolved
+        .into_iter()
+        .filter(|&(_, v)| v != 0.0)
+        .map(|(h, v)| (format!("rig:{h:08x}"), v))
+        .collect()
+}
+
+/// Resolve cross-layer accessory shaping rig controls (e.g. `Layer1_Neckwear`
+/// lifting necklaces over closed-collar tops) from worn items' wardrobe state
+/// `PROP_RIG_PRESETS` (`0x179c8d5c`), auxiliary rig asset GUIDs
+/// (`Asset.b70a22c1[0x46e1a048]`), and `packs.rpf`'s `20e0f6ed` asset-registry
+/// `PROP_RIG_PRESETS` tags.
+///
+/// Only emits float inputs consumed by an `Accessory_Shapes` rig on one of the
+/// outfit's drawables (excluding standard body-shape slider hashes), so outfits
+/// without shaped accessories do zero work and body sliders are never overridden.
+pub fn outfit_accessory_controls(
+    game_root: &Path,
+    drawable_names: &[&str],
+    state_rig_presets: &[u32],
+    state_asset_guids: &[u64],
+) -> Vec<(String, f32)> {
+    if drawable_names.is_empty() || (state_rig_presets.is_empty() && state_asset_guids.is_empty()) {
+        return Vec::new();
+    }
+    let Ok(assets) = asset_rigsets(game_root) else { return Vec::new() };
+    let Ok(table) = rig_sets(game_root) else { return Vec::new() };
+    let mut body_hashes: HashSet<u32> = HashSet::new();
+    for &(_, pos, neg) in CONTROLS {
+        body_hashes.insert(pos);
+        if let Some(n) = neg {
+            body_hashes.insert(n);
+        }
+    }
+    let mut allowed: HashSet<u32> = HashSet::new();
+    for &dname in drawable_names {
+        let hashes = garment_rig_hashes(assets, dname);
+        if hashes.is_empty() {
+            continue;
+        }
+        for path in select_garment_rig_paths(table, &hashes) {
+            if !path.contains("Accessory_Shapes") {
+                continue;
+            }
+            if let Ok(r) = get_rig_by_path(game_root, &path) {
+                for &h in r.inputs.keys() {
+                    if !body_hashes.contains(&h) {
+                        allowed.insert(h);
+                    }
+                }
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(asset_presets) = asset_rig_presets(game_root) else { return Vec::new() };
+    let Ok(rig_floats) = preset_rig_floats_table(game_root) else { return Vec::new() };
+    outfit_accessory_controls_from(drawable_names, state_rig_presets, state_asset_guids, asset_presets, rig_floats, &allowed)
+}
+
+/// Whether `drawable_name`'s garment/accessory rig chain consumes any float
+/// input in `controls` (used to pose shaped accessories like `Layer1_Neckwear`
+/// even on neutral bodies).
+pub fn drawable_uses_extra_controls(game_root: &Path, drawable_name: &str, controls: &[(String, f32)]) -> bool {
+    if drawable_name.is_empty() || controls.is_empty() {
+        return false;
+    }
+    let inputs = input_values(controls);
+    if inputs.is_empty() {
+        return false;
+    }
+    let Ok(rigs) = garment_rigs_for(game_root, drawable_name) else { return false };
+    rigs.iter().any(|(_, r)| r.inputs.keys().any(|h| inputs.contains_key(h)))
 }
 
 #[cfg(test)]
@@ -2049,6 +2324,71 @@ mod tests {
     #[test]
     fn prop_rigsets_matches_joaat() {
         assert_eq!(PROP_RIGSETS, joaat("rigsets"));
+    }
+
+    #[test]
+    fn ensure_lower_surface_source_prepends_hips_waistband_only_when_needed() {
+        let mut p = vec!["anim/rig/generated/source/ped/human/male/garment/surface/ChestFront_Upper_GarmentSurface_Male".to_string()];
+        ensure_lower_surface_source(&mut p, false, false);
+        assert_eq!(p.len(), 1);
+        ensure_lower_surface_source(&mut p, true, false);
+        assert_eq!(p[0], hips_waistband_rig_path(false));
+        assert_eq!(p.len(), 2);
+        // Calling again does not duplicate
+        ensure_lower_surface_source(&mut p, true, false);
+        assert_eq!(p.len(), 2);
+        // Female path
+        let mut pf = vec!["anim/rig/generated/source/ped/human/female/garment/surface/ChestFront_Upper_GarmentSurface_Female".to_string()];
+        ensure_lower_surface_source(&mut pf, true, true);
+        assert_eq!(pf[0], hips_waistband_rig_path(true));
+    }
+
+    #[test]
+    fn preset_items_into_parses_lowercase_map_and_type_field() {
+        let j = serde_json::json!([
+            {
+                "key": 0xaaaa_0001u32,
+                "value": {
+                    "_struct": "890b5009",
+                    "Values": [],
+                    "f8586c9e": [
+                        { "Name": 0xbbbb_0001u32, "Type": RIG_INPUT_TYPE_FLOAT, "Value": [1.0] }
+                    ]
+                }
+            }
+        ]);
+        let mut controls = HashMap::new();
+        let mut floats = HashMap::new();
+        preset_items_into(&j, &mut controls, &mut floats);
+        assert_eq!(floats.get(&0xaaaa_0001), Some(&vec![(0xbbbb_0001, 1.0)]));
+    }
+
+    #[test]
+    fn outfit_accessory_controls_resolves_state_and_deform_asset_presets() {
+        let mut asset_presets = HashMap::new();
+        // Generic drawable fallback clears 0xbbbb0003, while child active state sets it to 1.0
+        asset_presets.insert(asset_id("top_a_full"), vec![0xdead_0001]);
+        asset_presets.insert(0x1111_2222_3333_4444u64, vec![0xaaaa_0002]);
+        let mut rig_floats = HashMap::new();
+        rig_floats.insert(0xdead_0001, vec![(0xbbbb_0003, 0.0)]);
+        rig_floats.insert(0xaaaa_0001, vec![(0xbbbb_0001, 1.0)]);
+        rig_floats.insert(0xaaaa_0002, vec![(0xbbbb_0003, 1.0), (0xbbbb_0002, 1.0), (0x9999_9999, 2.0)]);
+        let allowed = HashSet::from([0xbbbb_0001, 0xbbbb_0002, 0xbbbb_0003]);
+        let got = outfit_accessory_controls_from(
+            &["top_a_full", "neck_a_full"],
+            &[0xaaaa_0001],
+            &[0x1111_2222_3333_4444],
+            &asset_presets,
+            &rig_floats,
+            &allowed,
+        );
+        assert_eq!(
+            got,
+            vec![("rig:bbbb0001".to_string(), 1.0), ("rig:bbbb0002".to_string(), 1.0), ("rig:bbbb0003".to_string(), 1.0)]
+        );
+        // Without state/asset presets that match, nothing leaks
+        let empty = outfit_accessory_controls_from(&["top_b_full", "neck_a_full"], &[], &[], &asset_presets, &rig_floats, &allowed);
+        assert!(empty.is_empty());
     }
 
     #[test]

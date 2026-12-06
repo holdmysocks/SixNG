@@ -82,6 +82,35 @@ pub fn dedupe<'a>(it: impl Iterator<Item = (String, &'a Entry)>) -> BTreeMap<Str
     by_name
 }
 
+/// Like [`dedupe`], but whenever a drawable name has multiple archive copies
+/// (split-LOD clothing/accessories where packed LOD1+LOD2 can exceed LOD0's
+/// `usize`), ranks their actual per-LOD geometry via [`rank_entries_lods`] and
+/// picks the true LOD 0 entry. Single-copy names incur zero archive I/O.
+pub fn dedupe_lod0<'a>(a: &ArchiveInfo, it: impl Iterator<Item = (String, &'a Entry)>) -> BTreeMap<String, &'a Entry> {
+    let mut groups: BTreeMap<String, Vec<&'a Entry>> = BTreeMap::new();
+    for (n, e) in it {
+        groups.entry(n).or_default().push(e);
+    }
+    let mut by_name: BTreeMap<String, &'a Entry> = BTreeMap::new();
+    for (n, copies) in groups {
+        let best = if copies.len() == 1 {
+            copies[0]
+        } else {
+            rank_entries_lods(a, &copies)
+                .first()
+                .map(|&(e, _)| e)
+                .unwrap_or_else(|| {
+                    copies
+                        .into_iter()
+                        .max_by_key(|e| (e.usize, std::cmp::Reverse(e.off)))
+                        .unwrap()
+                })
+        };
+        by_name.insert(n, best);
+    }
+    by_name
+}
+
 /// Outfit slot of a ped item word (`tshirtcrewneck` → top); None = left out
 /// (hats, bags, watches, jewellery other than piercings, masks …).
 fn slot(item: &str) -> Option<&'static str> {
@@ -1253,6 +1282,50 @@ pub struct InsertHiding {
     pub covered: usize,
 }
 
+/// Gate footwear-sourced cross-layer hide masks (`PartLayer::feet_masks`) on
+/// non-skin garments by the maximum Z height (RAGE Z-up) of worn footwear
+/// meshes (`pedlook::slot_of(name) == "feet"`).
+///
+/// Regular tucked-in trousers whose culled regions sit inside the boot shaft
+/// remain 100% culled, while alternate-cut trousers (`*_alt_*`) whose boot-cull
+/// region extends above the boot rim keep vertices above the footwear top so
+/// no floating knee-to-boot gap appears.
+pub fn cull_footwear_masks(groups: &mut [NodeGroup], layers: &HashMap<String, crate::export::PartLayer>) -> Vec<(String, usize)> {
+    let footwear_top_z: Option<f32> = groups
+        .iter()
+        .filter(|g| crate::pedlook::slot_of(&g.name) == "feet")
+        .flat_map(|g| &g.prims)
+        .flat_map(|p| &p.positions)
+        .map(|pos| pos[2])
+        .filter(|z| z.is_finite())
+        .reduce(f32::max);
+    let mut out = Vec::new();
+    for g in groups.iter_mut() {
+        let Some(pl) = layers.get(&g.name.to_ascii_lowercase()) else { continue };
+        if !pl.garment || pl.feet_masks.is_empty() {
+            continue;
+        }
+        let hide: Vec<bool> = (0..256u32).map(|n| n != 0 && pl.feet_masks.iter().any(|k| crate::wardrobe::mask_has(k, n))).collect();
+        let mut hidden = 0usize;
+        for p in &mut g.prims {
+            let Some(r) = p.regions.as_ref() else { continue };
+            let pos = &p.positions;
+            let gone = |i: u32| {
+                let idx = i as usize;
+                r.get(idx).is_some_and(|rv| hide[rv[0] as usize])
+                    && footwear_top_z.is_none_or(|top| pos.get(idx).is_some_and(|v| v[2] <= top))
+            };
+            let before = p.indices.len();
+            p.indices = p.indices.chunks_exact(3).filter(|t| !t.iter().all(|&i| gone(i))).flatten().copied().collect();
+            hidden += (before - p.indices.len()) / 3;
+        }
+        if hidden > 0 {
+            out.push((g.name.clone(), hidden));
+        }
+    }
+    out
+}
+
 /// Keep the anatomical inserts (the genitals, the nipples: skin meshes drawn
 /// over the body skin) under clothes, as the viewer does:
 /// - An insert vertex without a region takes the region of the nearest
@@ -2414,6 +2487,13 @@ pub fn export_outfit_lod_complete_with_baked_skins(
         part_joints.push(if skinned { b.joints } else { Vec::new() });
         groups.push(NodeGroup { name: pname, prims });
     }
+    let feet_culled = cull_footwear_masks(&mut groups, &o.part_layers);
+    for (r, g) in reports.iter_mut().zip(&groups) {
+        if let Some((_, hidden)) = feet_culled.iter().find(|(name, _)| name == &g.name) {
+            r["hidden_triangles"] = (r["hidden_triangles"].as_u64().unwrap_or(0) + *hidden as u64).into();
+            r["triangles"] = g.prims.iter().map(|p| p.indices.len() / 3).sum::<usize>().into();
+        }
+    }
     let inserts = hide_inserts(&mut groups, &o.part_layers, &o.part_hidden);
     for (r, g) in reports.iter_mut().zip(&groups) {
         if let Some(x) = inserts.iter().find(|x| x.part == g.name) {
@@ -2719,7 +2799,7 @@ mod tests {
                 regions: region.map(|r| vec![[r, 0, 0, 0]; 3]), tint: None, indices: vec![0, 1, 2], material: None, joints: None, weights: None, joints1: None, weights1: None, morphs: Vec::new(),
             }],
         };
-        let layer = |l: &str, insert: bool, garment: bool, hides: &[&str]| PartLayer { layer: l.into(), insert, garment, hides: hides.iter().map(|h| h.to_string()).collect() };
+        let layer = |l: &str, insert: bool, garment: bool, hides: &[&str]| PartLayer { layer: l.into(), insert, garment, hides: hides.iter().map(|h| h.to_string()).collect(), feet_masks: Vec::new() };
         // masked: region 5 of layer "low" is hidden for the insert
         let mut groups = vec![tri("skin", 0.0, Some(5)), tri("genitals", 0.005, None)];
         let layers = HashMap::from([("skin".to_string(), layer("low", false, false, &[])), ("genitals".to_string(), layer("low", true, false, &[]))]);
@@ -3325,5 +3405,57 @@ mod tests {
         let wsum: u32 = p.weights.as_ref().unwrap()[1].iter().chain(p.weights1.as_ref().unwrap()[1].iter()).map(|&w| w as u32).sum();
         assert_eq!(wsum, 255);
         assert!(p.weights1.as_ref().unwrap()[1][0] > 0);
+    }
+
+    #[test]
+    fn cull_footwear_masks_clamps_above_boot_rim() {
+        use crate::export::PartLayer;
+        let mk_prim = |positions: Vec<[f32; 3]>, regions: Option<Vec<[u8; 4]>>, indices: Vec<u32>| TriPrim {
+            name: "m".into(),
+            positions,
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions,
+            tint: None,
+            indices,
+            material: None,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        // Boot spans Z = [-0.90, -0.62] in RAGE Z-up
+        let boot = NodeGroup {
+            name: "boots_fr1_000_high_full".into(),
+            prims: vec![mk_prim(vec![[0.0, 0.0, -0.90], [0.1, 0.0, -0.62], [-0.1, 0.0, -0.62]], None, vec![0, 1, 2])],
+        };
+        // Pants have 2 triangles both tagged with region 1:
+        // tri 0 is below -0.62 (inside boot -> culled), tri 1 extends above -0.62 (above boot rim -> kept).
+        let pants = NodeGroup {
+            name: "pants_fr1_000_long_alt_00".into(),
+            prims: vec![mk_prim(
+                vec![
+                    [0.0, 0.0, -0.67], [0.1, 0.0, -0.65], [-0.1, 0.0, -0.63], // inside boot
+                    [0.0, 0.0, -0.63], [0.1, 0.0, -0.55], [-0.1, 0.0, -0.50], // straddling/above boot rim
+                ],
+                Some(vec![[1, 0, 0, 0]; 6]),
+                vec![0, 1, 2, 3, 4, 5],
+            )],
+        };
+        let mask_r1 = format!("{}{:016x}", "0".repeat(48), 1u64);
+        let mut layers = HashMap::new();
+        layers.insert(
+            pants.name.clone(),
+            PartLayer { layer: "1".into(), insert: false, garment: true, hides: vec![], feet_masks: vec![mask_r1] },
+        );
+        let mut groups = vec![boot, pants];
+        let culled = cull_footwear_masks(&mut groups, &layers);
+        assert_eq!(culled, vec![("pants_fr1_000_long_alt_00".to_string(), 1)]);
+        // Only the below-rim triangle was removed; the above-rim triangle remains intact
+        assert_eq!(groups[1].prims[0].indices, vec![3, 4, 5]);
     }
 }

@@ -1366,6 +1366,8 @@ mod tests {
             hair_state: None,
             skin_from: None,
             state_guids: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
         };
         let parts = vec![
             mk_part("hair", "00000100"),

@@ -2252,6 +2252,12 @@ pub struct LookPart {
     /// `2` = body lower + genitals).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skin_overlays: Vec<(String, f32)>,
+    /// State-level rig-preset hashes (`PropertyTags` key `0x179c8d5c`), hex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_presets: Vec<String>,
+    /// Auxiliary rig/deform asset GUIDs (`Asset.b70a22c1` key `0x46e1a048`), hex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_asset_guids: Vec<String>,
 }
 
 /// The hair states to try, in order, under a piece of headwear, from the
@@ -2471,17 +2477,22 @@ pub fn cull_twins(parts: &[LookPart], exists: impl Fn(&str) -> bool) -> HashMap<
         .collect()
 }
 
-/// The hide masks over part `i` of an outfit at LOD `lod` (0 = high detail,
-/// 1..=3 = lower LODs):
-/// - First element (stream 13 byte 0): cross-layer masks other parts give this
-///   part's `layer` (`35ff19d7` base LOD 0 masks, OR'd with `3b7601de`
-///   `hides_sub` overrides at the highest available key `1..=3` `<= lod`).
-/// - Second element (stream 13 byte 1 / `region2`): this part's own `self`
-///   (`275822c4`) masks from its own `hides` list.
-pub fn hidden_masks_for_lod(parts: &[LookPart], i: usize, lod: usize) -> (Vec<String>, Vec<String>) {
-    let mut cross = Vec::new();
+/// Like [`hidden_masks_for_lod`], splitting cross-layer hide masks into
+/// `(non_footwear_cross, footwear_cross, self_masks)` so exporters can gate
+/// footwear-sourced cross-layer masks on non-skin garments to vertices at or
+/// below the footwear top rim (preventing over-culling when a boot's pant-cull
+/// region extends above the boot shaft on alternate-cut trousers).
+pub fn hidden_masks_for_lod_split(parts: &[LookPart], i: usize, lod: usize) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut cross_other = Vec::new();
+    let mut cross_feet = Vec::new();
     if let Some(layer) = parts[i].layer.as_deref().filter(|&l| l != SELF_HIDE_LAYER) {
-        cross.extend(parts.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, q)| q.hides.iter()).filter(|h| h.0 == layer).map(|h| h.1.clone()));
+        for (j, q) in parts.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let dst = if q.slot == "feet" { &mut cross_feet } else { &mut cross_other };
+            dst.extend(q.hides.iter().filter(|h| h.0 == layer).map(|h| h.1.clone()));
+        }
         if lod > 0 {
             let target = lod.min(3) as u32;
             let best_key = parts
@@ -2493,11 +2504,30 @@ pub fn hidden_masks_for_lod(parts: &[LookPart], i: usize, lod: usize) -> (Vec<St
                 .map(|h| h.1)
                 .max();
             if let Some(k) = best_key {
-                cross.extend(parts.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, q)| q.hides_sub.iter()).filter(|h| h.0 == layer && h.1 == k).map(|h| h.2.clone()));
+                for (j, q) in parts.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    let dst = if q.slot == "feet" { &mut cross_feet } else { &mut cross_other };
+                    dst.extend(q.hides_sub.iter().filter(|h| h.0 == layer && h.1 == k).map(|h| h.2.clone()));
+                }
             }
         }
     }
     let self_masks: Vec<String> = parts[i].hides.iter().filter(|h| h.0 == SELF_HIDE_LAYER).map(|h| h.1.clone()).collect();
+    (cross_other, cross_feet, self_masks)
+}
+
+/// The hide masks over part `i` of an outfit at LOD `lod` (0 = high detail,
+/// 1..=3 = lower LODs):
+/// - First element (stream 13 byte 0): cross-layer masks other parts give this
+///   part's `layer` (`35ff19d7` base LOD 0 masks, OR'd with `3b7601de`
+///   `hides_sub` overrides at the highest available key `1..=3` `<= lod`).
+/// - Second element (stream 13 byte 1 / `region2`): this part's own `self`
+///   (`275822c4`) masks from its own `hides` list.
+pub fn hidden_masks_for_lod(parts: &[LookPart], i: usize, lod: usize) -> (Vec<String>, Vec<String>) {
+    let (mut cross, feet, self_masks) = hidden_masks_for_lod_split(parts, i, lod);
+    cross.extend(feet);
     (cross, self_masks)
 }
 
@@ -2846,7 +2876,7 @@ fn look_stand_in(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) ->
                 let slot = slot_of(x);
                 let strands = is_strand_word(item_word(x));
                 o.parts.retain(|p| p.slot != slot);
-                o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], strands, slot, drawable: (*x).clone(), item: String::new(), guid: strands.then(|| format!("{:016x}", crate::meta7a::asset_id(x))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
+                o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands, slot, drawable: (*x).clone(), item: String::new(), guid: strands.then(|| format!("{:016x}", crate::meta7a::asset_id(x))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
             }
         }
         l.other_variations.clear();
@@ -2898,7 +2928,7 @@ fn look_stand_in_hair(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &st
     l.outfits.sort_by_key(|o| (!everyday(o), !wears(o)));
     for o in &mut l.outfits {
         o.parts.retain(|p| p.slot != "hair");
-        o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], strands: true, slot: "hair".into(), drawable: hair.clone(), item: String::new(), guid: Some(format!("{:016x}", crate::meta7a::asset_id(&hair))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
+        o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands: true, slot: "hair".into(), drawable: hair.clone(), item: String::new(), guid: Some(format!("{:016x}", crate::meta7a::asset_id(&hair))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
     }
     l.other_variations.clear();
     let who = model_names(&crate::export::game_root(a)).ok().and_then(|m| m.names.get(&h).cloned()).unwrap_or_else(|| format!("ped_0x{h:08x}"));
@@ -3215,6 +3245,8 @@ fn look_by_cast(game_root: &Path, t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex
                 decorations: vec![],
                 skin_tone: None,
                 skin_overlays: vec![],
+                rig_presets: vec![],
+                rig_asset_guids: vec![],
                 strands,
                 slot,
                 drawable: (*x).clone(),
@@ -3390,7 +3422,7 @@ fn own_look(a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) -> Option<Look> {
     let names: HashSet<String> = ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| e.name.as_ref().map(|n| n.to_ascii_lowercase())).collect();
     let exists = |n: &str| names.contains(n);
     let mut parts: Vec<LookPart> = Vec::new();
-    let plain = |slot: String, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], strands: is_strand_word(item_word(&drawable)), slot, drawable, item: String::new(), guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
+    let plain = |slot: String, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands: is_strand_word(item_word(&drawable)), slot, drawable, item: String::new(), guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
     for o in opts.iter().filter(|o| o.default || is_strand_word(item_word(&o.name))) {
         let slot = slot_of(&o.name);
         // one hair, one beard …: the first of each
@@ -3651,10 +3683,10 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
                 let slot_is_hair = slot == "hair";
                 cats.insert(drawable.clone(), p.category_hash);
                 worn_states.insert(drawable.clone(), p.state.clone());
-                parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], strands: is_strand_word(item_word(&drawable)), slot, drawable, item: p.item.clone(), guid: p.guid.clone(), tint: p.tint.clone(), colour: p.colour, colour_tag: p.colour_tag, hair_preset: p.hair_preset.clone(), hair_colour_set: p.hair_colour_set.clone(), material_map_preset: p.material_map_preset.clone(), layer_set: p.layer_set.clone(), preset: p.preset.clone(), preset_colours: p.preset.as_deref().and_then(|h| presets?.colours(h)).map(|v| v.into_iter().map(|c| c.map(|c| [c[0], c[1], c[2]])).collect()).unwrap_or_default(), tex_remap: p.tex_remap.clone(), skins: p.skins.clone(), found_by, category: p.category.clone(), layer: p.layer.clone(), hides: p.hides.clone(), hides_sub: p.hides_sub.clone(), hair_state: None, skin_from: None, state_guids: if slot_is_hair { p.state_guids.clone() } else { vec![] } });
+                parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: p.rig_presets.clone(), rig_asset_guids: p.rig_asset_guids.clone(), strands: is_strand_word(item_word(&drawable)), slot, drawable, item: p.item.clone(), guid: p.guid.clone(), tint: p.tint.clone(), colour: p.colour, colour_tag: p.colour_tag, hair_preset: p.hair_preset.clone(), hair_colour_set: p.hair_colour_set.clone(), material_map_preset: p.material_map_preset.clone(), layer_set: p.layer_set.clone(), preset: p.preset.clone(), preset_colours: p.preset.as_deref().and_then(|h| presets?.colours(h)).map(|v| v.into_iter().map(|c| c.map(|c| [c[0], c[1], c[2]])).collect()).unwrap_or_default(), tex_remap: p.tex_remap.clone(), skins: p.skins.clone(), found_by, category: p.category.clone(), layer: p.layer.clone(), hides: p.hides.clone(), hides_sub: p.hides_sub.clone(), hair_state: None, skin_from: None, state_guids: if slot_is_hair { p.state_guids.clone() } else { vec![] } });
             }
         }
-        let plain = |slot: &str, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], slot: slot.into(), drawable, item: String::new(), strands: false, guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
+        let plain = |slot: &str, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], slot: slot.into(), drawable, item: String::new(), strands: false, guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
         // another variation of the wardrobe: only what it holds itself
         if !listed {
             let main: Vec<String> = parts.iter().filter(|p| ["full", "outer", "top", "bottom"].contains(&p.slot.as_str())).map(|p| pretty(item_word(&p.drawable))).collect();
@@ -3816,6 +3848,8 @@ mod tests {
             decorations: vec![],
             skin_tone: None,
             skin_overlays: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
             slot: "top".into(),
             drawable: d.into(),
             item: String::new(),
@@ -4083,7 +4117,7 @@ mod tests {
 
     #[test]
     fn choose_prefers_name_then_fit() {
-        let mut p = Part { item: "1".into(), category: None, name: None, drawable: None, tex_remap: vec![], tags: Default::default(), tint: None, named: None, guid: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, strand_colour: None, preset: None, state: String::new(), skins: vec![], decorations: vec![], category_hash: 0, candidates: Default::default(), layer: None, hides: vec![], hides_sub: vec![], state_guids: vec![] };
+        let mut p = Part { item: "1".into(), category: None, name: None, drawable: None, tex_remap: vec![], tags: Default::default(), tint: None, named: None, guid: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, strand_colour: None, preset: None, state: String::new(), skins: vec![], decorations: vec![], category_hash: 0, candidates: Default::default(), layer: None, hides: vec![], hides_sub: vec![], state_guids: vec![], rig_presets: vec![], rig_asset_guids: vec![] };
         p.candidates.insert("hand_fc1_000_full".into(), 3);
         p.candidates.insert("hand_fr1_000_full".into(), 3);
         p.candidates.insert("hand_fr1_000_nude_cull".into(), 3);
@@ -4203,6 +4237,8 @@ mod tests {
             hides: vec![],
             hides_sub: vec![],
             state_guids: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
         };
         // Root outfit variation carries an outfit-level 179c8d5c body override (6fa91f56)
         // plus an unrelated garment rig preset (deadbeef), and a non-BSP part with gcheadscale (ed10e0d7).

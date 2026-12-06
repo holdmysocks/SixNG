@@ -3397,6 +3397,8 @@ mod tests {
                 decorations: vec![],
                 skin_tone: None,
                 skin_overlays: vec![],
+                rig_presets: vec![],
+                rig_asset_guids: vec![],
                 found_by: "test",
                 category: None,
                 layer: None,
