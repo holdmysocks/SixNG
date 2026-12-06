@@ -2275,9 +2275,12 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         if ((M.flags.w & 128u) != 0u) { ao = mix(1.0, sp.b, clamp(M.tile.x, 0.0, 1.0)); }
     } else if (!is_ml4 && (has & 4u) != 0u && (F.mode.y & 255u) < 3u) {
         let p = textureSampleGrad(t_pk, samp, uv_surf, uv0_dx, uv0_dy);
-        if ((F.mode.y & 255u) == 0u) { rough = p.r; metal = p.g; ao = p.b; }
+        // 2-channel BC5 `speculartex` maps leave B = 0; treat near-zero B as
+        // missing AO (`1.0`) so manual `packed RMA order` never blacks out ambient light.
+        let ao_b = select(p.b, 1.0, p.b < 0.004);
+        if ((F.mode.y & 255u) == 0u) { rough = p.r; metal = p.g; ao = ao_b; }
         else if ((F.mode.y & 255u) == 1u) { ao = p.r; rough = p.g; metal = p.b; }
-        else { metal = p.r; rough = p.g; ao = p.b; }
+        else { metal = p.r; rough = p.g; ao = ao_b; }
         rough = clamp(rough, 0.04, 1.0);
     }
     var albedo = base.rgb;

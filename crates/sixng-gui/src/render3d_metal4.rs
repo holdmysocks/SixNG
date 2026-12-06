@@ -755,7 +755,10 @@ const MESH_SHADER: &str = r#"
         float metalness = 0.0;
         if ((material.flags.x & 4u) != 0u) {
             const float3 packed = packed_texture.sample(material_sampler, input.uv).rgb;
-            if (frame.mode.y == 0u) {
+            if ((material.flags.w & 4u) != 0u) {
+                metalness = packed.r;
+                roughness = packed.g;
+            } else if (frame.mode.y == 0u) {
                 roughness = packed.r;
                 metalness = packed.g;
             } else if (frame.mode.y == 1u) {
@@ -2260,7 +2263,7 @@ impl Renderer3D4 {
                     has,
                     class,
                     alpha,
-                    gap | if material.parts { 0x400 } else { 0 },
+                    gap | if material.parts { 0x400 } else { 0 } | if material.verified_rg_pbr { 0x4 } else { 0 },
                 ],
             };
             let offset = material_index * MATERIAL_STRIDE;

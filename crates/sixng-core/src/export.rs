@@ -2919,46 +2919,12 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // Vehicles: shaders whose meshes hang mostly on interior, lamp or
     // mechanical bones are not body paint (see `classify_shader`).
     let mut shader_tex = shader_tex;
-    // garment fabric, once the meshes are decoded: the preset's tiles,
-    // patterns, tint-mask layers and `speculartex` R/G/B shading over its
-    // colours, laid out in UV0
-    let part_preset = e
-        .name
-        .as_deref()
-        .and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase())))
-        .copied()
-        .or(cloth_fallback.preset);
-    if let Some(preset) = part_preset.filter(|_| o.png) {
-        let baked = bake_fabric(
-            a,
-            &mut shader_tex,
-            &info.shaders,
-            preset,
-            e.name.as_deref().unwrap_or(""),
-            dir,
-            o,
-            &mut item.warnings,
-            &|si| fabric_triangles(&lod_groups, si),
-            &|si| stitch_triangles(&lod_groups, si),
-        );
-        // the colour is in the texture now: no per-vertex preset colour on top
-        for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
-            if p.material.is_some_and(|m| baked.contains(&m)) {
-                p.tint = None;
-            }
-        }
-        for mm in mesh_meta.iter_mut() {
-            if mm["shader_index"].as_u64().is_some_and(|s| baked.contains(&(s as usize))) {
-                mm["tint_applied"] = false.into();
-            }
-        }
-    }
     if o.png {
         // MUV wearables (non-preset jewellery/accessories or sRGB-painted
-        // garments whose `bake_fabric` was skipped) that received an
+        // garments like novelty mascot masks) that carry an authored
         // Asset.Material spec map (`R = metallic`, `G = roughness`): pack into
         // glTF `metallicRoughnessTexture` (`G` = roughness, `B` = metallic)
-        // when no metallicRoughness map is bound yet.
+        // BEFORE `bake_fabric` so authored maps always win over preset MR fallbacks.
         if let Some(spec_h) = head
             .as_ref()
             .and_then(|(_, rec)| rec["muv_pbr_spec"].as_str())
@@ -2992,6 +2958,40 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                         }
                     }
                 }
+            }
+        }
+    }
+    // garment fabric, once the meshes are decoded: the preset's tiles,
+    // patterns, tint-mask layers and `speculartex` R/G/B shading over its
+    // colours, laid out in UV0
+    let part_preset = e
+        .name
+        .as_deref()
+        .and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase())))
+        .copied()
+        .or(cloth_fallback.preset);
+    if let Some(preset) = part_preset.filter(|_| o.png) {
+        let baked = bake_fabric(
+            a,
+            &mut shader_tex,
+            &info.shaders,
+            preset,
+            e.name.as_deref().unwrap_or(""),
+            dir,
+            o,
+            &mut item.warnings,
+            &|si| fabric_triangles(&lod_groups, si),
+            &|si| stitch_triangles(&lod_groups, si),
+        );
+        // the colour is in the texture now: no per-vertex preset colour on top
+        for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
+            if p.material.is_some_and(|m| baked.contains(&m)) {
+                p.tint = None;
+            }
+        }
+        for mm in mesh_meta.iter_mut() {
+            if mm["shader_index"].as_u64().is_some_and(|s| baked.contains(&(s as usize))) {
+                mm["tint_applied"] = false.into();
             }
         }
     }
@@ -3345,7 +3345,61 @@ fn bake_fabric(
     let up = dir.strip_prefix(&o.out).map(|r| r.components().count()).unwrap_or(3);
     let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
     for (si, st) in shader_tex.iter_mut().enumerate() {
-        let Some(rec) = st.ped_tint.as_mut().filter(|r| r["preset_colours"].is_array() || r["cloth_preset"].is_number()) else { continue };
+        let Some(rec) = st.ped_tint.as_mut().filter(|r| r["preset_colours"].is_array() || r["cloth_preset"].is_number()) else {
+            // MR-only preset fallback for `srgb_painted` MUV wearables whose
+            // painted diffuse is already bound and that have no authored
+            // `Asset.Material` (`*_muv_mr.png`) spec map: bake only `_mr`
+            // without touching `st.base`.
+            let shader = shaders.get(si);
+            if st.base.is_some()
+                && st.metallic_roughness.is_none()
+                && shader.is_some_and(|s| crate::fabric::is_muv_shader(&s.name_hash))
+            {
+                let spec_img = st
+                    .entries
+                    .iter()
+                    .find(|x| x["param_hash"] == crate::fabric::SPECULAR_PARAM && x["png"].is_string())
+                    .and_then(|x| image::open(o.out.join(x["png"].as_str()?)).ok())
+                    .map(|i| i.to_rgba8());
+                let spec2_img = st
+                    .entries
+                    .iter()
+                    .find(|x| x["param_hash"] == crate::fabric::SPECULAR2_PARAM && x["png"].is_string())
+                    .and_then(|x| image::open(o.out.join(x["png"].as_str()?)).ok())
+                    .map(|i| i.to_rgba8());
+                let Some((w, h)) = spec_img
+                    .as_ref()
+                    .or(spec2_img.as_ref())
+                    .map(|i| i.dimensions())
+                    .filter(|&(w, h)| w > 8 && h > 8)
+                else {
+                    continue;
+                };
+                let tris = triangles(si);
+                let ids_png = st.entries.iter().find(|x| x["param_hash"] == idp.as_str()).and_then(|x| x["png"].as_str()).map(|p| o.out.join(p));
+                let ids = |iw: u32, ih: u32| -> Option<Vec<u8>> {
+                    let m = image::open(ids_png.as_ref()?).ok()?.to_rgba8();
+                    let m = image::imageops::resize(&m, iw, ih, image::imageops::FilterType::Nearest);
+                    Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
+                };
+                let key = crate::meta7a::joaat(&format!("v7mr:{part}/{si}/{preset:08x}/{}/{}/{}", ids_png.is_some(), spec_img.is_some(), spec2_img.is_some()));
+                let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
+                if o.force || !p_mr.exists() {
+                    let flat_shade = vec![128u8, 128, 128, 255].repeat((w as usize) * (h as usize));
+                    let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+                    let spec2_arg = spec2_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+                    if let Some(b) = crate::fabric::bake(w, h, &flat_shade, spec_arg, spec2_arg, &tris, &fab, &ids, false, true) {
+                        if let Some(mr) = &b.mr_px {
+                            let _ = texture::save_png(&p_mr, mr, b.w, b.h);
+                        }
+                    }
+                }
+                if p_mr.exists() {
+                    st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr)));
+                }
+            }
+            continue;
+        };
         let Some(shade) = rec["shade_texture"].as_str().and_then(|p| image::open(o.out.join(p)).ok()).map(|i| i.to_rgba8()) else { continue };
         let spec_img = if rec["shade_source"] == "speculartex.g" {
             Some(shade.clone())

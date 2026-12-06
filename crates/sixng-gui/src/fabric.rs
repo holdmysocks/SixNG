@@ -158,6 +158,57 @@ pub fn bake(
     Some(b.main)
 }
 
+/// MR-only fallback bake for `srgb_painted` MUV wearables that carry a
+/// `GarmentPreset` without an authored `Asset.Material` (`*_muv_mr.png`) spec
+/// map: computes per-pixel `verified_rg_pbr` metallic/roughness `packed` image
+/// from the preset without touching the already-bound painted `base` diffuse.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_mr_only(
+    m: &mut glb::Model,
+    mats: &[usize],
+    by_vertex: &[usize],
+    image: usize,
+    spec: Option<(u32, u32, &[u8])>,
+    spec2: Option<(u32, u32, &[u8])>,
+    fab: &Fabric,
+    preset: u32,
+    ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
+) -> bool {
+    let (sw, sh) = (m.images[image].mips[0].0, m.images[image].mips[0].1);
+    let mut tris = Vec::new();
+    for me in m.meshes.iter().filter(|me| me.material.is_some_and(|k| mats.contains(&k)) && me.uv_sets >= 2) {
+        let per_vertex = me.material.is_some_and(|k| by_vertex.contains(&k));
+        for t in me.indices.chunks_exact(3) {
+            let v = [&me.verts[t[0] as usize], &me.verts[t[1] as usize], &me.verts[t[2] as usize]];
+            tris.push(sixng_core::fabric::Tri {
+                uv0: v.map(|v| v.uv0),
+                uv1: v.map(|v| v.uv1),
+                sub: (v[0].col[1] >> 2) & 7,
+                per_vertex,
+                glass: false,
+                cutout: false,
+                hard_alpha: 0.0,
+            });
+        }
+    }
+    let flat_shade = vec![128u8, 128, 128, 255].repeat((sw as usize) * (sh as usize));
+    let Some(b) = sixng_core::fabric::bake(sw, sh, &flat_shade, spec, spec2, &tris, fab, ids, false, true) else {
+        return false;
+    };
+    let Some(mut mr) = b.mr_px else { return false };
+    gltf_mr_to_verified_rg(&mut mr);
+    let key = format!("{}#fabric3_{preset:08x}#mr_only", m.images[image].key);
+    m.images.push(glb::Image { key, mips: glb::mip_chain(b.w, b.h, mr), srgb: false, bc: None });
+    let mr_idx = m.images.len() - 1;
+    for &k in mats {
+        m.materials[k].packed = Some(mr_idx);
+        m.materials[k].verified_rg_pbr = true;
+        m.materials[k].occlusion_only = false;
+        m.materials[k].mr = None;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

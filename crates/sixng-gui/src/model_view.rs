@@ -10567,6 +10567,45 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
         }
         for mi in 0..m.materials.len() {
             if !m.materials[mi].ped_shade {
+                // `srgb_painted` MUV wearable with a `GarmentPreset` and NO
+                // authored `metallicRoughnessTexture` (`verified_rg_pbr == false`):
+                // bake only the preset's MR map without touching its painted base.
+                if !m.materials[mi].verified_rg_pbr
+                    && sixng_core::fabric::is_muv_shader(&m.materials[mi].shader_hash)
+                {
+                    if let (Some(i), Some(preset_id)) = (m.materials[mi].base, f.preset) {
+                        if m.images.get(i).is_some_and(|im| im.bc.is_none() && !im.mips.is_empty())
+                            && done.insert(i)
+                        {
+                            if let Some(fab) = crate::fabric::fabric(game, preset_id) {
+                                let mats: Vec<usize> = (0..m.materials.len())
+                                    .filter(|&k| m.materials[k].base == Some(i) && !m.materials[k].ped_shade && !m.materials[k].verified_rg_pbr)
+                                    .collect();
+                                let mat = m.materials[mi].clone();
+                                let by_vertex: Vec<usize> = mats
+                                    .iter()
+                                    .copied()
+                                    .filter(|&k| sub_material_map(&m.materials[k], &[cache, shaped.as_path()], 1, 1).is_none())
+                                    .collect();
+                                let spec = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR_PARAM);
+                                let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                                let spec2 = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR2_PARAM);
+                                let spec2_arg = spec2.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                                crate::fabric::bake_mr_only(
+                                    m,
+                                    &mats,
+                                    &by_vertex,
+                                    i,
+                                    spec_arg,
+                                    spec2_arg,
+                                    &fab,
+                                    preset_id,
+                                    &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h),
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let Some(i) = m.materials[mi].base else { continue };

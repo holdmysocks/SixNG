@@ -1645,6 +1645,51 @@ fn load_materials_and_images(
             img_by_key.insert(key, images.len() - 1);
             Some(images.len() - 1)
         };
+    // Load a glTF 2.0 `metallicRoughnessTexture` (`G = roughness`, `B = metallic`)
+    // and repack its RGBA8 mips into the viewer's `verified_rg_pbr` layout
+    // (`R = metallic`, `G = roughness`, `B = 255`).
+    let mut gltf_mr_by_key: HashMap<String, usize> = HashMap::new();
+    let mut add_gltf_mr_img = |p: PathBuf, images: &mut Vec<Image>| -> Option<usize> {
+        let key = format!("{}#gltf_mr|{}", p.display(), opts.max_tex);
+        if let Some(&i) = gltf_mr_by_key.get(&key) {
+            return Some(i);
+        }
+        if opts.no_textures {
+            return None;
+        }
+        if opts
+            .skip_keys
+            .as_ref()
+            .is_some_and(|s| s.lock().unwrap().contains(&key))
+        {
+            images.push(Image {
+                key: key.clone(),
+                mips: Vec::new(),
+                srgb: false,
+                bc: None,
+            });
+            gltf_mr_by_key.insert(key, images.len() - 1);
+            return Some(images.len() - 1);
+        }
+        let mut cur = load_png(&p)?;
+        crate::fabric::gltf_mr_to_verified_rg(&mut cur.2);
+        if opts.max_tex > 0 {
+            cur = reduce_to(cur, opts.max_tex);
+        }
+        let mips = mip_chain(cur.0, cur.1, cur.2);
+        let mut im = Image {
+            key: key.clone(),
+            mips,
+            srgb: false,
+            bc: None,
+        };
+        if opts.bc {
+            im.compress();
+        }
+        images.push(im);
+        gltf_mr_by_key.insert(key, images.len() - 1);
+        Some(images.len() - 1)
+    };
     let uri_of = |tex: &Value| -> Option<PathBuf> {
         let t = tex["index"].as_u64()? as usize;
         let src = j["textures"][t]["source"].as_u64()? as usize;
@@ -1783,15 +1828,40 @@ fn load_materials_and_images(
                 translucency: ex["skin_spec"]["translucency"]["png"].is_string().then(|| ex["skin_spec"]["translucency"]["bias"].as_f64().unwrap_or(0.0) as f32),
             }
         });
+        let native_rg_slot = sixng_core::material::rg_pbr_spec_slot(shader_hash_str);
+        // Keep the zero-decode `.ttpf` BC5 streaming fast-path for verified
+        // world/prop materials when `opts.bc` + `.ttpf` are active; otherwise
+        // prefer the glTF `pbrMetallicRoughness.metallicRoughnessTexture`
+        // (`*_muv_mr.png`, `fabric_*_mr.png`, `weapon_*_mr.png`, repacked
+        // `*_mr.png`) before falling back to raw `c6f46e79` `speculartex`.
+        let prefer_ttpf_bc_rg = opts.bc
+            && ttpf.is_some()
+            && native_rg_slot.is_some_and(|slot| {
+                tex_list.iter().any(|t| t["param_hash"].as_str() == Some(slot) && !is_tiny_entry(t))
+            });
+        if !skin && !eye && !parts && !is_four_layer && !prefer_ttpf_bc_rg && packed.is_none() && !opts.base_only {
+            if let Some(p) = uri_of(&m["pbrMetallicRoughness"]["metallicRoughnessTexture"])
+                .filter(|p| !is_tiny(p))
+            {
+                packed = add_gltf_mr_img(p, &mut images);
+                if packed.is_some() {
+                    verified_rg_pbr = true;
+                }
+            }
+        }
         for t in ex["textures"].as_array().cloned().unwrap_or_default() {
             let role = slot_role(&t);
             let (status, mip) = slot_status(&t);
             let png = t["png"].as_str().map(|s| s.to_string());
             let ph = t["param_hash"].as_str().unwrap_or("");
             if role == "packed_rma" && !skin && !eye && packed.is_none() && !opts.base_only && !is_tiny_entry(&t) {
-                let verified_world = ph == "c6f46e79" && !parts && !is_ped && !is_weapon && !is_four_layer;
+                let verified_world = ph == "c6f46e79"
+                    && !parts
+                    && !is_four_layer
+                    && (native_rg_slot == Some("c6f46e79")
+                        || (shader_hash_str.is_empty() && !is_ped && !is_weapon));
                 if let Some(p) = entry_path(&t) {
-                    // Verified world RG metallic/roughness ignores B, so native BC5 is safe.
+                    // Verified RG metallic/roughness ignores B, so native BC5 is safe.
                     packed = add_img(p, false, verified_world, &mut images);
                     if packed.is_some() && verified_world {
                         verified_rg_pbr = true;
@@ -3377,5 +3447,117 @@ mod slot_status_tests {
         assert_eq!(m.meshes[0].verts[0].joints, [0, 1, 2, 3]);
         assert_eq!(m.meshes[0].verts[0].weights, [60, 50, 40, 35]);
         assert!(skin2[1].is_empty());
+    }
+
+    #[test]
+    fn gltf_metallic_roughness_and_rg_pbr_spec_slot_bind_verified_pbr() {
+        let dir = std::env::temp_dir().join(format!("sixng_glb_mr_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 16x16 glTF MR PNG: R=255, G=26 (rough=0.10 glossy), B=204 (metal=0.80), A=255
+        let mr_path = dir.join("mask_muv_mr.png");
+        let mr_px = vec![255u8, 26, 204, 255].repeat(16 * 16);
+        image::save_buffer(&mr_path, &mr_px, 16, 16, image::ColorType::Rgba8).unwrap();
+
+        // 16x16 raw ped_standard `c6f46e79` PNG: R=180 (metal), G=90 (rough), B=0 (BC5), A=255
+        let spec_path = dir.join("costume_spec.png");
+        let spec_px = vec![180u8, 90, 0, 255].repeat(16 * 16);
+        image::save_buffer(&spec_path, &spec_px, 16, 16, image::ColorType::Rgba8).unwrap();
+
+        let make_prim = |name: &str, mat: usize| sixng_core::gltf::TriPrim {
+            name: name.into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: None,
+            tangents: None,
+            uvs: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: Some(mat),
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let mats = vec![
+            // Material 0: `ped_standard_muv` (`d5ed50f4`) with authored glTF `metallicRoughnessTexture`
+            // plus raw MUV `c6f46e79` curvature map -> MUST load glTF MR and set `verified_rg_pbr = true`.
+            sixng_core::gltf::Material {
+                name: "mask_muv".into(),
+                base_color_uri: None,
+                normal_uri: None,
+                gltf: serde_json::json!({
+                    "pbrMetallicRoughness": {
+                        "metallicRoughnessTexture": {"uri": "mask_muv_mr.png"},
+                        "metallicFactor": 1.0,
+                        "roughnessFactor": 1.0
+                    }
+                }),
+                extras: serde_json::json!({
+                    "shader_name": "ped_standard_muv",
+                    "shader_name_hash": "d5ed50f4",
+                    "textures": [
+                        {"param_hash": "c6f46e79", "png": "costume_spec.png", "width": 16, "height": 16, "status": "ok"}
+                    ]
+                }),
+            },
+            // Material 1: non-MUV `ped_standard` (`7574b09b`) with only raw `c6f46e79` ->
+            // `rg_pbr_spec_slot` verifies `R=metal, G=rough`, so `verified_rg_pbr = true`.
+            sixng_core::gltf::Material {
+                name: "ped_std".into(),
+                base_color_uri: None,
+                normal_uri: None,
+                gltf: serde_json::json!({}),
+                extras: serde_json::json!({
+                    "shader_name": "ped_standard",
+                    "shader_name_hash": "7574b09b",
+                    "textures": [
+                        {"param_hash": "c6f46e79", "png": "costume_spec.png", "width": 16, "height": 16, "status": "ok"}
+                    ]
+                }),
+            },
+            // Material 2: `ped_standard_muv` (`d5ed50f4`) with ONLY raw `c6f46e79` (no MR) ->
+            // raw MUV `c6f46e79` is wear/curvature, so `verified_rg_pbr` MUST stay `false`.
+            sixng_core::gltf::Material {
+                name: "raw_muv".into(),
+                base_color_uri: None,
+                normal_uri: None,
+                gltf: serde_json::json!({}),
+                extras: serde_json::json!({
+                    "shader_name": "ped_standard_muv",
+                    "shader_name_hash": "d5ed50f4",
+                    "textures": [
+                        {"param_hash": "c6f46e79", "png": "costume_spec.png", "width": 16, "height": 16, "status": "ok"}
+                    ]
+                }),
+            },
+        ];
+        let groups = vec![sixng_core::gltf::NodeGroup {
+            name: "g".into(),
+            prims: vec![make_prim("p0", 0), make_prim("p1", 1), make_prim("p2", 2)],
+        }];
+        let bytes = sixng_core::gltf::mesh_glb_with("mr_test", &groups, &mats, &[], serde_json::json!({}), &Default::default());
+        let glb_path = dir.join("model.glb");
+        std::fs::write(&glb_path, &bytes).unwrap();
+        let m = load(&glb_path, &dir).unwrap();
+
+        // Mat 0: loaded from glTF MR and repacked `[R=metal=204, G=rough=26, B=255, A=255]`
+        assert!(m.materials[0].verified_rg_pbr);
+        let p0 = m.materials[0].packed.expect("mat 0 must bind glTF MR");
+        assert_eq!(&m.images[p0].mips[0].2[0..4], &[204, 26, 255, 255]);
+
+        // Mat 1: non-MUV `ped_standard` raw `c6f46e79` marked verified RG PBR
+        assert!(m.materials[1].verified_rg_pbr);
+        let p1 = m.materials[1].packed.expect("mat 1 must bind speculartex");
+        assert_eq!(&m.images[p1].mips[0].2[0..4], &[180, 90, 0, 255]);
+
+        // Mat 2: unbaked `ped_standard_muv` raw `c6f46e79` stays unverified
+        assert!(!m.materials[2].verified_rg_pbr);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
