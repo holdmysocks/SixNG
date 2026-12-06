@@ -151,13 +151,12 @@ impl Palette {
         [0, 1, 2].map(|k| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * f).round() as u8)
     }
 
-    /// Row `row` at direct texture coordinate `u = v / 255` across the full
+    /// Row `row` at direct texture coordinate `u` in `0.0..=1.0` across the full
     /// palette width (clamp-to-edge bilinear, linear RGB), matching the game's
-    /// `ped_standard_animal` hardware sRGB palette sample (`v = (row + 0.5)/H`,
-    /// no `2..=55` remapping).
-    pub fn sample_direct(&self, row: u8, v: u8) -> [f32; 3] {
+    /// hardware sRGB palette sample (`v = (row + 0.5)/H`, no `2..=55` remapping).
+    pub fn sample_direct_f(&self, row: u8, u: f32) -> [f32; 3] {
         let y = (row as usize).min(self.h - 1);
-        let x = ((v as f32 / 255.0) * self.w as f32 - 0.5).clamp(0.0, (self.w - 1) as f32);
+        let x = (u.clamp(0.0, 1.0) * self.w as f32 - 0.5).clamp(0.0, (self.w - 1) as f32);
         let x0 = x.floor() as usize;
         let x1 = (x0 + 1).min(self.w - 1);
         let f = x - x0 as f32;
@@ -171,6 +170,14 @@ impl Palette {
         };
         let (a, b) = (px(x0), px(x1));
         [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * f)
+    }
+
+    /// Row `row` at direct texture coordinate `u = v / 255` across the full
+    /// palette width (clamp-to-edge bilinear, linear RGB), matching the game's
+    /// `ped_standard_animal` hardware sRGB palette sample (`v = (row + 0.5)/H`,
+    /// no `2..=55` remapping).
+    pub fn sample_direct(&self, row: u8, v: u8) -> [f32; 3] {
+        self.sample_direct_f(row, v as f32 / 255.0)
     }
 }
 
@@ -235,6 +242,82 @@ pub fn bake_tint_3row(mask: &[u8], pal: &Palette, rows: [u8; 3], keep_alpha: boo
         ]);
     }
     out
+}
+
+/// Colour an sRGB `diffusetex` (e.g. `ped_standard_cutout_secmo` metallic
+/// chains/jewelry stored as `BC3_UNORM_SRGB`) through a tint palette and its
+/// three row indices `[r0, r1, r2]` (`255` = off), matching retail RDNA2
+/// `PS_DeferredPedTextured_AlphaClipNC_Tint`: hardware sRGB-to-linear decode
+/// on `R/G/B` before direct-UV 3-row palette lookup (`u = srgb_to_linear(G)`,
+/// `lerp(..., srgb_to_linear(R))`, `lerp(..., srgb_to_linear(B))`).
+///
+/// Outputs sRGB RGBA8, preserving `mask` alpha when `keep_alpha` is true.
+pub fn bake_tint_3row_srgb(mask: &[u8], pal: &Palette, rows: [u8; 3], keep_alpha: bool) -> Vec<u8> {
+    if rows[0] == 255 {
+        if keep_alpha {
+            return mask.to_vec();
+        }
+        return mask.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2], 255]).collect();
+    }
+    let build_lut = |row: u8| -> [[f32; 3]; 256] {
+        std::array::from_fn(|g| pal.sample_direct_f(row, srgb_to_linear(g as u8)))
+    };
+    let lin_lut: [f32; 256] = std::array::from_fn(|v| srgb_to_linear(v as u8));
+    let lut0 = build_lut(rows[0]);
+    let lut1 = (rows[1] != 255 && rows[1] != rows[0]).then(|| build_lut(rows[1]));
+    let lut2 = (rows[2] != 255).then(|| build_lut(rows[2]));
+    let mut out = Vec::with_capacity(mask.len());
+    for px in mask.chunks_exact(4) {
+        let g = px[1] as usize;
+        let mut c = lut0[g];
+        if let Some(l1) = &lut1 {
+            let w = lin_lut[px[0] as usize];
+            let c1 = l1[g];
+            for k in 0..3 {
+                c[k] += (c1[k] - c[k]) * w;
+            }
+        }
+        if let Some(l2) = &lut2 {
+            let w = lin_lut[px[2] as usize];
+            let c2 = l2[g];
+            for k in 0..3 {
+                c[k] += (c2[k] - c[k]) * w;
+            }
+        }
+        out.extend_from_slice(&[
+            linear_to_srgb(c[0]),
+            linear_to_srgb(c[1]),
+            linear_to_srgb(c[2]),
+            if keep_alpha { px[3] } else { 255 },
+        ]);
+    }
+    out
+}
+
+/// Whether an RGBA8 texture is overwhelmingly neutral greyscale on its opaque
+/// texels (such as metallic chain/jewelry cutout diffuses authored for runtime
+/// `ped_tint_*` palette tinting), rejecting already-coloured sRGB albedos.
+pub fn is_neutral_greyscale_mask(rgba: &[u8]) -> bool {
+    let mut n = 0usize;
+    let mut neutral = 0usize;
+    let mut sum_g = 0u64;
+    for px in rgba.chunks_exact(4) {
+        if px[3] <= 16 {
+            continue;
+        }
+        n += 1;
+        let lo = px[0].min(px[1]).min(px[2]);
+        let hi = px[0].max(px[1]).max(px[2]);
+        if hi - lo <= 18 {
+            neutral += 1;
+        }
+        sum_g += px[1] as u64;
+    }
+    if n == 0 {
+        return false;
+    }
+    let mean_g = sum_g as f64 / n as f64;
+    neutral * 100 >= n * 95 && (16.0..=245.0).contains(&mean_g)
 }
 
 /// Colour an animal coat tint-mask texture (`diffusetex`, linear RGBA8) through
@@ -479,5 +562,32 @@ mod tests {
         );
         // r0 == 255 skips all tinting
         assert_eq!(bake_animal_tint(&mask, &p, [255, 1, 2]), mask.to_vec());
+    }
+
+    #[test]
+    fn bake_tint_3row_srgb_decodes_srgb_before_palette_lookup_and_detects_greyscale() {
+        // 64 x 1 palette: texels 0..56 are saturated gold [212, 170, 50],
+        // texels 56..64 are neutral grey [180, 180, 180] (matching retail palette tail).
+        let (w, h) = (64, 1);
+        let mut rgba = vec![0u8; w * h * 4];
+        for x in 0..w {
+            let o = x * 4;
+            if x < 56 {
+                rgba[o..o + 4].copy_from_slice(&[212, 170, 50, 255]);
+            } else {
+                rgba[o..o + 4].copy_from_slice(&[180, 180, 180, 255]);
+            }
+        }
+        let pal = Palette { w, h, rgba };
+        // sRGB G=235 -> raw 0.922 (would overshoot into grey tail x=59),
+        // whereas hardware srgb_to_linear(235) = 0.831 -> x=53.2 (stays saturated gold!).
+        let chain_px = [235u8, 235, 235, 180, 173, 173, 174, 255];
+        assert!(is_neutral_greyscale_mask(&chain_px));
+        let out = bake_tint_3row_srgb(&chain_px, &pal, [0, 0, 0], true);
+        assert_eq!(&out[0..4], &[212, 170, 50, 180]); // alpha preserved + saturated gold
+        assert_eq!(&out[4..8], &[212, 170, 50, 255]);
+        // Coloured sRGB diffuse is rejected by `is_neutral_greyscale_mask`.
+        let coloured = [220u8, 40, 30, 255, 200, 50, 40, 255];
+        assert!(!is_neutral_greyscale_mask(&coloured));
     }
 }

@@ -170,7 +170,7 @@ pub fn patch_shader(src: &str) -> Option<String> {
     let anchor_mv_sh = "fn model_sun_shadow_n(wp: vec3<f32>, n: vec3<f32>, ndl: f32, px: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>) -> f32 {\n    return model_sun_shadow(wp, dx, dy);\n}";
     let anchor_mv_gnd = "fn model_ground_shadow(wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, px: vec2<f32>) -> f32 {\n    return model_sun_shadow(wp, dx, dy);\n}";
     let anchor_mv_hair = "fn model_hair_body_shadow(wp: vec3<f32>, px: vec2<f32>) -> f32 {\n    return 1.0;\n}";
-    let anchor_mv_env = "fn model_rt_env(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>, gn: vec3<f32>, r: vec3<f32>, env: vec3<f32>, albedo: vec3<f32>, amb_d: vec3<f32>, rough: f32) -> vec3<f32> {\n    if (rough >= 0.5) {\n        return mix(env, albedo * amb_d, reflection_blocked(clip, wp + n * 0.002, r));\n    }\n    return env;\n}";
+    let anchor_mv_env = "fn model_rt_env(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>, gn: vec3<f32>, r: vec3<f32>, env: vec3<f32>, albedo: vec3<f32>, amb_d: vec3<f32>, rough: f32) -> vec3<f32> {\n    let occ_w = smoothstep(0.25, 0.55, rough);\n    if (occ_w > 0.0) {\n        return mix(env, albedo * amb_d, reflection_blocked(clip, wp + n * 0.002, r) * occ_w);\n    }\n    return env;\n}";
 
     if !s.contains(anchor_bind)
         || !s.contains(anchor_map_sh)
@@ -418,8 +418,9 @@ fn model_rt_env(clip: vec4<f32>, wp: vec3<f32>, n: vec3<f32>, gn: vec3<f32>, r: 
         }
         return acc / f32(n_rays);
     }
-    if (rough >= 0.5) {
-        return mix(env, albedo * amb_d, reflection_blocked(clip, wp + n * 0.002, r));
+    let occ_w = smoothstep(0.25, 0.55, rough);
+    if (occ_w > 0.0) {
+        return mix(env, albedo * amb_d, reflection_blocked(clip, wp + n * 0.002, r) * occ_w);
     }
     return env;
 }";

@@ -1004,9 +1004,9 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
             (im.mips[0].0, im.mips[0].1, im.srgb, im.key.clone())
         };
         let mats: Vec<usize> = (0..m.materials.len()).filter(|&k| m.materials[k].base == Some(ii)).collect();
-        let mut part_maps: std::collections::HashMap<usize, peddeco::UvMap> = std::collections::HashMap::new();
+        let mut raw_maps: std::collections::HashMap<usize, Vec<[([f32; 2], [f32; 2]); 3]>> = std::collections::HashMap::new();
         for &uv_set in garment_uv.iter().flatten() {
-            part_maps.entry(uv_set).or_insert_with(|| {
+            raw_maps.entry(uv_set).or_insert_with(|| {
                 let mut tris: Vec<[([f32; 2], [f32; 2]); 3]> = Vec::new();
                 if uv_set == 1 {
                     for me in m.meshes.iter().filter(|me| me.material.is_some_and(|k| mats.contains(&k))) {
@@ -1034,13 +1034,26 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                         }
                     }
                 }
-                let at_tris: Vec<[[f32; 2]; 3]> = tris.iter().map(|tri| [tri[0].0, tri[1].0, tri[2].0]).collect();
-                let mut map = peddeco::UvMap::new(w as usize, h as usize, &tris);
-                map.dilate_gutters(&at_tris, 8);
-                map
+                tris
             });
         }
-        let empty = peddeco::UvMap { w: w as usize, h: h as usize, uv: vec![None; (w as usize) * (h as usize)] };
+        let udim_unfold = raw_maps.values().any(|t| peddeco::has_negative_u_udim(t));
+        let (bw, bh) = if udim_unfold { (w * 2, h) } else { (w, h) };
+        let mut part_maps: std::collections::HashMap<usize, peddeco::UvMap> = std::collections::HashMap::new();
+        for (uv_set, mut tris) in raw_maps {
+            if udim_unfold {
+                for tri in &mut tris {
+                    for (uv0, _) in tri.iter_mut() {
+                        uv0[0] = peddeco::unfold_udim_u(uv0[0]);
+                    }
+                }
+            }
+            let at_tris: Vec<[[f32; 2]; 3]> = tris.iter().map(|tri| [tri[0].0, tri[1].0, tri[2].0]).collect();
+            let mut map = peddeco::UvMap::new(bw as usize, bh as usize, &tris);
+            map.dilate_gutters(&at_tris, 8);
+            part_maps.insert(uv_set, map);
+        }
+        let empty = peddeco::UvMap { w: bw as usize, h: bh as usize, uv: vec![None; (bw as usize) * (bh as usize)] };
         let per_uv: Vec<peddeco::LayerUv> = garment_uv
             .iter()
             .map(|g| match g {
@@ -1050,29 +1063,34 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
             .collect();
         let caps: Vec<Option<&[u8]>> = vec![None; layers.len()];
         let mut nrm_synthesized = false;
-        let mut nrm_img = if any_normal {
+        let mut nrm_img = if any_normal || (udim_unfold && m.materials[mi].normal.is_some()) {
             m.materials[mi]
                 .normal
                 .and_then(|ni| m.images.get(ni))
                 .and_then(|im| extract_linear_image(im, &decal))
+                .map(|im| if udim_unfold { peddeco::tile_image_2x_wide(&im) } else { im })
                 .or_else(|| {
+                    if !any_normal {
+                        return None;
+                    }
                     nrm_synthesized = true;
-                    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                    let mut rgba = vec![0u8; (bw as usize) * (bh as usize) * 4];
                     for px in rgba.chunks_exact_mut(4) {
                         px.copy_from_slice(&[128, 128, 255, 255]);
                     }
-                    Some(peddeco::Image { w, h, rgba, srgb: false })
+                    Some(peddeco::Image { w: bw, h: bh, rgba, srgb: false })
                 })
         } else {
             None
         };
         let mut mr_synthesized = false;
-        let mut mr_img = if any_spec {
+        let mut mr_img = if any_spec || (udim_unfold && m.materials[mi].verified_rg_pbr && m.materials[mi].packed.is_some()) {
             let existing = if m.materials[mi].verified_rg_pbr {
                 m.materials[mi].packed.and_then(|pi| m.images.get(pi)).and_then(|im| {
                     if im.bc.is_none() && !im.mips.is_empty() && !im.mips[0].2.is_empty() {
                         let (mw, mh, ref px) = im.mips[0];
-                        Some(peddeco::Image { w: mw, h: mh, rgba: crate::fabric::verified_rg_to_gltf_mr(px), srgb: false })
+                        let base_mr = peddeco::Image { w: mw, h: mh, rgba: crate::fabric::verified_rg_to_gltf_mr(px), srgb: false };
+                        Some(if udim_unfold { peddeco::tile_image_2x_wide(&base_mr) } else { base_mr })
                     } else {
                         None
                     }
@@ -1081,18 +1099,22 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                 None
             };
             existing.or_else(|| {
+                if !any_spec {
+                    return None;
+                }
                 mr_synthesized = true;
-                let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                let mut rgba = vec![0u8; (bw as usize) * (bh as usize) * 4];
                 for px in rgba.chunks_exact_mut(4) {
                     px.copy_from_slice(&[255, 217, 0, 255]);
                 }
-                Some(peddeco::Image { w, h, rgba, srgb: false })
+                Some(peddeco::Image { w: bw, h: bh, rgba, srgb: false })
             })
         } else {
             None
         };
         let px = std::mem::take(&mut m.images[ii].mips[0].2);
-        let mut buf = peddeco::Image { w, h, rgba: px, srgb };
+        let base_in = peddeco::Image { w, h, rgba: px, srgb };
+        let mut buf = if udim_unfold { peddeco::tile_image_2x_wide(&base_in) } else { base_in };
         let stats = peddeco::bake_pbr_mapped(
             &mut buf,
             peddeco::PbrTargets {
@@ -1108,9 +1130,17 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
             None,
             peddeco::Space::Part,
         );
-        m.images[ii].mips = glb::mip_chain(w, h, buf.rgba);
+        m.images[ii].mips = glb::mip_chain(buf.w, buf.h, buf.rgba);
         m.images[ii].key += &tag;
-        if stats.normal_layers > 0 {
+        if udim_unfold {
+            m.images[ii].key += "#udim2";
+            for me in m.meshes.iter_mut().filter(|me| me.material.is_some_and(|k| mats.contains(&k))) {
+                for v in &mut me.verts {
+                    v.uv0[0] = peddeco::unfold_udim_u(v.uv0[0]);
+                }
+            }
+        }
+        if stats.normal_layers > 0 || (udim_unfold && !nrm_synthesized) {
             if let Some(nrm) = nrm_img {
                 let changed = !nrm_synthesized || nrm.rgba.chunks_exact(4).any(|p| p[0] != 128 || p[1] != 128 || p[2] != 255);
                 if changed {
@@ -1122,7 +1152,7 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                 }
             }
         }
-        if stats.spec_layers > 0 {
+        if stats.spec_layers > 0 || (udim_unfold && !mr_synthesized) {
             if let Some(mut mr) = mr_img {
                 let changed = !mr_synthesized || mr.rgba.chunks_exact(4).any(|p| p[1] != 217 || p[2] != 0);
                 if changed {
@@ -9945,6 +9975,14 @@ fn fx_export_tint(f: &PartFx) -> Option<(u32, [u8; 3])> {
     (!has_preset && f.colour.is_none()).then_some(f.tint).flatten()
 }
 
+/// Garment preset hash to pass to `ExportOptions::part_presets` so standalone
+/// `cloth_skins` fallback never hijacks an outfit part that `colour_part` will
+/// fabric-bake in-memory (returns `Some(0)` when the part has flat/sub colours
+/// without a preset hash).
+fn fx_export_preset(f: &PartFx) -> Option<u32> {
+    f.preset.or_else(|| (f.subs.iter().any(|c| c.is_some()) || f.colour.is_some()).then_some(0))
+}
+
 #[allow(clippy::type_complexity)]
 fn load_parts(
     a: &sixng_core::game::ArchiveInfo,
@@ -10017,7 +10055,7 @@ fn load_parts(
         for e in parts {
             let Some(f) = fx.get(&e.off) else { continue };
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f));
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f));
             if f.skeletal {
                 if let Ok((m, skin2, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
@@ -10057,7 +10095,7 @@ fn load_parts(
                 continue;
             }
             let Some(f) = fx.get(&e.off) else { continue };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f));
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f));
             if let Ok((m, skin2, _, _)) = &mut r {
                 if f.skeletal || (m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty()) {
                     apply_pose(m, skin2);
@@ -10083,6 +10121,7 @@ fn load_parts(
                 &[],
                 f.map_or(&[], |f| &f.tex_remap),
                 f.and_then(fx_export_tint),
+                f.and_then(fx_export_preset),
             ),
         };
         match r {
@@ -11277,9 +11316,38 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
     }
     // and materials whose colour slot binds a tint data map rather than a
     // colour (`packed_tint_map`: the shared jewellery map of about 300
-    // materials), as on items with a tint and no preset (Raul's hoop)
-    let packed: Vec<usize> = m.materials.iter().filter(|x| !x.ped_shade).filter_map(|x| x.base).filter(|&i| m.images.get(i).is_some_and(|im| im.bc.is_none() && im.mips.first().is_some_and(|l| packed_tint_map(&l.2)))).collect();
-    let bases: Vec<usize> = m.materials.iter().filter(|x| x.ped_shade).filter_map(|x| x.base).chain(packed).collect();
+    // materials), or a non-MUV neutral-greyscale sRGB diffuse with a real
+    // non-placeholder wardrobe tint (e.g. `ped_standard_cutout_secmo` chains).
+    let packed: Vec<usize> = m
+        .materials
+        .iter()
+        .filter(|x| !x.ped_shade)
+        .filter_map(|x| x.base)
+        .filter(|&i| m.images.get(i).is_some_and(|im| im.bc.is_none() && im.mips.first().is_some_and(|l| packed_tint_map(&l.2))))
+        .collect();
+    let srgb_grey: Vec<usize> = if !generic && f.colour.is_none() && pal.is_some() {
+        m.materials
+            .iter()
+            .filter(|x| {
+                !x.ped_shade
+                    && !sixng_core::fabric::is_muv_shader(&x.shader_hash)
+                    && !sixng_core::skinspec::is_skin_shader(&x.shader_hash)
+                    && !sixng_core::skinspec::is_eye_or_cap_shader(&x.shader_hash)
+            })
+            .filter_map(|x| x.base)
+            .filter(|&i| {
+                m.images.get(i).is_some_and(|im| {
+                    im.bc.is_none()
+                        && !im.key.contains("_tint_")
+                        && !im.key.contains("_atint_")
+                        && im.mips.first().is_some_and(|l| sixng_core::pedtint::is_neutral_greyscale_mask(&l.2))
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let bases: Vec<usize> = m.materials.iter().filter(|x| x.ped_shade).filter_map(|x| x.base).chain(packed).chain(srgb_grey.iter().copied()).collect();
     for i in bases {
         if !done.insert(i) {
             continue;
@@ -11288,6 +11356,15 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
         // Already palette-baked by `export.rs` (`ExportOptions::ped_tints`): never re-tint.
         if im.key.contains("_tint_") || im.key.contains("_atint_") {
             continue;
+        }
+        if srgb_grey.contains(&i) {
+            if let Some((p, rows)) = pal {
+                for (_, _, px) in im.mips.iter_mut() {
+                    *px = sixng_core::pedtint::bake_tint_3row_srgb(px, p, rows, true);
+                }
+                im.key = format!("{}#srgb_tint_{:?}", im.key, f.tint);
+                continue;
+            }
         }
         let three_row = f.colour.is_none()
             && pal.is_some_and(|(_, rows)| rows[1] != 255 || rows[2] != 255)
@@ -13319,6 +13396,7 @@ fn load_query_sel(
             &[],
             &f.tex_remap,
             fx_export_tint(f),
+            fx_export_preset(f),
         )?;
         let _ = colour_part(&mut m, f, &ws.game, cache);
         if !f.decorations.is_empty() {
@@ -15173,7 +15251,7 @@ fn export_load_skin(
     skins: &[(u64, u64)],
     decorations: (&[u32], u32),
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
-    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None)
+    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None, None)
         .map(|(m, _, lods, info)| (m, lods, info))
 }
 
@@ -15240,6 +15318,7 @@ fn export_load_shaped(
     extra_rig: &[(String, f32)],
     tex_remap: &[(u64, u64)],
     ped_tint: Option<(u32, [u8; 3])>,
+    part_preset: Option<u32>,
 ) -> anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)> {
     // a content-pack part of an outfit is read from its own archive
     let a = &*sixng_core::packparts::archive_of(a, e);
@@ -15310,6 +15389,8 @@ fn export_load_shaped(
     let stale_tyre = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| j.contains("b994d670") && j.contains("GLB COLOR_0 = palette entry"));
     let stale_cloth = std::fs::read_to_string(dir.join("model.json")).is_ok_and(|j| {
         (j.contains("739e3d0d") && !j.contains("shade_source"))
+            || (part_preset.is_some() && j.contains("\"cloth_skins"))
+            || (ped_tint.is_some() && !j.contains("\"palette\"") && !j.contains("shade_source"))
             || ((sixng_core::fabric::PED_MUV_CUTOUT_SHADERS
                 .iter()
                 .chain(sixng_core::fabric::PED_MUV_ALPHA_SHADERS)
@@ -15354,7 +15435,12 @@ fn export_load_shaped(
         part_skins: e.name.as_ref().filter(|_| !skins.is_empty()).map(|n| (n.to_ascii_lowercase(), skins.to_vec())).into_iter().collect(),
         part_decorations: e.name.as_ref().filter(|_| !decorations.is_empty()).map(|n| (n.to_ascii_lowercase(), decorations.to_vec())).into_iter().collect(),
         skin_tone,
-        part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(),
+        part_colours: Default::default(),
+        part_presets: part_preset
+            .and_then(|p| e.name.as_ref().map(|n| (n.to_ascii_lowercase(), p)))
+            .into_iter()
+            .collect(),
+        part_flat_colours: Default::default(),
         part_hidden: Default::default(), part_layers: Default::default(),
     };
     let item = export::export_entry(a, e, &opts)?;

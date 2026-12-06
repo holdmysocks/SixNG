@@ -702,6 +702,9 @@ struct ShaderTextures {
     /// The UV set the base colour is laid out in (0; 3 for an upper body
     /// whose decorations are baked into its fourth set, `peddeco::Space`).
     base_uv: u32,
+    /// Garment preset dielectric `KHR_materials_specular.specularFactor`
+    /// (`clamp(1.0 + specularfresnel, 0.0, 2.0)` when != 1.0).
+    muv_specular_factor: Option<f32>,
 }
 
 /// Shader slot of the per-model tint palette.
@@ -2037,10 +2040,13 @@ fn bake_ped_tint(
     Some((p, rec))
 }
 
-/// Linear non-sRGB `diffusetex` 3-channel tint mask on `ped_standard*` (e.g.
-/// `costumeanimal_mr1_004/005` after wardrobe `tex_remap`): colour through its
-/// `ped_tint_*` palette and three rows `[r0, r1, r2]` (`pedtint::bake_tint_3row`,
-/// matching RDNA2 `PS_DeferredPedTexturedNC`). Returns `None` for sRGB albedos.
+/// `diffusetex` 3-channel tint mask on `ped_standard*`:
+/// - Linear non-sRGB `diffusetex` (e.g. `costumeanimal_mr1_004/005` after
+///   wardrobe `tex_remap`): coloured via `pedtint::bake_tint_3row`.
+/// - sRGB neutral-greyscale `diffusetex` (e.g. `ped_standard_cutout_secmo`
+///   metallic chains/jewelry with a non-placeholder wardrobe tint): coloured
+///   via `pedtint::bake_tint_3row_srgb` (hardware sRGB-to-linear before palette
+///   lookup, matching RDNA2 `PS_DeferredPedTextured_AlphaClipNC_Tint`).
 fn bake_ped_3row_diffuse_png(
     st: &ShaderTextures,
     shader: &crate::drawable::Shader,
@@ -2057,31 +2063,56 @@ fn bake_ped_3row_diffuse_png(
         e["role_guess"] == "base_color"
             && e["status"].as_str().is_some_and(|x| x.starts_with("ok"))
             && e["png"].is_string()
-            && e["format"].as_str().is_some_and(|f| !f.ends_with("_SRGB"))
     })?;
+    let is_srgb = src["format"].as_str().is_some_and(|f| f.ends_with("_SRGB"));
+    if is_srgb && pal_hash == 0xa7c8_d8e0 {
+        return None;
+    }
     let pals = crate::pedtint::palettes(game).ok()?;
     let pal = pals.get(&pal_hash)?;
-    let keep_alpha = shader.flags.get(4).is_some_and(|&b| b & 0x0a != 0);
-    let asuf = if keep_alpha { "_a" } else { "" };
     let mask_path = o.out.join(src["png"].as_str()?);
-    let stem = mask_path.file_stem()?.to_string_lossy();
-    let p = tdir.join(format!("{stem}_tint_3row_{pal_hash:08x}_{:02x}_{:02x}_{:02x}{asuf}.png", rows[0], rows[1], rows[2]));
-    if !p.exists() || (o.force && crate::ttpf::first_write_this_run(&p)) {
+    let img_opt = if is_srgb {
         let img = image::open(&mask_path).ok()?.to_rgba8();
+        if !crate::pedtint::is_neutral_greyscale_mask(img.as_raw()) {
+            return None;
+        }
+        Some(img)
+    } else {
+        None
+    };
+    let keep_alpha = shader.flags.get(4).is_some_and(|&b| b & 0x0a != 0)
+        || src["alpha_range"].as_array().is_some_and(|a| a.first().and_then(|v| v.as_u64()).unwrap_or(255) < 250);
+    let asuf = if keep_alpha { "_a" } else { "" };
+    let stem = mask_path.file_stem()?.to_string_lossy();
+    let tag = if is_srgb { "tint_3row_srgb" } else { "tint_3row" };
+    let p = tdir.join(format!("{stem}_{tag}_{pal_hash:08x}_{:02x}_{:02x}_{:02x}{asuf}.png", rows[0], rows[1], rows[2]));
+    if !p.exists() || (o.force && crate::ttpf::first_write_this_run(&p)) {
+        let img = match img_opt {
+            Some(i) => i,
+            None => image::open(&mask_path).ok()?.to_rgba8(),
+        };
         let (w, h) = img.dimensions();
-        let baked = crate::pedtint::bake_tint_3row(img.as_raw(), pal, rows, keep_alpha);
+        let baked = if is_srgb {
+            crate::pedtint::bake_tint_3row_srgb(img.as_raw(), pal, rows, keep_alpha)
+        } else {
+            crate::pedtint::bake_tint_3row(img.as_raw(), pal, rows, keep_alpha)
+        };
         texture::save_png(&p, &baked, w, h).ok()?;
     }
     let rec = serde_json::json!({
         "shade_texture": src["png"],
-        "shade_source": "diffusetex (linear 3-row tint mask)",
+        "shade_source": if is_srgb { "diffusetex (sRGB greyscale 3-row tint)" } else { "diffusetex (linear 3-row tint mask)" },
         "alpha_preserved": keep_alpha,
         "png": rel(&o.out, &p),
         "palette": format!("{pal_hash:08x}"),
         "palette_name": crate::pedtint::palette_name(pal_hash),
         "rows": rows,
         "mid_colour": pal.sample(rows[0], 128),
-        "applied": "base colour = ped_standard 3-row direct-UV palette tint (col = palette(G, r0), lerp to palette(G, r1) by R, lerp to palette(G, r2) by B)"
+        "applied": if is_srgb {
+            "base colour = ped_standard sRGB 3-row direct-UV palette tint (hardware sRGB->linear on R/G/B before palette(G, r0) + lerp(r1, R) + lerp(r2, B))"
+        } else {
+            "base colour = ped_standard 3-row direct-UV palette tint (col = palette(G, r0), lerp to palette(G, r1) by R, lerp to palette(G, r2) by B)"
+        }
     });
     Some((p, rec))
 }
@@ -3028,7 +3059,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         .and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase())))
         .copied()
         .or(cloth_fallback.preset);
-    if let Some(preset) = part_preset.filter(|_| o.png) {
+    if let Some(preset) = part_preset.filter(|&p| p != 0 && o.png) {
         let baked = bake_fabric(
             a,
             &mut shader_tex,
@@ -3058,7 +3089,18 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // garment prints (shirt logos, patches) bake on top of the garment's
     // fabric/tinted UV0 diffuse via its record UV set (typically TEXCOORD_1).
     if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
-        bake_decorations(a, &mut shader_tex, &info.shaders, names, e.name.as_deref(), dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
+        let udim_unfolded = bake_decorations(a, &mut shader_tex, &info.shaders, names, e.name.as_deref(), dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
+        if !udim_unfolded.is_empty() {
+            for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
+                if p.material.is_some_and(|m| udim_unfolded.contains(&m)) {
+                    if let Some(u0) = p.uvs.first_mut() {
+                        for uv in u0.iter_mut() {
+                            uv[0] = crate::peddeco::unfold_udim_u(uv[0]);
+                        }
+                    }
+                }
+            }
+        }
     }
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let mut bones: Vec<&str> = mesh_meta.iter().filter(|m| m["shader_index"] == si).flat_map(|m| m["bones"].as_array().into_iter().flatten()).filter_map(|b| b.as_str()).collect();
@@ -3167,6 +3209,11 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 g["pbrMetallicRoughness"]["roughnessFactor"] = serde_json::json!(1.0);
             }
             crate::material::apply_pbr_extensions(s, &cls, &st.entries, &mut g);
+            if let Some(sf) = st.muv_specular_factor {
+                if g["extensions"]["KHR_materials_specular"].is_null() {
+                    g["extensions"]["KHR_materials_specular"] = serde_json::json!({"specularFactor": sf});
+                }
+            }
             if water_surface_json(s).is_some() {
                 if g["extensions"]["KHR_materials_ior"].is_null() {
                     g["extensions"]["KHR_materials_ior"] = serde_json::json!({"ior": 1.333});
@@ -3424,9 +3471,11 @@ fn bake_fabric(
             // MR-only preset fallback for `srgb_painted` MUV wearables whose
             // painted diffuse is already bound and that have no authored
             // `Asset.Material` (`*_muv_mr.png`) spec map: bake only `_mr`
-            // without touching `st.base`.
+            // without touching `st.base`. Skip grey-shade `ped_tint` materials
+            // (which the live viewer will fabric-bake in `colour_part`).
             let shader = shaders.get(si);
             if st.base.is_some()
+                && st.ped_tint.is_none()
                 && st.metallic_roughness.is_none()
                 && shader.is_some_and(|s| crate::fabric::is_muv_shader(&s.name_hash))
             {
@@ -3471,6 +3520,10 @@ fn bake_fabric(
                 }
                 if p_mr.exists() {
                     st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr)));
+                }
+                let sf = fab.specular_factor(0);
+                if (sf - 1.0).abs() > 0.01 {
+                    st.muv_specular_factor = Some(sf);
                 }
             }
             continue;
@@ -3543,6 +3596,7 @@ fn bake_fabric(
         let p = tdir.join(format!("fabric_{preset:08x}_{key:08x}.png"));
         let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
         let p_nrm = tdir.join(format!("fabric_{preset:08x}_{key:08x}_nrm.png"));
+        let mut main_sub: Option<usize> = None;
         if o.force || !p.exists() || !p_mr.exists() {
             let (w, h) = shade.dimensions();
             let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
@@ -3615,6 +3669,12 @@ fn bake_fabric(
             if let Some(mr) = &b.mr_px {
                 let _ = texture::save_png(&p_mr, mr, b.w, b.h);
             }
+            main_sub = b.main;
+        }
+        let sf = fab.specular_factor(main_sub.unwrap_or(0));
+        if (sf - 1.0).abs() > 0.01 {
+            st.muv_specular_factor = Some(sf);
+            rec["specular_factor"] = serde_json::json!(sf);
         }
         st.base = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p)));
         if p_mr.exists() {
@@ -3733,7 +3793,7 @@ fn export_decorations_raw_textures<F>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], part: Option<&str>, dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) {
+fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], part: Option<&str>, dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) -> Vec<usize> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     let root = game_root(a);
@@ -3741,7 +3801,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
         for st in shader_tex.iter_mut().filter(|st| st.base.is_some()) {
             st.decorations = Some(serde_json::json!({"names": names.iter().map(|n| format!("{n:08x}")).collect::<Vec<_>>(), "applied": false, "why": "the decoration catalogue (data.rpf) is not indexed"}));
         }
-        return;
+        return Vec::new();
     };
     let set = crate::ttpf::global(&root);
     let found: Vec<&crate::peddeco::Decoration> = names.iter().filter_map(|&n| cat.get(n)).collect();
@@ -3850,6 +3910,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             }
         }
     }
+    let mut udim_unfolded = Vec::new();
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let Some(base) = st.base.clone() else { continue };
         let src = dir.join(&base);
@@ -3869,33 +3930,44 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             crate::peddeco::Space::Part
         };
         let second = space != crate::peddeco::Space::Part;
+        let mut garment_tris: HashMap<usize, Vec<[([f32; 2], [f32; 2]); 3]>> = HashMap::new();
+        if !second && any_garment {
+            for &set in garment_uv.iter().flatten() {
+                garment_tris.entry(set).or_insert_with(|| triangles(si, set));
+            }
+        }
+        let udim_unfold = !second && any_garment && garment_tris.values().any(|t| crate::peddeco::has_negative_u_udim(t));
         let is_skin = shaders.get(si).is_some_and(|s| crate::skinspec::is_skin_shader(&s.name_hash));
         let is_eye = shaders.get(si).is_some_and(|s| crate::skinspec::is_eye_or_cap_shader(&s.name_hash));
-        let out = src.with_file_name(format!("{stem}_deco{key:016x}{}.png", if second { "_uv1" } else { "" }));
-        let ov_out = src.with_file_name(format!("{stem}_deco{key:016x}_overlay.png"));
+        let suf = if second { "_uv1" } else if udim_unfold { "_udim2" } else { "" };
+        let out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}.png"));
+        let ov_out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}_overlay.png"));
         // Auxiliary PBR targets are only baked in UV0 (`Space::Part`) and never
         // on eye/eye-cap shaders (whose UV0 is separate from head skin).
-        let nrm_paths: Option<(Option<String>, Option<std::path::PathBuf>, std::path::PathBuf)> = if !second && !is_eye && any_normal {
+        // When `udim_unfold` doubles UV0 width to 2W, any existing UV0 normal /
+        // MR maps must also be tiled 2x wide so they stay aligned with the
+        // remapped UV0 coordinates even if the decal does not write those targets.
+        let nrm_paths: Option<(Option<String>, Option<std::path::PathBuf>, std::path::PathBuf)> = if !second && !is_eye && (any_normal || (udim_unfold && st.normal.is_some())) {
             if let Some(uri) = st.normal.clone() {
                 let nsrc = dir.join(&uri);
                 let nstem = nsrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let nout = nsrc.with_file_name(format!("{nstem}_deco{key:016x}.png"));
+                let nout = nsrc.with_file_name(format!("{nstem}_deco{key:016x}{suf}.png"));
                 Some((Some(uri), Some(nsrc), nout))
             } else {
-                let nout = src.with_file_name(format!("{stem}_deco{key:016x}_normal.png"));
+                let nout = src.with_file_name(format!("{stem}_deco{key:016x}{suf}_normal.png"));
                 Some((None, None, nout))
             }
         } else {
             None
         };
-        let mr_paths: Option<(Option<String>, Option<std::path::PathBuf>, std::path::PathBuf)> = if !second && !is_eye && any_garment && any_spec {
+        let mr_paths: Option<(Option<String>, Option<std::path::PathBuf>, std::path::PathBuf)> = if !second && !is_eye && any_garment && (any_spec || (udim_unfold && st.metallic_roughness.is_some())) {
             if let Some(uri) = st.metallic_roughness.clone() {
                 let msrc = dir.join(&uri);
                 let mstem = msrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let mout = msrc.with_file_name(format!("{mstem}_deco{key:016x}.png"));
+                let mout = msrc.with_file_name(format!("{mstem}_deco{key:016x}{suf}.png"));
                 Some((Some(uri), Some(msrc), mout))
             } else {
-                let mout = src.with_file_name(format!("{stem}_deco{key:016x}_mr.png"));
+                let mout = src.with_file_name(format!("{stem}_deco{key:016x}{suf}_mr.png"));
                 Some((None, None, mout))
             }
         } else {
@@ -3965,6 +4037,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 match space {
                     crate::peddeco::Space::BodyUpper => skin = crate::peddeco::uv_layout(&skin, &triangles(si, 1)),
                     crate::peddeco::Space::SecondSet => skin = crate::peddeco::uv_layout_wide(&skin, &triangles(si, 1), 1),
+                    crate::peddeco::Space::Part if udim_unfold => skin = crate::peddeco::tile_image_2x_wide(&skin),
                     crate::peddeco::Space::Part => {}
                 }
                 let caps: std::collections::HashMap<(crate::peddeco::Region, u32), Vec<u8>> = if capped == 0 {
@@ -3993,7 +4066,14 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 let mut part_maps: HashMap<usize, crate::peddeco::UvMap> = HashMap::new();
                 for &set in garment_uv.iter().flatten() {
                     part_maps.entry(set).or_insert_with(|| {
-                        let t = triangles(si, set);
+                        let mut t = garment_tris.get(&set).cloned().unwrap_or_else(|| triangles(si, set));
+                        if udim_unfold {
+                            for tri in &mut t {
+                                for (uv0, _) in tri.iter_mut() {
+                                    uv0[0] = crate::peddeco::unfold_udim_u(uv0[0]);
+                                }
+                            }
+                        }
                         let at_tris: Vec<[[f32; 2]; 3]> = t.iter().map(|tri| [tri[0].0, tri[1].0, tri[2].0]).collect();
                         let mut map = crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &t);
                         map.dilate_gutters(&at_tris, 8);
@@ -4020,7 +4100,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 let mut overlay = any_garment.then(|| vec![0u8; (skin.w as usize) * (skin.h as usize) * 4]);
                 let mut nrm_synthesized = false;
                 let mut nrm_img = nrm_paths.as_ref().and_then(|(_, nsrc, _)| match nsrc {
-                    Some(p) => load_linear(p),
+                    Some(p) => load_linear(p).map(|im| if udim_unfold { crate::peddeco::tile_image_2x_wide(&im) } else { im }),
                     None => {
                         nrm_synthesized = true;
                         let mut rgba = vec![0u8; (skin.w as usize) * (skin.h as usize) * 4];
@@ -4032,7 +4112,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 });
                 let mut mr_synthesized = false;
                 let mut mr_img = mr_paths.as_ref().and_then(|(_, msrc, _)| match msrc {
-                    Some(p) => load_linear(p),
+                    Some(p) => load_linear(p).map(|im| if udim_unfold { crate::peddeco::tile_image_2x_wide(&im) } else { im }),
                     None => {
                         mr_synthesized = true;
                         let mut rgba = vec![0u8; (skin.w as usize) * (skin.h as usize) * 4];
@@ -4068,7 +4148,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 if let Some(ov) = overlay.filter(|b| b.chunks_exact(4).any(|p| p[3] > 0)) {
                     let _ = texture::save_png(&ov_out, &ov, skin.w, skin.h);
                 }
-                if stats.normal_layers > 0 {
+                if stats.normal_layers > 0 || (udim_unfold && !nrm_synthesized) {
                     if let (Some((_, _, nout)), Some(im)) = (&nrm_paths, &nrm_img) {
                         let changed = !nrm_synthesized || im.rgba.chunks_exact(4).any(|p| p[0] != 128 || p[1] != 128 || p[2] != 255);
                         if changed {
@@ -4076,7 +4156,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                         }
                     }
                 }
-                if stats.spec_layers > 0 {
+                if stats.spec_layers > 0 || (udim_unfold && !mr_synthesized) {
                     if let (Some((_, _, mout)), Some(im)) = (&mr_paths, &mr_img) {
                         let changed = !mr_synthesized || im.rgba.chunks_exact(4).any(|p| p[1] != 217 || p[2] != 0);
                         if changed {
@@ -4166,9 +4246,14 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             if second {
                 st.base_uv = 1;
             }
+            if udim_unfold {
+                udim_unfolded.push(si);
+                rec["udim_unfolded"] = true.into();
+            }
         }
         st.decorations = Some(rec);
     }
+    udim_unfolded
 }
 
 /// Whether `ExportOptions::part_skins` should inject/replace the albedo texture
@@ -4335,8 +4420,18 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                         "normal": format!("{nrm:016x}"),
                         "srgb_painted": is_srgb,
                     });
+                    let spec_is_drawable_muv_curvature = |h: u64| {
+                        let hex = format!("{h:016x}");
+                        shaders.iter().any(|s| {
+                            crate::fabric::is_muv_shader(&s.name_hash)
+                                && s.textures.iter().any(|t| t.param_hash == crate::skinspec::SLOT_SPEC && t.hash64 == hex)
+                                && !slot_is_placeholder(s, crate::skinspec::SLOT_SPEC)
+                        })
+                    };
                     if let Some(sp) = spec.filter(|sp| sp.spec != 0 && set.get(sp.spec).is_some()) {
-                        rec["muv_pbr_spec"] = format!("{:016x}", sp.spec).into();
+                        if !spec_is_drawable_muv_curvature(sp.spec) {
+                            rec["muv_pbr_spec"] = format!("{:016x}", sp.spec).into();
+                        }
                         rec["spec"] = serde_json::json!({
                             "material": format!("{:016x}", sp.material),
                             "speculartex": format!("{:016x}", sp.spec),
@@ -4432,9 +4527,18 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             .and_then(|h| set.get(h))
             .is_none_or(|(_, t)| t.width <= 8 && t.height <= 8)
     };
+    let low_name = name.to_ascii_lowercase();
+    let has_outfit_style = o.part_presets.contains_key(name)
+        || o.part_presets.contains_key(&low_name)
+        || o.part_colours.contains_key(name)
+        || o.part_colours.contains_key(&low_name)
+        || o.part_flat_colours.contains_key(name)
+        || o.part_flat_colours.contains_key(&low_name)
+        || o.ped_tints.contains_key(name)
+        || o.ped_tints.contains_key(&low_name);
     let any_placeholder_muv = shaders.iter().any(is_all_placeholder_muv);
     let any_unpainted_muv = shaders.iter().any(can_srgb_muv);
-    if !crate::headskin::is_head(name) && (any_placeholder_muv || any_unpainted_muv) {
+    if !crate::headskin::is_head(name) && !has_outfit_style && (any_placeholder_muv || any_unpainted_muv) {
         if let Some(cs) = crate::clothskin::get(&game_root(a)).ok().and_then(|t| t.of_drawable(name)) {
             let has_tex = |h: u64| h != 0 && set.get(h).is_some();
             let srgb_albedo = cs.srgb_painted && has_tex(cs.albedo);
@@ -4493,7 +4597,18 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                 if cs.preset != 0 && !srgb_albedo {
                     rec["cloth_preset"] = serde_json::json!(cs.preset);
                 }
-                if has_tex(cs.spec) && (srgb_albedo || (cs.preset == 0 && cs.spec != shade_h)) {
+                let spec_is_drawable_muv_curvature = |h: u64| {
+                    let hex = format!("{h:016x}");
+                    shaders.iter().any(|s| {
+                        crate::fabric::is_muv_shader(&s.name_hash)
+                            && s.textures.iter().any(|t| t.param_hash == crate::skinspec::SLOT_SPEC && t.hash64 == hex)
+                            && !slot_is_placeholder(s, crate::skinspec::SLOT_SPEC)
+                    })
+                };
+                if has_tex(cs.spec)
+                    && (srgb_albedo || (cs.preset == 0 && cs.spec != shade_h))
+                    && !spec_is_drawable_muv_curvature(cs.spec)
+                {
                     rec["muv_pbr_spec"] = format!("{:016x}", cs.spec).into();
                 }
                 if cs.material != 0 || has_tex(cs.spec) || has_tex(cs.spec2) {

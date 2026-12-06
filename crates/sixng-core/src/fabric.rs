@@ -284,6 +284,10 @@ struct Sub {
     use_metal_map: bool,
     /// `roughnessmapblendamount` (`cf86f980`)
     rough_blend: f32,
+    /// `specularfresnel` (`27b9b2fa`): dielectric F0 bias (`F0 = 0.04 * (1 + specular_fresnel)`).
+    specular_fresnel: f32,
+    /// `tilesheen` (`71c79bb7`): tile microfiber sheen intensity.
+    tile_sheen: f32,
 }
 
 /// What a garment preset says about its eight sub-materials.
@@ -450,6 +454,8 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 metallic: ss.metallic,
                 use_metal_map: ss.use_metal_map,
                 rough_blend: ss.roughness_blend,
+                specular_fresnel: ss.specular_fresnel,
+                tile_sheen: ss.tile_sheen,
             });
         }
         subs.iter().any(|s| s.stops.is_some()).then(|| {
@@ -515,6 +521,18 @@ impl Fabric {
     pub fn detail(&self, s: usize) -> Option<(&Tex, f32, f32)> {
         let sub = self.subs.get(s)?;
         Some((sub.tile.as_deref()?, sub.scale, sub.rot.0.atan2(sub.rot.1)))
+    }
+
+    /// Dielectric specular factor (`KHR_materials_specular.specularFactor`) for
+    /// sub-material `s`, matching `ped_standard_muv`'s `F0 = clamp(0.04 * (1 + specularfresnel), 0, 1)`.
+    pub fn specular_factor(&self, s: usize) -> f32 {
+        let f = self.sub_or_first(s).map_or(0.0, |sub| sub.specular_fresnel);
+        (1.0 + f).clamp(0.0, 2.0)
+    }
+
+    /// Tile microfiber sheen intensity (`tilesheen`) of sub-material `s`.
+    pub fn tile_sheen(&self, s: usize) -> f32 {
+        self.sub_or_first(s).map_or(0.0, |sub| sub.tile_sheen)
     }
 
     fn sub_or_first(&self, s: usize) -> Option<&Sub> {

@@ -3418,6 +3418,11 @@ fn retail_pbr_params(mt: &glb::Material) -> ([f32; 4], [f32; 4], [f32; 4], [f32;
         if let Some(aniso) = ext.anisotropy {
             pbr4[0] = aniso;
         }
+        if let Some(sf) = ext.specular_factor {
+            if pbr2[2] == 0.0 {
+                pbr2[2] = (0.04 * sf).clamp(0.001, 0.20);
+            }
+        }
     }
     (pbr0, pbr1, pbr2, pbr3, pbr4)
 }
@@ -6406,6 +6411,21 @@ mod cull_tests {
         aniso.shader_hash = "7d49797c".into();
         let au = super::build_mat_uniform(&aniso, [1.0; 4]);
         assert!((au.pbr4[0] - 0.5).abs() < 1e-4);
+
+        // 5. MUV garment with `KHR_materials_specular.specularFactor = 0.579`
+        // (`specularfresnel = -0.421`) maps into `pbr2[2] = 0.04 * 0.579 = 0.02316`.
+        let mut cargo = super::default_material();
+        cargo.name = "test_cargo_pants".into();
+        cargo.shader_hash = "d5ed50f4".into();
+        crate::glb::register_material_pbr_ext(
+            &cargo,
+            crate::glb::MaterialPbrExt {
+                specular_factor: Some(0.579),
+                ..Default::default()
+            },
+        );
+        let cu = super::build_mat_uniform(&cargo, [1.0; 4]);
+        assert!((cu.pbr2[2] - 0.04 * 0.579).abs() < 1e-5, "pbr2={:?}", cu.pbr2);
     }
 
     #[test]

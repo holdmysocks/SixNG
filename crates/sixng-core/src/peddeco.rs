@@ -1811,6 +1811,58 @@ pub fn bake_pbr_mapped(
     stats
 }
 
+/// Whether a garment's `(UV0, record_UV)` triangles use a symmetric UDIM
+/// `[-1, 0)` + `[0, 1]` split on `UV0.u` (e.g. `hatcapcasual_mr1_001`), where
+/// left and right halves overlap under `REPEAT` wrapping unless unfolded onto a
+/// `2W x H` double-wide canvas.
+pub fn has_negative_u_udim(tris: &[[([f32; 2], [f32; 2]); 3]]) -> bool {
+    let mut neg = 0usize;
+    let mut pos = 0usize;
+    let mut cross = 0usize;
+    for tri in tris {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &(uv0, _) in tri {
+            if !uv0[0].is_finite() || uv0[0] < -1.05 || uv0[0] > 1.05 {
+                return false;
+            }
+            lo = lo.min(uv0[0]);
+            hi = hi.max(uv0[0]);
+        }
+        if lo < -0.02 && hi > 0.02 {
+            cross += 1;
+        } else if lo < -0.01 {
+            neg += 1;
+        } else if hi > 0.01 {
+            pos += 1;
+        }
+    }
+    neg > 0 && pos > 0 && cross == 0
+}
+
+/// Remap a `[-1, 1]` UDIM `UV0.u` coordinate into `[0, 1]` on a `2W x H`
+/// horizontally-tiled canvas (`[-1, 0) -> [0, 0.5)`, `[0, 1] -> [0.5, 1]`).
+#[inline]
+pub fn unfold_udim_u(u: f32) -> f32 {
+    (u + 1.0) * 0.5
+}
+
+/// Tile an RGBA8 image horizontally to `2W x H` (two identical side-by-side
+/// copies) so `[-1, 0)` and `[0, 1]` UDIM halves sample identical base pixels
+/// while allowing asymmetric garment decals to bake onto each half separately.
+pub fn tile_image_2x_wide(img: &Image) -> Image {
+    let w = img.w as usize;
+    let h = img.h as usize;
+    let row_bytes = w * 4;
+    let mut rgba = Vec::with_capacity(row_bytes * 2 * h);
+    for y in 0..h {
+        let row = &img.rgba[y * row_bytes..(y + 1) * row_bytes];
+        rgba.extend_from_slice(row);
+        rgba.extend_from_slice(row);
+    }
+    Image { w: img.w * 2, h: img.h, rgba, srgb: img.srgb }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2642,5 +2694,26 @@ mod tests {
             Space::Part,
         );
         assert_eq!(skin_spec.rgba[2], 126);
+    }
+
+    #[test]
+    fn negative_u_udim_unfolds_left_and_right_halves_without_mirroring() {
+        // Left half in UDIM [-1, 0) and right half in [0, 1], no triangle crossing u = 0.
+        let tris = [
+            [([-0.75, 0.25], [0.1, 0.5]), ([-0.25, 0.25], [0.4, 0.5]), ([-0.5, 0.75], [0.25, 0.75])],
+            [([0.25, 0.25], [0.6, 0.5]), ([0.75, 0.25], [0.9, 0.5]), ([0.5, 0.75], [0.75, 0.75])],
+        ];
+        assert!(has_negative_u_udim(&tris));
+        // Standard [0, 1] mesh is NOT UDIM-unfolded.
+        assert!(!has_negative_u_udim(&tris[1..]));
+        // Unfold maps [-1, 0) -> [0, 0.5) and [0, 1] -> [0.5, 1.0].
+        assert!((unfold_udim_u(-0.75) - 0.125).abs() < 1e-6);
+        assert!((unfold_udim_u(0.25) - 0.625).abs() < 1e-6);
+        // 2x horizontal tiling repeats every row verbatim on left and right halves.
+        let src = Image { w: 2, h: 2, rgba: vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255], srgb: true };
+        let wide = tile_image_2x_wide(&src);
+        assert_eq!((wide.w, wide.h), (4, 2));
+        assert_eq!(&wide.rgba[0..8], &wide.rgba[8..16]);
+        assert_eq!(&wide.rgba[16..24], &wide.rgba[24..32]);
     }
 }

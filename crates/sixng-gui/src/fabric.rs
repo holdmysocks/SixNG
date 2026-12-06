@@ -157,6 +157,14 @@ pub fn bake(
             m.materials[k].mr = None;
         }
     }
+    let sf = fab.specular_factor(b.main.unwrap_or(0));
+    if (sf - 1.0).abs() > 0.01 {
+        for &k in mats {
+            let mut ext = glb::material_pbr_ext(&m.materials[k]).unwrap_or_default();
+            ext.specular_factor = Some(sf);
+            glb::register_material_pbr_ext(&m.materials[k], ext);
+        }
+    }
     Some(b.main)
 }
 
@@ -209,6 +217,14 @@ pub fn bake_mr_only(
         m.materials[k].verified_rg_pbr = true;
         m.materials[k].occlusion_only = false;
         m.materials[k].mr = None;
+    }
+    let sf = fab.specular_factor(b.main.unwrap_or(0));
+    if (sf - 1.0).abs() > 0.01 {
+        for &k in mats {
+            let mut ext = glb::material_pbr_ext(&m.materials[k]).unwrap_or_default();
+            ext.specular_factor = Some(sf);
+            glb::register_material_pbr_ext(&m.materials[k], ext);
+        }
     }
     true
 }

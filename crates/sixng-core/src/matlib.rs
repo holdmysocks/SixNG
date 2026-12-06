@@ -164,6 +164,11 @@ pub const ROUGHNESS_MAP_MIDTONE: u32 = 0x913f_3671;
 /// and scalar metallic (`tilemetallic`, default `0.0`).
 pub const TILE_ROUGHNESS_MULT: u32 = 0xba09_f178;
 pub const TILE_METALLIC: u32 = 0x6c75_b6b2;
+/// Clothing per-sub-material dielectric Fresnel bias (`specularfresnel`, block
+/// `+0x14`, default `0.0`): `ped_standard_muv` computes `F0 = clamp(0.04 * (1 + specularfresnel), 0, 1)`.
+pub const SPECULAR_FRESNEL: u32 = 0x27b9_b2fa;
+/// Clothing tile microfiber sheen intensity (`tilesheen`, default `0.0`).
+pub const TILE_SHEEN: u32 = 0x71c7_9bb7;
 /// Clothing tile flag words (`tileflags` and `tilepresetflags`, default `0`);
 /// bit `0x10000` selects `tilematerialmap.B` instead of scalar `tilemetallic`.
 pub const TILE_FLAGS: u32 = 0x521a_cac3;
@@ -369,11 +374,23 @@ pub struct SubSurface {
     /// `roughnessmapblendamount` (`cf86f980`, default 1.0): blend weight for the
     /// `speculartex2.G` pivoted Overlay on roughness.
     pub roughness_blend: f32,
+    /// `specularfresnel` (`27b9b2fa`, default 0.0): dielectric F0 bias
+    /// (`F0 = clamp(0.04 * (1.0 + specular_fresnel), 0.0, 1.0)`).
+    pub specular_fresnel: f32,
+    /// `tilesheen` (`71c79bb7`, default 0.0): tile microfiber sheen intensity.
+    pub tile_sheen: f32,
 }
 
 impl Default for SubSurface {
     fn default() -> Self {
-        Self { roughness_mult: 1.0, metallic: 0.0, use_metal_map: false, roughness_blend: 1.0 }
+        Self {
+            roughness_mult: 1.0,
+            metallic: 0.0,
+            use_metal_map: false,
+            roughness_blend: 1.0,
+            specular_fresnel: 0.0,
+            tile_sheen: 0.0,
+        }
     }
 }
 
@@ -674,6 +691,8 @@ impl Library {
             metallic: pick_f(TILE_METALLIC, 0.0).clamp(0.0, 1.0),
             use_metal_map: (flags & 0x1_0000) != 0,
             roughness_blend: pick_f(ROUGHNESS_MAP_BLEND, 1.0).clamp(0.0, 1.0),
+            specular_fresnel: pick_f(SPECULAR_FRESNEL, 0.0).clamp(-1.0, 1.0),
+            tile_sheen: pick_f(TILE_SHEEN, 0.0).clamp(0.0, 1.0),
         }
     }
 
@@ -1387,6 +1406,18 @@ mod tests {
         assert!((layers[0].roughness_opacity - 0.8).abs() < 1e-6);
         assert!((layers[0].metallic - 1.0).abs() < 1e-6);
         assert!((layers[0].metallic_opacity - 0.6).abs() < 1e-6);
+
+        // Specular Fresnel (`27b9b2fa`) and tile sheen (`71c79bb7`) resolution
+        assert_eq!(j("specularfresnel"), SPECULAR_FRESNEL);
+        assert_eq!(j("tilesheen"), TILE_SHEEN);
+        lib.tiles.get_mut(&0x33).unwrap().floats.push((TILE_SHEEN, 255, 255, 0.35));
+        lib.base.get_mut(&0x11).unwrap().floats.push((SPECULAR_FRESNEL, 255, 255, -0.421));
+        lib.presets.get_mut(&0x22).unwrap().floats.push((SPECULAR_FRESNEL, 255, 1, -0.7));
+        let s0_f = lib.sub_surface(0x22, 0);
+        let s1_f = lib.sub_surface(0x22, 1);
+        assert!((s0_f.specular_fresnel - (-0.421)).abs() < 1e-6);
+        assert!((s0_f.tile_sheen - 0.35).abs() < 1e-6);
+        assert!((s1_f.specular_fresnel - (-0.7)).abs() < 1e-6);
     }
 
     #[test]

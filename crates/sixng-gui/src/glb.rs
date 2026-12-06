@@ -368,6 +368,8 @@ pub struct MaterialPbrExt {
     pub iridescence_ior: Option<f32>,
     pub iridescence_thickness_um: Option<f32>,
     pub anisotropy: Option<f32>,
+    /// `KHR_materials_specular.specularFactor` (dielectric F0 = `0.04 * specular_factor`).
+    pub specular_factor: Option<f32>,
 }
 
 impl MaterialPbrExt {
@@ -377,6 +379,7 @@ impl MaterialPbrExt {
             && self.iridescence_ior.is_none()
             && self.iridescence_thickness_um.is_none()
             && self.anisotropy.is_none()
+            && self.specular_factor.is_none()
     }
 }
 
@@ -433,6 +436,11 @@ pub fn parse_material_pbr_ext(m: &Value) -> Option<MaterialPbrExt> {
     if let Some(an) = ext.get("KHR_materials_anisotropy").and_then(Value::as_object) {
         if let Some(s) = an.get("anisotropyStrength").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()) {
             out.anisotropy = Some(s.clamp(0.0, 0.95));
+        }
+    }
+    if let Some(sp) = ext.get("KHR_materials_specular").and_then(Value::as_object) {
+        if let Some(sf) = sp.get("specularFactor").and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite() && *v >= 0.0) {
+            out.specular_factor = Some(sf.clamp(0.0, 2.0));
         }
     }
     (!out.is_empty()).then_some(out)
