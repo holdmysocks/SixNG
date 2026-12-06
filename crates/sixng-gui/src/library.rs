@@ -886,8 +886,7 @@ impl Library {
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
-                        ui.checkbox(&mut mv.export_tex_dds, "+ DDS")
-                            .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only).");
+                        crate::model_view::tex_format_combo_ui(ui, "lib_char_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                     });
                 } else if it.is_some_and(|i| i.cat == Cat::Vehicles) && {
                     let _ = mv.vehicles.get(&mv.game, &mv.work, ui.ctx());
@@ -918,8 +917,7 @@ impl Library {
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
-                        ui.checkbox(&mut mv.export_tex_dds, "+ DDS")
-                            .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only).");
+                        crate::model_view::tex_format_combo_ui(ui, "lib_veh_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                     });
                 } else {
                 if it.is_some_and(|i| i.cat == Cat::Interiors) {
@@ -988,8 +986,7 @@ impl Library {
                         .on_hover_text("Also write Wavefront .obj + .mtl beside each exported .glb (mesh and materials only).");
                     ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                         .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
-                    ui.checkbox(&mut mv.export_tex_dds, "+ DDS")
-                        .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only).");
+                    crate::model_view::tex_format_combo_ui(ui, "lib_model_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                 });
                 }
             });

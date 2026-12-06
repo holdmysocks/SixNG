@@ -1542,6 +1542,7 @@ impl App {
                 egui::CentralPanel::default().show(ui, |ui| {
                     act = self.library.ui(ui, render_state, &mut self.model, &out)
                 });
+                self.tex_png = self.model.export_tex_png;
                 self.tex_dds = self.model.export_tex_dds;
                 match act {
                     Some(library::Action::OpenModel(id)) => {
@@ -1583,6 +1584,7 @@ impl App {
             self.model.export_tex_png = self.tex_png;
             self.model.export_tex_dds = self.tex_dds;
             egui::CentralPanel::default().show(ui, |ui| self.model.ui(ui, render_state));
+            self.tex_png = self.model.export_tex_png;
             self.tex_dds = self.model.export_tex_dds;
             if let Some(h) = self.model.view_texture.take() {
                 self.textures.show_hash(h);
@@ -1729,8 +1731,10 @@ impl App {
                         self.out = p.display().to_string();
                     }
                 }
-                ui.checkbox(&mut self.tex_png, "PNG");
-                ui.checkbox(&mut self.tex_dds, "DDS");
+                ui.checkbox(&mut self.tex_png, "PNG")
+                    .on_hover_text("Write decoded PNG textures on export (synced with the Tex: format selector in Library and Model viewer)");
+                ui.checkbox(&mut self.tex_dds, "DDS")
+                    .on_hover_text("Write lossless native DX10 .dds textures on export (synced with the Tex: format selector in Library and Model viewer)");
                 ui.label("Body shape:").on_hover_text("Ped clothing: pose the shared ped skeleton with the game's body-shape rig, e.g. gcweightbelly=0.5,gcmusclechest=1 (gcweight* -1..1, gcmuscle* 0..1, gcbutt, gcbreasts, gcbreastheight, gcbreastspacing, gcchestheight, gccleavage, gchipheight, gchipwidth, gcbellyround, gcheadscale, gcmusclebiceps, gcmuscletriceps; allweight=v, allmuscle=v). Empty = neutral. Needs packs.rpf and anim.rpf indexed.");
                 ui.add(egui::TextEdit::singleline(&mut self.body_shape).hint_text("neutral").desired_width(160.0));
                 ui.label("Head skin:").on_hover_text("Ped heads: face variant (0 = first). A head gets the face the game links to it, or one of the faces of the same sex, body type and ethnicity. The model viewer has arrows to switch through them.");

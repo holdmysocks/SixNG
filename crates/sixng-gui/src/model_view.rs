@@ -1670,6 +1670,82 @@ pub(crate) fn rig_mode_combo_ui(
     });
 }
 
+/// Texture output format choice for queued GUI model exports (`--tex png|both|dds`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TexExportFormat {
+    Png,
+    Both,
+    Dds,
+}
+
+impl TexExportFormat {
+    pub(crate) const ALL: [Self; 3] = [Self::Png, Self::Both, Self::Dds];
+
+    pub(crate) fn from_flags(png: bool, dds: bool) -> Self {
+        match (png, dds) {
+            (true, true) => Self::Both,
+            (false, true) => Self::Dds,
+            (true, false) | (false, false) => Self::Png,
+        }
+    }
+
+    pub(crate) fn to_flags(self) -> (bool, bool) {
+        match self {
+            Self::Png => (true, false),
+            Self::Both => (true, true),
+            Self::Dds => (false, true),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Both => "PNG + DDS",
+            Self::Dds => "DDS",
+        }
+    }
+
+    pub(crate) fn hover(self) -> &'static str {
+        match self {
+            Self::Png => "Export decoded PNG textures (--tex png, default). Synced with the Archives tab.",
+            Self::Both => "Export both decoded PNG and lossless native DX10 .dds textures (--tex both). Synced with the Archives tab.",
+            Self::Dds => "Export lossless native DX10 .dds textures only, without PNG files (--tex dds). Synced with the Archives tab.",
+        }
+    }
+}
+
+/// Compact `Tex:` combo box shared by the Model Viewer toolbar and Library export rows.
+pub(crate) fn tex_format_combo_ui(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    png: &mut bool,
+    dds: &mut bool,
+) {
+    let mut fmt = TexExportFormat::from_flags(*png, *dds);
+    let mut picked = false;
+    ui.horizontal(|ui| {
+        ui.label("Tex:");
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(fmt.label())
+            .width(86.0)
+            .show_ui(ui, |ui| {
+                for choice in TexExportFormat::ALL {
+                    let resp = ui
+                        .selectable_value(&mut fmt, choice, choice.label())
+                        .on_hover_text(choice.hover());
+                    if resp.clicked() {
+                        picked = true;
+                    }
+                }
+            })
+            .response
+            .on_hover_text(fmt.hover());
+    });
+    if picked {
+        (*png, *dds) = fmt.to_flags();
+    }
+}
+
 /// Format a `PedUser` link label: `"cs_ali (Ali)"` when a distinct display name is known,
 /// otherwise `"cs_ali"` or `"ped_0x1234abcd"`.
 pub(crate) fn ped_user_label(u: &sixng_core::pedlook::PedUser) -> String {
@@ -7780,8 +7856,7 @@ impl ModelView {
                 .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
             ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
                 .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
-            ui.checkbox(&mut self.export_tex_dds, "+DDS")
-                .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only)");
+            tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
             if self.loaded.as_ref().is_some_and(|l| l.source.contains("#outfit:")) {
                 rig_mode_combo_ui(ui, "mv_export_rig_mode", &mut self.export_rig_mode);
                 ui.checkbox(&mut self.export_cloth, "+Cloth")
@@ -15835,6 +15910,33 @@ mod tests {
         mv.export_tex_png = false;
         let (_, args_dds) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
         assert_eq!(tex_of(&args_dds), Some("dds"));
+
+        // Round-trip TexExportFormat <-> (png, dds) flags and headless combo render.
+        for choice in super::TexExportFormat::ALL {
+            let (p, d) = choice.to_flags();
+            assert_eq!(super::TexExportFormat::from_flags(p, d), choice);
+            let ctx = eframe::egui::Context::default();
+            let mut png = p;
+            let mut dds = d;
+            let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    super::tex_format_combo_ui(ui, ("test_tex_fmt", choice.label()), &mut png, &mut dds);
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!((png, dds), (p, d));
+        }
+
+        // Passively rendering the combo must not overwrite (false, false) set on Archives.
+        let ctx = eframe::egui::Context::default();
+        let (mut png, mut dds) = (false, false);
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
+                super::tex_format_combo_ui(ui, "test_tex_fmt_both_off", &mut png, &mut dds);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!((png, dds), (false, false));
     }
 
     #[test]
