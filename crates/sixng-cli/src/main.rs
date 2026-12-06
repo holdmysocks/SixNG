@@ -155,10 +155,11 @@ struct OutArgs {
 
 impl OutArgs {
     fn opts(&self) -> ExportOptions {
+        let tex = self.tex.trim().to_ascii_lowercase();
         ExportOptions {
             out: self.out.clone(),
-            png: self.tex == "png" || self.tex == "both",
-            dds: self.tex == "dds" || self.tex == "both",
+            png: tex == "png" || tex == "both",
+            dds: tex == "dds" || tex == "both",
             raw: self.raw,
             force: self.force,
             skip_embedded_textures: self.no_embedded_textures,
@@ -1989,7 +1990,7 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Inspect a ttpf texture store: list its textures, or decode some to PNG.
+    /// Inspect a ttpf texture store: list its textures, or decode some to PNG / lossless DX10 DDS.
     Ttpf {
         /// Store id or substring (e.g. vehicles/ttdb_vehicles.ttpf).
         store: String,
@@ -1999,10 +2000,13 @@ enum Cmd {
         /// Decode the first N textures.
         #[arg(long)]
         first: Option<usize>,
-        /// Mip level to decode.
+        /// Mip level to decode (PNG/float: single mip; DDS: starting mip of the exported chain).
         #[arg(long, default_value_t = 0)]
         mip: u32,
-        /// Decode every slice of array textures and cube maps (<hash>_m<mip>_s<slice>.png); default is slice 0 only.
+        /// Texture output format: png, dds, or both (default: png). DDS writes the lossless native DX10 mip chain (`<hash>.dds`) without re-encoding.
+        #[arg(long, default_value = "png")]
+        tex: String,
+        /// Decode every slice of array textures and cube maps (<hash>_m<mip>_s<slice>.png); default is slice 0 only. DDS always includes all slices.
         #[arg(long)]
         all_slices: bool,
         /// For float-format textures (lookup tables), also write the unclamped values as <hash>_m<mip>.f32: little-endian 32-bit floats, every slice of the mip in order, rows top to bottom, channels interleaved. The PNG clamps to 0..1 and keeps 8 bits. The result gives width, height, slices and channels.
@@ -3754,7 +3758,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let default = sixng_core::dialogue::links_path(&ws.work);
             out.print(&dialogue_links::generate(&ws, addresses.as_deref(), conversations, text_table, path.as_deref().unwrap_or(&default))?);
         }
-        Cmd::Ttpf { store, hash, first, mip, all_slices, float, all, out: tout } => {
+        Cmd::Ttpf { store, hash, first, mip, tex, all_slices, float, all, out: tout } => {
+            let tex_lc = tex.trim().to_ascii_lowercase();
+            let want_png = tex_lc == "png" || tex_lc == "both";
+            let want_dds = tex_lc == "dds" || tex_lc == "both";
+            if !want_png && !want_dds {
+                bail!("--tex wants png, dds, or both (got {tex:?})");
+            }
             let a = ws.resolve(store)?;
             let st = sixng_core::ttpf::Ttpf::open(&a.path)?;
             let mut sel: Vec<&sixng_core::ttpf::TtpfTex> = Vec::new();
@@ -3780,7 +3790,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         Ok(x) => x,
                         Err(e) => return vec![json!({"hash": format!("{:016x}", t.hash), "slices": t.slices(), "error": e.to_string()})],
                     };
-                    // Data entirely in BCPack chunks that do not decode: the PNG
+                    // Data entirely in BCPack chunks that do not decode: output
                     // would be blank, so --all writes nothing for it.
                     if *all && skipped >= t.size as u64 {
                         return vec![json!({"hash": format!("{:016x}", t.hash), "w": t.width, "h": t.height, "format": sixng_core::texture::dxgi_name(t.dxgi_format), "error": "all data in BCPack chunks (not decodable yet)", "bcpack_only": true})];
@@ -3797,15 +3807,38 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             Err(e) => res.push(json!({"hash": format!("{:016x}", t.hash), "slices": t.slices(), "error": format!("float export: {e}")})),
                         }
                     }
-                    let n = if *all_slices { t.slices() } else { 1 };
-                    for sl in 0..n {
-                        let p = if *all_slices && t.slices() > 1 { dir.join(format!("{:016x}_m{mip}_s{sl}.png", t.hash)) } else { dir.join(format!("{:016x}_m{mip}.png", t.hash)) };
-                        let r = sixng_core::ttpf::decode_rgba_slice(t, &data, *mip, sl).and_then(|(rgba, w, h)| sixng_core::texture::save_png(&p, &rgba, w, h).map(|_| (w, h)));
-                        match r {
-                            Ok((w, h)) => res.push(json!({"hash": format!("{:016x}", t.hash), "slice": sl, "slices": t.slices(), "png": p, "w": w, "h": h, "format": sixng_core::texture::dxgi_name(t.dxgi_format), "undecoded_bytes": skipped, "partial": skipped > 0})),
-                            Err(e) => {
-                                res.push(json!({"hash": format!("{:016x}", t.hash), "slices": t.slices(), "error": e.to_string()}));
-                                break;
+                    if want_dds {
+                        let p = if *mip > 0 {
+                            dir.join(format!("{:016x}_m{mip}.dds", t.hash))
+                        } else {
+                            dir.join(format!("{:016x}.dds", t.hash))
+                        };
+                        match sixng_core::ttpf::write_dds_data(&p, t, &data, *mip as usize) {
+                            Ok(()) => res.push(json!({
+                                "hash": format!("{:016x}", t.hash),
+                                "slices": t.slices(),
+                                "dds": p,
+                                "w": (t.width >> *mip).max(1),
+                                "h": (t.height >> *mip).max(1),
+                                "mips": t.mips().saturating_sub(*mip).max(1),
+                                "format": sixng_core::texture::dxgi_name(t.dxgi_format),
+                                "undecoded_bytes": skipped,
+                                "partial": skipped > 0
+                            })),
+                            Err(e) => res.push(json!({"hash": format!("{:016x}", t.hash), "slices": t.slices(), "error": format!("dds export: {e}")})),
+                        }
+                    }
+                    if want_png {
+                        let n = if *all_slices { t.slices() } else { 1 };
+                        for sl in 0..n {
+                            let p = if *all_slices && t.slices() > 1 { dir.join(format!("{:016x}_m{mip}_s{sl}.png", t.hash)) } else { dir.join(format!("{:016x}_m{mip}.png", t.hash)) };
+                            let r = sixng_core::ttpf::decode_rgba_slice(t, &data, *mip, sl).and_then(|(rgba, w, h)| sixng_core::texture::save_png(&p, &rgba, w, h).map(|_| (w, h)));
+                            match r {
+                                Ok((w, h)) => res.push(json!({"hash": format!("{:016x}", t.hash), "slice": sl, "slices": t.slices(), "png": p, "w": w, "h": h, "format": sixng_core::texture::dxgi_name(t.dxgi_format), "undecoded_bytes": skipped, "partial": skipped > 0})),
+                                Err(e) => {
+                                    res.push(json!({"hash": format!("{:016x}", t.hash), "slices": t.slices(), "error": e.to_string()}));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3813,12 +3846,12 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 };
                 let res: Vec<serde_json::Value> = if *all { sel.par_iter().flat_map(|t| one(t)).collect() } else { sel.iter().flat_map(|t| one(t)).collect() };
                 if *all {
-                    let ok = res.iter().filter(|r| r.get("png").is_some()).count();
+                    let ok = res.iter().filter(|r| r.get("png").is_some() || r.get("dds").is_some()).count();
                     let partial = res.iter().filter(|r| r["partial"] == true).count();
                     let bcpack = res.iter().filter(|r| r["bcpack_only"] == true).count();
-                    let failed = res.len() - ok - bcpack;
+                    let failed = res.len().saturating_sub(ok + bcpack);
                     let idx = dir.join("index.json");
-                    let note = "One PNG per texture (<hash>_m<mip>.png). partial = some of the data is in BCPack chunks that did not decode, so part of the image is blank or noise; bcpack_only = nothing decodable yet, no PNG written. Names are not recovered (64-bit hashes).";
+                    let note = "PNG (<hash>_m<mip>.png) and/or lossless DX10 DDS (<hash>.dds). partial = some of the data is in BCPack chunks that did not decode, so part of the image is blank or noise; bcpack_only = nothing decodable yet, nothing written. Names are not recovered (64-bit hashes).";
                     sixng_core::atomic::write(&idx, serde_json::to_vec_pretty(&json!({"note": note, "store": a.id, "textures": st.textures.len(), "written": ok, "complete": ok - partial, "partial": partial, "bcpack_only": bcpack, "failed": failed, "results": res}))?)?;
                     out.print(&json!({"ok": true, "store": a.id, "textures": st.textures.len(), "written": ok, "complete": ok - partial, "partial": partial, "bcpack_only": bcpack, "failed": failed, "index": idx}));
                 } else {

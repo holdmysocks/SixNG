@@ -1536,10 +1536,13 @@ impl App {
         match self.tab {
             Tab::Library => {
                 let out = self.out.clone();
+                self.model.export_tex_png = self.tex_png;
+                self.model.export_tex_dds = self.tex_dds;
                 let mut act = None;
                 egui::CentralPanel::default().show(ui, |ui| {
                     act = self.library.ui(ui, render_state, &mut self.model, &out)
                 });
+                self.tex_dds = self.model.export_tex_dds;
                 match act {
                     Some(library::Action::OpenModel(id)) => {
                         self.model.open(&id, 0, &ctx);
@@ -1577,7 +1580,10 @@ impl App {
         }
         if self.tab == Tab::Model {
             self.model.out = self.out.clone();
+            self.model.export_tex_png = self.tex_png;
+            self.model.export_tex_dds = self.tex_dds;
             egui::CentralPanel::default().show(ui, |ui| self.model.ui(ui, render_state));
+            self.tex_dds = self.model.export_tex_dds;
             if let Some(h) = self.model.view_texture.take() {
                 self.textures.show_hash(h);
                 self.tab = Tab::Textures;

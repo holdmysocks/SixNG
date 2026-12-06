@@ -966,6 +966,26 @@ impl ClothSkinFallback {
 /// Resolve each shader's texture references in the ttpf stores, write the
 /// decodable ones as shared PNGs, and pick base-colour and normal maps.
 #[allow(clippy::too_many_arguments)]
+fn write_embedded_dds(r: &Resource, et: &texture::TexInfo, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(Some((fmt, sl))) = texture::slices_linear(r, et) {
+        return texture::save_dds_slices(path, et, fmt, &sl);
+    }
+    let (fmt, lin) = texture::mip0_linear(r, et, et.height == 1)?;
+    let mut mips = vec![lin];
+    if et.height > 1 {
+        for m in 1..texture::exportable_mips(et) {
+            match texture::mip_linear(r, et, m) {
+                Ok((_, d, _, _)) => mips.push(d),
+                Err(_) => break,
+            }
+        }
+    }
+    texture::save_dds_mips(path, et, fmt, &mips)
+}
+
 fn link_textures(
     a: &ArchiveInfo,
     shaders: &[crate::drawable::Shader],
@@ -1055,6 +1075,39 @@ fn link_textures(
                                 }
                                 Err(err) => e["status"] = format!("embedded in the model, not decoded: {err}").into(),
                             }
+                            if o.dds {
+                                let p = model_dir.join("textures").join(format!("{}.dds", t.hash64));
+                                let w = (p.exists() && !(o.force && crate::ttpf::first_write_this_run(&p)))
+                                    || write_embedded_dds(r, et, &p).is_ok();
+                                if w {
+                                    e["dds"] = rel(&o.out, &p).into();
+                                    if !o.png && e["status"] == "embedded in the model" {
+                                        e["status"] = "ok (embedded DDS)".into();
+                                    }
+                                    if let Some(sink) = crate::rawtex::current() {
+                                        let slot = crate::names::param(&t.param_hash)
+                                            .unwrap_or_else(|| t.param_hash.clone());
+                                        let note = match crate::material::slot_role_in(&s.name_hash, &t.param_hash) {
+                                            Some(sr) => format!("embedded; {sr}"),
+                                            None => "embedded".into(),
+                                        };
+                                        let _ = sink.copy_file(
+                                            "base",
+                                            &format!("{}.dds", t.hash64),
+                                            &p,
+                                            Some(et.width),
+                                            Some(et.height),
+                                            crate::rawtex::RawTexMeta {
+                                                part: part.map(str::to_string),
+                                                material: Some(format!("shader_{si}_{}", s.name_hash)),
+                                                slot: Some(slot),
+                                                hash: Some(t.hash64.clone()),
+                                                note: Some(note),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
                         None => {
                             e["status"] = "not in any ttpf store".into();
@@ -1095,115 +1148,154 @@ fn link_textures(
                 if let Some(r) = crate::material::slot_role_in(&s.name_hash, &t.param_hash) {
                     e["slot_role"] = r.into();
                 }
-                if !o.png {
-                    e["status"] = "found (PNG output off)".into();
+                if !o.png && !o.dds {
+                    e["status"] = "found (texture output off)".into();
                     st.entries.push(e);
                     continue;
                 }
                 // Tiny sRGB textures (4x4 defaults such as a black dirt map) are
                 // never a usable base colour.
                 let first_srgb = role == "colour (sRGB)" && srgb_fallback.is_none() && tx.width >= 32 && tx.height >= 32;
-                match crate::ttpf::write_png(store, tx, &tdir, o.force) {
-                    Ok((p, stt)) => {
-                        let u = uri_of(&p);
-                        e["png"] = rel(&o.out, &p).into();
-                        if let Some(sink) = crate::rawtex::current() {
-                            let slot = crate::names::param(&t.param_hash)
-                                .unwrap_or_else(|| role.to_string());
-                            let role_note = crate::material::slot_role_in(&s.name_hash, &t.param_hash);
-                            let note = match (stt.mip > 0, role_note) {
-                                (true, Some(sr)) => Some(format!("mip_{}; {sr}", stt.mip)),
-                                (true, None) => Some(format!("mip_{}", stt.mip)),
-                                (false, Some(sr)) => Some(sr.to_string()),
-                                (false, None) => None,
-                            };
-                            let _ = sink.copy_png(
-                                "base",
-                                &format!("{:016x}.png", tx.hash),
-                                &p,
-                                Some(tx.width),
-                                Some(tx.height),
-                                crate::rawtex::RawTexMeta {
-                                    part: part.map(str::to_string),
-                                    material: Some(format!("shader_{si}_{}", s.name_hash)),
-                                    slot: Some(slot),
-                                    hash: Some(format!("{:016x}", tx.hash)),
-                                    note,
-                                },
-                            );
-                        }
-                        e["status"] = "ok".into();
-                        if stt.mip > 0 {
-                            e["status"] = format!("ok (mip {} of {}x{}: top mips are BCPack)", stt.mip, tx.width, tx.height).into();
-                            e["mip_used"] = stt.mip.into();
-                        }
-                        e["mean_rgba"] = serde_json::json!(stt.mean_rgba.map(|x| x.round()));
-                        // export all slices for head-preset wrinkle arrays and building fake-interior 6-face cubemaps
-                        if tx.slices() > 1
-                            && (INTERIOR_CUBEMAP_PARAMS.contains(&t.param_hash.as_str())
-                                || u32::from_str_radix(&t.param_hash, 16).ok().and_then(crate::headskin::extra_role).is_some())
-                        {
-                            match crate::ttpf::write_png_slices(store, tx, &tdir) {
-                                Ok(ps) => e["slices"] = ps.iter().map(|p| rel(&o.out, p)).collect::<Vec<_>>().into(),
-                                Err(err) => e["slices_error"] = err.to_string().into(),
+                if o.png {
+                    match crate::ttpf::write_png(store, tx, &tdir, o.force) {
+                        Ok((p, stt)) => {
+                            let u = uri_of(&p);
+                            e["png"] = rel(&o.out, &p).into();
+                            if let Some(sink) = crate::rawtex::current() {
+                                let slot = crate::names::param(&t.param_hash)
+                                    .unwrap_or_else(|| role.to_string());
+                                let role_note = crate::material::slot_role_in(&s.name_hash, &t.param_hash);
+                                let note = match (stt.mip > 0, role_note) {
+                                    (true, Some(sr)) => Some(format!("mip_{}; {sr}", stt.mip)),
+                                    (true, None) => Some(format!("mip_{}", stt.mip)),
+                                    (false, Some(sr)) => Some(sr.to_string()),
+                                    (false, None) => None,
+                                };
+                                let _ = sink.copy_png(
+                                    "base",
+                                    &format!("{:016x}.png", tx.hash),
+                                    &p,
+                                    Some(tx.width),
+                                    Some(tx.height),
+                                    crate::rawtex::RawTexMeta {
+                                        part: part.map(str::to_string),
+                                        material: Some(format!("shader_{si}_{}", s.name_hash)),
+                                        slot: Some(slot),
+                                        hash: Some(format!("{:016x}", tx.hash)),
+                                        note,
+                                    },
+                                );
                             }
-                        }
-                        if t.param_hash == VEHICLE_PALETTE && tx.width == 128 && tx.height == 256 && stt.mip == 0 {
-                            // every slice of the array, one after the other
-                            // (the PNG is slice 0 only)
-                            st.vehicle_palette = store.data(tx).ok().map(|d| {
-                                (0..tx.slices().max(1))
-                                    .flat_map(|sl| crate::ttpf::decode_rgba_slice(tx, &d, 0, sl).map(|x| x.0).unwrap_or_else(|_| vec![0; 128 * 256 * 4]))
-                                    .collect::<Vec<u8>>()
-                                    .chunks_exact(4)
-                                    .map(|c| [c[0], c[1], c[2], c[3]])
-                                    .collect()
-                            });
-                        }
-                        let normal_like = stt.normal_like && !is_packed_spec;
-                        if normal_like {
-                            e["looks_like_normal_map"] = true.into();
-                        }
-                        if !normal_like {
-                            if t.param_hash == EMISSIVE_PARAM && st.emissive.is_none() {
-                                st.emissive = Some(u.clone());
-                            } else if t.param_hash == EMISSIVE_ANIMATED_PARAM && st.emissive_animated.is_none() {
-                                st.emissive_animated = Some(u.clone());
-                            } else if t.param_hash == EMISSIVE_3LYR_PARAM && st.emissive_layer3.is_none() {
-                                st.emissive_layer3 = Some(u.clone());
+                            e["status"] = "ok".into();
+                            if stt.mip > 0 {
+                                e["status"] = format!("ok (mip {} of {}x{}: top mips are BCPack)", stt.mip, tx.width, tx.height).into();
+                                e["mip_used"] = stt.mip.into();
                             }
-                        }
-                        match role {
-                            _ if normal_like => {
-                                if role == "normal" && st.normal.is_none() {
-                                    st.normal = Some(u);
-                                } else if normal_fallback.is_none() {
-                                    normal_fallback = Some(u);
-                                }
-                                if first_srgb {
-                                    srgb_fallback = Some(None);
+                            e["mean_rgba"] = serde_json::json!(stt.mean_rgba.map(|x| x.round()));
+                            // export all slices for head-preset wrinkle arrays and building fake-interior 6-face cubemaps
+                            if tx.slices() > 1
+                                && (INTERIOR_CUBEMAP_PARAMS.contains(&t.param_hash.as_str())
+                                    || u32::from_str_radix(&t.param_hash, 16).ok().and_then(crate::headskin::extra_role).is_some())
+                            {
+                                match crate::ttpf::write_png_slices(store, tx, &tdir) {
+                                    Ok(ps) => e["slices"] = ps.iter().map(|p| rel(&o.out, p)).collect::<Vec<_>>().into(),
+                                    Err(err) => e["slices_error"] = err.to_string().into(),
                                 }
                             }
-                            "base_color" if st.base.is_none() => {
-                                st.base = Some(u);
-                                st.base_alpha = stt.alpha_range;
+                            if t.param_hash == VEHICLE_PALETTE && tx.width == 128 && tx.height == 256 && stt.mip == 0 {
+                                // every slice of the array, one after the other
+                                // (the PNG is slice 0 only)
+                                st.vehicle_palette = store.data(tx).ok().map(|d| {
+                                    (0..tx.slices().max(1))
+                                        .flat_map(|sl| crate::ttpf::decode_rgba_slice(tx, &d, 0, sl).map(|x| x.0).unwrap_or_else(|_| vec![0; 128 * 256 * 4]))
+                                        .collect::<Vec<u8>>()
+                                        .chunks_exact(4)
+                                        .map(|c| [c[0], c[1], c[2], c[3]])
+                                        .collect()
+                                });
                             }
-                            "normal" if st.normal.is_none() => st.normal = Some(u),
-                            "colour (sRGB)" if first_srgb => {
-                                srgb_fallback = Some(Some(u));
-                                srgb_alpha = stt.alpha_range;
+                            let normal_like = stt.normal_like && !is_packed_spec;
+                            if normal_like {
+                                e["looks_like_normal_map"] = true.into();
                             }
-                            _ => {}
+                            if !normal_like {
+                                if t.param_hash == EMISSIVE_PARAM && st.emissive.is_none() {
+                                    st.emissive = Some(u.clone());
+                                } else if t.param_hash == EMISSIVE_ANIMATED_PARAM && st.emissive_animated.is_none() {
+                                    st.emissive_animated = Some(u.clone());
+                                } else if t.param_hash == EMISSIVE_3LYR_PARAM && st.emissive_layer3.is_none() {
+                                    st.emissive_layer3 = Some(u.clone());
+                                }
+                            }
+                            match role {
+                                _ if normal_like => {
+                                    if role == "normal" && st.normal.is_none() {
+                                        st.normal = Some(u);
+                                    } else if normal_fallback.is_none() {
+                                        normal_fallback = Some(u);
+                                    }
+                                    if first_srgb {
+                                        srgb_fallback = Some(None);
+                                    }
+                                }
+                                "base_color" if st.base.is_none() => {
+                                    st.base = Some(u);
+                                    st.base_alpha = stt.alpha_range;
+                                }
+                                "normal" if st.normal.is_none() => st.normal = Some(u),
+                                "colour (sRGB)" if first_srgb => {
+                                    srgb_fallback = Some(Some(u));
+                                    srgb_alpha = stt.alpha_range;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(err) => {
+                            e["status"] = format!("not decoded: {err}").into();
+                            if err.to_string().contains("BCPack") {
+                                // Filled in below once the model's decoded colours are known.
+                                e["texture_fallback"] = serde_json::json!({"reason": "BCPack: no mip outside BCPack chunks", "pending_role": if first_srgb { "base_color" } else { role }});
+                            }
+                            if first_srgb {
+                                srgb_fallback = Some(None);
+                            }
                         }
                     }
-                    Err(err) => {
-                        e["status"] = format!("not decoded: {err}").into();
-                        if err.to_string().contains("BCPack") {
-                            // Filled in below once the model's decoded colours are known.
-                            e["texture_fallback"] = serde_json::json!({"reason": "BCPack: no mip outside BCPack chunks", "pending_role": if first_srgb { "base_color" } else { role }});
+                }
+                if o.dds {
+                    match crate::ttpf::write_dds(store, tx, &tdir, o.force) {
+                        Ok(p) => {
+                            e["dds"] = rel(&o.out, &p).into();
+                            if !o.png {
+                                e["status"] = "ok (DDS)".into();
+                            }
+                            if let Some(sink) = crate::rawtex::current() {
+                                let slot = crate::names::param(&t.param_hash)
+                                    .unwrap_or_else(|| role.to_string());
+                                let note = crate::material::slot_role_in(&s.name_hash, &t.param_hash)
+                                    .map(str::to_string);
+                                let _ = sink.copy_file(
+                                    "base",
+                                    &format!("{:016x}.dds", tx.hash),
+                                    &p,
+                                    Some(tx.width),
+                                    Some(tx.height),
+                                    crate::rawtex::RawTexMeta {
+                                        part: part.map(str::to_string),
+                                        material: Some(format!("shader_{si}_{}", s.name_hash)),
+                                        slot: Some(slot),
+                                        hash: Some(format!("{:016x}", tx.hash)),
+                                        note,
+                                    },
+                                );
+                            }
                         }
-                        if first_srgb {
-                            srgb_fallback = Some(None);
+                        Err(err) => {
+                            if !o.png {
+                                e["status"] = format!("not decoded (DDS): {err}").into();
+                            } else {
+                                e["dds_error"] = err.to_string().into();
+                            }
                         }
                     }
                 }
@@ -7381,5 +7473,44 @@ mod dictionary_tests {
         assert_eq!(fb.flat_colour, Some([180, 90, 20]));
         assert_eq!(fb.preset, Some(0x428d_a243));
         assert_eq!(ClothSkinFallback::from_head(None).tint, None);
+    }
+
+    #[test]
+    fn write_embedded_dds_writes_linear_1d_tint_palette_dx10() {
+        let dir = std::env::temp_dir().join(format!("sixng_emb_dds_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 4x1 RGBA8 (DXGI 28) linear embedded tint palette in resource graphics segment.
+        let gfx: Vec<u8> = [
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 255, 255,
+        ]
+        .to_vec();
+        let res = Resource { sys: Vec::new(), gfx: gfx.clone(), gfx_base: 0 };
+        let ti = texture::TexInfo {
+            name: "tint_pal".into(),
+            width: 4,
+            height: 1,
+            depth: 1,
+            dimension: 1,
+            mips: 1,
+            dxgi_format: 28,
+            format: texture::dxgi_name(28),
+            struct_off: 0,
+            data_off: 0,
+            size_field: gfx.len() as u32,
+            swizzle: "linear".into(),
+        };
+        let p = dir.join("textures").join("abcd.dds");
+        write_embedded_dds(&res, &ti, &p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(&bytes[0..4], b"DDS ");
+        assert_eq!(&bytes[84..88], b"DX10");
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(bytes[128..132].try_into().unwrap()), 28);
+        assert_eq!(&bytes[148..], &gfx[..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -886,6 +886,8 @@ impl Library {
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
+                        ui.checkbox(&mut mv.export_tex_dds, "+ DDS")
+                            .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only).");
                     });
                 } else if it.is_some_and(|i| i.cat == Cat::Vehicles) && {
                     let _ = mv.vehicles.get(&mv.game, &mv.work, ui.ctx());
@@ -916,6 +918,8 @@ impl Library {
                             .on_hover_text("Also write Wavefront .obj + .mtl beside the GLB (mesh and materials only; OBJ has no skeleton or animation).");
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
+                        ui.checkbox(&mut mv.export_tex_dds, "+ DDS")
+                            .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only).");
                     });
                 } else {
                 if it.is_some_and(|i| i.cat == Cat::Interiors) {
@@ -958,7 +962,8 @@ impl Library {
                     };
                     if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
                         let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| id.to_string());
-                        let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), "both".into()];
+                        let tex_arg = crate::model_view::tex_cli_arg(mv.export_tex_png, mv.export_tex_dds);
+                        let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), tex_arg.into()];
                         args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
                         args.extend(mv.extract_extra_args(id, &name));
                         if self.export_obj {
@@ -983,6 +988,8 @@ impl Library {
                         .on_hover_text("Also write Wavefront .obj + .mtl beside each exported .glb (mesh and materials only).");
                     ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                         .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
+                    ui.checkbox(&mut mv.export_tex_dds, "+ DDS")
+                        .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only).");
                 });
                 }
             });

@@ -601,6 +601,24 @@ impl TextureView {
         self.last_export = r_ok_path(&self.status, p);
     }
 
+    fn export_dds(&mut self) {
+        let (Some(set), Some((si, ti))) = (self.set, self.sel) else {
+            return;
+        };
+        let st = &set.stores[si];
+        let t = &st.textures[ti];
+        let dir = Path::new(&self.work).join("out").join("textures");
+        match ttpf::write_dds(st, t, &dir, true) {
+            Ok(p) => {
+                self.status = Some(format!("Saved {}", p.display()));
+                self.last_export = Some(p);
+            }
+            Err(e) => {
+                self.status = Some(format!("Export DDS failed: {e:#}"));
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.ensure_loading();
         let done = self
@@ -872,6 +890,17 @@ impl TextureView {
                 .clicked()
             {
                 self.export_png();
+            }
+            let can_dds = self
+                .set
+                .zip(self.sel)
+                .is_some_and(|(set, (si, ti))| set.stores[si].textures[ti].decodable());
+            if ui
+                .add_enabled(can_dds, egui::Button::new("Export DDS"))
+                .on_hover_text("Save lossless native DX10 .dds (full mip chain, no re-encoding) to <work>/out/textures/")
+                .clicked()
+            {
+                self.export_dds();
             }
             if let Some(p) = &self.last_export {
                 if ui

@@ -592,7 +592,11 @@ impl TtpfTex {
             width: self.width,
             height: self.height,
             depth: if self.is_3d() { self.slices() } else { 1 },
-            dimension: if self.is_3d() { 3 } else { 1 },
+            dimension: match self.kind() {
+                6 => 3,
+                4 => 2,
+                _ => 1,
+            },
             mips: self.mips(),
             dxgi_format: self.dxgi_format,
             format: crate::texture::dxgi_name(self.dxgi_format),
@@ -850,6 +854,93 @@ pub fn write_png_slices(store: &Ttpf, t: &TtpfTex, dir: &Path) -> Result<Vec<Pat
     Ok(paths)
 }
 
+/// Pad or crop an untiled linear mip buffer from `(src_w, src_h)` elements to
+/// `(dst_w, dst_h)` elements so non-power-of-two BCn mip chains match exact
+/// DX10 DDS byte lengths.
+fn fit_mip_elements(lin: Vec<u8>, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, bpe: usize) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h && lin.len() == (dst_w * dst_h) as usize * bpe {
+        return lin;
+    }
+    let mut out = vec![0u8; (dst_w * dst_h) as usize * bpe];
+    let copy_w = src_w.min(dst_w) as usize * bpe;
+    let copy_h = src_h.min(dst_h) as usize;
+    let src_stride = src_w as usize * bpe;
+    let dst_stride = dst_w as usize * bpe;
+    for y in 0..copy_h {
+        let s0 = y * src_stride;
+        let d0 = y * dst_stride;
+        if s0 + copy_w <= lin.len() {
+            out[d0..d0 + copy_w].copy_from_slice(&lin[s0..s0 + copy_w]);
+        }
+    }
+    out
+}
+
+/// Write a lossless native DX10 `.dds` from already-read tiled pixel `data`
+/// (starting at `start_mip`, typically 0), preserving the native DXGI format,
+/// full mip chain, and array/cube/3D slices without re-encoding.
+pub fn write_dds_data(path: &Path, t: &TtpfTex, data: &[u8], start_mip: usize) -> Result<()> {
+    let fmt = crate::texture::Fmt::from_dxgi(t.dxgi_format);
+    if fmt == crate::texture::Fmt::Unknown {
+        return Err(anyhow!("unsupported format {}", crate::texture::dxgi_name(t.dxgi_format)));
+    }
+    let l = t.layout().ok_or_else(|| anyhow!("tile mode {} / format {} not supported", t.tile_mode(), t.dxgi_format))?;
+    if start_mip >= l.mips.len() {
+        return Err(anyhow!("mip {start_mip} out of range ({} mips)", l.mips.len()));
+    }
+    let bd = fmt.block_dim();
+    let bpe = fmt.bytes_per_elem() as usize;
+    let mut ti = t.tex_info(&format!("{:016x}", t.hash));
+    ti.width = (t.width >> start_mip).max(1);
+    ti.height = (t.height >> start_mip).max(1);
+    ti.mips = (l.mips.len() - start_mip) as u32;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let untile_fit = |m: usize, sl: u32| -> Vec<u8> {
+        let rel = m - start_mip;
+        let dst_w = ((ti.width >> rel).max(1)).div_ceil(bd);
+        let dst_h = ((ti.height >> rel).max(1)).div_ceil(bd);
+        let mp = &l.mips[m];
+        fit_mip_elements(l.untile_slice(data, m, sl), mp.w, mp.h, dst_w, dst_h, bpe)
+    };
+    if l.slices > 1 {
+        let mips: Vec<Vec<Vec<u8>>> = (start_mip..l.mips.len())
+            .map(|m| (0..l.slices).map(|sl| untile_fit(m, sl)).collect())
+            .collect();
+        crate::texture::save_dds_slices(path, &ti, fmt, &mips)
+    } else {
+        let mips: Vec<Vec<u8>> = (start_mip..l.mips.len())
+            .map(|m| untile_fit(m, 0))
+            .collect();
+        crate::texture::save_dds_mips(path, &ti, fmt, &mips)
+    }
+}
+
+/// Write a lossless native DX10 `.dds` of `t` (full mip chain, native DXGI
+/// format, all slices) to `<dir>/<hash>.dds` unless it already exists. With
+/// `force`, an existing file is rewritten once per run.
+pub fn write_dds(store: &Ttpf, t: &TtpfTex, dir: &Path, force: bool) -> Result<PathBuf> {
+    let p = dir.join(format!("{:016x}.dds", t.hash));
+    if p.exists() && !(force && first_write_this_run(&p)) {
+        return Ok(p);
+    }
+    if !t.decodable() {
+        return Err(anyhow!("tile mode {} / format {} not supported", t.tile_mode(), t.dxgi_format));
+    }
+    let (data, skipped) = store.data_ex(t)?;
+    let start_mip = if skipped == 0 {
+        0
+    } else {
+        match store.best_mip_where(t, is_bcpack) {
+            Some(m) => m as usize,
+            None => return Err(anyhow!("{skipped} bytes in BCPack chunks, no mip outside them")),
+        }
+    };
+    write_dds_data(&p, t, &data, start_mip)?;
+    Ok(p)
+}
+
 pub fn write_png(store: &Ttpf, t: &TtpfTex, dir: &Path, force: bool) -> Result<(PathBuf, PngStats)> {
     let p = dir.join(format!("{:016x}.png", t.hash));
     let js = dir.join(format!("{:016x}.json", t.hash));
@@ -1061,6 +1152,71 @@ mod tests {
         assert!(work.join("index").join("texture_dupes.json").is_file());
         let dupes2 = load_dupes(&game, &work);
         assert_eq!(dupes2, dupes);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_dds_data_writes_valid_dx10_2d_and_cube_mip_chains() {
+        let tmp = std::env::temp_dir().join(format!("sixng_ttpf_dds_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 16x16 BC7 (DXGI 98), 3 mips (16x16, 8x8, 4x4), tile mode 2 (SW_4KB_S), 2D.
+        let (d0, d1) = desc(16, 16, 2, 98, 1, 2, 2);
+        let t = tex(d0, d1, 0x1000);
+        assert_eq!(t.mips(), 3);
+        let l = t.layout().unwrap();
+        let mut data = vec![0u8; l.total as usize];
+        // Write a recognizable 16-byte block into mip 0 at (2, 1) and mip 1 at (1, 0).
+        let a0 = l.addr(0, 0, 2, 1) as usize;
+        data[a0..a0 + 16].copy_from_slice(&[0xA0; 16]);
+        let a1 = l.addr(1, 0, 1, 0) as usize;
+        data[a1..a1 + 16].copy_from_slice(&[0xB1; 16]);
+
+        let p2d = tmp.join("tex2d.dds");
+        write_dds_data(&p2d, &t, &data, 0).unwrap();
+        let bytes = std::fs::read(&p2d).unwrap();
+        // 148-byte DDS+DX10 header + mip0 (4x4*16=256) + mip1 (2x2*16=64) + mip2 (1x1*16=16) = 484
+        assert_eq!(bytes.len(), 148 + 256 + 64 + 16);
+        assert_eq!(&bytes[0..4], b"DDS ");
+        assert_eq!(&bytes[84..88], b"DX10");
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 16); // height
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 16); // width
+        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 3);  // mipCount
+        assert_eq!(u32::from_le_bytes(bytes[128..132].try_into().unwrap()), 98); // DXGI_FORMAT_BC7_UNORM
+        assert_eq!(u32::from_le_bytes(bytes[132..136].try_into().unwrap()), 3);  // TEXTURE2D
+        assert_eq!(u32::from_le_bytes(bytes[140..144].try_into().unwrap()), 1);  // arraySize
+        // Check untiled block positions in linear payload
+        let mip0_block = 148 + (1 * 4 + 2) * 16;
+        assert_eq!(&bytes[mip0_block..mip0_block + 16], &[0xA0; 16]);
+        let mip1_block = 148 + 256 + 16;
+        assert_eq!(&bytes[mip1_block..mip1_block + 16], &[0xB1; 16]);
+
+        // Starting at mip 1 writes an 8x8 2-mip DDS.
+        let pm1 = tmp.join("tex2d_m1.dds");
+        write_dds_data(&pm1, &t, &data, 1).unwrap();
+        let bm1 = std::fs::read(&pm1).unwrap();
+        assert_eq!(bm1.len(), 148 + 64 + 16);
+        assert_eq!(u32::from_le_bytes(bm1[12..16].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(bm1[16..20].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(bm1[28..32].try_into().unwrap()), 2);
+        assert_eq!(&bm1[148 + 16..148 + 32], &[0xB1; 16]);
+
+        // 8x8 BC7 6-face cubemap (kind=4, tile mode 9 => 1 copy, 2 mips: 8x8 + 4x4).
+        let (cd0, cd1) = desc(8, 8, 2, 98, 6, 4, 9);
+        let tc = tex(cd0, cd1, 0x2000);
+        assert_eq!(tc.tex_info("").dimension, 2);
+        let lc = tc.layout().unwrap();
+        let cdata = vec![0x5Cu8; lc.total as usize];
+        let pcube = tmp.join("cube.dds");
+        write_dds_data(&pcube, &tc, &cdata, 0).unwrap();
+        let bc = std::fs::read(&pcube).unwrap();
+        // 6 faces * (64 + 16) = 480 bytes + 148 header = 628 bytes
+        assert_eq!(bc.len(), 148 + 6 * (64 + 16));
+        assert_eq!(u32::from_le_bytes(bc[112..116].try_into().unwrap()), 0xFE00); // DDSCAPS2_CUBEMAP
+        assert_eq!(u32::from_le_bytes(bc[136..140].try_into().unwrap()), 0x4);    // TEXTURECUBE
+        assert_eq!(u32::from_le_bytes(bc[140..144].try_into().unwrap()), 1);      // 1 cube (6 faces)
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

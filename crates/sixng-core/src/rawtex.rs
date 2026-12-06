@@ -126,6 +126,21 @@ impl RawTexSink {
         height: Option<u32>,
         meta: RawTexMeta,
     ) -> Result<PathBuf> {
+        self.copy_file(category, filename, src, width, height, meta)
+    }
+
+    /// Copy an already-written texture file (`.png`, `.dds`, etc.) from `src`
+    /// into `<root>/<category>/<filename>` (deduplicated on disk per unique
+    /// relative path) and record it in the manifest.
+    pub fn copy_file(
+        &self,
+        category: &str,
+        filename: &str,
+        src: &Path,
+        width: Option<u32>,
+        height: Option<u32>,
+        meta: RawTexMeta,
+    ) -> Result<PathBuf> {
         let cat = clean_segment(category, "misc");
         let fname = clean_segment(filename, "texture.png");
         let rel = format!("{cat}/{fname}");

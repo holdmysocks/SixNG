@@ -1472,6 +1472,10 @@ pub struct ModelView {
     /// Also save original unbaked mip-0 source textures into `raw_textures/`
     /// beside the exported model (`--raw-textures`).
     pub export_raw_textures: bool,
+    /// Write PNG textures when queueing GUI model exports (`--tex png` / `both`).
+    pub export_tex_png: bool,
+    /// Also write lossless native DX10 `.dds` textures when queueing GUI model exports (`--tex dds` / `both`).
+    pub export_tex_dds: bool,
     /// Target skeleton mode for character outfit exports (`sixng outfit --rig`).
     pub export_rig_mode: sixng_core::outfit::RigMode,
     /// Also export companion `.cloth.glb` (`--cloth`: garment Verlet cloth
@@ -2523,6 +2527,8 @@ impl ModelView {
             out: Path::new(work).join("out").display().to_string(),
             export_obj: false,
             export_raw_textures: false,
+            export_tex_png: true,
+            export_tex_dds: false,
             export_rig_mode: sixng_core::outfit::RigMode::Native,
             export_cloth: false,
             export_hair_abc: false,
@@ -4200,7 +4206,16 @@ impl ModelView {
             .join("characters")
             .join(export_sanitize(prefix))
             .join(&file);
-        let mut args: Vec<String> = vec!["outfit".into(), prefix.into(), "--archive".into(), archive.into(), "-o".into(), out.display().to_string(), "--tex".into(), "both".into()];
+        let mut args: Vec<String> = vec![
+            "outfit".into(),
+            prefix.into(),
+            "--archive".into(),
+            archive.into(),
+            "-o".into(),
+            out.display().to_string(),
+            "--tex".into(),
+            tex_cli_arg(self.export_tex_png, self.export_tex_dds).into(),
+        ];
         match lod {
             None => args.extend(["--lod".into(), "all".into()]),
             Some(n) if n > 0 => args.extend(["--lod".into(), n.to_string()]),
@@ -4549,7 +4564,18 @@ impl ModelView {
         };
         let data = crate::vehicle_db::VehicleDb::path(&self.work);
         let data = data.is_file().then_some(data);
-        Some(build_vehicle_export_args(&model, archive, out_root, &choice, data.as_deref(), livery_file.as_deref(), lod, obj, self.export_raw_textures))
+        Some(build_vehicle_export_args(
+            &model,
+            archive,
+            out_root,
+            &choice,
+            data.as_deref(),
+            livery_file.as_deref(),
+            lod,
+            obj,
+            self.export_raw_textures,
+            tex_cli_arg(self.export_tex_png, self.export_tex_dds),
+        ))
     }
 
     /// Build a `sixng weapon` export command for the modular weapon currently
@@ -4609,7 +4635,7 @@ impl ModelView {
             "-o".into(),
             out.display().to_string(),
             "--tex".into(),
-            "both".into(),
+            tex_cli_arg(self.export_tex_png, self.export_tex_dds).into(),
         ];
         if !with.is_empty() {
             args.extend(["--with".into(), with.join(",")]);
@@ -4733,7 +4759,7 @@ impl ModelView {
             "-o".into(),
             out_root.into(),
             "--tex".into(),
-            "both".into(),
+            tex_cli_arg(self.export_tex_png, self.export_tex_dds).into(),
             "--lod".into(),
             active_lod.to_string(),
         ];
@@ -4802,6 +4828,16 @@ fn linear_to_srgb_hex(c: [f32; 3]) -> String {
     format!("{:02x}{:02x}{:02x}", ch(c[0]), ch(c[1]), ch(c[2]))
 }
 
+/// Map the GUI PNG/DDS export checkboxes to a CLI `--tex` argument.
+/// Falls back to `"png"` if both checkboxes are cleared so exports still produce textures.
+pub fn tex_cli_arg(png: bool, dds: bool) -> &'static str {
+    match (png, dds) {
+        (true, true) => "both",
+        (false, true) => "dds",
+        (true, false) | (false, false) => "png",
+    }
+}
+
 fn build_vehicle_export_args(
     model: &str,
     archive: &str,
@@ -4812,6 +4848,7 @@ fn build_vehicle_export_args(
     lod: Option<usize>,
     obj: bool,
     raw_textures: bool,
+    tex_arg: &str,
 ) -> (String, Vec<String>) {
     let stem = if choice.config > 0 { format!("{model}_cfg{}", choice.config + 1) } else { model.to_string() };
     let file = match lod {
@@ -4830,7 +4867,7 @@ fn build_vehicle_export_args(
         "-o".into(),
         out.display().to_string(),
         "--tex".into(),
-        "both".into(),
+        tex_arg.into(),
     ];
     if choice.config > 0 {
         args.extend(["--config".into(), choice.config.to_string()]);
@@ -7688,6 +7725,8 @@ impl ModelView {
                 .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
             ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
                 .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
+            ui.checkbox(&mut self.export_tex_dds, "+DDS")
+                .on_hover_text("Also export lossless native DX10 .dds textures (--tex both; untick PNG in the Browser bar for DDS-only)");
             if self.loaded.as_ref().is_some_and(|l| l.source.contains("#outfit:")) {
                 rig_mode_combo_ui(ui, "mv_export_rig_mode", &mut self.export_rig_mode);
                 ui.checkbox(&mut self.export_cloth, "+Cloth")
@@ -15511,6 +15550,7 @@ mod tests {
             Some(1),
             true,
             true,
+            "both",
         );
         assert_eq!(file, "buffalo_cfg3_lod1.glb");
         let val = |flag: &str| args.iter().position(|x| x == flag).map(|i| args[i + 1].as_str());
@@ -15545,11 +15585,32 @@ mod tests {
         assert!(val("--livery").unwrap().ends_with("buffalo.livery.json"));
 
         let no_w = crate::livery_ui::VehicleExportChoice { wheels: false, ..Default::default() };
-        let (f0, a0) = super::build_vehicle_export_args("dinghy", "levels", "/tmp/out", &no_w, None, None, None, false, false);
+        let (f0, a0) = super::build_vehicle_export_args("dinghy", "levels", "/tmp/out", &no_w, None, None, None, false, false, "png");
         assert_eq!(f0, "dinghy.glb");
         assert!(a0.iter().any(|x| x == "--no-wheels"));
         assert!(!a0.iter().any(|x| x == "--raw-textures"));
+        assert_eq!(a0.iter().position(|x| x == "--tex").map(|i| a0[i + 1].as_str()), Some("png"));
         assert_eq!(a0.iter().position(|x| x == "--lod").map(|i| a0[i + 1].as_str()), Some("all"));
+    }
+
+    #[test]
+    fn tex_cli_arg_maps_png_and_dds_checkboxes() {
+        assert_eq!(super::tex_cli_arg(true, false), "png");
+        assert_eq!(super::tex_cli_arg(true, true), "both");
+        assert_eq!(super::tex_cli_arg(false, true), "dds");
+        assert_eq!(super::tex_cli_arg(false, false), "png");
+        let mut mv = super::ModelView::new("", "");
+        let (_, args_png) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        fn tex_of(a: &[String]) -> Option<&str> {
+            a.iter().position(|x| x == "--tex").map(|i| a[i + 1].as_str())
+        }
+        assert_eq!(tex_of(&args_png), Some("png"));
+        mv.export_tex_dds = true;
+        let (_, args_both) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(tex_of(&args_both), Some("both"));
+        mv.export_tex_png = false;
+        let (_, args_dds) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(tex_of(&args_dds), Some("dds"));
     }
 
     #[test]
