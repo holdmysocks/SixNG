@@ -94,6 +94,11 @@ pub struct Part {
     /// data and checked against game pictures of one character, not read from the game's code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strand_colour: Option<(String, String)>,
+    /// Broad hair-colour family tag (`7b0e292d`, hex — e.g. `joaat("grey")`, `joaat("blonde")`,
+    /// `joaat("brunette")`) on a hair-colour kit item (`b28c2b3f`), used as a fallback when
+    /// `hair_tables.json` is unavailable on non-TOC installs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strand_colour_family: Option<String>,
     /// Layered-material preset (`e13ebaf8`, GarmentPreset) as hex, first
     /// along the chain: the key of the item's colours in the clothing
     /// material library (`matlib`).
@@ -494,6 +499,7 @@ pub fn variations(m: &Meta, pre: &HashMap<u32, (String, String)>, tu: &TexUsers,
                 let v = tags(c, 0xb28c_2b3f);
                 (v.len() >= 2).then(|| (format!("{:08x}", v[0]), format!("{:08x}", v[1])))
             });
+            let strand_colour_family = chain.iter().find_map(|c| tags(c, 0x7b0e_292d).into_iter().next()).map(|x| format!("{x:08x}"));
             let masked = chain.iter().filter_map(|c| state(c)).find(|s| [0x35ff_19d7u32, 0x3b76_01de].iter().any(|&k| s[f(k)].as_array().is_some_and(|a| !a.is_empty())));
             let hides: Vec<(String, String)> = masked.iter().flat_map(|s| s[f(0x35ff_19d7)].as_array().cloned().unwrap_or_default()).map(|e| (format!("{:08x}", e["Key"].as_u64().unwrap_or(0)), mask_of(&e["Item"]))).collect();
             let hides_sub: Vec<(String, u32, String)> = masked
@@ -574,7 +580,7 @@ pub fn variations(m: &Meta, pre: &HashMap<u32, (String, String)>, tu: &TexUsers,
                     }
                 }
             }
-            parts.push(Part { layer, hides, hides_sub, state_guids, rig_presets, rig_asset_guids, item: format!("{:08x}", it[f(0x6512_1749)].as_u64().unwrap_or(0)), category, name: name.map(|p| p.0.clone()), drawable, tex_remap, tags: tg, tint, named, guid, colour, colour_tag, hair_preset, hair_colour_set, material_map_preset, layer_set, strand_colour, preset, state: format!("{want_state:08x}"), skins, decorations, category_hash, candidates: counts });
+            parts.push(Part { layer, hides, hides_sub, state_guids, rig_presets, rig_asset_guids, item: format!("{:08x}", it[f(0x6512_1749)].as_u64().unwrap_or(0)), category, name: name.map(|p| p.0.clone()), drawable, tex_remap, tags: tg, tint, named, guid, colour, colour_tag, hair_preset, hair_colour_set, material_map_preset, layer_set, strand_colour, strand_colour_family, preset, state: format!("{want_state:08x}"), skins, decorations, category_hash, candidates: counts });
         }
         let mut tags = BTreeMap::new();
         tag_words(&v, pre, &mut tags);

@@ -12575,7 +12575,16 @@ fn load_query_sel(
                 // SIXNG_NO_UNDER=1 leaves the layers out.
                 if std::env::var("SIXNG_NO_UNDER").is_err() {
                     if let Ok(t) = sixng_core::hairtone::Table::load_or_build(&ws) {
-                        let all_under = sixng_core::hairtone::under_paints_for_all_zones(&look.outfits[k].parts, &t);
+                        let strand_data = sixng_core::hairtables::load_or_build(&ws, &a)
+                            .ok()
+                            .map(|v| sixng_core::hairtone::StrandData::from_json(&v));
+                        let all_under = sixng_core::hairtone::under_paints_for_outfit(
+                            &look.outfits[k].parts,
+                            &look.outfits[k].strand_colours,
+                            &look.outfits[k].strand_colour_families,
+                            &t,
+                            strand_data.as_ref(),
+                        );
                         if !all_under.is_empty() {
                             let head_n = all_under.iter().filter(|u| u.layer.zone == 0).count();
                             let body_n = all_under.len() - head_n;
@@ -12602,7 +12611,11 @@ fn load_query_sel(
                 match sixng_core::hairlink::get(&ws.work, &a, &ix.entries) {
                     Ok(t) => {
                         // the hair colour preset of each strand part, with its noise texture
-                        let presets = if info.strand_presets.is_empty() { None } else { sixng_core::hairtone::Table::load_or_build(&ws).map_err(|e| info.notes.push(format!("Hair colours: {e}"))).ok() };
+                        let presets = if info.strand_presets.is_empty() && look.outfits[k].strand_colours.is_empty() {
+                            None
+                        } else {
+                            sixng_core::hairtone::Table::load_or_build(&ws).map_err(|e| info.notes.push(format!("Hair colours: {e}"))).ok()
+                        };
                         let asset_sets = sixng_core::hairsets::get(&ws.work, &a, &ix.entries);
                         for (slot, placeholder, guid) in &info.strands {
                             // by the item's hair asset, else by the character's own placeholder
@@ -12611,10 +12624,34 @@ fn load_query_sel(
                             let Some(l) = by_name.or_else(|| u64::from_str_radix(guid, 16).ok().and_then(|g| t.resolve(g, look.fit.as_deref()))).or_else(|| guid.is_empty().then(|| t.by_placeholder(placeholder)).flatten()) else { continue };
                             let colour = info.strand_tints.iter().find(|t| t.0 == *slot && t.1 == 0x1e64_f584).and_then(|t| Some(sixng_core::pedtint::palettes(&ws.game).ok()?.get(&t.1)?.sample(t.2, 128)));
                             // presets whose colours are white are not hair colours (their flag is set)
-                            let cat = match slot.as_str() { "hair" => "864b03ae", "brows" => "7c50ad43", "lashes" => "83a664e7", "beard" => "44d2709f", "body hair" => "a228cc57", _ => "" };
+                            let cat = sixng_core::hairtone::slot_category_hex(slot).unwrap_or("");
                             let outfit_set = look.outfits[k].strand_colours.iter().find(|c| c.0 == cat).and_then(|c| u32::from_str_radix(&c.1, 16).ok());
+                            let outfit_family = look.outfits[k].strand_colour_families.iter().find(|c| c.0 == cat).and_then(|c| u32::from_str_radix(&c.1, 16).ok());
                             let item_set = info.strand_colour_sets.iter().find(|p| p.0 == *slot).map(|p| p.1);
-                            let tone = info.strand_presets.iter().find(|p| p.0 == *slot).and_then(|p| Some((p.1, presets.as_ref()?.variants(p.1)?))).filter(|(_, v)| !v[0].flag).map(|(name, variants)| HairTone { name, set: outfit_set.or(item_set).unwrap_or(name), slot: slot.clone(), param: 0, variants });
+                            let override_set = outfit_set.or(item_set);
+                            // When `hair_tables.json` is unavailable (non-TOC installs), honor the
+                            // outfit/item colour set override (direct match in `hair_presets.json`
+                            // or broad colour-family fallback from tag `0x7b0e292d`) instead of
+                            // falling back to the template item's base `hair_preset`.
+                            let override_variants = presets.as_ref().and_then(|pr| {
+                                let set = override_set?;
+                                pr.variants(set).filter(|v| !v[0].flag).or_else(|| {
+                                    outfit_family
+                                        .and_then(sixng_core::hairtone::family_fallback_preset)
+                                        .and_then(|fh| pr.variants(fh))
+                                        .filter(|v| !v[0].flag)
+                                })
+                            });
+                            let tone = if let (Some(set), Some(variants)) = (override_set, override_variants) {
+                                Some(HairTone { name: set, set, slot: slot.clone(), param: 0, variants })
+                            } else {
+                                info.strand_presets
+                                    .iter()
+                                    .find(|p| p.0 == *slot)
+                                    .and_then(|p| Some((p.1, presets.as_ref()?.variants(p.1)?)))
+                                    .filter(|(_, v)| !v[0].flag)
+                                    .map(|(name, variants)| HairTone { name, set: override_set.unwrap_or(name), slot: slot.clone(), param: 0, variants })
+                            };
                             // a piece whose item names no colour preset (lashes) or overrides colour set directly (`0x3938f375`):
                             // use the outfit's colour item or the item's direct colour set; the stand-in colours here are only used without the strand tables
                             let tone = tone.or_else(|| {

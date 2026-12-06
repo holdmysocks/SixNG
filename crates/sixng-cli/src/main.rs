@@ -2566,6 +2566,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             // all parts of the --look outfit (strands and unresolved items too):
             // the hide masks below are worked out over them
             let mut look_outfit: Vec<sixng_core::pedlook::LookPart> = Vec::new();
+            let mut look_strand_colours: Vec<(String, String)> = Vec::new();
+            let mut look_strand_families: Vec<(String, String)> = Vec::new();
             // the outfit's body-shape preset (its tag), used unless --body-shape is given
             let mut look_preset: Option<(Option<String>, Vec<String>)> = None;
             let mut look_parts: Vec<(u64, sixng_core::pedlook::LookPart)> = match look {
@@ -2578,6 +2580,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         None => bail!("{prefix} has {} outfits (--look 0..{})", l.outfits.len(), l.outfits.len().saturating_sub(1)),
                         Some(o) => {
                             look_outfit = o.parts.clone();
+                            look_strand_colours = o.strand_colours.clone();
+                            look_strand_families = o.strand_colour_families.clone();
                             look_preset = Some((o.body_shape.clone(), o.body_preset_items.clone()));
                             let ps = &o.parts;
                             let mut by_name = sixng_core::outfit::dedupe_lod0(&a, ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| {
@@ -2954,24 +2958,29 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             // Painted hair under-layers (head scalp/brows/beard + body/genital
             // hair) and retail skin overlays (areolae/nipples, genital tinting,
             // freckles, moles). Falls back to outfit 0 when `--look` is omitted.
-            let fallback_parts: Vec<sixng_core::pedlook::LookPart> = if !animal && !*anim_only && look_outfit.is_empty() {
+            let (fallback_parts, fallback_colours, fallback_families) = if !animal && !*anim_only && look_outfit.is_empty() {
                 sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix)
                     .ok()
-                    .and_then(|l| l.outfits.into_iter().next().map(|o| o.parts))
+                    .and_then(|l| l.outfits.into_iter().next().map(|o| (o.parts, o.strand_colours, o.strand_colour_families)))
                     .unwrap_or_default()
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new(), Vec::new())
             };
-            let src_parts = if look_outfit.is_empty() { &fallback_parts } else { &look_outfit };
+            let (src_parts, src_strand_colours, src_strand_families) = if look_outfit.is_empty() {
+                (&fallback_parts, &fallback_colours, &fallback_families)
+            } else {
+                (&look_outfit, &look_strand_colours, &look_strand_families)
+            };
             if eo.skin_tone == 0 {
                 if let Some(t) = src_parts.iter().find_map(|p| p.skin_tone.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok())) {
                     eo.skin_tone = t;
                 }
             }
             let under_paints: Vec<sixng_core::hairtone::UnderPaint> = if !animal && !*anim_only && !*no_hair_under && std::env::var("SIXNG_NO_UNDER").is_err() && src_parts.iter().any(|p| p.strands) {
+                let strand_data = sixng_core::hairtables::load_or_build(&ws, &a).ok().map(|v| sixng_core::hairtone::StrandData::from_json(&v));
                 sixng_core::hairtone::Table::load_or_build(&ws)
                     .ok()
-                    .map(|t| sixng_core::hairtone::under_paints_for_all_zones(src_parts, &t))
+                    .map(|t| sixng_core::hairtone::under_paints_for_outfit(src_parts, src_strand_colours, src_strand_families, &t, strand_data.as_ref()))
                     .unwrap_or_default()
             } else {
                 Vec::new()

@@ -555,35 +555,156 @@ pub fn part_skin_zone(drawable: &str, slot: &str) -> Option<u8> {
     None
 }
 
+/// Map a strand slot name (`"hair"`, `"brows"`, `"lashes"`, `"beard"`,
+/// `"body hair"`) to its wardrobe outfit category hash hex
+/// (`pedlook::Outfit::strand_colours`).
+pub fn slot_category_hex(slot: &str) -> Option<&'static str> {
+    match slot {
+        "hair" => Some("864b03ae"),
+        "brows" => Some("7c50ad43"),
+        "lashes" => Some("83a664e7"),
+        "beard" => Some("44d2709f"),
+        "body hair" => Some("a228cc57"),
+        _ => None,
+    }
+}
+
+/// Map a wardrobe hair-colour family tag (`0x7b0e292d`, e.g. `joaat("grey")`,
+/// `joaat("blonde")`, `joaat("red")`) to a fallback `hairtone::Table` preset
+/// hash when `hair_tables.json` (`StrandData`) is unavailable (e.g. non-TOC
+/// installs) and the outfit's `strand_colours` set is not in `hair_presets.json`.
+pub fn family_fallback_preset(family_hash: u32) -> Option<u32> {
+    use crate::meta7a::joaat;
+    if family_hash == joaat("grey") || family_hash == joaat("gray") || family_hash == joaat("white") {
+        Some(joaat("gray_light_000"))
+    } else if family_hash == joaat("blonde") || family_hash == joaat("blond") {
+        Some(joaat("blonde_golden_000"))
+    } else if family_hash == joaat("red") || family_hash == joaat("ginger") || family_hash == joaat("redhead") || family_hash == joaat("auburn") {
+        Some(joaat("red_light_000"))
+    } else if family_hash == joaat("black") {
+        Some(joaat("black_jet_000"))
+    } else {
+        None
+    }
+}
+
+fn srgb_to_lin(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x < 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Resolve all active painted hair under-layers for an outfit's parts matching
-/// body `zone` (`0` = head, `1` = upper body, `2` = lower body).
-pub fn under_paints_for_zone(parts: &[crate::pedlook::LookPart], table: &Table, zone: u8) -> Vec<UnderPaint> {
+/// body `zone` (`0` = head, `1` = upper body, `2` = lower body), honoring
+/// outfit-level `strand_colours` (`0xb28c2b3f`) and item-level `hair_colour_set`
+/// (`0x3938f375`) overrides through `strand_data` (`hair_tables.json`), direct
+/// `table` presets, or `strand_colour_families` (`0x7b0e292d`) before falling
+/// back to the template item's `hair_preset`.
+pub fn under_paints_for_outfit_zone(
+    parts: &[crate::pedlook::LookPart],
+    strand_colours: &[(String, String)],
+    strand_colour_families: &[(String, String)],
+    table: &Table,
+    strand_data: Option<&StrandData>,
+    zone: u8,
+) -> Vec<UnderPaint> {
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
     let mut out = Vec::new();
     for p in parts.iter().filter(|p| p.strands) {
         if zone == 0 && !is_head_hair_slot(&p.slot) {
             continue;
         }
-        let Some(set) = p.hair_preset.as_deref().and_then(|s| u32::from_str_radix(s, 16).ok()) else { continue };
+        let cat = slot_category_hex(&p.slot);
+        let outfit_set = cat
+            .and_then(|c| strand_colours.iter().find(|x| x.0 == c))
+            .and_then(|x| hex(&x.1));
+        let outfit_family = cat
+            .and_then(|c| strand_colour_families.iter().find(|x| x.0 == c))
+            .and_then(|x| hex(&x.1));
+        let item_set = p.hair_colour_set.as_deref().and_then(hex);
+        let override_set = outfit_set.or(item_set);
+        let base_preset = p.hair_preset.as_deref().and_then(hex);
+        if override_set.is_none() && base_preset.is_none() {
+            continue;
+        }
         let key = p
             .layer_set
             .as_deref()
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .and_then(hex)
             .unwrap_or_else(|| crate::meta7a::joaat(p.drawable.to_ascii_lowercase().trim_end_matches("_full")));
         for l in table.under_layers(key) {
             if l.zone != zone {
                 continue;
             }
-            // A preset with its flag set draws the skin's own colour: nothing to paint.
-            let Some(pr) = table.slot_preset(set, l.slot).filter(|pr| !pr.flag) else { continue };
+            // 1. Outfit/item colour-set override in `hair_tables.json` (`StrandData`):
+            // derive scalp root-layer linear `(a, b)` from the colour set's root stops.
+            let ab: Option<([f32; 3], [f32; 3])> = if let Some(set) = override_set {
+                if let Some(cs) = strand_data.and_then(|sd| sd.colour_set(set)) {
+                    let slot_ramp = &cs[l.slot.min(3)];
+                    let root_slot = slot_ramp.at(0.0).map(srgb_to_lin);
+                    let root_primary = cs[0].at(0.0).map(srgb_to_lin);
+                    let b = if root_primary != root_slot {
+                        root_primary
+                    } else {
+                        slot_ramp.at(0.25).map(srgb_to_lin)
+                    };
+                    Some((root_slot, b))
+                } else if let Some(pr) = table.slot_preset(set, l.slot).filter(|pr| !pr.flag) {
+                    Some((pr.a.map(|x| x as f32 / 255.0), pr.b.map(|x| x as f32 / 255.0)))
+                } else if let Some(pr) = outfit_family
+                    .and_then(family_fallback_preset)
+                    .and_then(|fh| table.slot_preset(fh, l.slot))
+                    .filter(|pr| !pr.flag)
+                {
+                    Some((pr.a.map(|x| x as f32 / 255.0), pr.b.map(|x| x as f32 / 255.0)))
+                } else {
+                    base_preset
+                        .and_then(|bp| table.slot_preset(bp, l.slot))
+                        .filter(|pr| !pr.flag)
+                        .map(|pr| (pr.a.map(|x| x as f32 / 255.0), pr.b.map(|x| x as f32 / 255.0)))
+                }
+            } else {
+                // A preset with its flag set draws the skin's own colour: nothing to paint.
+                base_preset
+                    .and_then(|bp| table.slot_preset(bp, l.slot))
+                    .filter(|pr| !pr.flag)
+                    .map(|pr| (pr.a.map(|x| x as f32 / 255.0), pr.b.map(|x| x as f32 / 255.0)))
+            };
+            let Some((a, b)) = ab else { continue };
             out.push(UnderPaint {
                 slot_name: p.slot.clone(),
                 layer: l.clone(),
-                a: pr.a.map(|x| x as f32 / 255.0),
-                b: pr.b.map(|x| x as f32 / 255.0),
+                a,
+                b,
             });
         }
     }
     out
+}
+
+/// Resolve all active painted hair under-layers across head (`0`), upper body
+/// (`1`), and lower body (`2`) zones for an outfit, honoring `strand_colours`,
+/// `strand_colour_families`, and `StrandData`.
+pub fn under_paints_for_outfit(
+    parts: &[crate::pedlook::LookPart],
+    strand_colours: &[(String, String)],
+    strand_colour_families: &[(String, String)],
+    table: &Table,
+    strand_data: Option<&StrandData>,
+) -> Vec<UnderPaint> {
+    let mut out = under_paints_for_outfit_zone(parts, strand_colours, strand_colour_families, table, strand_data, 0);
+    out.extend(under_paints_for_outfit_zone(parts, strand_colours, strand_colour_families, table, strand_data, 1));
+    out.extend(under_paints_for_outfit_zone(parts, strand_colours, strand_colour_families, table, strand_data, 2));
+    out
+}
+
+/// Resolve all active painted hair under-layers for an outfit's parts matching
+/// body `zone` (`0` = head, `1` = upper body, `2` = lower body).
+pub fn under_paints_for_zone(parts: &[crate::pedlook::LookPart], table: &Table, zone: u8) -> Vec<UnderPaint> {
+    under_paints_for_outfit_zone(parts, &[], &[], table, None, zone)
 }
 
 /// Resolve all active painted hair under-layers across head (`0`), upper body
@@ -1431,5 +1552,97 @@ mod tests {
         assert!(text.contains("\"zone 1 (body (TEXCOORD_2))\""));
         assert!(text.contains("\"zone 2 (body (TEXCOORD_2))\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn under_paints_for_outfit_honors_strand_colours_and_family_fallback() {
+        let mut t = Table::default();
+        // Template hair_preset is dark brown (`[19, 13, 10]` / `[1, 1, 1]`)
+        t.presets.insert(
+            "11111111".into(),
+            Preset { a: [19, 13, 10], b: [1, 1, 1], texture: 0, flag: false, values: Default::default() },
+        );
+        // Non-TOC grey family fallback target (`joaat("gray_light_000")`)
+        let gray_light_h = format!("{:08x}", crate::meta7a::joaat("gray_light_000"));
+        t.presets.insert(
+            gray_light_h,
+            Preset { a: [21, 15, 12], b: [73, 58, 50], texture: 0, flag: false, values: Default::default() },
+        );
+        t.under.insert(
+            "00000100".into(),
+            vec![UnderLayer {
+                slot: 2,
+                zone: 0,
+                mask: 0x10,
+                direction: 0x11,
+                detail: 0x12,
+                lo: 0.1,
+                hi: 0.9,
+                strength: 0.5,
+                tile: 10.0,
+                detail_scale: 10.0,
+                opacity: 1.0,
+                other_uv: true,
+                mirror: [false; 2],
+            }],
+        );
+        let part = crate::pedlook::LookPart {
+            slot: "hair".into(),
+            drawable: "hair_test_full".into(),
+            item: "1".into(),
+            strands: true,
+            guid: None,
+            tint: None,
+            colour: None,
+            colour_tag: None,
+            hair_preset: Some("11111111".into()),
+            hair_colour_set: None,
+            material_map_preset: None,
+            layer_set: Some("00000100".into()),
+            preset_colours: vec![],
+            preset: None,
+            tex_remap: vec![],
+            skins: vec![],
+            decorations: vec![],
+            skin_tone: None,
+            skin_overlays: vec![],
+            found_by: "test",
+            category: None,
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            hair_state: None,
+            skin_from: None,
+            state_guids: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+        };
+        let parts = vec![part];
+        let override_h = crate::meta7a::joaat("test_gray_set");
+        let strand_colours = vec![("864b03ae".into(), format!("{override_h:08x}"))];
+        let strand_families = vec![("864b03ae".into(), format!("{:08x}", crate::meta7a::joaat("grey")))];
+
+        // 1. TOC path with StrandData: derives silver-gray root linear colours from the colour set
+        let tables_json = serde_json::json!({
+            "colour_ramps": {
+                "R0": { "colours": [[0.62, 0.60, 0.57], [0.27, 0.23, 0.20], [0.29, 0.22, 0.15], [0.26, 0.18, 0.12]], "curve": [[0.0,0.0],[0.3,0.3],[0.6,0.6],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0]] },
+                "R1": { "colours": [[0.32, 0.29, 0.27], [0.47, 0.37, 0.31], [0.30, 0.22, 0.15], [0.31, 0.26, 0.22]], "curve": [[0.0,0.0],[0.3,0.3],[0.6,0.6],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0]] }
+            },
+            "colour_sets": {
+                "TestGray": { "hash": format!("{override_h:08x}"), "colours": ["R0", "R1", "R1", "R0"] }
+            },
+            "parameter_ramps": {},
+            "parameter_sets": {}
+        });
+        let sd = StrandData::from_json(&tables_json);
+        let toc = under_paints_for_outfit(&parts, &strand_colours, &strand_families, &t, Some(&sd));
+        assert_eq!(toc.len(), 1);
+        assert!(toc[0].b[0] > 0.30, "expected silver-gray primary root in b, got {:?}", toc[0].b);
+        assert!(toc[0].a[0] > 0.07 && toc[0].a[0] < 0.12, "expected warm gray-brown slot-2 root in a, got {:?}", toc[0].a);
+
+        // 2. Non-TOC path without StrandData: uses grey family fallback (`gray_light_000`) instead of dark brown `11111111`
+        let nontoc = under_paints_for_outfit(&parts, &strand_colours, &strand_families, &t, None);
+        assert_eq!(nontoc.len(), 1);
+        assert!((nontoc[0].b[0] - 73.0 / 255.0).abs() < 1e-5, "expected gray_light_000 fallback, got {:?}", nontoc[0].b);
     }
 }

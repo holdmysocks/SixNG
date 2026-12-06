@@ -156,12 +156,26 @@ pub fn slot_colour(outfit: &crate::pedlook::Outfit, slot: &str, tables: Option<&
     let preset = part.and_then(|p| p.hair_preset.as_deref()).and_then(hex);
     let item_set = part.and_then(|p| p.hair_colour_set.as_deref()).and_then(hex);
     let cat = SLOT_CATEGORY.iter().find(|c| c.0 == slot).map(|c| c.1);
-    let set = cat.and_then(|c| outfit.strand_colours.iter().find(|x| x.0 == c)).and_then(|x| hex(&x.1)).or(item_set).or(preset)?;
+    let outfit_set = cat.and_then(|c| outfit.strand_colours.iter().find(|x| x.0 == c)).and_then(|x| hex(&x.1));
+    let outfit_family = cat.and_then(|c| outfit.strand_colour_families.iter().find(|x| x.0 == c)).and_then(|x| hex(&x.1));
+    let override_set = outfit_set.or(item_set);
+    let set = override_set.or(preset)?;
     if let Some(cs) = tables.and_then(|t| t.colour_set(set)) {
         return Some((HairColour::Set(Box::new(cs.clone())), set));
     }
+    let pr = presets?;
+    if let Some(s) = override_set {
+        if let Some(v) = pr.variants(s).filter(|v| !v[0].flag) {
+            return Some((HairColour::Presets(Box::new(v)), s));
+        }
+        if let Some(fh) = outfit_family.and_then(crate::hairtone::family_fallback_preset) {
+            if let Some(v) = pr.variants(fh).filter(|v| !v[0].flag) {
+                return Some((HairColour::Presets(Box::new(v)), fh));
+            }
+        }
+    }
     let p = preset?;
-    let v = presets?.variants(p)?;
+    let v = pr.variants(p)?;
     (!v[0].flag).then(|| (HairColour::Presets(Box::new(v)), p))
 }
 
@@ -3409,6 +3423,7 @@ mod tests {
                 state_guids: vec![],
             }],
             strand_colours,
+            strand_colour_families: vec![],
             unresolved: vec![],
             not_shown: vec![],
             variations: vec![],

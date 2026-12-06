@@ -2315,6 +2315,9 @@ pub struct Outfit {
     /// Strand colour sets the outfit's colour items give per item category (category hash, set name hash; hex).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub strand_colours: Vec<(String, String)>,
+    /// Broad hair-colour family tags (`0x7b0e292d`) per item category (category hash, family hash; hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strand_colour_families: Vec<(String, String)>,
     /// Items of the outfit that resolved to no drawable (item id, slot hash).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<String>,
@@ -3073,6 +3076,7 @@ fn look_by_alias(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) ->
             body_preset_items: Vec::new(),
             parts: alt_parts,
             strand_colours: Vec::new(),
+            strand_colour_families: Vec::new(),
             unresolved: Vec::new(),
             not_shown: Vec::new(),
             variations: Vec::new(),
@@ -3447,7 +3451,7 @@ fn own_look(a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) -> Option<Look> {
         }
     }
     let main: Vec<String> = parts.iter().filter(|p| ["full", "outer", "top", "bottom"].contains(&p.slot.as_str())).map(|p| pretty(item_word(&p.drawable))).collect();
-    Some(Look { model: model.to_string(), resource: format!("{} (own parts: the outfit data does not cover this model)", a.id), fit, outfits: vec![Outfit { id: String::new(), outfit_type: String::new(), scale: 0.0, label: format!("own parts: {}", main.join(", ")), body_shape: None, body_preset_items: vec![], parts, strand_colours: vec![], unresolved: vec![], not_shown: vec![], variations: vec![] }], other_variations: vec![], note: Some("The outfit data does not cover this model: it is shown in its own parts.".into()) })
+    Some(Look { model: model.to_string(), resource: format!("{} (own parts: the outfit data does not cover this model)", a.id), fit, outfits: vec![Outfit { id: String::new(), outfit_type: String::new(), scale: 0.0, label: format!("own parts: {}", main.join(", ")), body_shape: None, body_preset_items: vec![], parts, strand_colours: vec![], strand_colour_families: vec![], unresolved: vec![], not_shown: vec![], variations: vec![] }], other_variations: vec![], note: Some("The outfit data does not cover this model: it is shown in its own parts.".into()) })
 }
 
 /// The outfits of one model row. `own_head`: keep only the outfits whose
@@ -3627,10 +3631,16 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
         // input to the item's value, so a later item wins
         let (body_shape, body_preset_items) = collect_body_preset_items(&vs, |h| crate::bodyshape::item_sets_body_shape(&game_root, h));
         let mut strand_colours: Vec<(String, String)> = Vec::new();
+        let mut strand_colour_families: Vec<(String, String)> = Vec::new();
         for v in &vs {
-            for c in v.parts.iter().filter_map(|p| p.strand_colour.clone()) {
-                if !strand_colours.iter().any(|x| x.0 == c.0) {
-                    strand_colours.push(c);
+            for p in &v.parts {
+                if let Some(c) = p.strand_colour.clone() {
+                    if !strand_colours.iter().any(|x| x.0 == c.0) {
+                        if let Some(fam) = p.strand_colour_family.clone() {
+                            strand_colour_families.push((c.0.clone(), fam));
+                        }
+                        strand_colours.push(c);
+                    }
                 }
             }
             for p in &v.parts {
@@ -3693,7 +3703,7 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
             let v = vs[0];
             assign_decorations(&mut parts, &cats, &vs);
             if !parts.is_empty() || !unresolved.is_empty() || !not_shown.is_empty() {
-                other_variations.push(Outfit { id: v.id.clone(), outfit_type: String::new(), scale: 0.0, label: if main.is_empty() { format!("variation {}", v.id) } else { main.join(", ") }, body_shape, body_preset_items, parts, strand_colours, unresolved, not_shown, variations: vec![v.id.clone()] });
+                other_variations.push(Outfit { id: v.id.clone(), outfit_type: String::new(), scale: 0.0, label: if main.is_empty() { format!("variation {}", v.id) } else { main.join(", ") }, body_shape, body_preset_items, parts, strand_colours, strand_colour_families, unresolved, not_shown, variations: vec![v.id.clone()] });
             }
             continue;
         }
@@ -3759,6 +3769,7 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
             body_preset_items,
             parts,
             strand_colours,
+            strand_colour_families,
             unresolved,
             not_shown,
             variations: vs.iter().map(|v| v.id.clone()).collect(),
@@ -4117,7 +4128,7 @@ mod tests {
 
     #[test]
     fn choose_prefers_name_then_fit() {
-        let mut p = Part { item: "1".into(), category: None, name: None, drawable: None, tex_remap: vec![], tags: Default::default(), tint: None, named: None, guid: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, strand_colour: None, preset: None, state: String::new(), skins: vec![], decorations: vec![], category_hash: 0, candidates: Default::default(), layer: None, hides: vec![], hides_sub: vec![], state_guids: vec![], rig_presets: vec![], rig_asset_guids: vec![] };
+        let mut p = Part { item: "1".into(), category: None, name: None, drawable: None, tex_remap: vec![], tags: Default::default(), tint: None, named: None, guid: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, strand_colour: None, strand_colour_family: None, preset: None, state: String::new(), skins: vec![], decorations: vec![], category_hash: 0, candidates: Default::default(), layer: None, hides: vec![], hides_sub: vec![], state_guids: vec![], rig_presets: vec![], rig_asset_guids: vec![] };
         p.candidates.insert("hand_fc1_000_full".into(), 3);
         p.candidates.insert("hand_fr1_000_full".into(), 3);
         p.candidates.insert("hand_fr1_000_nude_cull".into(), 3);
@@ -4227,6 +4238,7 @@ mod tests {
             material_map_preset: None,
             layer_set: None,
             strand_colour: None,
+            strand_colour_family: None,
             preset: None,
             state: "0".into(),
             skins: vec![],
