@@ -2232,6 +2232,14 @@ pub fn export_outfit_lod_complete_with_baked_skins(
         // regions the other parts hide (skin, and clothes drawn as their
         // `_cull_00` twin)
         let mut hidden_tris = 0;
+        // Keep pre-cull indices for texture-space skin-overlay baking so hidden
+        // regions (e.g. feet inside boots) do not leave a sharp UV cutoff in
+        // exported `*_skinov_*.png` maps.
+        let unculled_indices: Vec<Vec<u32>> = if !skin_overlays.is_empty() && o.png && !anim_only {
+            prims.iter().map(|p| p.indices.clone()).collect()
+        } else {
+            Vec::new()
+        };
         if let Some((own, waist)) = o.part_hidden.get(&pname.to_ascii_lowercase()) {
             let hide: Vec<bool> = (0..256u32).map(|n| n != 0 && own.iter().any(|k| crate::wardrobe::mask_has(k, n))).collect();
             let hide2: Vec<bool> = (0..256u32).map(|n| n != 0 && waist.iter().any(|k| crate::wardrobe::mask_has(k, n))).collect();
@@ -2267,7 +2275,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                     for (mi, m) in b.materials.iter_mut().enumerate() {
                         let Some(uri) = m.base_color_uri.clone() else { continue };
                         let Some(stem) = uri.strip_suffix(".png") else { continue };
-                        let matching: Vec<&TriPrim> = prims.iter().filter(|p| p.material == Some(mi) && !p.uvs.is_empty()).collect();
+                        let matching: Vec<(usize, &TriPrim)> = prims.iter().enumerate().filter(|(_, p)| p.material == Some(mi) && !p.uvs.is_empty()).collect();
                         if matching.is_empty() {
                             continue;
                         }
@@ -2287,11 +2295,12 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                             None
                         };
                         let mut painted = 0usize;
-                        for p in matching {
+                        for (pi, p) in matching {
                             let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
                             let Some(uv2) = p.uvs.get(2) else { continue };
+                            let bake_idx = unculled_indices.get(pi).map(Vec::as_slice).unwrap_or(&p.indices);
                             let ntarget = norm_buf.as_mut().map(|(_, nw, nh, _, cur)| crate::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
-                            painted += crate::skinoverlay::bake_rgba(&mut px, ntarget, w, h, true, uv_base, uv2, &p.indices, &zone_ovs, base_chromo, &game);
+                            painted += crate::skinoverlay::bake_rgba(&mut px, ntarget, w, h, true, uv_base, uv2, bake_idx, &zone_ovs, base_chromo, &game);
                         }
                         if painted > 0 {
                             let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}.png");

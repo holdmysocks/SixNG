@@ -705,6 +705,12 @@ pub struct Tri {
     /// The part number of its first vertex (the raw vertex colour's green
     /// byte / 4, 0-7).
     pub sub: u8,
+    /// True when the three corners do not share the same vertex sub-material
+    /// (`sub0 != sub1 || sub0 != sub2`). On decimated/LOD garments without a
+    /// `materialid` texture, cross-island seam-bridge triangles span wide UV0
+    /// jumps with mismatched corner sub-materials and must not overwrite the
+    /// underlying UV0 islands they cross.
+    pub mixed_sub: bool,
     /// Its material has no `materialid` texture of its own (a lens that
     /// shares its frame's texture): its texels take `sub` even where the
     /// texture's map has one.
@@ -793,7 +799,19 @@ pub fn bake(
     let mut clear = vec![false; n];
     let mut cut = vec![false; n];
     let mut hard = vec![0f32; n];
+    let multi_tri = tris.len() > 16;
     for t in tris {
+        let du0 = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
+            - t.uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+        let dv0 = t.uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max)
+            - t.uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+        // Decimated LOD meshes can weld vertices across separate UV0 islands,
+        // producing giant bridge triangles (either mixed-sub wide along one
+        // axis, or same-sub diagonal across both axes) that would otherwise
+        // overwrite unrelated leather/cloth islands in UV0.
+        if (t.mixed_sub && (du0 > 0.25 || dv0 > 0.25)) || (multi_tri && du0 > 0.30 && dv0 > 0.30) {
+            continue;
+        }
         let p = t.uv0.map(|q| [q[0] * w as f32, q[1] * h as f32]);
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
         if area.abs() < 1e-6 || !area.is_finite() {
@@ -1326,7 +1344,61 @@ mod tests {
     }
 
     fn tri(uv0: [[f32; 2]; 3], sub: u8) -> Tri {
-        Tri { uv0, uv1: uv0, sub, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 }
+        Tri { uv0, uv1: uv0, sub, mixed_sub: false, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 }
+    }
+
+    #[test]
+    fn mixed_sub_wide_seam_bridge_triangle_does_not_overwrite_uv_island() {
+        let dark = [[0.02, 0.02, 0.02]; 3];
+        let bright = [[0.9, 0.5, 0.1]; 3];
+        let fab = Fabric {
+            subs: vec![
+                Sub { stops: Some(dark), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, rough_mult: 0.8, rough_blend: 1.0, metallic: 0.0, ..Default::default() },
+                Sub { stops: Some(bright), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, rough_mult: 0.2, rough_blend: 1.0, metallic: 1.0, ..Default::default() },
+            ],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        let mut tris = full_quad(0).to_vec();
+        // Cross-island decimation bridge (`mixed_sub = true`, `du0 = 0.80 > 0.25`)
+        // carrying sub 1 across sub 0's UV island: must be ignored.
+        tris.push(Tri {
+            uv0: [[0.10, 0.10], [0.90, 0.10], [0.50, 0.90]],
+            uv1: [[0.10, 0.10], [0.90, 0.10], [0.50, 0.90]],
+            sub: 1,
+            mixed_sub: true,
+            per_vertex: false,
+            glass: false,
+            cutout: false,
+            hard_alpha: 0.0,
+        });
+        let shade = vec![125u8; 4 * 4 * 4];
+        let b = bake(4, 4, &shade, None, None, &tris, &fab, &|_, _| None, false, true).unwrap();
+        let mid = ((b.h / 2) * b.w + (b.w / 2)) as usize * 4;
+        assert!(b.px[mid] < 80, "expected sub 0 dark leather at center, got {:?}", &b.px[mid..mid + 4]);
+        let mr = b.mr_px.as_ref().unwrap();
+        assert_eq!(mr[mid + 2], 0, "expected sub 0 non-metallic at center, got metallic={}", mr[mid + 2]);
+
+        // Multi-triangle mesh with a same-sub cross-atlas diagonal bridge
+        // (`mixed_sub = false`, `du0 > 0.30 && dv0 > 0.30`, like decimated
+        // eyelet-to-hook triangles on `bootstactical` LOD1): must also be ignored.
+        let mut grid_tris = Vec::new();
+        for gy in 0..4 {
+            for gx in 0..4 {
+                let (u0, v0) = (gx as f32 * 0.25, gy as f32 * 0.25);
+                let (u1, v1) = (u0 + 0.25, v0 + 0.25);
+                grid_tris.push(tri([[u0, v0], [u1, v0], [u0, v1]], 0));
+                grid_tris.push(tri([[u1, v0], [u1, v1], [u0, v1]], 0));
+            }
+        }
+        grid_tris.push(tri([[0.03, 0.99], [0.98, 0.07], [0.94, 0.13]], 1));
+        let b2 = bake(4, 4, &shade, None, None, &grid_tris, &fab, &|_, _| None, false, true).unwrap();
+        assert!(b2.px[mid] < 80, "expected sub 0 dark leather under same-sub diagonal bridge, got {:?}", &b2.px[mid..mid + 4]);
+        let mr2 = b2.mr_px.as_ref().unwrap();
+        assert_eq!(mr2[mid + 2], 0, "expected sub 0 non-metallic under same-sub diagonal bridge, got metallic={}", mr2[mid + 2]);
     }
 
     fn full_quad(sub: u8) -> [Tri; 2] {

@@ -10597,6 +10597,76 @@ fn colour_weapon(m: &mut glb::Model, name: &str, presets: &sixng_core::matlib::I
     done.then_some(preset)
 }
 
+/// Pick the `Transmission` record for a blended `ped_standard_muv_alpha` lens
+/// material whose sub-materials are marked per vertex (`(col[1] >> 2) & 7`).
+/// Uses 3D triangle surface area (preferring sub-materials with an explicit
+/// transmission profile / non-zero absorption or scattering) rather than raw
+/// vertex count so dense curved nose pads cannot beat flat tinted lenses.
+fn pick_lens_transmission_sub(
+    meshes: &[glb::Mesh],
+    mat_idx: usize,
+    mut get_tx: impl FnMut(usize) -> Option<sixng_core::matlib::Transmission>,
+) -> Option<(usize, sixng_core::matlib::Transmission)> {
+    let mut area = [0.0f64; 8];
+    let mut vcount = [0usize; 8];
+    for me in meshes.iter().filter(|me| me.material == Some(mat_idx)) {
+        for v in &me.verts {
+            vcount[((v.col[1] >> 2) & 7) as usize] += 1;
+        }
+        for tri in me.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (Some(v0), Some(v1), Some(v2)) = (me.verts.get(i0), me.verts.get(i1), me.verts.get(i2)) else {
+                continue;
+            };
+            let e1 = [
+                (v1.pos[0] - v0.pos[0]) as f64,
+                (v1.pos[1] - v0.pos[1]) as f64,
+                (v1.pos[2] - v0.pos[2]) as f64,
+            ];
+            let e2 = [
+                (v2.pos[0] - v0.pos[0]) as f64,
+                (v2.pos[1] - v0.pos[1]) as f64,
+                (v2.pos[2] - v0.pos[2]) as f64,
+            ];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            let tri_area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+            if tri_area.is_finite() && tri_area > 0.0 {
+                let share = tri_area / 3.0;
+                for v in [v0, v1, v2] {
+                    area[((v.col[1] >> 2) & 7) as usize] += share;
+                }
+            }
+        }
+    }
+    let mut best: Option<(usize, sixng_core::matlib::Transmission, bool, f64, usize)> = None;
+    for s in 0..8 {
+        if area[s] <= 0.0 && vcount[s] == 0 {
+            continue;
+        }
+        let Some(rec) = get_tx(s) else { continue };
+        let active = rec.profile != 0
+            || rec.absorption.iter().any(|&x| x > 0.0)
+            || rec.scattering.iter().any(|&x| x > 0.0);
+        let better = match best {
+            None => true,
+            Some((bs, _, ba, b_area, b_vc)) => {
+                (active, area[s] > 0.0)
+                    .cmp(&(ba, b_area > 0.0))
+                    .then_with(|| area[s].total_cmp(&b_area))
+                    .then_with(|| vcount[s].cmp(&b_vc))
+                    .then_with(|| (8 - s).cmp(&(8 - bs)))
+                    .is_gt()
+            }
+        };
+        if better {
+            best = Some((s, rec, active, area[s], vcount[s]));
+        }
+    }
+    best.map(|(s, rec, _, _, _)| (s, rec))
+}
+
 fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> bool {
     // Garment preset colours win over the stored swatch/average flat colour
     // (`46d26d93`): one base colour per sub-material. The sub-material of a
@@ -10678,9 +10748,9 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                 let by_vertex: Vec<usize> = mats.iter().copied().filter(|&k| sub_material_map(&m.materials[k], &[cache, shaped.as_path()], 1, 1).is_none()).collect();
                 // ped glass (`ped_standard_muv_alpha` drawn blended, its
                 // sub-material per vertex): the transmission record of the
-                // sub-material most of its vertices name, for the viewer's
-                // tinted-glass blend; its texels' alpha becomes the glass
-                // opacity in the bake
+                // sub-material covering the largest 3D triangle area (preferring
+                // active profiles), for the viewer's tinted-glass blend; its
+                // texels' alpha becomes the glass opacity in the bake
                 let mut glass = Vec::new();
                 let lenses: Vec<usize> = by_vertex
                     .iter()
@@ -10688,14 +10758,9 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                     .filter(|&k| sixng_core::fabric::is_muv_alpha(&m.materials[k].shader_hash) && m.materials[k].alpha_mode == "BLEND")
                     .collect();
                 for k in lenses {
-                    let mut count = [0usize; 8];
-                    for me in m.meshes.iter().filter(|me| me.material == Some(k)) {
-                        for v in &me.verts {
-                            count[((v.col[1] >> 2) & 7) as usize] += 1;
-                        }
-                    }
-                    let Some(s) = (0..8).filter(|&s| count[s] > 0).max_by_key(|&s| (count[s], 8 - s)) else { continue };
-                    if let Some(rec) = f.preset.and_then(|p| crate::fabric::transmission(game, p, s)) {
+                    if let Some((_, rec)) = pick_lens_transmission_sub(&m.meshes, k, |s| {
+                        f.preset.and_then(|p| crate::fabric::transmission(game, p, s))
+                    }) {
                         m.materials[k].glass = Some(rec);
                         glass.push(k);
                     }
@@ -10761,7 +10826,7 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                     &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h),
                     detail,
                 ) {
-                    m.images[i].key = format!("{}#fabric3_{:08x}{}", m.images[i].key, preset_id, if main.is_some() { "d" } else { "" });
+                    m.images[i].key = format!("{}#fabric4_{:08x}{}", m.images[i].key, preset_id, if main.is_some() { "d" } else { "" });
                     if let Some((tile, scale, rot)) = main.and_then(|s| fab.detail(s)) {
                         let (w, h, px) = tile.rgba();
                         m.images.push(glb::Image { key: format!("{}#tile", m.images[i].key), mips: glb::mip_chain(w, h, px), srgb: false, bc: None });
@@ -17142,5 +17207,80 @@ mod vehicle_lamp_tests {
         assert_eq!(l.stored, 100_000);
         assert!((l.target - 1.5).abs() < 1e-6);
         assert!(l.t > 0.00028 && l.t < 0.00036, "unexpected mean thickness t={}", l.t);
+    }
+
+    #[test]
+    fn lens_transmission_prefers_large_area_lens_over_high_poly_nose_pads() {
+        let mk_vert = |pos: [f32; 3], sub: u8| crate::glb::Vertex {
+            pos,
+            col: [255, sub * 4 + 2, 255, 255],
+            ..Default::default()
+        };
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        // Sub 5: one large flat lens quad (4 verts, 2 tris, area = 0.05 * 0.03 = 0.0015 m^2)
+        let lens_base = verts.len() as u32;
+        verts.push(mk_vert([0.0, 0.0, 0.0], 5));
+        verts.push(mk_vert([0.05, 0.0, 0.0], 5));
+        verts.push(mk_vert([0.05, 0.03, 0.0], 5));
+        verts.push(mk_vert([0.0, 0.03, 0.0], 5));
+        indices.extend_from_slice(&[lens_base, lens_base + 1, lens_base + 2, lens_base, lens_base + 2, lens_base + 3]);
+
+        // Sub 7: 40 tiny curved nose-pad triangles (120 verts >> 4 verts, total area = 40 * 0.5e-6 = 0.00002 m^2)
+        for i in 0..40u32 {
+            let b = verts.len() as u32;
+            let x = (i as f32) * 0.0001;
+            verts.push(mk_vert([x, 0.0, 0.0], 7));
+            verts.push(mk_vert([x + 0.001, 0.0, 0.0], 7));
+            verts.push(mk_vert([x, 0.001, 0.0], 7));
+            indices.extend_from_slice(&[b, b + 1, b + 2]);
+        }
+
+        let mesh = crate::glb::Mesh {
+            name: "shades_lens".into(),
+            verts,
+            indices,
+            material: Some(1),
+            skinned: false,
+            has_tangents: false,
+            uv_sets: 2,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let tx = |profile: u32, abs: [f32; 3]| sixng_core::matlib::Transmission {
+            absorption: abs,
+            absorption_albedo: 0.0,
+            scattering: [0.0; 3],
+            scattering_albedo: 0.0,
+            thickness: 0.002,
+            thickness_mask: 0.0,
+            path_cap: 0.01,
+            anisotropy: 0.0,
+            back_front: -1.0,
+            alpha_divisor: 1.0,
+            opaque_from: 1.0,
+            profile,
+        };
+        // Even when both sub 5 and sub 7 have active profiles, large-area lens (sub 5) wins over dense nose pads (sub 7)
+        let meshes = [mesh];
+        let (picked_sub, picked_rec) = super::pick_lens_transmission_sub(&meshes, 1, |s| match s {
+            5 => Some(tx(0x1111_2222, [3.0, 2.5, 2.0])),
+            7 => Some(tx(0x3333_4444, [0.1, 0.1, 0.1])),
+            _ => None,
+        })
+        .expect("should pick lens sub");
+        assert_eq!(picked_sub, 5);
+        assert_eq!(picked_rec.profile, 0x1111_2222);
+
+        // And when nose pads have default/no profile (0), lens still wins
+        let (picked_sub2, _) = super::pick_lens_transmission_sub(&meshes, 1, |s| match s {
+            5 => Some(tx(0x1111_2222, [3.0, 2.5, 2.0])),
+            7 => Some(tx(0, [0.0; 3])),
+            _ => None,
+        })
+        .expect("should pick active lens sub");
+        assert_eq!(picked_sub2, 5);
     }
 }

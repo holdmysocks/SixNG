@@ -60,7 +60,7 @@ const VERSION: u32 = 2;
 /// Bake algorithm version mixed into [`fingerprint`] so changes to compositing
 /// math refresh baked `*_skinov_<fp>.png` caches without rebuilding
 /// `<work>/index/skin_overlays.json` when the JSON schema is unchanged.
-const BAKE_VERSION: u32 = 3;
+const BAKE_VERSION: u32 = 4;
 
 fn one_f32() -> f32 {
     1.0
@@ -584,6 +584,67 @@ impl Tex {
     }
 }
 
+/// RGBA8 mipmap chain for trilinear minification filtering during CPU overlay
+/// baking (matching GPU hardware trilinear sampling and `fabric::RgbaTex`).
+struct MipTex {
+    mips: Vec<Tex>,
+}
+
+impl MipTex {
+    fn from_tex(base: Tex) -> Self {
+        let mut mips = vec![base];
+        loop {
+            let prev = mips.last().unwrap();
+            if prev.w <= 1 && prev.h <= 1 {
+                break;
+            }
+            let nw = (prev.w / 2).max(1);
+            let nh = (prev.h / 2).max(1);
+            let mut px = Vec::with_capacity(nw * nh * 4);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = [2u32; 4];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (x * 2 + dx).min(prev.w - 1);
+                        let sy = (y * 2 + dy).min(prev.h - 1);
+                        let o = (sy * prev.w + sx) * 4;
+                        for ch in 0..4 {
+                            sum[ch] += prev.px[o + ch] as u32;
+                        }
+                    }
+                    for s in sum {
+                        px.push((s / 4) as u8);
+                    }
+                }
+            }
+            mips.push(Tex { w: nw, h: nh, px });
+        }
+        Self { mips }
+    }
+
+    /// Trilinear sample at `(u, v)` given UV footprint `foot` (UV distance one
+    /// output texel covers in this texture's UV space).
+    fn sample(&self, u: f32, v: f32, wrap: bool, foot: f32) -> [f32; 4] {
+        if self.mips.is_empty() {
+            return [0.0; 4];
+        }
+        let base_dim = self.mips[0].w.max(self.mips[0].h) as f32;
+        let lod = if foot.is_finite() && foot > 0.0 {
+            (foot * base_dim).max(1.0).log2().min((self.mips.len() - 1) as f32)
+        } else {
+            0.0
+        };
+        let l = lod.floor() as usize;
+        let a = self.mips[l].sample(u, v, wrap);
+        if l + 1 >= self.mips.len() {
+            return a;
+        }
+        let b = self.mips[l + 1].sample(u, v, wrap);
+        let t = lod - l as f32;
+        [0, 1, 2, 3].map(|c| a[c] + (b[c] - a[c]) * t)
+    }
+}
+
 fn srgb_to_lin(x: f32) -> f32 {
     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
 }
@@ -724,9 +785,12 @@ pub fn bake_rgba_with(
         return 0;
     }
 
-    // Rasterize UV0 triangles once to build a `(uv2)` map per UV0 texel + 4px
-    // gutter dilation into uncovered seam margins (same strategy as hairtone).
+    // Rasterize UV0 triangles once to build a `(uv2, foot)` map per UV0 texel
+    // + 4px gutter dilation into uncovered seam margins (same strategy as
+    // fabric/hairtone; `foot` = UV2 distance covered by one output texel for
+    // hardware-matching trilinear mip selection).
     let mut uv2_map: Vec<Option<[f32; 2]>> = vec![None; w * h];
+    let mut foot_map: Vec<f32> = vec![0.0; w * h];
     let mut uv0_occupied = vec![false; w * h];
     for tri in indices.chunks_exact(3) {
         let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
@@ -736,9 +800,19 @@ pub fn bake_rgba_with(
         let a = v.map(|i| [uv0[i][0] * w as f32, uv0[i][1] * h as f32]);
         let b = v.map(|i| uv2[i]);
         let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
-        if area.abs() < 1e-6 {
+        if area.abs() < 1e-6 || !area.is_finite() {
             continue;
         }
+        let d = |k: usize| {
+            let (e1, e2) = (b[1][k] - b[0][k], b[2][k] - b[0][k]);
+            [
+                (e1 * (a[2][1] - a[0][1]) - e2 * (a[1][1] - a[0][1])) / area,
+                (e2 * (a[1][0] - a[0][0]) - e1 * (a[2][0] - a[0][0])) / area,
+            ]
+        };
+        let (du, dv) = (d(0), d(1));
+        let tri_foot = (du[0] * du[0] + dv[0] * dv[0]).sqrt().max((du[1] * du[1] + dv[1] * dv[1]).sqrt());
+        let tri_foot = if tri_foot.is_finite() { tri_foot } else { 0.0 };
         let lo = |c: usize| a.iter().map(|p| p[c]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
         let hi = |c: usize, n: usize| (a.iter().map(|p| p[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n.saturating_sub(1));
         for py in lo(1)..=hi(1, h) {
@@ -756,12 +830,13 @@ pub fn bake_rgba_with(
                         bw[0] * b[0][0] + bw[1] * b[1][0] + bw[2] * b[2][0],
                         bw[0] * b[0][1] + bw[1] * b[1][1] + bw[2] * b[2][1],
                     ]);
+                    foot_map[o] = tri_foot;
                 }
             }
         }
     }
 
-    // Dilate uv2_map up to 4 pixels into uncovered UV0 seam gutters.
+    // Dilate uv2_map & foot_map up to 4 pixels into uncovered UV0 seam gutters.
     let mut frontier: Vec<usize> = (0..w * h).filter(|&i| uv2_map[i].is_some()).collect();
     if frontier.is_empty() {
         return 0;
@@ -771,6 +846,7 @@ pub fn bake_rgba_with(
         let mut next = Vec::new();
         for o in frontier {
             let Some(val) = uv2_map[o] else { continue };
+            let fval = foot_map[o];
             let (x, y) = (o % w, o / w);
             for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
                 if nx < w && ny < h {
@@ -778,6 +854,7 @@ pub fn bake_rgba_with(
                     if !filled[j] {
                         filled[j] = true;
                         uv2_map[j] = Some(val);
+                        foot_map[j] = fval;
                         next.push(j);
                     }
                 }
@@ -789,11 +866,11 @@ pub fn bake_rgba_with(
         }
     }
 
-    // Load each unique texture once.
-    let mut tex_cache: HashMap<u64, Option<Tex>> = HashMap::new();
+    // Load each unique texture once and build its mip chain for trilinear sampling.
+    let mut tex_cache: HashMap<u64, Option<MipTex>> = HashMap::new();
     let mut preload = |hash: u64| {
         if hash != 0 && !tex_cache.contains_key(&hash) {
-            let t = load(hash);
+            let t = load(hash).map(MipTex::from_tex);
             tex_cache.insert(hash, t);
         }
     };
@@ -833,13 +910,14 @@ pub fn bake_rgba_with(
             let mut layer_hit = vec![false; layers.len()];
             for i in 0..w * h {
                 let Some(u2) = uv2_map[i] else { continue };
+                let foot = foot_map[i];
                 let mut base_m4 = base_chromo;
                 let mut v69 = 1.0f32;
                 let mut any_m4 = false;
                 for &(li, l) in &mode4_layers {
                     let m_raw = if l.mask != 0 {
                         match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
-                            Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
+                            Some(t) => t.sample(u2[0], u2[1], false, foot)[0].clamp(0.0, 1.0),
                             None => continue,
                         }
                     } else {
@@ -865,7 +943,7 @@ pub fn bake_rgba_with(
                 for &(li, l) in &mode5_layers {
                     let m_raw = if l.mask != 0 {
                         match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
-                            Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
+                            Some(t) => t.sample(u2[0], u2[1], false, foot)[0].clamp(0.0, 1.0),
                             None => continue,
                         }
                     } else {
@@ -879,7 +957,8 @@ pub fn bake_rgba_with(
                         match tex_cache.get(&l.tile).and_then(|o| o.as_ref()) {
                             Some(t) => {
                                 let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
-                                t.sample(tuv[0], tuv[1], true)[0].clamp(0.0, 1.0)
+                                let tfoot = foot * l.scale[0].abs().max(l.scale[1].abs());
+                                t.sample(tuv[0], tuv[1], true, tfoot)[0].clamp(0.0, 1.0)
                             }
                             None => 1.0,
                         }
@@ -946,15 +1025,19 @@ pub fn bake_rgba_with(
         let tint_lin = [srgb_to_lin(tr), srgb_to_lin(tg), srgb_to_lin(tb)];
         let mut hit = false;
 
+        let tile_scale_uv = l.scale[0].abs().max(l.scale[1].abs());
         for i in 0..w * h {
             let Some(u2) = uv2_map[i] else { continue };
-            let m_raw = mask_tex.map_or(1.0, |t| t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0));
+            let foot = foot_map[i];
+            let m_raw = mask_tex.map_or(1.0, |t| t.sample(u2[0], u2[1], false, foot)[0].clamp(0.0, 1.0));
             let m = (m_raw * l.mask_scale).clamp(0.0, 1.0);
             if m <= 1e-4 {
                 continue;
             }
             let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
-            let ts = tile_tex.map(|t| t.sample(tuv[0], tuv[1], true)).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let ts = tile_tex
+                .map(|t| t.sample(tuv[0], tuv[1], true, foot * tile_scale_uv))
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
 
             match l.mode {
                 2 | 3 => {
@@ -1052,18 +1135,21 @@ pub fn bake_rgba_with(
                 .filter(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4 && l.opacity > 0.0)
                 .collect();
             if !norm_layers.is_empty() {
+                let nrm_foot_scale = (w as f32 / nt.w as f32).max(h as f32 / nt.h as f32);
                 for ny in 0..nt.h {
                     let sy = (ny * h / nt.h).min(h - 1);
                     for nx in 0..nt.w {
                         let sx = (nx * w / nt.w).min(w - 1);
-                        let Some(u2) = uv2_map[sy * w + sx] else { continue };
+                        let si = sy * w + sx;
+                        let Some(u2) = uv2_map[si] else { continue };
+                        let foot = foot_map[si] * nrm_foot_scale;
                         let mut dx = 0.0f32;
                         let mut dy = 0.0f32;
                         for l in &norm_layers {
                             let Some(ntex) = tex_cache.get(&l.normal).and_then(|o| o.as_ref()) else { continue };
                             let m_raw = if l.mask != 0 {
                                 match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
-                                    Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
+                                    Some(t) => t.sample(u2[0], u2[1], false, foot)[0].clamp(0.0, 1.0),
                                     None => continue,
                                 }
                             } else {
@@ -1078,7 +1164,7 @@ pub fn bake_rgba_with(
                             if w_nrm <= 1e-4 {
                                 continue;
                             }
-                            let ns = ntex.sample(tuv[0], tuv[1], true);
+                            let ns = ntex.sample(tuv[0], tuv[1], true, foot * l.scale[0].abs().max(l.scale[1].abs()));
                             let mut lx = (ns[0] * 2.0 - 1.0) * l.normal_strength * w_nrm;
                             let mut ly = (ns[1] * 2.0 - 1.0) * l.normal_strength * w_nrm;
                             if l.scale[0] < 0.0 {
@@ -1677,5 +1763,60 @@ mod tests {
         assert_eq!(bake_rgba_with(&mut px_full, None, w, h, true, &uv0, &uv0, &idx, &[m5_full], DEFAULT_CHROMOPHORE, Some(&lut), load), 1);
         let p_full = &px_full[0..3];
         assert!(p_full[0] < 130 && p_full[1] < 100, "full-opacity Mode 5 peak must keep full darkening, got {p_full:?}");
+    }
+
+    #[test]
+    fn bake_mode6_trilinear_mip_prevents_nyquist_grain_on_high_scale_tile() {
+        // High-frequency 32x32 alternating checkerboard tile (`R=0` vs `R=255`, `G=128`, `A=255`)
+        // tiled 8.5x into a 16x16 destination (~17x minification): without trilinear mipmapping,
+        // mip-0 sampling aliases into harsh alternating light/dark pixels; with mipmapping it
+        // converges smoothly to the tile mean.
+        let (w, h) = (16, 16);
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mut tile_px = Vec::with_capacity(32 * 32 * 4);
+        for y in 0..32 {
+            for x in 0..32 {
+                let r = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                tile_px.extend_from_slice(&[r, 128, 0, 255]);
+            }
+        }
+        let mask_px = vec![255u8; 4 * 4 * 4];
+        let layer = OverlayLayer {
+            mode: 6,
+            slot: 19,
+            opacity: 0.3,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 0,
+            scale: [8.5, 8.5],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 0.0,
+            use_gradient: true,
+            tint: 0xff00_0000,
+            tint_amount: 1.0,
+            inks: [0xffff_0000, 0xff28_f90c, 0xff4b_a112],
+            dark_range: 0.1,
+            bright_range: 0.55,
+            use_threshold: false,
+        };
+        let load = |hash: u64| match hash {
+            1 => Some(Tex { w: 4, h: 4, px: mask_px.clone() }),
+            2 => Some(Tex { w: 32, h: 32, px: tile_px.clone() }),
+            _ => None,
+        };
+        let mut px = vec![180, 150, 140, 255].repeat(w * h);
+        assert_eq!(bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, load), 1);
+        let rs: Vec<u8> = px.chunks_exact(4).map(|p| p[0]).collect();
+        let spread = rs.iter().copied().max().unwrap() - rs.iter().copied().min().unwrap();
+        assert!(spread <= 4, "expected smooth mip-filtered result, got R spread={spread} ({rs:?})");
     }
 }

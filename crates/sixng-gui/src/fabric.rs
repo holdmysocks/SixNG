@@ -93,10 +93,12 @@ pub fn bake(
         let has_uv2 = want_stitches && me.uv_sets >= 3;
         for t in me.indices.chunks_exact(3) {
             let v = [&me.verts[t[0] as usize], &me.verts[t[1] as usize], &me.verts[t[2] as usize]];
+            let subs = v.map(|v| (v.col[1] >> 2) & 7);
             tris.push(sixng_core::fabric::Tri {
                 uv0: v.map(|v| v.uv0),
                 uv1: v.map(|v| v.uv1),
-                sub: (v[0].col[1] >> 2) & 7,
+                sub: subs[0],
+                mixed_sub: subs[0] != subs[1] || subs[0] != subs[2],
                 per_vertex,
                 glass,
                 cutout,
@@ -136,7 +138,7 @@ pub fn bake(
     }
     m.images[image].mips = glb::mip_chain(b.w, b.h, b.px);
     if let Some((nw, nh, nrm_px)) = stitched_nrm {
-        let key = format!("{}#fabric2_{preset:08x}#nrm", m.images[image].key);
+        let key = format!("{}#fabric4_{preset:08x}#nrm", m.images[image].key);
         m.images.push(glb::Image { key, mips: glb::mip_chain(nw, nh, nrm_px), srgb: false, bc: None });
         let nrm_idx = m.images.len() - 1;
         for &k in mats {
@@ -145,7 +147,7 @@ pub fn bake(
     }
     if let Some(mut mr) = b.mr_px {
         gltf_mr_to_verified_rg(&mut mr);
-        let key = format!("{}#fabric2_{preset:08x}#mr", m.images[image].key);
+        let key = format!("{}#fabric4_{preset:08x}#mr", m.images[image].key);
         m.images.push(glb::Image { key, mips: glb::mip_chain(b.w, b.h, mr), srgb: false, bc: None });
         let mr_idx = m.images.len() - 1;
         for &k in mats {
@@ -180,10 +182,12 @@ pub fn bake_mr_only(
         let per_vertex = me.material.is_some_and(|k| by_vertex.contains(&k));
         for t in me.indices.chunks_exact(3) {
             let v = [&me.verts[t[0] as usize], &me.verts[t[1] as usize], &me.verts[t[2] as usize]];
+            let subs = v.map(|v| (v.col[1] >> 2) & 7);
             tris.push(sixng_core::fabric::Tri {
                 uv0: v.map(|v| v.uv0),
                 uv1: v.map(|v| v.uv1),
-                sub: (v[0].col[1] >> 2) & 7,
+                sub: subs[0],
+                mixed_sub: subs[0] != subs[1] || subs[0] != subs[2],
                 per_vertex,
                 glass: false,
                 cutout: false,
@@ -197,7 +201,7 @@ pub fn bake_mr_only(
     };
     let Some(mut mr) = b.mr_px else { return false };
     gltf_mr_to_verified_rg(&mut mr);
-    let key = format!("{}#fabric3_{preset:08x}#mr_only", m.images[image].key);
+    let key = format!("{}#fabric4_{preset:08x}#mr_only", m.images[image].key);
     m.images.push(glb::Image { key, mips: glb::mip_chain(b.w, b.h, mr), srgb: false, bc: None });
     let mr_idx = m.images.len() - 1;
     for &k in mats {

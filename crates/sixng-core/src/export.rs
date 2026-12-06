@@ -3275,11 +3275,12 @@ fn fabric_triangles(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize) -
         let (Some(u0), Some(u1)) = (p.uvs.first(), p.uvs.get(1)) else { continue };
         for t in p.indices.chunks_exact(3) {
             let i = [t[0] as usize, t[1] as usize, t[2] as usize];
-            let sub = p.colors.as_ref().and_then(|c| c.get(i[0])).map_or(0, |c| (c[1] >> 2) & 7);
+            let subs = i.map(|k| p.colors.as_ref().and_then(|c| c.get(k)).map_or(0, |c| (c[1] >> 2) & 7));
             out.push(crate::fabric::Tri {
                 uv0: i.map(|k| u0[k]),
                 uv1: i.map(|k| u1[k]),
-                sub,
+                sub: subs[0],
+                mixed_sub: subs[0] != subs[1] || subs[0] != subs[2],
                 per_vertex: false,
                 glass: false,
                 cutout: false,
@@ -3382,7 +3383,7 @@ fn bake_fabric(
                     let m = image::imageops::resize(&m, iw, ih, image::imageops::FilterType::Nearest);
                     Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
                 };
-                let key = crate::meta7a::joaat(&format!("v7mr:{part}/{si}/{preset:08x}/{}/{}/{}", ids_png.is_some(), spec_img.is_some(), spec2_img.is_some()));
+                let key = crate::meta7a::joaat(&format!("v8mr:{part}/{si}/{preset:08x}/{}/{}/{}", ids_png.is_some(), spec_img.is_some(), spec2_img.is_some()));
                 let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
                 if o.force || !p_mr.exists() {
                     let flat_shade = vec![128u8, 128, 128, 255].repeat((w as usize) * (h as usize));
@@ -3456,7 +3457,7 @@ fn bake_fabric(
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
         let key = crate::meta7a::joaat(&format!(
-            "v7:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
+            "v8:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
