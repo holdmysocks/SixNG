@@ -279,6 +279,7 @@ fn readable_materials(model: &str, shaders: &[crate::drawable::Shader], mats: &s
                 "class": m["classification"]["class"],
                 "base_color": m["base_color"],
                 "normal": m["normal"],
+                "metallic_roughness": m["metallic_roughness"],
                 "textures": textures,
                 "parameters": values,
                 "parameters_not_read": unread,
@@ -2452,9 +2453,14 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                 "drawable": info, "buffer_files": bufs, "texture_files": tex_files,
                 "materials": info.shaders.iter().zip(shader_tex.iter()).enumerate().map(|(si, (s, st))| {
                     let c = classify_shader(s, st);
+                    let mr_uri = st.metallic_roughness.clone().or_else(|| {
+                        mats.get(si)
+                            .and_then(|gm| gm.gltf["pbrMetallicRoughness"]["metallicRoughnessTexture"]["uri"].as_str())
+                            .map(str::to_string)
+                    });
                     let mut m = serde_json::json!({
                         "shader": s.index, "shader_name_hash": s.name_hash, "shader_name": crate::names::shader(&s.name_hash), "classification": c,
-                        "base_color": if is_paint(s, st) { None } else { st.base.clone() }, "normal": st.normal, "normal_green": "directx (+Y down); invert G for glTF/OpenGL",
+                        "base_color": if is_paint(s, st) { None } else { st.base.clone() }, "normal": st.normal, "metallic_roughness": mr_uri, "normal_green": "directx (+Y down); invert G for glTF/OpenGL",
                         "textures": st.entries,
                     });
                     let (values, unread) = parameter_values(s);
@@ -2925,33 +2931,59 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // Vehicles: shaders whose meshes hang mostly on interior, lamp or
     // mechanical bones are not body paint (see `classify_shader`).
     let mut shader_tex = shader_tex;
-    if o.png {
-        // MUV wearables (non-preset jewellery/accessories or sRGB-painted
-        // garments like novelty mascot masks) that carry an authored
-        // Asset.Material spec map (`R = metallic`, `G = roughness`): pack into
-        // glTF `metallicRoughnessTexture` (`G` = roughness, `B` = metallic)
-        // BEFORE `bake_fabric` so authored maps always win over preset MR fallbacks.
-        if let Some(spec_h) = head
-            .as_ref()
-            .and_then(|(_, rec)| rec["muv_pbr_spec"].as_str())
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-        {
-            let set = crate::ttpf::global(&game_root(a));
-            if let Some((store, t)) = set.get(spec_h) {
-                if let Ok((raw, sw, sh)) = store.data(t).and_then(|d| crate::ttpf::decode_rgba(t, &d, 0)) {
-                    let tdir = o.out.join("textures").join("ttpf");
-                    let _ = fs::create_dir_all(&tdir);
+    // MUV wearables (non-preset jewellery/accessories or sRGB-painted
+    // garments like novelty mascot masks) that carry an authored
+    // Asset.Material spec map (`R = metallic`, `G = roughness`):
+    // - When `o.png`: pack into glTF `metallicRoughnessTexture`
+    //   (`G = roughness`, `B = metallic`) BEFORE `bake_fabric` so authored
+    //   maps always win over preset MR fallbacks, and save the untouched raw
+    //   source PNG into `raw_textures/base/` when `--raw-textures` is active.
+    // - When `o.dds`: write lossless native DX10 `<hash>.dds` into
+    //   `textures/ttpf/` (and copy into `raw_textures/base/` when
+    //   `--raw-textures` is active).
+    if let Some(spec_h) = head
+        .as_ref()
+        .and_then(|(_, rec)| rec["muv_pbr_spec"].as_str())
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+    {
+        let set = crate::ttpf::global(&game_root(a));
+        if let Some((store, t)) = set.get(spec_h) {
+            let tdir = o.out.join("textures").join("ttpf");
+            let _ = fs::create_dir_all(&tdir);
+            let muv_mat = info
+                .shaders
+                .iter()
+                .enumerate()
+                .find(|(_, s)| crate::fabric::is_muv_shader(&s.name_hash))
+                .map(|(si, s)| format!("shader_{si}_{}", s.name_hash));
+            let muv_note = Some(
+                "Asset.Material PBR spec map (linear): R = metallic, G = linear roughness (B/A unused; BC5 Z ignored)"
+                    .to_string(),
+            );
+            if o.png {
+                let mip = store.best_mip(t).unwrap_or(0);
+                if let Ok((raw, sw, sh)) = store.data(t).and_then(|d| crate::ttpf::decode_rgba(t, &d, mip)) {
+                    if let Some(sink) = crate::rawtex::current() {
+                        let _ = sink.save_rgba(
+                            "base",
+                            &format!("{spec_h:016x}.png"),
+                            &raw,
+                            sw,
+                            sh,
+                            crate::rawtex::RawTexMeta {
+                                part: e.name.clone(),
+                                material: muv_mat.clone(),
+                                slot: Some("muv_pbr_spec".to_string()),
+                                hash: Some(format!("{spec_h:016x}")),
+                                note: muv_note.clone(),
+                            },
+                        );
+                    }
                     let p_mr = tdir.join(format!("{spec_h:016x}_muv_mr.png"));
                     let ok = if !o.force && p_mr.exists() {
                         true
                     } else {
-                        let mut mr = vec![255u8; (sw as usize) * (sh as usize) * 4];
-                        for (src, dst) in raw.chunks_exact(4).zip(mr.chunks_exact_mut(4)) {
-                            dst[0] = 255;
-                            dst[1] = src[1]; // G = roughness
-                            dst[2] = src[0]; // B = metallic (from R)
-                            dst[3] = 255;
-                        }
+                        let mr = pack_rg_to_gltf_mr(&raw);
                         texture::save_png(&p_mr, &mr, sw, sh).is_ok()
                     };
                     if ok {
@@ -2962,6 +2994,26 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                                 st.metallic_roughness = Some(mr_uri.clone());
                             }
                         }
+                    }
+                }
+            }
+            if o.dds {
+                if let Ok(p_dds) = crate::ttpf::write_dds(store, t, &tdir, o.force) {
+                    if let Some(sink) = crate::rawtex::current() {
+                        let _ = sink.copy_file(
+                            "base",
+                            &format!("{spec_h:016x}.dds"),
+                            &p_dds,
+                            Some(t.width),
+                            Some(t.height),
+                            crate::rawtex::RawTexMeta {
+                                part: e.name.clone(),
+                                material: muv_mat,
+                                slot: Some("muv_pbr_spec".to_string()),
+                                hash: Some(format!("{spec_h:016x}")),
+                                note: muv_note,
+                            },
+                        );
                     }
                 }
             }
@@ -3220,6 +3272,20 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     BuiltDrawable { lod_groups, part_groups, materials: mats, joints: skin.joints, mesh_meta, shader_tex, part_looks, head, garment_rigs: skin.garment_rigs }
 }
 
+/// Repack linear RGBA8 `R = metallic, G = roughness` pixels into glTF 2.0
+/// `metallicRoughnessTexture` RGBA8 (`R = 255, G = roughness, B = metallic, A = 255`),
+/// dropping source `B`/`A` (including any BC5 reconstructed Z).
+fn pack_rg_to_gltf_mr(raw: &[u8]) -> Vec<u8> {
+    let mut px = vec![255u8; raw.len()];
+    for (dst_p, src_p) in px.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+        dst_p[0] = 255;
+        dst_p[1] = src_p[1]; // G = linear roughness
+        dst_p[2] = src_p[0]; // B = metallic (from R)
+        dst_p[3] = 255;
+    }
+    px
+}
+
 /// Repack a linear `R = metallic, G = roughness` map (`speculartex` or
 /// non-vehicle `lyr0materialatex`) into a glTF 2.0 `metallicRoughnessTexture`
 /// PNG (`R = 255, G = roughness, B = metallic, A = 255`) saved beside `src_rel`
@@ -3230,17 +3296,19 @@ fn write_rg_mr_png(out: &Path, src_rel: &str, force: bool) -> Option<String> {
     if !dst.exists() || (force && crate::ttpf::first_write_this_run(&dst)) {
         let img = image::open(out.join(src_rel)).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
-        let raw = img.as_raw();
-        let mut px = vec![255u8; raw.len()];
-        for (dst_p, src_p) in px.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
-            dst_p[0] = 255;
-            dst_p[1] = src_p[1]; // G = linear roughness
-            dst_p[2] = src_p[0]; // B = metallic (from R)
-            dst_p[3] = 255;
-        }
+        let px = pack_rg_to_gltf_mr(img.as_raw());
         texture::save_png(&dst, &px, w, h).ok()?;
     }
     Some(mr_rel)
+}
+
+/// Whether standalone `cloth_skins` fallback should apply to a drawable:
+/// - Always applies when any MUV shader binds only placeholder textures.
+/// - Also applies to non-placeholder MUV shaders missing an albedo (e.g.
+///   novelty mascot masks binding their own curvature `speculartex`/`bumptex`)
+///   when the catalog entry carries a ready-painted `srgb_albedo`.
+fn clothskin_applies(any_placeholder_muv: bool, any_unpainted_muv: bool, srgb_albedo: bool) -> bool {
+    any_placeholder_muv || (any_unpainted_muv && srgb_albedo)
 }
 
 /// Joint list of a drawable's GLB skin, and for ped clothing the joint
@@ -4341,15 +4409,32 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
     let set = crate::ttpf::global(&game_root(a));
     let stored = |t: &crate::drawable::TexRef| u64::from_str_radix(&t.hash64, 16).is_ok_and(|h| set.get(h).is_some());
     let has_albedo = |s: &crate::drawable::Shader| s.textures.iter().any(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && stored(t));
-    // Standalone `ped_standard_*muv*` clothing/accessory drawables whose own
-    // shader slots bind only built-in 1x1 white placeholders (`5d7a3a87cc19967d`,
-    // e.g. `masksnovelty_mr1_005_hc_un_full`): resolve textures, normal map,
-    // material spec, and default tint/preset from the cached `cloth_skins`
-    // wardrobe catalog (`packs.rpf` PSO + NPC `0x7a` wardrobes).
+    // Standalone `ped_standard_*muv*` clothing/accessory drawables:
+    // - All-placeholder drawables (`5d7a3a87cc19967d` in every slot, e.g.
+    //   `masksnovelty_mr1_005_hc_un_full`): resolve textures, normal map,
+    //   material spec, and default tint/preset from `cloth_skins`.
+    // - Non-placeholder drawables missing an albedo (e.g. novelty mascot masks
+    //   like `masksnovelty_mr1_060_hc_un_full` that bind their own curvature
+    //   `speculartex`/`bumptex`): apply `cloth_skins` when the catalog entry
+    //   carries a ready-painted sRGB albedo, injecting `diffusetex` and
+    //   exposing `muv_pbr_spec` without overwriting non-placeholder shader slots.
     let is_all_placeholder_muv = |s: &crate::drawable::Shader| {
         crate::fabric::is_muv_shader(&s.name_hash) && !s.textures.iter().any(stored)
     };
-    if !crate::headskin::is_head(name) && shaders.iter().any(is_all_placeholder_muv) {
+    let can_srgb_muv = |s: &crate::drawable::Shader| {
+        crate::fabric::is_muv_shader(&s.name_hash) && !has_albedo(s)
+    };
+    let slot_is_placeholder = |s: &crate::drawable::Shader, param: &str| {
+        s.textures
+            .iter()
+            .find(|t| t.param_hash == param)
+            .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+            .and_then(|h| set.get(h))
+            .is_none_or(|(_, t)| t.width <= 8 && t.height <= 8)
+    };
+    let any_placeholder_muv = shaders.iter().any(is_all_placeholder_muv);
+    let any_unpainted_muv = shaders.iter().any(can_srgb_muv);
+    if !crate::headskin::is_head(name) && (any_placeholder_muv || any_unpainted_muv) {
         if let Some(cs) = crate::clothskin::get(&game_root(a)).ok().and_then(|t| t.of_drawable(name)) {
             let has_tex = |h: u64| h != 0 && set.get(h).is_some();
             let srgb_albedo = cs.srgb_painted && has_tex(cs.albedo);
@@ -4366,28 +4451,31 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             } else {
                 0
             };
-            if srgb_albedo || shade_h != 0 || has_tex(cs.normal) || has_tex(cs.spec2) {
+            if clothskin_applies(any_placeholder_muv, any_unpainted_muv, srgb_albedo)
+                && (srgb_albedo || shade_h != 0 || has_tex(cs.normal) || has_tex(cs.spec2))
+            {
                 let sh = shaders
                     .iter()
                     .map(|s| {
                         let mut s = s.clone();
-                        if is_all_placeholder_muv(&s) {
+                        let placeholder = is_all_placeholder_muv(&s);
+                        if placeholder || (srgb_albedo && can_srgb_muv(&s)) {
                             if srgb_albedo {
                                 s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
                                 s.textures.push(tex(ALBEDO_PARAMS[0], cs.albedo));
-                                if has_tex(cs.spec) {
+                                if has_tex(cs.spec) && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC) {
                                     s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
                                     s.textures.push(tex(crate::skinspec::SLOT_SPEC, cs.spec));
                                 }
-                            } else if shade_h != 0 {
+                            } else if placeholder && shade_h != 0 {
                                 s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
                                 s.textures.push(tex(crate::skinspec::SLOT_SPEC, shade_h));
                             }
-                            if has_tex(cs.spec2) {
+                            if has_tex(cs.spec2) && (placeholder || slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC2)) {
                                 s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
                                 s.textures.push(tex(crate::skinspec::SLOT_SPEC2, cs.spec2));
                             }
-                            if has_tex(cs.normal) {
+                            if has_tex(cs.normal) && (placeholder || slot_is_placeholder(&s, "1e77bf4c")) {
                                 s.textures.retain(|t| t.param_hash != "1e77bf4c");
                                 s.textures.push(tex("1e77bf4c", cs.normal));
                             }
@@ -5125,11 +5213,17 @@ fn export_entry_in_siblings(a: &ArchiveInfo, sibs: &SiblingIndex<'_>, e: &Entry,
         if glb_file.is_none() {
             glb_file = Some(rel(&dir, &p));
             primary_shaders = Some(info.shaders.clone());
-            primary_mats_json = Some(serde_json::json!(info.shaders.iter().zip(b.shader_tex.iter()).map(|(s, st)| {
+            primary_mats_json = Some(serde_json::json!(info.shaders.iter().zip(b.shader_tex.iter()).enumerate().map(|(si, (s, st))| {
                 let c = classify_shader(s, st);
+                let mr_uri = st.metallic_roughness.clone().or_else(|| {
+                    b.materials
+                        .get(si)
+                        .and_then(|gm| gm.gltf["pbrMetallicRoughness"]["metallicRoughnessTexture"]["uri"].as_str())
+                        .map(str::to_string)
+                });
                 let mut m = serde_json::json!({
                     "shader": s.index, "shader_name_hash": s.name_hash, "shader_name": crate::names::shader(&s.name_hash), "classification": c,
-                    "base_color": if is_paint(s, st) { None } else { st.base.clone() }, "normal": st.normal, "normal_green": "directx (+Y down); invert G for glTF/OpenGL",
+                    "base_color": if is_paint(s, st) { None } else { st.base.clone() }, "normal": st.normal, "metallic_roughness": mr_uri, "normal_green": "directx (+Y down); invert G for glTF/OpenGL",
                     "textures": st.entries,
                 });
                 let (values, unread) = parameter_values(s);
@@ -7611,5 +7705,35 @@ mod dictionary_tests {
         assert!(should_apply_part_skin("head_mr1_000_eyes_full", eye_sh, true));
         // Cornea / tear-meniscus shader on `*_eyes*` is NOT overridden
         assert!(!should_apply_part_skin("head_mr1_000_eyes_full", cap_sh, true));
+    }
+
+    #[test]
+    fn readable_materials_preserves_metallic_roughness_and_clothskin_applies_rules() {
+        let shaders: Vec<crate::drawable::Shader> = serde_json::from_value(serde_json::json!([{
+            "index": 0, "record_off": 0, "name_hash": "d5ed50f4", "param_hashes": [], "textures": [], "constants": []
+        }])).unwrap();
+        let mats = serde_json::json!([{
+            "classification": {"class": "opaque"},
+            "base_color": "textures/ttpf/albedo.png",
+            "normal": "textures/ttpf/nrm.png",
+            "metallic_roughness": "textures/ttpf/spec_muv_mr.png",
+            "textures": []
+        }]);
+        let j = readable_materials("mask", &shaders, &mats);
+        assert_eq!(j["materials"][0]["metallic_roughness"], "textures/ttpf/spec_muv_mr.png");
+
+        // All-placeholder MUV always accepts clothskin fallback (painted or preset/tint).
+        assert!(clothskin_applies(true, true, false));
+        assert!(clothskin_applies(true, true, true));
+        // Non-placeholder MUV (binds its own curvature speculartex/bumptex, no albedo)
+        // accepts clothskin fallback ONLY for ready-painted sRGB entries (e.g. novelty masks),
+        // leaving standard GarmentPreset garments untouched.
+        assert!(clothskin_applies(false, true, true));
+        assert!(!clothskin_applies(false, true, false));
+        assert!(!clothskin_applies(false, false, true));
+
+        // Raw R=metallic, G=roughness repacking matches glTF G=roughness, B=metallic.
+        let packed = pack_rg_to_gltf_mr(&[200, 40, 128, 255, 0, 230, 255, 128]);
+        assert_eq!(packed, vec![255, 40, 200, 255, 255, 230, 0, 255]);
     }
 }
