@@ -765,14 +765,41 @@ pub struct PartFx {
 /// Fallback per-strand material parameters for garment fur when the game's
 /// strand material tables (`hair_tables.json`) are unavailable (e.g. non-TOC
 /// installs) or do not contain a parameter set for the groom.
-/// Emits camera-facing rough, backlit fur strands (~0.36 mm default width with
-/// tip taper, `lit = 2.0`, `thick = 0.0`) instead of dropping back to wide
-/// flat un-ramped ribbons.
+/// Emits camera-facing rough, backlit fur strands (`0.24..=0.42 mm`, `0.36 mm`
+/// default width with tip taper, `lit = 2.0`, `thick = 0.0`) aligned with
+/// retail fur parameter ramps instead of dropping back to wide flat ribbons.
 fn garment_fur_fallback_params(g_width: f32, f: f32) -> [f32; 6] {
-    let base_w = if g_width > 0.0 { g_width.clamp(0.00025, 0.0006) } else { 0.00036 };
+    let base_w = if g_width > 0.0 { g_width.clamp(0.00024, 0.00042) } else { 0.00036 };
     let f = f.clamp(0.0, 1.0);
     let taper = if f <= 0.8 { 1.0 } else { (1.0 - (f - 0.8) / 0.2 * 0.85).clamp(0.05, 1.0) };
     [0.78, 1.0, 0.90, base_w * taper, 2.0, 0.0]
+}
+
+/// Fallback strand LOD rule for ramped garment fur when `hair_tables.json` /
+/// `lod_presets` are unavailable (e.g. non-TOC installs). Uses the standard
+/// `version = 1` animal/costume fur count rule so non-TOC renders get identical
+/// distance thinning, `M.strand.x` width conservation, and `hair_blur`.
+fn garment_fur_fallback_lod(g_width: f32, coat: &sixng_core::groom::Coat) -> glb::StrandLod {
+    let t = ((0..16)
+        .map(|i| garment_fur_fallback_params(g_width, i as f32 / 15.0)[3].max(1e-6))
+        .sum::<f32>()
+        / 16.0)
+        .min(0.0255);
+    glb::StrandLod {
+        strands: coat.guides.len() as u32,
+        stored: coat.stored as u32,
+        version: 1,
+        t,
+        target: 1.5,
+        dist_scale: 1.0,
+        min_dist: 0.1,
+        use_curve: 0.0,
+        cutoff: 100.0,
+        radius: 0.0,
+        shadow_scale: 0.0,
+        gi_scale: 0.0,
+        gi_cutoff: 100.0,
+    }
 }
 
 fn strand_lod(lp: &serde_json::Value, ramp: &sixng_core::hairtone::ParamRamp, coat: &sixng_core::groom::Coat) -> Option<glb::StrandLod> {
@@ -1740,9 +1767,19 @@ pub(crate) fn loaded_drawable_name(source: &str, info: &serde_json::Value) -> Op
 }
 
 type GroomList = Result<Vec<sixng_core::groom::GroomInfo>, String>;
-/// Most strands an animal's interpolated coat is drawn with (a cat's short
-/// body coat stores about 365,000). Fewer strands are drawn wider.
+/// Nominal strand budget for a 10-point human hairstyle (9 ribbon quads per
+/// strand); total ribbon quads across all grooms on a model stay within
+/// `COAT_SEGMENTS`, while short `k = 2..3` clothing/animal fur coats may build
+/// up to `COAT_MAX_STRANDS` real strands for dense, fine-fibred coverage.
 const COAT_STRANDS: usize = 90_000;
+const COAT_SEGMENTS: usize = COAT_STRANDS * 9;
+const COAT_MAX_STRANDS: usize = 360_000;
+
+fn coat_share(density: f32, stored_strands: usize, stored_segments: usize) -> f32 {
+    let by_segs = COAT_SEGMENTS as f32 / stored_segments.max(1) as f32;
+    let by_strands = COAT_MAX_STRANDS as f32 / stored_strands.max(1) as f32;
+    density * by_segs.min(by_strands).min(1.0)
+}
 
 /// Parameter set (fibre widths, roughness, translucency) per hair slot for a piece whose hair asset
 /// is not known (each asset names its own, `hairsets`): the sets one character's assets name.
@@ -2880,7 +2917,11 @@ impl ModelView {
                 let mut mat_maps: std::collections::HashMap<u64, Option<sixng_core::groom::MatMap>> =
                     std::collections::HashMap::new();
                 let stored: usize = grooms.iter().map(|g| g.1.stored_strands()).sum();
-                let share = density * (COAT_STRANDS as f32 / stored.max(1) as f32).min(1.0);
+                let stored_segs: usize = grooms
+                    .iter()
+                    .map(|g| g.1.stored_strands().saturating_mul(g.1.points_per_strand.saturating_sub(1).max(1)))
+                    .sum();
+                let share = coat_share(density, stored, stored_segs);
                 let mut drawn = 0;
                 let mut out = Vec::new();
                 for (off, mut g) in grooms {
@@ -3063,6 +3104,9 @@ impl ModelView {
                                 if let (Some(ps), Some(lp_val)) = (ps, lod_entry) {
                                     lod = strand_lod(lp_val, &ps[0], &coat);
                                 }
+                                if lod.is_none() && is_garment && garment_surf.is_some() {
+                                    lod = Some(garment_fur_fallback_lod(g.width, &coat));
+                                }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
                                 let params_fn: Option<&dyn Fn(usize, f32) -> [f32; 6]> = if ps.is_some() {
                                     Some(&pf)
@@ -3093,6 +3137,9 @@ impl ModelView {
                                 if let (Some(ps), Some(lp_val)) = (ps, lod_entry) {
                                     lod = strand_lod(lp_val, &ps[0], &coat);
                                 }
+                                if lod.is_none() {
+                                    lod = Some(garment_fur_fallback_lod(g.width, &coat));
+                                }
                                 let pf = |s: usize, f: f32| { let r = &ps.unwrap()[var(s)]; let v = r.at(f); [v[0], v[1], v[2], r.width * v[3].max(0.05) * share_widen, lit, thick] };
                                 let params_fn: &dyn Fn(usize, f32) -> [f32; 6] = if ps.is_some() { &pf } else { &garment_pf };
                                 g.coat_glb_ramped(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, Some(params_fn), serde_json::json!({}))
@@ -3119,8 +3166,9 @@ impl ModelView {
                             }
                             // clothing-with-fur without strand tables or tones (e.g. non-TOC installs):
                             // sample the tinted garment texture by root_uv and render with camera-facing
-                            // rough-fur fallback parameters instead of wide flat un-ramped ribbons
+                            // rough-fur fallback parameters + LOD rule instead of wide flat un-ramped ribbons
                             _ if groom_garment.contains_key(&off) && garment_surf.is_some() => {
+                                lod = Some(garment_fur_fallback_lod(g.width, &coat));
                                 g.coat_glb_ramped(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, Some(&garment_pf), serde_json::json!({}))
                             }
                             _ => g.coat_glb(&name, &coat, w, &cols, serde_json::json!({})),
@@ -17056,12 +17104,43 @@ mod vehicle_lamp_tests {
         // Tip tapers cleanly below root width while remaining positive
         let tip = super::garment_fur_fallback_params(0.0, 1.0);
         assert!(tip[3] < root[3] * 0.25 && tip[3] > 0.0);
-        // Explicit groom width is respected within [0.25 mm, 0.60 mm]
-        let wide = super::garment_fur_fallback_params(0.00055, 0.5);
-        assert!((wide[3] - 0.00055).abs() < 1e-7);
+        // Explicit groom width is respected within [0.24 mm, 0.42 mm]
+        let mid = super::garment_fur_fallback_params(0.00032, 0.5);
+        assert!((mid[3] - 0.00032).abs() < 1e-7);
         let clamped_hi = super::garment_fur_fallback_params(0.005, 0.0);
-        assert!((clamped_hi[3] - 0.0006).abs() < 1e-7);
+        assert!((clamped_hi[3] - 0.00042).abs() < 1e-7);
         let clamped_lo = super::garment_fur_fallback_params(0.00005, 0.0);
-        assert!((clamped_lo[3] - 0.00025).abs() < 1e-7);
+        assert!((clamped_lo[3] - 0.00024).abs() < 1e-7);
+    }
+
+    #[test]
+    fn coat_share_and_fallback_lod_scale_short_fur_and_preserve_long_hair() {
+        // 10-point human hairstyle (9 segs/strand, 100k stored) stays at 90k strands (share = 0.90)
+        assert!((super::coat_share(1.0, 100_000, 900_000) - 0.90).abs() < 1e-5);
+        // Multi-groom short clothing fur (730k stored, ~1.2 segs/strand = 876k segs) gets 360k strands
+        let fur_share = super::coat_share(1.0, 730_000, 876_000);
+        assert!((fur_share - (360_000.0 / 730_000.0)).abs() < 1e-5, "fur_share={fur_share}");
+        // Short animal coat (365k stored, 1 seg/strand) gets nearly full coat (360k / 365k)
+        let cat_share = super::coat_share(1.0, 365_000, 365_000);
+        assert!((cat_share - (360_000.0 / 365_000.0)).abs() < 1e-5);
+        // Density scales proportionally
+        assert!((super::coat_share(0.5, 100_000, 900_000) - 0.45).abs() < 1e-5);
+
+        // Fallback StrandLod carries stored/built counts and version 1 rule for non-TOC garment fur
+        let coat = sixng_core::groom::Coat {
+            k: 2,
+            points: Vec::new(),
+            guides: vec![([0, 0, 0], [1.0, 0.0, 0.0]); 12_000],
+            normals: Vec::new(),
+            variants: Vec::new(),
+            clumps: Vec::new(),
+            stored: 100_000,
+        };
+        let l = super::garment_fur_fallback_lod(0.0, &coat);
+        assert_eq!(l.version, 1);
+        assert_eq!(l.strands, 12_000);
+        assert_eq!(l.stored, 100_000);
+        assert!((l.target - 1.5).abs() < 1e-6);
+        assert!(l.t > 0.00028 && l.t < 0.00036, "unexpected mean thickness t={}", l.t);
     }
 }

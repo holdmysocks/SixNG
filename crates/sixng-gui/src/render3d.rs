@@ -5402,7 +5402,7 @@ impl Renderer3D {
                 if let Some(l) = me.strand_lod {
                     let f = l.share((eye - me.centre).length(), crate::glb::STRAND_RULE_LINES, (cam.fov * 0.5).tan());
                     let n = l.indices(me.n_idx, f).max(1);
-                    let k = (me.n_idx as f32 / n as f32).clamp(1.0, 50.0);
+                    let k = strand_width_factor(&l, me.n_idx, n);
                     let at = me.material as u64 * MAT_STRIDE + std::mem::offset_of!(MatU, strand) as u64;
                     let mat_ctx = MatCtx { device, queue, bgl: &self.bgl_mat, white: &self.white };
                     queue.write_buffer(&gm.ensure_old_mats(mat_ctx).0, at, bytemuck::bytes_of(&[k, 0.0f32, 0.0, 0.0]));
@@ -6080,6 +6080,15 @@ pub fn joints_fit(bytes: u64, n: usize) -> bool {
     (n as u64) * 64 <= bytes
 }
 
+/// Per-frame strand width conservation factor (`stored / drawn`):
+/// widens drawn strands when either the distance LOD rule (`drawn_idx < n_idx`)
+/// or the coat builder budget (`l.strands < l.stored`) draws fewer strands than
+/// the groom stores, so total hair/fur coverage stays conserved.
+fn strand_width_factor(l: &crate::glb::StrandLod, n_idx: u32, drawn_idx: u32) -> f32 {
+    let drawn_strands = (l.strands.max(1) as f32) * (drawn_idx.max(1) as f32 / n_idx.max(1) as f32);
+    (l.stored.max(l.strands) as f32 / drawn_strands.max(1.0)).clamp(1.0, 50.0)
+}
+
 #[cfg(test)]
 mod joints_tests {
     use super::joints_fit;
@@ -6440,5 +6449,36 @@ mod cull_tests {
         cam.frame_bbox(glam::Vec3::new(-1.0, 0.0, -2.0), glam::Vec3::new(1.0, 2.0, 2.0));
         assert_eq!(cam.target, glam::Vec3::new(0.0, 1.0, 0.0));
         assert!(cam.dist > 1.0 && cam.dist.is_finite());
+    }
+
+    #[test]
+    fn strand_width_factor_conserves_stored_coverage_across_budget_and_lod() {
+        let base = crate::glb::StrandLod {
+            strands: 90_000,
+            stored: 90_000,
+            version: 1,
+            t: 0.00032,
+            target: 1.5,
+            dist_scale: 1.0,
+            min_dist: 0.1,
+            use_curve: 0.0,
+            cutoff: 100.0,
+            radius: 0.5,
+            shadow_scale: 0.0,
+            gi_scale: 0.0,
+            gi_cutoff: 100.0,
+        };
+        // Full stored build: half drawn -> 2.0x width
+        assert!((super::strand_width_factor(&base, 540_000, 270_000) - 2.0).abs() < 1e-5);
+        // Budget-thinned fur piece (50k built of 100k stored): even when LOD draws all built
+        // indices (`drawn_idx == n_idx`), width must still scale by stored / built = 2.0x.
+        let thinned = crate::glb::StrandLod { strands: 50_000, stored: 100_000, ..base };
+        assert!((super::strand_width_factor(&thinned, 300_000, 300_000) - 2.0).abs() < 1e-5);
+        // Distance LOD further halves drawn strands to 25k -> stored / drawn = 4.0x
+        assert!((super::strand_width_factor(&thinned, 300_000, 150_000) - 4.0).abs() < 1e-5);
+        // Clamps safely at upper bound 50.0x and never produces NaN/Inf on zero indices
+        let extreme = crate::glb::StrandLod { strands: 100, stored: 100_000, ..base };
+        assert!((super::strand_width_factor(&extreme, 600, 600) - 50.0).abs() < 1e-5);
+        assert!(super::strand_width_factor(&base, 0, 0).is_finite());
     }
 }
