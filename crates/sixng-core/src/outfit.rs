@@ -1614,11 +1614,13 @@ pub enum RigMode {
     /// kept `SKEL_*` bind matrices to unit scale, and merges all helper bone
     /// weights onto their nearest kept `SKEL_*` ancestor (top-4 `JOINTS_0`).
     Simple,
-    /// Baked body-shape skeleton keeping helper/corrective bones (`MH_*`,
-    /// `RB_*`, `PH_*`, `FACIAL_*`, `FB_*`, etc.): bakes active `BM_*` / `GM_*`
-    /// body-shape & garment-morph deformation into rest-pose geometry & morph
-    /// targets and normalizes kept bind matrices to unit scale, while keeping
-    /// all non-`BM_*`/`GM_*` helper bones and up to 8 skin influences per vertex.
+    /// Baked body-shape skeleton keeping deformation helper/corrective bones
+    /// (`SKEL_*`, `MH_*`, `RB_*`, `FB_*`, plus actively skinned elbow/knee
+    /// `GM_*` volume helpers): bakes active `BM_*` / `GM_*` body-shape &
+    /// garment-morph deformation into rest-pose geometry & morph targets,
+    /// normalizes kept bind matrices to unit scale, drops zero-weight gameplay
+    /// clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`, `EO_*`, `IK_*`, etc.), and
+    /// preserves up to 8 skin influences per vertex.
     BakedHelpers,
 }
 
@@ -1680,12 +1682,28 @@ pub fn is_simple_skel_bone(name: &str) -> bool {
     )
 }
 
-/// True for bones kept by [`RigMode::BakedHelpers`]: keeps all `SKEL_*` and
-/// helper/corrective bones (`MH_*`, `RB_*`, `PH_*`, `FACIAL_*`, `FB_*`, etc.),
-/// collapsing only `BM_*` (body-morph) and `GM_*` (garment-morph) static shape
-/// layers whose deformation is baked into rest-pose geometry.
+/// True for deformation skeleton and corrective/helper bones unconditionally
+/// kept by [`RigMode::BakedHelpers`]: `SKEL_*`, `MH_*` (muscle/corrective
+/// helpers), `RB_*` (roll bones), and `FB_*` (facial/eye/teeth/jaw bones).
+///
+/// Drops gameplay/camera/holster/IK non-deformation clutter (`PH_*`, `OH_*`,
+/// `HH_*`, `XH_*`, `EO_*`, `IK_*`, `LOC_*`, `GRP_*`, `Camera_*`, `Capsule_*`,
+/// etc.) as well as static `BM_*` body-morph and general `GM_*` garment-morph
+/// layers (actively skinned elbow/knee [`is_gm_joint_volume_bone`] helpers are
+/// retained selectively by [`simplify_rig_with`]).
 pub fn is_baked_helper_bone(name: &str) -> bool {
-    !name.starts_with("BM_") && !name.starts_with("GM_")
+    name.starts_with("SKEL_")
+        || name.starts_with("MH_")
+        || name.starts_with("RB_")
+        || name.starts_with("FB_")
+}
+
+/// True for garment-morph elbow/knee volume-helper bones (`GM_*` containing
+/// `_Elbow` or `_Knee`, including `.N` merged duplicates). Retained by
+/// [`RigMode::BakedHelpers`] only when actively skinned to at least one mesh
+/// vertex so elbows and knees preserve volume without adding unused clutter.
+pub fn is_gm_joint_volume_bone(name: &str) -> bool {
+    name.starts_with("GM_") && (name.contains("_Elbow") || name.contains("_Knee"))
 }
 
 /// Orthonormalize a column-major 4x4 matrix to unit scale (`[1, 1, 1]`, right-handed
@@ -1796,8 +1814,9 @@ pub fn simplify_rig(groups: &mut [NodeGroup], joints: &mut Vec<Joint>) -> Option
 }
 
 /// Bake active `BM_*` / `GM_*` body-shape deformation into rest-pose geometry
-/// and orthonormalize kept bind transforms while preserving helper/corrective
-/// bones (`MH_*`, `RB_*`, `PH_*`, `FACIAL_*`, `FB_*`, etc.) (`RigMode::BakedHelpers`).
+/// and orthonormalize kept bind transforms while preserving deformation helper
+/// bones (`SKEL_*`, `MH_*`, `RB_*`, `FB_*`, plus actively skinned elbow/knee
+/// `GM_*` volume helpers) (`RigMode::BakedHelpers`).
 pub fn bake_rig_with_helpers(groups: &mut [NodeGroup], joints: &mut Vec<Joint>) -> Option<SimpleRigReport> {
     simplify_rig_with(groups, joints, RigMode::BakedHelpers)
 }
@@ -1823,15 +1842,45 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
     if old_n == 0 || !joints.iter().any(|j| is_simple_skel_bone(&j.name)) {
         return None;
     }
-    let keep_pred = match mode {
-        RigMode::Simple => is_simple_skel_bone as fn(&str) -> bool,
-        RigMode::BakedHelpers => is_baked_helper_bone as fn(&str) -> bool,
-        RigMode::Native => unreachable!(),
-    };
+    let mut skinned_joints: Vec<bool> = Vec::new();
+    if mode == RigMode::BakedHelpers {
+        skinned_joints.resize(old_n, false);
+        for g in groups.iter() {
+            for p in &g.prims {
+                if let Some(js) = &p.joints {
+                    for (vi, j4) in js.iter().enumerate() {
+                        let w4 = p.weights.as_ref().and_then(|w| w.get(vi)).copied().unwrap_or([255, 0, 0, 0]);
+                        for k in 0..4 {
+                            if w4[k] > 0 && (j4[k] as usize) < old_n {
+                                skinned_joints[j4[k] as usize] = true;
+                            }
+                        }
+                    }
+                }
+                if let (Some(js1), Some(ws1)) = (&p.joints1, &p.weights1) {
+                    for (j4, w4) in js1.iter().zip(ws1.iter()) {
+                        for k in 0..4 {
+                            if w4[k] > 0 && (j4[k] as usize) < old_n {
+                                skinned_joints[j4[k] as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut keep_new: Vec<Option<usize>> = vec![None; old_n];
     let mut kept_old: Vec<usize> = Vec::new();
     for (i, j) in joints.iter().enumerate() {
-        if keep_pred(&j.name) {
+        let keep = match mode {
+            RigMode::Simple => is_simple_skel_bone(&j.name),
+            RigMode::BakedHelpers => {
+                is_baked_helper_bone(&j.name)
+                    || (is_gm_joint_volume_bone(&j.name) && skinned_joints[i])
+            }
+            RigMode::Native => unreachable!(),
+        };
+        if keep {
             keep_new[i] = Some(kept_old.len());
             kept_old.push(i);
         }
@@ -3382,7 +3431,7 @@ mod tests {
             Joint { name: "MH_L_Elbow".into(), parent: Some(0), bind: id, pose: None },
             Joint { name: "RB_L_ArmRoll".into(), parent: Some(0), bind: id, pose: None },
             Joint { name: "FB_L_Eyeball".into(), parent: Some(2), bind: bm_head_bind.to_cols_array(), pose: Some(bm_head_pose.to_cols_array()) },
-            Joint { name: "FACIAL_jaw".into(), parent: Some(2), bind: bm_head_bind.to_cols_array(), pose: None },
+            Joint { name: "FB_Jaw".into(), parent: Some(2), bind: bm_head_bind.to_cols_array(), pose: None },
             Joint { name: "PH_L_Hand".into(), parent: Some(0), bind: id, pose: None },
         ];
         // Vertex 0 weighted to BM_Head (collapses to SKEL_Head); Vertex 1 weighted to 5 kept helpers (preserves JOINTS_1!)
@@ -3397,7 +3446,7 @@ mod tests {
             colors1: None,
             joints: Some(vec![[2, 0, 0, 0], [0, 4, 5, 6]]),
             weights: Some(vec![[255, 0, 0, 0], [60, 55, 50, 45]]),
-            joints1: Some(vec![[0, 0, 0, 0], [8, 0, 0, 0]]),
+            joints1: Some(vec![[0, 0, 0, 0], [7, 0, 0, 0]]),
             weights1: Some(vec![[0, 0, 0, 0], [45, 0, 0, 0]]),
             indices: vec![0, 1, 0],
             morphs: vec![],
@@ -3407,11 +3456,11 @@ mod tests {
         let mut groups = vec![NodeGroup { name: "part".into(), prims: vec![prim] }];
         let rep = bake_rig_with_helpers(&mut groups, &mut joints).expect("should keep helpers");
         assert_eq!(rep.original_joints, 9);
-        assert_eq!(rep.kept_joints, 7); // collapses BM_Head & GM_Collar only
+        assert_eq!(rep.kept_joints, 6); // keeps SKEL_ROOT, SKEL_Head, MH_L_Elbow, RB_L_ArmRoll, FB_L_Eyeball, FB_Jaw; drops BM_Head, GM_Collar, PH_L_Hand
         assert!(rep.baked_body_shape);
         let names: Vec<&str> = joints.iter().map(|j| j.name.as_str()).collect();
-        assert!(!names.contains(&"BM_Head") && !names.contains(&"GM_Collar"));
-        for keep in ["SKEL_ROOT", "SKEL_Head", "MH_L_Elbow", "RB_L_ArmRoll", "FB_L_Eyeball", "FACIAL_jaw", "PH_L_Hand"] {
+        assert!(!names.contains(&"BM_Head") && !names.contains(&"GM_Collar") && !names.contains(&"PH_L_Hand"));
+        for keep in ["SKEL_ROOT", "SKEL_Head", "MH_L_Elbow", "RB_L_ArmRoll", "FB_L_Eyeball", "FB_Jaw"] {
             assert!(names.contains(&keep), "missing kept helper {keep}");
         }
         // FB_L_Eyeball re-parented from collapsed BM_Head onto SKEL_Head with unit scale and pose=None
@@ -3428,6 +3477,95 @@ mod tests {
         let wsum: u32 = p.weights.as_ref().unwrap()[1].iter().chain(p.weights1.as_ref().unwrap()[1].iter()).map(|&w| w as u32).sum();
         assert_eq!(wsum, 255);
         assert!(p.weights1.as_ref().unwrap()[1][0] > 0);
+    }
+
+    #[test]
+    fn baked_helpers_drops_gameplay_clutter_and_keeps_active_gm_elbow_knee_only() {
+        use glam::Mat4;
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mut joints = vec![
+            Joint { name: "SKEL_ROOT".into(), parent: None, bind: id, pose: None },             // 0: keep
+            Joint { name: "SKEL_Head".into(), parent: Some(0), bind: id, pose: None },          // 1: keep
+            Joint { name: "SKEL_L_Forearm".into(), parent: Some(0), bind: id, pose: None },     // 2: keep
+            Joint { name: "RB_R_Thigh03".into(), parent: Some(0), bind: id, pose: None },       // 3: keep
+            Joint { name: "FACIAL_C_FacialRoot".into(), parent: Some(1), bind: id, pose: None },// 4: drop (clutter)
+            Joint { name: "FB_L_Eyeball_Roll".into(), parent: Some(4), bind: id, pose: None },  // 5: keep -> reparent to SKEL_Head
+            Joint { name: "PH_RifleSupport".into(), parent: Some(0), bind: id, pose: None },    // 6: drop
+            Joint { name: "OH_LookTarget".into(), parent: Some(0), bind: id, pose: None },      // 7: drop
+            Joint { name: "HH_R_BackUpper".into(), parent: Some(0), bind: id, pose: None },     // 8: drop
+            Joint { name: "XH_SecondarySurface".into(), parent: None, bind: id, pose: None },   // 9: drop
+            Joint { name: "EO_L_Foot".into(), parent: Some(0), bind: id, pose: None },          // 10: drop
+            Joint { name: "IK_L_Foot".into(), parent: Some(0), bind: id, pose: None },          // 11: drop
+            Joint { name: "GM_U01_L_Elbow_O".into(), parent: Some(2), bind: id, pose: None },   // 12: keep (skinned!)
+            Joint { name: "GM_U01_R_Elbow_O".into(), parent: Some(2), bind: id, pose: None },   // 13: drop (unskinned!)
+            Joint { name: "GM_L01_R_Knee_CF.7".into(), parent: Some(3), bind: id, pose: None }, // 14: keep (skinned in joints1!)
+            Joint { name: "GM_L01_R_Knee_CB.5".into(), parent: Some(3), bind: id, pose: None }, // 15: drop (unskinned duplicate!)
+            Joint { name: "GM_U01_C_Spine0_CF".into(), parent: Some(0), bind: id, pose: None }, // 16: drop (skinned but non-elbow/knee!)
+        ];
+        // v0 weighted to GM_U01_L_Elbow_O (12) + GM_U01_C_Spine0_CF (16) + GM_L01_R_Knee_CF.7 (14 in joints1)
+        let prim = TriPrim {
+            name: "garment".into(),
+            material: None,
+            positions: vec![[0.0, 0.0, 1.0], [0.1, 0.0, 1.0], [0.0, 0.1, 1.0]],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            joints: Some(vec![[12, 16, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]),
+            weights: Some(vec![[100, 100, 0, 0], [255, 0, 0, 0], [255, 0, 0, 0]]),
+            joints1: Some(vec![[14, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]),
+            weights1: Some(vec![[55, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]),
+            indices: vec![0, 1, 2],
+            morphs: vec![],
+            regions: None,
+            tint: None,
+        };
+        let mut groups = vec![NodeGroup { name: "part".into(), prims: vec![prim] }];
+        let rep = bake_rig_with_helpers(&mut groups, &mut joints).expect("should simplify");
+        assert_eq!(rep.original_joints, 17);
+        assert_eq!(rep.kept_joints, 7);
+        let names: Vec<&str> = joints.iter().map(|j| j.name.as_str()).collect();
+        for keep in [
+            "SKEL_ROOT",
+            "SKEL_Head",
+            "SKEL_L_Forearm",
+            "RB_R_Thigh03",
+            "FB_L_Eyeball_Roll",
+            "GM_U01_L_Elbow_O",
+            "GM_L01_R_Knee_CF.7",
+        ] {
+            assert!(names.contains(&keep), "missing kept bone {keep} in {names:?}");
+        }
+        for drop in [
+            "FACIAL_C_FacialRoot",
+            "PH_RifleSupport",
+            "OH_LookTarget",
+            "HH_R_BackUpper",
+            "XH_SecondarySurface",
+            "EO_L_Foot",
+            "IK_L_Foot",
+            "GM_U01_R_Elbow_O",
+            "GM_L01_R_Knee_CB.5",
+            "GM_U01_C_Spine0_CF",
+        ] {
+            assert!(!names.contains(&drop), "clutter bone {drop} should have been dropped");
+        }
+        // FB_L_Eyeball_Roll reparented cleanly onto SKEL_Head after FACIAL_C_FacialRoot dropped
+        let head_i = joints.iter().position(|j| j.name == "SKEL_Head").unwrap();
+        let eye = joints.iter().find(|j| j.name == "FB_L_Eyeball_Roll").unwrap();
+        assert_eq!(eye.parent, Some(head_i));
+        // GM_U01_L_Elbow_O and GM_L01_R_Knee_CF.7 preserved on v0 while GM_U01_C_Spine0_CF folded onto SKEL_ROOT
+        let elbow_i = joints.iter().position(|j| j.name == "GM_U01_L_Elbow_O").unwrap() as u16;
+        let knee_i = joints.iter().position(|j| j.name == "GM_L01_R_Knee_CF.7").unwrap() as u16;
+        let root_i = joints.iter().position(|j| j.name == "SKEL_ROOT").unwrap() as u16;
+        let p = &groups[0].prims[0];
+        let v0_js = p.joints.as_ref().unwrap()[0];
+        let v0_ws = p.weights.as_ref().unwrap()[0];
+        let active: Vec<(u16, u8)> = v0_js.into_iter().zip(v0_ws).filter(|&(_, w)| w > 0).collect();
+        assert!(active.contains(&(elbow_i, 100)), "missing elbow weight: {active:?}");
+        assert!(active.contains(&(root_i, 100)), "missing folded spine weight: {active:?}");
+        assert!(active.contains(&(knee_i, 55)), "missing knee weight: {active:?}");
     }
 
     #[test]

@@ -336,6 +336,9 @@ type Small = std::collections::HashMap<u64, crate::scan::Entry>;
 /// resources by offset (graphs and constants have no recovered names).
 fn archive_tables(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<(Ids, Small)>> {
     use std::sync::{Arc, Mutex, OnceLock};
+    if std::env::var_os("SIXNG_NO_TOC").is_some() {
+        return None;
+    }
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<(Ids, Small)>>>>> = OnceLock::new();
     let mut c = CACHE.get_or_init(Default::default).lock().ok()?;
     c.entry(a.id.clone())
@@ -428,6 +431,9 @@ pub fn nets_for_head(a: &crate::game::ArchiveInfo, head_name: &str) -> Vec<std::
                 }
             }
         }
+    }
+    if v.is_empty() && archive_tables(a).is_none() {
+        v = nontoc_nets_for_head(a, head_name);
     }
     v.sort_by_key(|n| n.outputs);
     v.dedup_by_key(|n| n.graph);
@@ -2996,7 +3002,9 @@ fn load_formula_solver(a: &crate::game::ArchiveInfo, scheme_id: u32) -> Option<s
 /// The primary facial expression formula solver (`051c6b17.5d3ccc68`) for a ped
 /// head drawable (LOD0 or LOD1).
 pub fn solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
-    let idx = solver_index(a)?;
+    let Some(idx) = solver_index(a) else {
+        return nontoc_solver_for_head(a, head_name, lod1);
+    };
     let lo = head_name.to_ascii_lowercase();
     let direct = if lod1 {
         idx.head_to_scheme
@@ -3024,7 +3032,9 @@ pub fn solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool
 /// The secondary 78-input facial formula solver (`051c6b17.e61e77fb`, e.g.
 /// `0x339174cf` 294-out / `0x45dc9969` 275-out) for a ped head drawable.
 pub fn secondary_solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
-    let idx = solver_index(a)?;
+    let Some(idx) = solver_index(a) else {
+        return nontoc_secondary_solver_for_head(a, head_name, lod1);
+    };
     let lo = head_name.to_ascii_lowercase();
     let direct = if lod1 {
         idx.head_to_secondary
@@ -3095,6 +3105,513 @@ pub fn mlp_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -
         }
     };
     mlp_by_scheme_id(a, scheme_id)
+}
+
+// ============================================================================
+// Dynamic Non-TOC Fallback (Linux, macOS, and non-TOC Windows installs)
+// ============================================================================
+//
+// When the archive TOC cannot be decrypted (`archive_tables(a)` is `None`),
+// every `FaceNet`, `ComputeGraphConstants`, `ComputeScheme`, `Formula`, and
+// `051c6b17` head-pipeline PSO is still stored as an unencrypted carved entry
+// in the archive index. We discover and pair them dynamically by resource
+// header + 64-bit graph/constants ID + monotonic archive order + `051c6b17`
+// reference counts, caching the small catalog under `<work>/index/` so repeat
+// runs load in milliseconds. Zero retail file IDs, hashes, or character names
+// are hardcoded.
+
+const NONTOC_CATALOG_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct NonTocNet {
+    idx: usize,
+    off: u64,
+    const_off: u64,
+    inputs: usize,
+    vertices: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct NonTocSchemeTriple {
+    scheme_id: u32,
+    scheme_off: u64,
+    formula_off: u64,
+    const_off: u64,
+    outputs: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct NonTocCatalog {
+    version: u32,
+    archive_size: u64,
+    archive_mtime: u64,
+    nets: Vec<NonTocNet>,
+    triples: Vec<NonTocSchemeTriple>,
+    head_to_scheme: HashMap<u32, u32>,
+    head_to_secondary: HashMap<u32, u32>,
+    lod0_scheme_refs: HashMap<u32, u32>,
+    lod1_scheme_refs: HashMap<u32, u32>,
+}
+
+struct NonTocArchive {
+    catalog: NonTocCatalog,
+    small: Small,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScannedScheme {
+    idx: usize,
+    off: u64,
+    id: u32,
+    total_inputs: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScannedFormula {
+    idx: usize,
+    off: u64,
+    const_off: u64,
+    n_in: usize,
+    outputs: usize,
+}
+
+/// Pair human formula `ComputeScheme` entries with `(Formula, Constants)` entries
+/// in monotonic archive order without needing TOC file IDs.
+///
+/// Both lists must be sorted ascending by archive entry index (`idx`). When the
+/// two lists have equal length they pair 1-to-1; otherwise a monotone dynamic
+/// program maximizes matched pairs while preferring exact `total_inputs == n_in`
+/// matches and tight clustering around the median block stride `(scheme.idx - formula.idx)`.
+fn pair_nontoc_schemes_and_formulas(
+    schemes: &[ScannedScheme],
+    formulas: &[ScannedFormula],
+) -> Vec<NonTocSchemeTriple> {
+    let n = schemes.len();
+    let m = formulas.len();
+    if n == 0 || m == 0 {
+        return Vec::new();
+    }
+    if n == m {
+        return schemes
+            .iter()
+            .zip(formulas.iter())
+            .map(|(s, f)| NonTocSchemeTriple {
+                scheme_id: s.id,
+                scheme_off: s.off,
+                formula_off: f.off,
+                const_off: f.const_off,
+                outputs: f.outputs,
+            })
+            .collect();
+    }
+
+    // Estimate the archive block stride between schemes and formulas from exact
+    // input-count matches (or coarse proportional index differences as fallback).
+    let mut deltas: Vec<i64> = Vec::new();
+    for s in schemes {
+        for f in formulas {
+            if s.total_inputs == f.n_in {
+                deltas.push(s.idx as i64 - f.idx as i64);
+            }
+        }
+    }
+    if deltas.is_empty() {
+        for (i, s) in schemes.iter().enumerate() {
+            let j = (i * m) / n;
+            deltas.push(s.idx as i64 - formulas[j].idx as i64);
+        }
+    }
+    deltas.sort_unstable();
+    let median_delta = deltas[deltas.len() / 2];
+
+    // Monotone DP: dp[i][j] = best score aligning schemes[0..i] with formulas[0..j].
+    // Base reward per matched pair dominates so we always achieve max cardinality;
+    // input-count agreement and stride proximity break ties cleanly.
+    let stride_cols = m + 1;
+    let mut dp = vec![i64::MIN / 4; (n + 1) * stride_cols];
+    let mut choice = vec![0u8; (n + 1) * stride_cols]; // 1 = skip scheme, 2 = skip formula, 3 = match
+    for i in 0..=n {
+        dp[i * stride_cols] = 0;
+    }
+    for j in 0..=m {
+        dp[j] = 0;
+    }
+    for i in 1..=n {
+        let s = schemes[i - 1];
+        for j in 1..=m {
+            let f = formulas[j - 1];
+            let mut best = dp[(i - 1) * stride_cols + j];
+            let mut act = 1u8;
+            let skip_f = dp[i * stride_cols + (j - 1)];
+            if skip_f > best {
+                best = skip_f;
+                act = 2;
+            }
+            let diff = ((s.idx as i64 - f.idx as i64) - median_delta).abs().min(100_000);
+            let in_bonus = if s.total_inputs == f.n_in { 5_000 } else { 0 };
+            let pair_score = 1_000_000 + in_bonus - diff * 10;
+            let matched = dp[(i - 1) * stride_cols + (j - 1)] + pair_score;
+            if matched > best {
+                best = matched;
+                act = 3;
+            }
+            dp[i * stride_cols + j] = best;
+            choice[i * stride_cols + j] = act;
+        }
+    }
+
+    let mut out = Vec::with_capacity(n.min(m));
+    let (mut i, mut j) = (n, m);
+    while i > 0 && j > 0 {
+        match choice[i * stride_cols + j] {
+            3 => {
+                let s = schemes[i - 1];
+                let f = formulas[j - 1];
+                out.push(NonTocSchemeTriple {
+                    scheme_id: s.id,
+                    scheme_off: s.off,
+                    formula_off: f.off,
+                    const_off: f.const_off,
+                    outputs: f.outputs,
+                });
+                i -= 1;
+                j -= 1;
+            }
+            1 => i -= 1,
+            _ => j -= 1,
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Select the canonical shared human formula triple from a `NonTocCatalog`
+/// dynamically (highest `051c6b17` reference count among triples whose output
+/// count matches at least one discovered `FaceNet`).
+fn nontoc_canonical_base_triple(cat: &NonTocCatalog, lod1: bool) -> Option<&NonTocSchemeTriple> {
+    let refs = if lod1 && !cat.lod1_scheme_refs.is_empty() {
+        &cat.lod1_scheme_refs
+    } else {
+        &cat.lod0_scheme_refs
+    };
+    cat.triples
+        .iter()
+        .filter(|t| cat.nets.iter().any(|n| n.inputs == t.outputs))
+        .max_by_key(|t| {
+            let r = refs.get(&t.scheme_id).copied().unwrap_or(0);
+            let r_any = cat.lod0_scheme_refs.get(&t.scheme_id).copied().unwrap_or(0)
+                + cat.lod1_scheme_refs.get(&t.scheme_id).copied().unwrap_or(0);
+            (r, r_any, t.outputs)
+        })
+}
+
+/// Select one representative `(graph_off, const_off)` per distinct vertex count
+/// from `cat.nets` matching `want_inputs`, sorted ascending by `vertices`.
+fn nontoc_select_nets_for_inputs(cat: &NonTocCatalog, want_inputs: usize) -> Vec<(u64, u64)> {
+    let mut by_verts: std::collections::BTreeMap<usize, (u64, u64)> = std::collections::BTreeMap::new();
+    for n in &cat.nets {
+        if n.inputs == want_inputs {
+            by_verts.entry(n.vertices).or_insert((n.off, n.const_off));
+        }
+    }
+    by_verts.into_values().collect()
+}
+
+/// Resolve the target `(scheme_id, net_inputs)` for a head drawable using only
+/// the dynamic non-TOC catalog.
+///
+/// Matches direct `051c6b17` `head_to_scheme` entries (hero/story heads with
+/// their own stream-8 vertex map) and canonical class base heads (`*_base_*`,
+/// used by [`base_head_template`] and [`base_solver_for_head`]). Generic NPC
+/// heads return `None` here so `export.rs` falls through to
+/// [`base_head_morph_targets`] `(UV0, UV2)` transfer, which works uniformly
+/// whether or not the NPC head carries a stream-8 vertex map.
+fn nontoc_resolve_head(cat: &NonTocCatalog, head_name: &str, lod1: bool) -> Option<(u32, usize)> {
+    let lo = head_name.to_ascii_lowercase();
+    let direct_id = if lod1 {
+        cat.head_to_scheme
+            .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
+            .or_else(|| cat.head_to_scheme.get(&crate::meta7a::joaat(&lo)))
+            .copied()
+    } else {
+        cat.head_to_scheme.get(&crate::meta7a::joaat(&lo)).copied()
+    };
+    if let Some(sid) = direct_id {
+        if let Some(t) = cat.triples.iter().find(|t| t.scheme_id == sid) {
+            return Some((t.scheme_id, t.outputs));
+        }
+    }
+    if lo.contains("_base_") && base_head_face_gender(head_name).is_some() {
+        if let Some(t) = nontoc_canonical_base_triple(cat, lod1) {
+            return Some((t.scheme_id, t.outputs));
+        }
+    }
+    None
+}
+
+fn scan_nontoc_catalog(a: &crate::game::ArchiveInfo, ix: &crate::scan::ArchiveIndex) -> NonTocCatalog {
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+
+    // 1. Scan small `051c6b17` head pipeline PSOs (all unencrypted, ~300 entries).
+    let mut head_to_scheme: HashMap<u32, u32> = HashMap::new();
+    let mut head_to_secondary: HashMap<u32, u32> = HashMap::new();
+    let mut mlp_scheme_ids: HashSet<u32> = HashSet::new();
+    let mut lod0_scheme_refs: HashMap<u32, u32> = HashMap::new();
+    let mut lod1_scheme_refs: HashMap<u32, u32> = HashMap::new();
+    for e in &ix.entries {
+        if e.kind != crate::classify::Kind::Pso || e.usize > 4096 {
+            continue;
+        }
+        let Ok(raw) = crate::scan::read_entry(&a.path, e) else { continue };
+        let Some(p) = crate::pso::parse(&raw) else { continue };
+        let Some(def) = p.structs.get(&PSO_HEAD_PIPELINE) else { continue };
+        let mut lod_idx = 0usize;
+        for off in p.meta().objects(PSO_HEAD_PIPELINE) {
+            let net = pso_field_u32(&p, def, off, FIELD_HEAD_NET).unwrap_or(0);
+            let pri = pso_field_u32(&p, def, off, FIELD_PRIMARY_FORMULA).unwrap_or(0);
+            let sec = pso_field_u32(&p, def, off, FIELD_SECONDARY_FORMULA).unwrap_or(0);
+            let mlp = pso_field_u32(&p, def, off, FIELD_NEURAL_MLP).unwrap_or(0);
+            if net != 0 {
+                if pri != 0 {
+                    head_to_scheme.entry(net).or_insert(pri);
+                }
+                if sec != 0 {
+                    head_to_secondary.entry(net).or_insert(sec);
+                }
+            }
+            if pri != 0 {
+                if lod_idx == 0 {
+                    *lod0_scheme_refs.entry(pri).or_default() += 1;
+                } else {
+                    *lod1_scheme_refs.entry(pri).or_default() += 1;
+                }
+            }
+            if mlp != 0 {
+                mlp_scheme_ids.insert(mlp);
+            }
+            lod_idx += 1;
+        }
+    }
+
+    // 2. Parallel header scan of unnamed `RageObj` entries filtered by system-page size.
+    enum Hit {
+        Const(u64, u64),
+        Net(usize, u64, u64, usize, usize),
+        Formula(usize, u64, u64),
+        Scheme(usize, u64, u32, usize, bool),
+    }
+    let hits: Vec<Hit> = ix
+        .entries
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            if e.name.is_some() || e.kind != crate::classify::Kind::RageObj {
+                return None;
+            }
+            let sys_sz = e.streams.first().map(|s| s[2]).unwrap_or(0);
+            let maybe_const = sys_sz == 176;
+            let maybe_graph_or_scheme = e.streams.len() == 1 && (0x78..=65536).contains(&sys_sz);
+            if !maybe_const && !maybe_graph_or_scheme {
+                return None;
+            }
+            let r = crate::resource::Resource::load_sys(&a.path, e).ok()?;
+            if maybe_const {
+                if let Some(id) = constants_id(&r.sys) {
+                    return Some(Hit::Const(id, e.off));
+                }
+            }
+            if maybe_graph_or_scheme {
+                if r.sys.len() >= 0x60 && u64le(&r.sys, 0x18) == Some(0x5000_0060) {
+                    if let Some(g) = parse(&r.sys) {
+                        return Some(Hit::Net(idx, e.off, g.id, g.inputs, g.vertices()));
+                    } else if r.sys.len() >= 0x78 && (u32le(&r.sys, 0x60).unwrap_or(0) & 0xff) == 0x4e {
+                        if let Some(gid) = u64le(&r.sys, 0x48) {
+                            return Some(Hit::Formula(idx, e.off, gid));
+                        }
+                    }
+                } else if let Some(sc) = parse_scheme(&r.sys) {
+                    return Some(Hit::Scheme(idx, e.off, sc.id, sc.total_inputs, sc.bone_outputs.is_empty()));
+                }
+            }
+            None
+        })
+        .collect();
+
+    let mut consts: HashMap<u64, u64> = HashMap::new();
+    let mut raw_nets: Vec<(usize, u64, u64, usize, usize)> = Vec::new();
+    let mut raw_formulas: Vec<(usize, u64, u64)> = Vec::new();
+    let mut raw_schemes: Vec<ScannedScheme> = Vec::new();
+    for h in hits {
+        match h {
+            Hit::Const(id, off) => {
+                consts.insert(id, off);
+            }
+            Hit::Net(idx, off, gid, inputs, vertices) => {
+                raw_nets.push((idx, off, gid, inputs, vertices));
+            }
+            Hit::Formula(idx, off, gid) => {
+                raw_formulas.push((idx, off, gid));
+            }
+            Hit::Scheme(idx, off, id, total_inputs, no_bone_out) => {
+                if no_bone_out && !mlp_scheme_ids.contains(&id) {
+                    raw_schemes.push(ScannedScheme { idx, off, id, total_inputs });
+                }
+            }
+        }
+    }
+    raw_nets.sort_by_key(|x| x.0);
+    raw_formulas.sort_by_key(|x| x.0);
+    raw_schemes.sort_by_key(|x| x.idx);
+
+    let nets: Vec<NonTocNet> = raw_nets
+        .into_iter()
+        .filter_map(|(idx, off, gid, inputs, vertices)| {
+            let &const_off = consts.get(&gid)?;
+            Some(NonTocNet { idx, off, const_off, inputs, vertices })
+        })
+        .collect();
+
+    let by_off: HashMap<u64, &crate::scan::Entry> = ix.entries.iter().map(|e| (e.off, e)).collect();
+    let scanned_formulas: Vec<ScannedFormula> = raw_formulas
+        .into_iter()
+        .filter_map(|(idx, foff, gid)| {
+            let &coff = consts.get(&gid)?;
+            let fr = crate::resource::Resource::load_sys(&a.path, *by_off.get(&foff)?).ok()?;
+            let cr = crate::resource::Resource::load(&a.path, *by_off.get(&coff)?).ok()?;
+            let prog_off = const_off(u32le(&fr.sys, 0x70)?);
+            let n_in = u16le(&cr.gfx, prog_off)? as usize;
+            let form = parse_formula(&fr.sys, &cr.gfx)?;
+            Some(ScannedFormula { idx, off: foff, const_off: coff, n_in, outputs: form.outputs })
+        })
+        .collect();
+
+    let triples = pair_nontoc_schemes_and_formulas(&raw_schemes, &scanned_formulas);
+
+    NonTocCatalog {
+        version: NONTOC_CATALOG_VERSION,
+        archive_size: ix.size,
+        archive_mtime: ix.mtime,
+        nets,
+        triples,
+        head_to_scheme,
+        head_to_secondary,
+        lod0_scheme_refs,
+        lod1_scheme_refs,
+    }
+}
+
+fn nontoc_archive(a: &crate::game::ArchiveInfo) -> Option<std::sync::Arc<NonTocArchive>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(String, u64), Option<Arc<NonTocArchive>>>>> = OnceLock::new();
+    let gen = crate::names::work_dir_gen();
+    let mut guard = CACHE.get_or_init(Default::default).lock().ok()?;
+    guard
+        .entry((a.id.clone(), gen))
+        .or_insert_with(|| {
+            let game = crate::export::game_root(a);
+            let work = crate::names::work_dir()?;
+            let ws = crate::export::Workspace::new(game, work.clone());
+            let ix = ws.load_index(a).ok()?;
+            let cache_path = work
+                .join("index")
+                .join(format!("facegraph_nontoc_{}.json", crate::game::index_stem(&a.id)));
+            let catalog = std::fs::read(&cache_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<NonTocCatalog>(&b).ok())
+                .filter(|c| {
+                    c.version == NONTOC_CATALOG_VERSION
+                        && c.archive_size == ix.size
+                        && c.archive_mtime == ix.mtime
+                })
+                .unwrap_or_else(|| {
+                    let built = scan_nontoc_catalog(a, &ix);
+                    if let Ok(bytes) = serde_json::to_vec(&built) {
+                        let _ = crate::atomic::write(&cache_path, &bytes);
+                    }
+                    built
+                });
+            let small: Small = ix
+                .entries
+                .into_iter()
+                .filter(|e| e.name.is_none() && e.kind == crate::classify::Kind::RageObj)
+                .map(|e| (e.off, e))
+                .collect();
+            Some(Arc::new(NonTocArchive { catalog, small }))
+        })
+        .clone()
+}
+
+fn load_nontoc_net(a: &crate::game::ArchiveInfo, small: &Small, go: u64, co: u64) -> Option<std::sync::Arc<FaceNet>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static NETS: OnceLock<Mutex<HashMap<(String, u64), Option<Arc<FaceNet>>>>> = OnceLock::new();
+    let mut cache = NETS.get_or_init(Default::default).lock().ok()?;
+    cache
+        .entry((a.id.clone(), go))
+        .or_insert_with(|| {
+            let ge = small.get(&go)?;
+            let ce = small.get(&co)?;
+            let gr = crate::resource::Resource::load_sys(&a.path, ge).ok()?;
+            let g = parse(&gr.sys)?;
+            let cr = crate::resource::Resource::load(&a.path, ce).ok()?;
+            let b = basis(&g, &cr.gfx).ok()?;
+            Some(Arc::new(FaceNet { graph: go, inputs: g.inputs, outputs: g.outputs, basis: b }))
+        })
+        .clone()
+}
+
+fn load_nontoc_solver(a: &crate::game::ArchiveInfo, small: &Small, t: &NonTocSchemeTriple) -> Option<std::sync::Arc<FaceSolver>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static SOLVERS: OnceLock<Mutex<HashMap<(String, u32), Option<Arc<FaceSolver>>>>> = OnceLock::new();
+    let mut cache = SOLVERS.get_or_init(Default::default).lock().ok()?;
+    cache
+        .entry((a.id.clone(), t.scheme_id))
+        .or_insert_with(|| {
+            let sr = crate::resource::Resource::load_sys(&a.path, small.get(&t.scheme_off)?).ok()?;
+            let fr = crate::resource::Resource::load_sys(&a.path, small.get(&t.formula_off)?).ok()?;
+            let cr = crate::resource::Resource::load(&a.path, small.get(&t.const_off)?).ok()?;
+            let scheme = parse_scheme(&sr.sys)?;
+            let formula = parse_formula(&fr.sys, &cr.gfx)?;
+            Some(Arc::new(FaceSolver { scheme, formula }))
+        })
+        .clone()
+}
+
+fn nontoc_nets_for_head(a: &crate::game::ArchiveInfo, head_name: &str) -> Vec<std::sync::Arc<FaceNet>> {
+    let Some(nt) = nontoc_archive(a) else { return Vec::new() };
+    let Some((_, want_inputs)) = nontoc_resolve_head(&nt.catalog, head_name, false) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (go, co) in nontoc_select_nets_for_inputs(&nt.catalog, want_inputs) {
+        if let Some(net) = load_nontoc_net(a, &nt.small, go, co) {
+            out.push(net);
+        }
+    }
+    out
+}
+
+fn nontoc_solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
+    let nt = nontoc_archive(a)?;
+    let (sid, _) = nontoc_resolve_head(&nt.catalog, head_name, lod1)?;
+    let triple = nt.catalog.triples.iter().find(|t| t.scheme_id == sid)?;
+    load_nontoc_solver(a, &nt.small, triple)
+}
+
+fn nontoc_secondary_solver_for_head(a: &crate::game::ArchiveInfo, head_name: &str, lod1: bool) -> Option<std::sync::Arc<FaceSolver>> {
+    let nt = nontoc_archive(a)?;
+    let lo = head_name.to_ascii_lowercase();
+    let sid = if lod1 {
+        nt.catalog
+            .head_to_secondary
+            .get(&crate::meta7a::joaat(&format!("{lo}_lod1")))
+            .or_else(|| nt.catalog.head_to_secondary.get(&crate::meta7a::joaat(&lo)))
+            .copied()?
+    } else {
+        nt.catalog.head_to_secondary.get(&crate::meta7a::joaat(&lo)).copied()?
+    };
+    let triple = nt.catalog.triples.iter().find(|t| t.scheme_id == sid)?;
+    load_nontoc_solver(a, &nt.small, triple)
 }
 
 #[cfg(test)]
@@ -4011,5 +4528,67 @@ mod tests {
         );
         assert!(long.len() <= 63, "len={} for {long}", long.len());
         assert!(long.starts_with("face_399_"));
+    }
+
+    #[test]
+    fn nontoc_scheme_formula_pairing_aligns_monotonically_and_skips_unmatched() {
+        let schemes = vec![
+            ScannedScheme { idx: 200, off: 0x2000, id: 0x1111, total_inputs: 100 },
+            ScannedScheme { idx: 201, off: 0x2100, id: 0x9999, total_inputs: 77 }, // extra unmatched scheme
+            ScannedScheme { idx: 202, off: 0x2200, id: 0x2222, total_inputs: 157 },
+            ScannedScheme { idx: 203, off: 0x2300, id: 0x3333, total_inputs: 157 },
+        ];
+        let formulas = vec![
+            ScannedFormula { idx: 10, off: 0x100, const_off: 0x500, n_in: 100, outputs: 422 },
+            ScannedFormula { idx: 12, off: 0x200, const_off: 0x600, n_in: 157, outputs: 437 },
+            ScannedFormula { idx: 13, off: 0x300, const_off: 0x700, n_in: 157, outputs: 437 },
+        ];
+        let paired = pair_nontoc_schemes_and_formulas(&schemes, &formulas);
+        assert_eq!(paired.len(), 3);
+        assert_eq!((paired[0].scheme_id, paired[0].formula_off, paired[0].outputs), (0x1111, 0x100, 422));
+        assert_eq!((paired[1].scheme_id, paired[1].formula_off, paired[1].outputs), (0x2222, 0x200, 437));
+        assert_eq!((paired[2].scheme_id, paired[2].formula_off, paired[2].outputs), (0x3333, 0x300, 437));
+    }
+
+    #[test]
+    fn nontoc_catalog_selects_direct_and_canonical_base_nets_and_solvers() {
+        let hero_name = "demo_hero_head_mr1_cau_000_m_full";
+        let base_name = "head_fr1_base_000_m_full";
+        let ambient_npc = "head_fr1_demo_000_y_full";
+        let cat = NonTocCatalog {
+            version: NONTOC_CATALOG_VERSION,
+            archive_size: 1024,
+            archive_mtime: 1,
+            nets: vec![
+                NonTocNet { idx: 10, off: 0x1000, const_off: 0x9000, inputs: 445, vertices: 5154 },
+                NonTocNet { idx: 11, off: 0x1100, const_off: 0x9100, inputs: 445, vertices: 1287 },
+                NonTocNet { idx: 20, off: 0x2000, const_off: 0xa000, inputs: 437, vertices: 5154 },
+                NonTocNet { idx: 21, off: 0x2100, const_off: 0xa100, inputs: 437, vertices: 1287 },
+                NonTocNet { idx: 22, off: 0x2200, const_off: 0xa200, inputs: 437, vertices: 5154 },
+            ],
+            triples: vec![
+                NonTocSchemeTriple { scheme_id: 0xaaaa, scheme_off: 0x300, formula_off: 0x100, const_off: 0x200, outputs: 445 },
+                NonTocSchemeTriple { scheme_id: 0xbbbb, scheme_off: 0x310, formula_off: 0x110, const_off: 0x210, outputs: 437 },
+                NonTocSchemeTriple { scheme_id: 0xcccc, scheme_off: 0x320, formula_off: 0x120, const_off: 0x220, outputs: 437 },
+            ],
+            head_to_scheme: HashMap::from([(crate::meta7a::joaat(hero_name), 0xaaaa)]),
+            head_to_secondary: HashMap::new(),
+            lod0_scheme_refs: HashMap::from([(0xaaaa, 2), (0xbbbb, 80)]),
+            lod1_scheme_refs: HashMap::from([(0xaaaa, 2), (0xcccc, 80)]),
+        };
+        // Direct hero head resolves its exact 445-output scheme + both LOD1 & LOD0 nets
+        assert_eq!(nontoc_resolve_head(&cat, hero_name, false), Some((0xaaaa, 445)));
+        let hero_nets = nontoc_select_nets_for_inputs(&cat, 445);
+        assert_eq!(hero_nets, vec![(0x1100, 0x9100), (0x1000, 0x9000)]);
+        // Class base head resolves canonical base scheme (most referenced: 0xbbbb LOD0 / 0xcccc LOD1)
+        assert_eq!(nontoc_resolve_head(&cat, base_name, false), Some((0xbbbb, 437)));
+        assert_eq!(nontoc_resolve_head(&cat, base_name, true), Some((0xcccc, 437)));
+        let base_nets = nontoc_select_nets_for_inputs(&cat, 437);
+        assert_eq!(base_nets, vec![(0x2100, 0xa100), (0x2000, 0xa000)]);
+        // Ambient NPC head defers to `base_head_morph_targets` `(UV0, UV2)` transfer
+        assert_eq!(nontoc_resolve_head(&cat, ambient_npc, false), None);
+        // Non-face sub-geometries (eyes, hair, animals) must not resolve any head net
+        assert_eq!(nontoc_resolve_head(&cat, "head_fr1_base_000_m_eyes_full", false), None);
+        assert_eq!(nontoc_resolve_head(&cat, "crm_demo_head_00", false), None);
     }
 }
