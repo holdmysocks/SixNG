@@ -122,6 +122,10 @@ pub struct GarmentSurface {
     /// Neutral-to-shaped `(neutral_pos_rage, delta_rage)` vertex deltas when
     /// deformed via unskinned `Wrap::apply`.
     pub wrap_deltas_rage: Vec<([f32; 3], [f32; 3])>,
+    /// Exact neutral -> shaped garment mesh triangle surface deformer (tracks
+    /// `GM_*` garment-surface bones, `BM_*` body-shape bones, and `Wrap` even
+    /// when a fur groom's own bone palette lacks the garment's `GM_*` bones).
+    pub surface_deform: Option<Arc<sixng_core::hairexport::SurfaceDeform>>,
 }
 
 impl GarmentSurface {
@@ -201,13 +205,20 @@ impl GarmentSurface {
             skin_by_hash_rage: HashMap::new(),
             rigid_xform_rage: None,
             wrap_deltas_rage: Vec::new(),
+            surface_deform: None,
         }
     }
 
     /// Deform a garment-fur groom from neutral bind pose into this garment's
-    /// active body-shape pose (using per-garment skeletal skinning, falling
-    /// back to `head_shape`/attached rigid transform or `Wrap` vertex deltas).
+    /// active body-shape pose (preferring exact neutral -> shaped triangle
+    /// surface deformation, falling back to per-garment skeletal skinning,
+    /// `head_shape`/attached rigid transform, or `Wrap` vertex deltas).
     fn deform_groom(&self, g: &mut sixng_core::groom::Groom) -> bool {
+        if let Some(sd) = self.surface_deform.as_ref() {
+            if sd.deform_groom(g) {
+                return true;
+            }
+        }
         if !self.skin_by_hash_rage.is_empty() && sixng_core::hairexport::deform_groom_by_skin(g, &self.skin_by_hash_rage) {
             return true;
         }
@@ -790,6 +801,24 @@ fn garment_fur_fallback_params(g_width: f32, f: f32) -> [f32; 6] {
     let f = f.clamp(0.0, 1.0);
     let taper = if f <= 0.8 { 1.0 } else { (1.0 - (f - 0.8) / 0.2 * 0.85).clamp(0.05, 1.0) };
     [0.78, 1.0, 0.90, base_w * taper, 2.0, 0.0]
+}
+
+/// Fallback per-strand material parameters for facial hair (`lashes`, `brows`,
+/// `beard`) when `hair_tables.json` is unavailable (e.g. non-TOC installs).
+/// Emits camera-facing tapered strands at realistic facial widths (`~0.13 mm`
+/// lashes, `~0.16 mm` brows, `~0.20 mm` beard) instead of flat un-ramped
+/// ribbons at raw `g.width` (which is `0.60 mm` on lashes).
+fn facial_hair_fallback_params(slot: &str, g_width: f32, f: f32) -> Option<[f32; 6]> {
+    let (lo, hi, def_w, tip_taper, rough) = match slot {
+        "lashes" => (0.00010, 0.00016, 0.00013, 0.15, 0.35),
+        "brows" => (0.00012, 0.00020, 0.00016, 0.25, 0.45),
+        "beard" => (0.00014, 0.00024, 0.00020, 0.30, 0.50),
+        _ => return None,
+    };
+    let base_w = if g_width > 0.0 { g_width.clamp(lo, hi) } else { def_w };
+    let f = f.clamp(0.0, 1.0);
+    let taper = if f <= 0.65 { 1.0 } else { (1.0 - (f - 0.65) / 0.35 * (1.0 - tip_taper)).clamp(tip_taper, 1.0) };
+    Some([rough, 0.25, rough + 0.15, base_w * taper, 2.0, 1.0])
 }
 
 /// Fallback strand LOD rule for ramped garment fur when `hair_tables.json` /
@@ -3294,7 +3323,20 @@ impl ModelView {
                                 g.coat_glb_ramped(&name, &coat, w, &|s, _f| { let c = garment_rgb(s); [c[0], c[1], c[2], 255] }, Some(params_fn), serde_json::json!({}))
                             }
                             // a character's hair without them: the appearance preset of each strand's variant
-                            (Some(t), _) if !groom_garment.contains_key(&off) => g.coat_glb_with(&name, &coat, w, &|s, f| t.rgb(coat.variants.get(s).copied().unwrap_or(0), f), serde_json::json!({})),
+                            // (using tapered camera-facing fallback widths for facial slots so lashes/brows/stubble
+                            // never render as raw 0.60 mm flat ribbons on non-TOC installs)
+                            (Some(t), _) if !groom_garment.contains_key(&off) => {
+                                if facial_hair_fallback_params(&t.slot, g.width, 0.0).is_some() {
+                                    let facial_pf = |_s: usize, f: f32| {
+                                        let mut pv = facial_hair_fallback_params(&t.slot, g.width, f).unwrap();
+                                        pv[3] *= share_widen;
+                                        pv
+                                    };
+                                    g.coat_glb_ramped(&name, &coat, w, &|s, f| t.rgb(coat.variants.get(s).copied().unwrap_or(0), f), Some(&facial_pf), serde_json::json!({}))
+                                } else {
+                                    g.coat_glb_with(&name, &coat, w, &|s, f| t.rgb(coat.variants.get(s).copied().unwrap_or(0), f), serde_json::json!({}))
+                                }
+                            }
                             // an animal's strands with the game's tables: the colour and parameter sets the fur asset
                             // names (`hairsets`, or `SIXNG_FUR_SETS` override), mixed with the body skin under the root:
                             // colour = mix(C, C x T, tint_weight) as the game's strand resolve does (item tag 2f9afe84
@@ -10057,6 +10099,28 @@ fn load_parts(
     let outfit_layer_rigs_ref = (outfit_layer_rigs.0.as_deref(), outfit_layer_rigs.1.as_deref());
     let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
     let mut skeletal_fur_skins: HashMap<u64, HashMap<u32, glam::Mat4>> = HashMap::new();
+    let mut skeletal_fur_deforms: HashMap<u64, Arc<sixng_core::hairexport::SurfaceDeform>> = HashMap::new();
+    let build_surface_deform = |pre_yup: &[Vec<[f32; 3]>], post: &glb::Model| -> Option<Arc<sixng_core::hairexport::SurfaceDeform>> {
+        if pre_yup.len() != post.meshes.len() {
+            return None;
+        }
+        let to_rage = |p: [f32; 3]| [p[0], -p[2], p[1]];
+        let owned: Vec<(Vec<[f32; 3]>, Vec<[f32; 3]>, &[u32])> = pre_yup
+            .iter()
+            .zip(post.meshes.iter())
+            .filter(|(bp, me)| bp.len() == me.verts.len() && me.indices.len() >= 3)
+            .map(|(bp, me)| {
+                let b: Vec<[f32; 3]> = bp.iter().copied().map(to_rage).collect();
+                let t: Vec<[f32; 3]> = me.verts.iter().map(|v| to_rage(v.pos)).collect();
+                (b, t, me.indices.as_slice())
+            })
+            .collect();
+        let refs: Vec<(&[[f32; 3]], &[[f32; 3]], &[u32])> = owned
+            .iter()
+            .map(|(b, t, idx)| (b.as_slice(), t.as_slice(), *idx))
+            .collect();
+        sixng_core::hairexport::SurfaceDeform::from_matched_meshes(&refs).map(Arc::new)
+    };
     let mut field: Vec<([f32; 3], [f32; 3])> = Vec::new();
     // how the shape moves BM_Head (head scale): head accessories without
     // their own head-scale rig and the strand hair follow it
@@ -10073,11 +10137,17 @@ fn load_parts(
                             head_shape = Some(s);
                         }
                     }
+                    let pre_fur = f.has_fur.then(|| m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect::<Vec<_>>()).collect::<Vec<_>>());
                     if f.has_fur {
                         skeletal_fur_skins.insert(e.off, joint_skins_hash_rage(m));
                     }
                     let before: Vec<[f32; 3]> = m.meshes.iter().flat_map(|me| me.verts.iter().map(|v| v.pos)).collect();
                     apply_pose(m, skin2);
+                    if let Some(pf) = pre_fur {
+                        if let Some(sd) = build_surface_deform(&pf, m) {
+                            skeletal_fur_deforms.insert(e.off, sd);
+                        }
+                    }
                     if f.body || f.head {
                         field.extend(before.iter().zip(m.meshes.iter().flat_map(|me| me.verts.iter())).map(|(b, v)| (*b, [v.pos[0] - b[0], v.pos[1] - b[1], v.pos[2] - b[2]])));
                     }
@@ -10108,7 +10178,13 @@ fn load_parts(
             let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), outfit_layer_rigs_ref);
             if let Ok((m, skin2, _, _)) = &mut r {
                 if f.skeletal || (m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty()) {
+                    let pre_fur = f.has_fur.then(|| m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect::<Vec<_>>()).collect::<Vec<_>>());
                     apply_pose(m, skin2);
+                    if let Some(pf) = pre_fur {
+                        if let Some(sd) = build_surface_deform(&pf, m) {
+                            skeletal_fur_deforms.insert(e.off, sd);
+                        }
+                    }
                 }
             }
             posed.insert(e.off, r);
@@ -10143,10 +10219,12 @@ fn load_parts(
                 let mut attached = None;
                 let mut pre: Option<Vec<Vec<[f32; 3]>>> = None;
                 let mut part_skins_rage: HashMap<u32, glam::Mat4> = skeletal_fur_skins.remove(&e.off).unwrap_or_default();
+                let mut part_surface_deform: Option<Arc<sixng_core::hairexport::SurfaceDeform>> = skeletal_fur_deforms.remove(&e.off);
                 let mut part_rigid_rage: Option<glam::Mat4> = None;
                 let mut part_wrap_deltas_rage: Vec<([f32; 3], [f32; 3])> = Vec::new();
                 if let Some(f) = f {
                     if !f.skeletal {
+                        let pre_attached = f.has_fur.then(|| m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect::<Vec<_>>()).collect::<Vec<_>>());
                         attached = place_attached(&mut m, &skin2);
                         if shape != NEUTRAL_BODY {
                             let c_mat = sixng_core::hairsim::rage_to_yup_mat();
@@ -10163,6 +10241,9 @@ fn load_parts(
                                     if f.has_fur {
                                         part_rigid_rage = Some(ct_mat * hs * c_mat);
                                     }
+                                }
+                                if let Some(pa) = pre_attached.as_deref() {
+                                    part_surface_deform = build_surface_deform(pa, &m);
                                 }
                             } else if m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty() {
                                 pre = Some(m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect()).collect());
@@ -10244,6 +10325,7 @@ fn load_parts(
                         gs.skin_by_hash_rage = part_skins_rage;
                         gs.rigid_xform_rage = part_rigid_rage;
                         gs.wrap_deltas_rage = part_wrap_deltas_rage;
+                        gs.surface_deform = part_surface_deform.or_else(|| pre.as_deref().and_then(|p| build_surface_deform(p, &m)));
                         garment_skins.insert(n.to_ascii_lowercase(), gs);
                     }
                 }
@@ -13328,8 +13410,13 @@ fn load_query_sel(
                         });
                         h.off_head = all - h.grooms.len();
                         // body hair is fine fuzz in the game; drawn at hair
-                        // width it reads as fur, so it is offered but starts off
-                        h.shown = h.slot != "body hair" && !h.slot.starts_with("other ") && !h.grooms.is_empty() && (h.confidence >= 0.5 || (h.confidence >= 0.2 && h.off_head == 0));
+                        // width it reads as fur, so it is offered but starts off.
+                        // Facial slots (`lashes`, `brows`, `beard`) share dense blocks of
+                        // near-identical grooms under non-TOC inferred linking, splitting
+                        // HMM posterior below 0.2; when `off_head == 0` verifies the roots
+                        // sit on this character's head, allow `confidence >= 0.05`.
+                        let min_conf = if matches!(h.slot.as_str(), "lashes" | "brows" | "beard") { 0.05 } else { 0.2 };
+                        h.shown = h.slot != "body hair" && !h.slot.starts_with("other ") && !h.grooms.is_empty() && (h.confidence >= 0.5 || (h.confidence >= min_conf && h.off_head == 0));
                         // research: SIXNG_SHOW_STRANDS=lashes,... shows those slots' picks whatever their confidence
                         if std::env::var("SIXNG_SHOW_STRANDS").is_ok_and(|v| v.split(',').any(|x| x == h.slot)) && !h.grooms.is_empty() {
                             h.shown = true;
@@ -17105,6 +17192,7 @@ mod tests {
             skin_by_hash_rage: HashMap::from([(bh, s_rage)]),
             rigid_xform_rage: None,
             wrap_deltas_rage: Vec::new(),
+            surface_deform: None,
         };
         let mut g = sixng_core::groom::Groom {
             strands: 2,
@@ -17862,6 +17950,16 @@ mod vehicle_lamp_tests {
         assert!((clamped_hi[3] - 0.00042).abs() < 1e-7);
         let clamped_lo = super::garment_fur_fallback_params(0.00005, 0.0);
         assert!((clamped_lo[3] - 0.00024).abs() < 1e-7);
+
+        // Facial hair fallback widths clamp lashes/brows/beard to fine tapered widths
+        let lash_root = super::facial_hair_fallback_params("lashes", 0.00060, 0.0).unwrap();
+        let lash_tip = super::facial_hair_fallback_params("lashes", 0.00060, 1.0).unwrap();
+        assert!((lash_root[3] - 0.00016).abs() < 1e-7);
+        assert!(lash_tip[3] < lash_root[3] * 0.25);
+        assert_eq!(lash_root[5], 1.0);
+        assert!(super::facial_hair_fallback_params("brows", 0.0, 0.0).is_some());
+        assert!(super::facial_hair_fallback_params("beard", 0.0, 0.0).is_some());
+        assert!(super::facial_hair_fallback_params("hair", 0.0, 0.0).is_none());
     }
 
     #[test]

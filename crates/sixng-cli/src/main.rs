@@ -3152,7 +3152,6 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     }
                     // body-shape / pose skinning transforms of the model's bones, placed on each hair node
                     let joint_skins = model.as_deref().map(sixng_core::hairexport::glb_joint_skins).unwrap_or_default();
-                    let joint_skins_rage = sixng_core::hairexport::skin_mats_yup_to_hash_rage(&joint_skins);
                     let glb_dir = first_glb.parent();
                     // animal fur blends strand colour tables with the animal's baked skin colours
                     let skin_tint = if animal {
@@ -3162,6 +3161,10 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     };
                     // per-garment baked/tinted albedo sampler for clothing-with-fur drawables
                     let mut garment_tints: std::collections::HashMap<String, Option<sixng_core::hairexport::SkinTint>> =
+                        std::collections::HashMap::new();
+                    // per-garment neutral -> shaped triangle surface deformer cache (used for
+                    // `--rig simple` / `helpers` where body shape is baked into garment vertices)
+                    let mut garment_deforms: std::collections::HashMap<String, Option<sixng_core::hairexport::SurfaceDeform>> =
                         std::collections::HashMap::new();
                     // a hat of the outfit: the scalp hair is pressed under it, as in the viewer
                     let hats: Vec<String> = outfit_of.map(|of| of.parts.iter().filter(|p| p.slot == "hat").map(|p| p.drawable.to_ascii_lowercase()).collect()).unwrap_or_default();
@@ -3222,7 +3225,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 let (c, ps, pr) = sixng_core::hairexport::animal_fur_sets(asset_sets, placeholder, tables.as_ref());
                                 (c, ps, pr, false)
                             } else if is_strand_part {
-                                let colour = outfit_of.and_then(|of| sixng_core::hairexport::slot_colour(of, slot, tables.as_ref(), presets.as_ref()));
+                                let colour = outfit_of.and_then(|of| {
+                                    sixng_core::hairexport::slot_colour_with_assets(of, slot, asset_sets, tables.as_ref(), presets.as_ref())
+                                });
                                 let guid = outfit_of.and_then(|of| of.parts.iter().find(|p| p.strands && p.slot == *slot)).and_then(|p| p.guid.as_deref());
                                 let pset = sixng_core::hairexport::slot_param_set(asset_sets, guid, slot);
                                 let params = pset.and_then(|n| tables.as_ref()?.param_set(n));
@@ -3298,18 +3303,49 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 }
                             }
                             let is_garment_fur = !animal && !is_strand_part;
+                            if is_garment_fur {
+                                ex["garment_fur"] = json!(true);
+                                ex["surface_mesh"] = json!(placeholder);
+                            }
                             let mut body_shape_deformed = false;
-                            if is_garment_fur && !baked_skin_by_hash_rage.is_empty() {
-                                // `Simple` / `BakedHelpers` baked body-shape into `first_glb` vertices:
-                                // deform garment fur into the same shaped space BEFORE SkinTint/colliders.
-                                body_shape_deformed = sixng_core::hairexport::deform_groom_by_skin(&mut g, &baked_skin_by_hash_rage);
+                            let baked_rig = matches!(rig_mode, sixng_core::outfit::RigMode::Simple | sixng_core::outfit::RigMode::BakedHelpers);
+                            if is_garment_fur && baked_rig {
+                                // `Simple` / `BakedHelpers` baked body-shape (including `GM_*` garment-surface
+                                // bones) into `first_glb` vertices: deform garment fur from the garment's exact
+                                // neutral -> shaped triangles BEFORE SkinTint/colliders, falling back to bone
+                                // skinning if surface matching is unavailable.
+                                let ph_lo = placeholder.to_ascii_lowercase();
+                                let ph_stem = ph_lo.trim_end_matches("_full");
+                                let sd = garment_deforms
+                                    .entry(ph_lo.clone())
+                                    .or_insert_with(|| {
+                                        let mbytes = model.as_deref()?;
+                                        let entry = sel.iter().copied().find(|e| {
+                                            e.name.as_deref().is_some_and(|n| {
+                                                let nl = n.to_ascii_lowercase();
+                                                nl == ph_lo || nl.trim_end_matches("_full") == ph_stem
+                                            })
+                                        })?;
+                                        sixng_core::hairexport::SurfaceDeform::from_drawable_and_glb(&a, entry, mbytes, placeholder)
+                                    })
+                                    .as_ref();
+                                if let Some(sd) = sd {
+                                    body_shape_deformed = sd.deform_groom(&mut g);
+                                }
+                                if !body_shape_deformed && !baked_skin_by_hash_rage.is_empty() {
+                                    body_shape_deformed = sixng_core::hairexport::deform_groom_by_skin(&mut g, &baked_skin_by_hash_rage);
+                                }
                             }
-                            let rigid_xform = sixng_core::hairexport::piece_skin_transform(slot, &bones, &joint_skins);
-                            let post_skin_rage = (is_garment_fur && rigid_xform.is_none() && !joint_skins_rage.is_empty())
-                                .then_some(&joint_skins_rage);
-                            if post_skin_rage.is_some() {
-                                body_shape_deformed = true;
-                            }
+                            // For `--rig native`, garment mesh vertices remain in unposed rest space while
+                            // the armature carries the body-shape pose: keep garment-fur curves in matching
+                            // rest space (`rigid_xform = None`, `post_skin_rage = None`) so Blender's
+                            // `Deform Curves on Surface` binds every root flush to the rest clothing mesh
+                            // and deforms live with the armature with zero double-transform.
+                            let rigid_xform = if is_garment_fur {
+                                None
+                            } else {
+                                sixng_core::hairexport::piece_skin_transform(slot, &bones, &joint_skins)
+                            };
                             if body_shape_deformed {
                                 ex["body_shape_deformed"] = json!(true);
                             }
@@ -3342,7 +3378,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 colliders.as_ref().map(|c| &c.0),
                                 hat.as_ref().filter(|_| slot == "hair"),
                                 mat_map,
-                                post_skin_rage,
+                                None,
                                 ribbon_opts.as_ref(),
                                 ex,
                             );

@@ -65,6 +65,60 @@ class TestBlenderHairCurvesHelpers(unittest.TestCase):
         self.assertIsNone(bhc.pick_bone_name(body_hair, human_arm))
         self.assertIsNone(bhc.pick_bone_name(leg_hair, human_arm))
 
+    def test_garment_fur_pieces_route_to_surface_deform_and_match_placeholder(self):
+        human_arm = {"SKEL_Pelvis", "SKEL_Spine3", "SKEL_Head", "BM_Head", "BM_pelvis"}
+        # Explicit `garment_fur: True` tag (new CLI exports)
+        tail = {
+            "slot": "beltattachment",
+            "placeholder": "belt_mr1_000_full",
+            "surface_mesh": "belt_mr1_000_full",
+            "garment_fur": True,
+            "bones": ["BM_pelvis"],
+        }
+        self.assertTrue(bhc.is_garment_fur_piece(tail))
+        self.assertTrue(bhc.is_surface_deform_piece(tail, ["BM_pelvis"], human_arm))
+        self.assertIsNone(bhc.pick_bone_name(tail, human_arm))
+
+        # Backwards-compatible detection for older `.hair.glb` exports lacking `garment_fur`
+        legacy_costume = {
+            "slot": "costume",
+            "placeholder": "costume_mr1_001_full",
+            "bones": ["BM_Head", "BM_Spine3"],
+        }
+        self.assertTrue(bhc.is_garment_fur_piece(legacy_costume))
+        self.assertTrue(bhc.is_surface_deform_piece(legacy_costume, ["BM_Head"], human_arm))
+        self.assertIsNone(bhc.pick_bone_name(legacy_costume, human_arm))
+
+        # Scalp hair is never treated as garment fur
+        scalp = {"slot": "hair", "placeholder": "hair_mr1_000_full", "bones": ["BM_Head"]}
+        self.assertFalse(bhc.is_garment_fur_piece(scalp))
+        self.assertFalse(bhc.is_surface_deform_piece(scalp, ["BM_Head"], human_arm))
+
+        # Placeholder matching covers exact, /geom00_0, .001 suffix, and _full stem
+        self.assertTrue(bhc.matches_surface_placeholder("belt_mr1_000_full/geom00_0", "belt_mr1_000_full"))
+        self.assertTrue(bhc.matches_surface_placeholder("belt_mr1_000_full.001", "belt_mr1_000_full"))
+        self.assertTrue(bhc.matches_surface_placeholder("belt_mr1_000/geom00_0", "belt_mr1_000_full"))
+        self.assertFalse(bhc.matches_surface_placeholder("costume_mr1_001_full/geom00_0", "belt_mr1_000_full"))
+
+    def test_packed_tri_uvs_are_disjoint_and_in_unit_square(self):
+        # 20 triangles in a 4x4 grid (32 slots): every triangle must lie strictly
+        # inside [0, 1]^2 with positive area and disjoint bounding boxes / cells.
+        grid_n = 4
+        tris = [bhc.packed_tri_uvs(i, grid_n) for i in range(20)]
+        for a, b, c in tris:
+            for u, v in (a, b, c):
+                self.assertGreater(u, 0.0)
+                self.assertLess(u, 1.0)
+                self.assertGreater(v, 0.0)
+                self.assertLess(v, 1.0)
+            area2 = abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            self.assertGreater(area2, 1e-4)
+        # Upper and lower triangles in cell 0 must lie on opposite sides of the cell diagonal u + v = 1/grid_n
+        diag = 1.0 / grid_n
+        lo, hi = tris[0], tris[1]
+        self.assertTrue(all(u + v < diag - 1e-6 for u, v in lo))
+        self.assertTrue(all(u + v > diag + 1e-6 for u, v in hi))
+
 
 if __name__ == "__main__":
     unittest.main()

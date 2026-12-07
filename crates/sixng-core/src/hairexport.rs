@@ -179,6 +179,30 @@ pub fn slot_colour(outfit: &crate::pedlook::Outfit, slot: &str, tables: Option<&
     (!v[0].flag).then(|| (HairColour::Presets(Box::new(v)), p))
 }
 
+/// Like [`slot_colour`], also falling back to the strand asset's own colour set
+/// in `asset_sets` when neither the outfit's `strand_colours` nor the wardrobe
+/// item names one (e.g. `lashes` or `beard` stubble assets whose colour comes
+/// directly from `hair_asset_sets`).
+pub fn slot_colour_with_assets(
+    outfit: &crate::pedlook::Outfit,
+    slot: &str,
+    asset_sets: &crate::hairsets::AssetSets,
+    tables: Option<&crate::hairtone::StrandData>,
+    presets: Option<&crate::hairtone::Table>,
+) -> Option<(HairColour, u32)> {
+    if let Some(c) = slot_colour(outfit, slot, tables, presets) {
+        return Some(c);
+    }
+    let part = outfit.parts.iter().find(|p| p.strands && p.slot == slot)?;
+    let guid = part.guid.as_deref().and_then(|g| u64::from_str_radix(g, 16).ok())?;
+    let set = asset_sets.of(guid).map(|s| s.colour).filter(|&c| c != 0)?;
+    if let Some(cs) = tables.and_then(|t| t.colour_set(set)) {
+        return Some((HairColour::Set(Box::new(cs.clone())), set));
+    }
+    let v = presets?.variants(set)?;
+    (!v[0].flag).then(|| (HairColour::Presets(Box::new(v)), set))
+}
+
 /// Resolve a strand slot's wardrobe `MaterialMapPreset` (`0x2cd31b46`) through
 /// `hair_tables.json["material_map_presets"]`, returning `(texture_name, ttpf_hash)`.
 pub fn slot_mat_map(outfit: &crate::pedlook::Outfit, slot: &str, tables: Option<&serde_json::Value>) -> Option<(String, u64)> {
@@ -1666,6 +1690,7 @@ struct MatchedHeadTri {
     base: [glam::Vec3; 3],
     target: [glam::Vec3; 3],
     base_n: glam::Vec3,
+    target_n: glam::Vec3,
     rot: glam::Mat3,
 }
 
@@ -1778,6 +1803,7 @@ impl HeadConform {
             let fb = tri_frame(base[0], base[1], base[2]);
             let ft = tri_frame(target[0], target[1], target[2]);
             let base_n = fb.map_or(glam::Vec3::ZERO, |f| f.z_axis);
+            let target_n = ft.map_or(base_n, |f| f.z_axis);
             let rot = match (fb, ft) {
                 (Some(fb), Some(ft)) => {
                     let r = ft * fb.transpose();
@@ -1786,7 +1812,7 @@ impl HeadConform {
                 _ => glam::Mat3::IDENTITY,
             };
             let idx = tris.len();
-            tris.push(MatchedHeadTri { base, target, base_n, rot });
+            tris.push(MatchedHeadTri { base, target, base_n, target_n, rot });
             let lo = base[0].min(base[1]).min(base[2]);
             let hi = base[0].max(base[1]).max(base[2]);
             let (x0, x1) = ((lo.x / cell).floor() as i32, (hi.x / cell).floor() as i32);
@@ -1962,11 +1988,35 @@ impl HeadConform {
             let rot = tri.rot;
             let base_i = s * k;
             let r_old = glam::Vec3::from_array(g.points[base_i]);
-            let r_new = p_target + rot * (r_old - p_base);
+            let mut r_off = rot * (r_old - p_base);
+            // Shared facial grooms (e.g. beard stubble authored on a slightly
+            // smaller head than `head_<class>_base_000`) can sit 1-4 mm inside
+            // the canonical base head. Preserving a negative normal offset would
+            // bury short stubble tips under the target head's skin, so lift
+            // negative normal offsets (within 12 mm, consistent with strand
+            // growth direction) back onto the target surface while keeping
+            // outward clearances untouched.
+            let mut lift = glam::Vec3::ZERO;
+            if tri.target_n.length_squared() > 0.5 && r_off.length_squared() < 0.012 * 0.012 {
+                let n_comp = r_off.dot(tri.target_n);
+                if n_comp < 0.0 {
+                    let dir_ok = if k > 1 {
+                        let d = rot * (glam::Vec3::from_array(g.points[base_i + 1]) - r_old);
+                        d.length_squared() <= 1e-10 || tri.target_n.dot(d.normalize()) >= -0.25
+                    } else {
+                        true
+                    };
+                    if dir_ok {
+                        lift = tri.target_n * (-n_comp);
+                        r_off += lift;
+                    }
+                }
+            }
+            let r_new = p_target + r_off;
             shift_sum += r_new - r_old;
             for j in 0..k {
                 let q = glam::Vec3::from_array(g.points[base_i + j]);
-                g.points[base_i + j] = (p_target + rot * (q - p_base)).to_array();
+                g.points[base_i + j] = (p_target + rot * (q - p_base) + lift).to_array();
             }
             let rn = g.points[base_i];
             for axis in 0..3 {
@@ -2036,6 +2086,377 @@ fn closest_point_on_tri(p: glam::Vec3, a: glam::Vec3, b: glam::Vec3, c: glam::Ve
     let u = 1.0 - v - w;
     let q = a + ab * v + ac * w;
     ([u, v, w], q, (p - q).length_squared())
+}
+
+#[derive(Clone, Copy)]
+struct MatchedSurfaceTri {
+    base: [glam::Vec3; 3],
+    target: [glam::Vec3; 3],
+    base_n: glam::Vec3,
+    rot: glam::Mat3,
+    scale: f32,
+}
+
+/// Neutral -> shaped mesh triangle surface deformer for clothing-with-fur
+/// grooms. Transports each guide strand from its closest neutral garment
+/// triangle (barycentric position + tangent-frame rotation + local triangle
+/// scale) onto the shaped garment triangle, ensuring sub-millimetre alignment
+/// even when the garment is deformed by `GM_*` garment-surface bones absent
+/// from the groom's own bone palette (e.g. novelty belt/tail accessories).
+pub struct SurfaceDeform {
+    cell: f32,
+    tris: Vec<MatchedSurfaceTri>,
+    grid: std::collections::HashMap<(i32, i32, i32), Vec<usize>>,
+}
+
+impl SurfaceDeform {
+    /// Build directly from one or more sub-meshes with 1:1 neutral -> shaped
+    /// vertex correspondence `(base_pos_rage, target_pos_rage, indices)`.
+    /// Returns `None` if no valid triangles exist or max displacement `< 0.1 mm`.
+    pub fn from_matched_meshes(meshes: &[(&[[f32; 3]], &[[f32; 3]], &[u32])]) -> Option<Self> {
+        let mut max_d2 = 0.0f32;
+        let mut total_tris = 0usize;
+        for &(bp, tp, idx) in meshes {
+            if bp.len() != tp.len() || idx.len() < 3 {
+                continue;
+            }
+            total_tris += idx.len() / 3;
+            for (a, b) in bp.iter().zip(tp.iter()) {
+                let d2 = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+                if d2.is_finite() && d2 > max_d2 {
+                    max_d2 = d2;
+                }
+            }
+        }
+        if total_tris == 0 || max_d2 < 1e-8 {
+            return None;
+        }
+        let tri_frame = |a: glam::Vec3, b: glam::Vec3, c: glam::Vec3| -> Option<(glam::Mat3, f32)> {
+            let e1 = b - a;
+            let e2 = c - a;
+            let n_raw = e1.cross(e2);
+            let n_len = n_raw.length();
+            if e1.length_squared() < 1e-12 || n_len < 1e-8 {
+                return None;
+            }
+            let t = e1.normalize();
+            let n = n_raw / n_len;
+            let bi = n.cross(t);
+            Some((glam::Mat3::from_cols(t, bi, n), n_len))
+        };
+        let cell = 0.025f32;
+        let mut tris = Vec::with_capacity(total_tris);
+        let mut grid: std::collections::HashMap<(i32, i32, i32), Vec<usize>> = Default::default();
+        for &(bp, tp, idx) in meshes {
+            if bp.len() != tp.len() || idx.len() < 3 {
+                continue;
+            }
+            for tri in idx.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= bp.len() || i1 >= bp.len() || i2 >= bp.len() {
+                    continue;
+                }
+                let base = [
+                    glam::Vec3::from_array(bp[i0]),
+                    glam::Vec3::from_array(bp[i1]),
+                    glam::Vec3::from_array(bp[i2]),
+                ];
+                let target = [
+                    glam::Vec3::from_array(tp[i0]),
+                    glam::Vec3::from_array(tp[i1]),
+                    glam::Vec3::from_array(tp[i2]),
+                ];
+                if !base.iter().all(|v| v.is_finite()) || !target.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let fb = tri_frame(base[0], base[1], base[2]);
+                let ft = tri_frame(target[0], target[1], target[2]);
+                let base_n = fb.map_or(glam::Vec3::ZERO, |(f, _)| f.z_axis);
+                let (rot, scale) = match (fb, ft) {
+                    (Some((fb, ba)), Some((ft, ta))) => {
+                        let r = ft * fb.transpose();
+                        let r = if r.determinant() > 0.5 { r } else { glam::Mat3::IDENTITY };
+                        let s = if ba > 1e-8 && ta > 1e-8 { (ta / ba).sqrt().clamp(0.25, 4.0) } else { 1.0 };
+                        (r, s)
+                    }
+                    _ => (glam::Mat3::IDENTITY, 1.0),
+                };
+                let ti = tris.len();
+                tris.push(MatchedSurfaceTri { base, target, base_n, rot, scale });
+                let lo = base[0].min(base[1]).min(base[2]);
+                let hi = base[0].max(base[1]).max(base[2]);
+                let (x0, x1) = ((lo.x / cell).floor() as i32, (hi.x / cell).floor() as i32);
+                let (y0, y1) = ((lo.y / cell).floor() as i32, (hi.y / cell).floor() as i32);
+                let (z0, z1) = ((lo.z / cell).floor() as i32, (hi.z / cell).floor() as i32);
+                for cx in x0..=x1 {
+                    for cy in y0..=y1 {
+                        for cz in z0..=z1 {
+                            grid.entry((cx, cy, cz)).or_default().push(ti);
+                        }
+                    }
+                }
+            }
+        }
+        (!tris.is_empty()).then_some(Self { cell, tris, grid })
+    }
+
+    /// Build for CLI baked-shape exports (`--rig simple` / `helpers`) by
+    /// matching the neutral LOD-0 garment drawable in `packs.rpf` against its
+    /// shaped primitives inside the exported model GLB (`<placeholder>/...`).
+    pub fn from_drawable_and_glb(
+        a: &crate::game::ArchiveInfo,
+        entry: &crate::scan::Entry,
+        glb_bytes: &[u8],
+        placeholder: &str,
+    ) -> Option<Self> {
+        let r = crate::resource::Resource::load(&a.path, entry).ok()?;
+        let bufs = crate::drawable::find_buffers(&r);
+        let geoms = crate::drawable::find_geometries(&r, &bufs);
+        let models = crate::drawable::find_models(&r, &geoms);
+        let lod0_geoms: Vec<usize> = if models.is_empty() {
+            (0..geoms.len()).collect()
+        } else {
+            let min_lod = models.iter().map(|m| m.lod).min().unwrap_or(0);
+            let mut gs = Vec::new();
+            for m in models.iter().filter(|m| m.lod == min_lod) {
+                for &gi in &m.geometries {
+                    if gi < geoms.len() && !gs.contains(&gi) {
+                        gs.push(gi);
+                    }
+                }
+            }
+            if gs.is_empty() { (0..geoms.len()).collect() } else { gs }
+        };
+        let slice = |i: usize| {
+            let b = &bufs[i];
+            let end = (b.gfx_off + b.bytes).min(r.gfx.len() as u64) as usize;
+            &r.gfx[(b.gfx_off as usize).min(end)..end]
+        };
+        let mut base_pos: Vec<[f32; 3]> = Vec::new();
+        let mut base_uv0: Vec<[f32; 2]> = Vec::new();
+        let mut base_idx: Vec<u32> = Vec::new();
+        for gi in lod0_geoms {
+            let g = &geoms[gi];
+            let Some(h) = bufs.get(g.vertex_buffer).and_then(|b| b.mesh_blob.as_ref()) else { continue };
+            let m = crate::drawable::decode_mesh(slice(g.vertex_buffer), h, slice(g.index_buffer));
+            let Some(uv0) = m.uvs.first().map(|u| &u.1) else { continue };
+            if uv0.len() != m.positions.len() || m.indices.len() < 3 {
+                continue;
+            }
+            let off = base_pos.len() as u32;
+            base_pos.extend_from_slice(&m.positions);
+            base_uv0.extend_from_slice(uv0);
+            base_idx.extend(m.indices.iter().map(|&i| i + off));
+        }
+        if base_pos.is_empty() || base_idx.len() < 3 {
+            return None;
+        }
+
+        let (doc, bin) = glb_parts(glb_bytes)?;
+        let target_lo = placeholder.to_ascii_lowercase();
+        let target_stem = target_lo.trim_end_matches("_full");
+        let mut target_pos: Vec<[f32; 3]> = Vec::new();
+        let mut target_uv0: Vec<[f32; 2]> = Vec::new();
+        for node in doc["nodes"].as_array()? {
+            let (Some(name), Some(mi)) = (node["name"].as_str(), node["mesh"].as_u64()) else { continue };
+            let d = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
+            if d != target_lo && d.trim_end_matches("_full") != target_stem {
+                continue;
+            }
+            for pr in doc["meshes"][mi as usize]["primitives"].as_array().into_iter().flatten() {
+                let Some(pos) = glb_floats(&doc, bin, &pr["attributes"]["POSITION"]) else { continue };
+                let Some(uv) = glb_floats(&doc, bin, &pr["attributes"]["TEXCOORD_0"]) else { continue };
+                let n = (pos.len() / 3).min(uv.len() / 2);
+                for i in 0..n {
+                    // glTF Y-up -> RAGE Z-up
+                    target_pos.push([pos[3 * i], -pos[3 * i + 2], pos[3 * i + 1]]);
+                    target_uv0.push([uv[2 * i], uv[2 * i + 1]]);
+                }
+            }
+        }
+        if target_pos.is_empty() {
+            return None;
+        }
+        let uv_key = |u: [f32; 2], scale: f32| -> (i32, i32) {
+            ((u[0] * scale).round() as i32, (u[1] * scale).round() as i32)
+        };
+        let mut tmap_fine: std::collections::HashMap<(i32, i32), Vec<usize>> = Default::default();
+        let mut tmap_coarse: std::collections::HashMap<(i32, i32), Vec<usize>> = Default::default();
+        for (ti, &u) in target_uv0.iter().enumerate() {
+            tmap_fine.entry(uv_key(u, 1e4)).or_default().push(ti);
+            tmap_coarse.entry(uv_key(u, 1e3)).or_default().push(ti);
+        }
+        let dist2 = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+        let mut b_to_t: Vec<Option<usize>> = Vec::with_capacity(base_pos.len());
+        for (bi, (&bp, &bu)) in base_pos.iter().zip(base_uv0.iter()).enumerate() {
+            let _ = bi;
+            let cands = tmap_fine.get(&uv_key(bu, 1e4)).or_else(|| tmap_coarse.get(&uv_key(bu, 1e3)));
+            let best = cands.and_then(|cs| {
+                cs.iter()
+                    .copied()
+                    .min_by(|&a, &b| dist2(bp, target_pos[a]).total_cmp(&dist2(bp, target_pos[b])))
+                    .filter(|&ti| dist2(bp, target_pos[ti]) < 0.12 * 0.12)
+            });
+            b_to_t.push(best);
+        }
+        let mut matched_bp = Vec::new();
+        let mut matched_tp = Vec::new();
+        let mut matched_idx = Vec::new();
+        let mut remap: Vec<Option<u32>> = vec![None; base_pos.len()];
+        let mut matched_tris = 0usize;
+        let total_tris = base_idx.len() / 3;
+        for tri in base_idx.chunks_exact(3) {
+            let (b0, b1, b2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (Some(Some(t0)), Some(Some(t1)), Some(Some(t2))) =
+                (b_to_t.get(b0).copied(), b_to_t.get(b1).copied(), b_to_t.get(b2).copied())
+            else {
+                continue;
+            };
+            matched_tris += 1;
+            for (bi, ti) in [(b0, t0), (b1, t1), (b2, t2)] {
+                let ni = match remap[bi] {
+                    Some(ni) => ni,
+                    None => {
+                        let ni = matched_bp.len() as u32;
+                        matched_bp.push(base_pos[bi]);
+                        matched_tp.push(target_pos[ti]);
+                        remap[bi] = Some(ni);
+                        ni
+                    }
+                };
+                matched_idx.push(ni);
+            }
+        }
+        if matched_tris == 0 || matched_tris * 2 < total_tris {
+            return None;
+        }
+        Self::from_matched_meshes(&[(&matched_bp, &matched_tp, &matched_idx)])
+    }
+
+    fn nearest_tri(&self, p: glam::Vec3, strand_dir: Option<glam::Vec3>) -> Option<(usize, [f32; 3], glam::Vec3, f32)> {
+        let cx = (p.x / self.cell).floor() as i32;
+        let cy = (p.y / self.cell).floor() as i32;
+        let cz = (p.z / self.cell).floor() as i32;
+        let mut best_any: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
+        let mut best_fwd: Option<(usize, [f32; 3], glam::Vec3, f32)> = None;
+        let consider = |ti: usize,
+                        best_any: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>,
+                        best_fwd: &mut Option<(usize, [f32; 3], glam::Vec3, f32)>| {
+            let t = &self.tris[ti];
+            let (bary, q, d2) = closest_point_on_tri(p, t.base[0], t.base[1], t.base[2]);
+            if best_any.is_none_or(|b| d2 < b.3) {
+                *best_any = Some((ti, bary, q, d2));
+            }
+            if let Some(dir) = strand_dir {
+                if t.base_n.length_squared() > 0.5 && t.base_n.dot(dir) >= -0.25 && best_fwd.is_none_or(|b| d2 < b.3) {
+                    *best_fwd = Some((ti, bary, q, d2));
+                }
+            }
+        };
+        for rad in [1i32, 2] {
+            for dx in -rad..=rad {
+                for dy in -rad..=rad {
+                    for dz in -rad..=rad {
+                        if rad > 1 && dx.abs() < rad && dy.abs() < rad && dz.abs() < rad {
+                            continue;
+                        }
+                        if let Some(list) = self.grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            for &ti in list {
+                                consider(ti, &mut best_any, &mut best_fwd);
+                            }
+                        }
+                    }
+                }
+            }
+            if best_any.is_some() {
+                break;
+            }
+        }
+        if best_any.is_none() {
+            for ti in 0..self.tris.len() {
+                consider(ti, &mut best_any, &mut best_fwd);
+            }
+        }
+        match (best_fwd, best_any) {
+            (Some(f), Some(a)) if f.3 <= 0.005 * 0.005 && f.3.sqrt() <= a.3.sqrt() + 0.002 => Some(f),
+            (_, a) => a,
+        }
+    }
+
+    /// Deform all guide strands of `g` from neutral garment triangles onto
+    /// shaped garment triangles. Returns `true` if applied, or `false` if the
+    /// groom's roots are too far from the neutral surface (`> 25 mm` median).
+    pub fn deform_groom(&self, g: &mut Groom) -> bool {
+        let k = g.points_per_strand;
+        if k == 0 || g.strands == 0 || g.points.len() < g.strands * k || self.tris.is_empty() {
+            return false;
+        }
+        let mut hits: Vec<(usize, [f32; 3], glam::Vec3, f32)> = Vec::with_capacity(g.strands);
+        let mut dists_sq: Vec<f32> = Vec::with_capacity(g.strands);
+        for s in 0..g.strands {
+            let r = glam::Vec3::from_array(g.points[s * k]);
+            let dir = (k > 1)
+                .then(|| glam::Vec3::from_array(g.points[s * k + 1]) - r)
+                .filter(|v| v.length_squared() > 1e-10)
+                .map(|v| v.normalize());
+            let Some(h) = self.nearest_tri(r, dir) else {
+                return false;
+            };
+            dists_sq.push(h.3);
+            hits.push(h);
+        }
+        dists_sq.sort_by(|a, b| a.total_cmp(b));
+        let med_d2 = dists_sq[dists_sq.len() / 2];
+        if med_d2 > 0.025 * 0.025 {
+            return false;
+        }
+        let mut rmin = [f32::INFINITY; 3];
+        let mut rmax = [f32::NEG_INFINITY; 3];
+        let mut shift_sum = glam::Vec3::ZERO;
+        let mut scale_sum = 0.0f32;
+        for (s, &(ti, bary, p_base, _)) in hits.iter().enumerate() {
+            let tri = &self.tris[ti];
+            let p_target = tri.target[0] * bary[0] + tri.target[1] * bary[1] + tri.target[2] * bary[2];
+            let base_i = s * k;
+            let r_old = glam::Vec3::from_array(g.points[base_i]);
+            let r_new = p_target + (tri.rot * (r_old - p_base)) * tri.scale;
+            shift_sum += r_new - r_old;
+            scale_sum += tri.scale;
+            for j in 0..k {
+                let q = glam::Vec3::from_array(g.points[base_i + j]);
+                let qn = p_target + (tri.rot * (q - p_base)) * tri.scale;
+                g.points[base_i + j] = if qn.is_finite() { qn.to_array() } else { q.to_array() };
+            }
+            if let Some(l) = g.lengths.get_mut(s) {
+                *l *= tri.scale;
+            }
+            if let Some(sim) = g.sim.as_mut() {
+                if sim.rest.len() == g.points.len() {
+                    for j in 1..k {
+                        sim.rest[base_i + j] *= tri.scale;
+                    }
+                }
+            }
+            let rn = g.points[base_i];
+            for axis in 0..3 {
+                rmin[axis] = rmin[axis].min(rn[axis]);
+                rmax[axis] = rmax[axis].max(rn[axis]);
+            }
+        }
+        if rmin[0].is_finite() {
+            g.root_box = [rmin, rmax];
+            if let Some(gb) = g.group_box.as_mut() {
+                let n = g.strands.max(1) as f32;
+                let avg_shift = shift_sum / n;
+                let avg_scale = (scale_sum / n).clamp(0.25, 4.0);
+                let old_c = (glam::Vec3::from_array(gb[0]) + glam::Vec3::from_array(gb[1])) * 0.5;
+                let half = (glam::Vec3::from_array(gb[1]) - glam::Vec3::from_array(gb[0])) * (0.5 * avg_scale);
+                let new_c = old_c + avg_shift;
+                *gb = [(new_c - half).to_array(), (new_c + half).to_array()];
+            }
+        }
+        true
+    }
 }
 
 /// Replace any pieces in `base` whose slot (case-insensitive) appears in
@@ -3852,5 +4273,180 @@ mod tests {
         // Zero-weight distant 3rd corner does not disrupt smooth 2-guide blend
         assert!((uvs[3][0] - (0.20 * 0.6 + 0.24 * 0.4)).abs() < 1e-6);
         assert!((uvs[3][1] - (0.30 * 0.6 + 0.31 * 0.4)).abs() < 1e-6);
+    }
+
+    fn test_groom(points: Vec<[f32; 3]>, k: usize) -> Groom {
+        let strands = points.len() / k;
+        let lengths = (0..strands)
+            .map(|s| {
+                (1..k)
+                    .map(|j| {
+                        let a = glam::Vec3::from_array(points[s * k + j - 1]);
+                        let b = glam::Vec3::from_array(points[s * k + j]);
+                        (b - a).length()
+                    })
+                    .sum()
+            })
+            .collect();
+        Groom {
+            strands,
+            points_per_strand: k,
+            points,
+            w: vec![0.1; strands * k],
+            roots: Vec::new(),
+            lengths,
+            root_uv: vec![[0.5, 0.5]; strands],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.0004,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        }
+    }
+
+    #[test]
+    fn head_conform_lifts_buried_stubble_roots_without_disturbing_surface_roots() {
+        // Base and target quads in XY plane with outward normal +Z; target shifted +0.01 in Z.
+        let base_pos = [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.1, 0.0], [0.0, 0.1, 0.0]];
+        let target_pos = [[0.0, 0.0, 0.01], [0.1, 0.0, 0.01], [0.1, 0.1, 0.01], [0.0, 0.1, 0.01]];
+        let idx = [0u32, 1, 2, 0, 2, 3];
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let hc = HeadConform::from_meshes(&base_pos, &idx, &uv0, None, &target_pos, &uv0, None).unwrap();
+
+        // Strand 0: buried -2.5 mm inside base head, length 3.5 mm outward (+Z).
+        // Strand 1: already +0.5 mm outside base head, length 3.5 mm outward (+Z).
+        let mut g = test_groom(
+            vec![
+                [0.04, 0.04, -0.0025],
+                [0.04, 0.04, 0.0010],
+                [0.06, 0.06, 0.0005],
+                [0.06, 0.06, 0.0040],
+            ],
+            2,
+        );
+        assert!(hc.conform_groom(&mut g));
+        // Buried strand 0 root lifted flush onto target Z = 0.010, tip at 0.0135
+        assert!((g.points[0][2] - 0.0100).abs() < 1e-5, "buried root z={}", g.points[0][2]);
+        assert!((g.points[1][2] - 0.0135).abs() < 1e-5, "buried tip z={}", g.points[1][2]);
+        // Already-outside strand 1 keeps its +0.5 mm clearance (root 0.0105, tip 0.0140)
+        assert!((g.points[2][2] - 0.0105).abs() < 1e-5, "surface root z={}", g.points[2][2]);
+        assert!((g.points[3][2] - 0.0140).abs() < 1e-5, "surface tip z={}", g.points[3][2]);
+    }
+
+    #[test]
+    fn surface_deform_tracks_shifted_and_scaled_garment_triangles() {
+        // Neutral garment triangle at y = 0.20, shifted +0.022 m in Y and scaled 1.1x on target.
+        let bp = [[0.0, 0.20, 0.0], [0.10, 0.20, 0.0], [0.0, 0.20, 0.10]];
+        let tp = [[0.0, 0.222, 0.0], [0.11, 0.222, 0.0], [0.0, 0.222, 0.11]];
+        let idx = [0u32, 1, 2];
+        let sd = SurfaceDeform::from_matched_meshes(&[(&bp, &tp, &idx)]).unwrap();
+
+        let mut g = test_groom(
+            vec![
+                [0.02, 0.20, 0.02],
+                [0.02, 0.23, 0.02],
+            ],
+            2,
+        );
+        assert!(sd.deform_groom(&mut g));
+        // Root tracks exact barycentric point (0.02*1.1, 0.222, 0.02*1.1)
+        assert!((g.points[0][0] - 0.022).abs() < 1e-5);
+        assert!((g.points[0][1] - 0.222).abs() < 1e-5);
+        assert!((g.points[0][2] - 0.022).abs() < 1e-5);
+        // Tip scales outward by 1.1x (+0.033 m in Y)
+        assert!((g.points[1][1] - 0.255).abs() < 1e-4, "tip y={}", g.points[1][1]);
+        assert!((g.lengths[0] - 0.033).abs() < 1e-4, "len={}", g.lengths[0]);
+    }
+
+    #[test]
+    fn slot_colour_with_assets_falls_back_to_asset_colour_set() {
+        let col_hash = crate::meta7a::joaat("eyelashes_brown_medium_000");
+        let curve = [[0.0, 0.0], [0.1, 0.1], [0.2, 0.2], [0.3, 0.3], [0.4, 0.4], [0.5, 0.5], [0.6, 0.6], [0.7, 0.7], [0.8, 0.8], [1.0, 1.0]];
+        let tables_json = serde_json::json!({
+            "colour_ramps": {
+                "Lash_Brown": { "colours": [[0.1, 0.06, 0.03], [0.1, 0.06, 0.03], [0.1, 0.06, 0.03], [0.1, 0.06, 0.03]], "curve": curve }
+            },
+            "colour_sets": {
+                "Eyelashes_Brown_Medium_000": {
+                    "hash": format!("{col_hash:08x}"),
+                    "colours": ["Lash_Brown", "Lash_Brown", "Lash_Brown", "Lash_Brown"]
+                }
+            }
+        });
+        let sd = crate::hairtone::StrandData::from_json(&tables_json);
+        let guid = 0x6676_c747_80b2_bb9du64;
+        let mut sets = crate::hairsets::AssetSets::default();
+        sets.sets.insert(format!("{guid:016x}"), crate::hairsets::Sets { colour: col_hash, param: 0 });
+        let outfit = crate::pedlook::Outfit {
+            id: "o".into(),
+            label: "o".into(),
+            outfit_type: String::new(),
+            body_shape: None,
+            body_preset_items: Vec::new(),
+            scale: 1.0,
+            parts: vec![crate::pedlook::LookPart {
+                item: "i".into(),
+                drawable: "lashes_test_000_full".into(),
+                slot: "lashes".into(),
+                strands: true,
+                guid: Some(format!("{guid:016x}")),
+                tint: None,
+                colour: None,
+                colour_tag: None,
+                hair_preset: None,
+                hair_colour_set: None,
+                material_map_preset: None,
+                layer_set: None,
+                preset_colours: Vec::new(),
+                preset: None,
+                tex_remap: Vec::new(),
+                skins: Vec::new(),
+                decorations: Vec::new(),
+                skin_tone: None,
+                skin_overlays: Vec::new(),
+                rig_presets: Vec::new(),
+                rig_asset_guids: Vec::new(),
+                found_by: "test",
+                category: Some("83a664e7".into()),
+                layer: None,
+                hides: Vec::new(),
+                hides_sub: Vec::new(),
+                hair_state: None,
+                skin_from: None,
+                state_guids: Vec::new(),
+            }],
+            strand_colours: Vec::new(),
+            strand_colour_families: Vec::new(),
+            unresolved: Vec::new(),
+            not_shown: Vec::new(),
+            variations: Vec::new(),
+        };
+        assert!(slot_colour(&outfit, "lashes", Some(&sd), None).is_none());
+        let resolved = slot_colour_with_assets(&outfit, "lashes", &sets, Some(&sd), None);
+        assert_eq!(resolved.map(|x| x.1), Some(col_hash));
     }
 }

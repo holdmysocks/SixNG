@@ -31,6 +31,7 @@ static attachment). Run it from Blender's Scripting tab as well: set ARGS below.
 """
 
 import json
+import math
 import struct
 import sys
 
@@ -207,7 +208,7 @@ def build(path):
         ob = bpy.data.objects.new(mesh["name"], cv)
         if mi in node_mats:
             ob.matrix_world = node_mats[mi]
-        for key in ("slot", "placeholder", "groom", "grown", "share", "colour_set"):
+        for key in ("slot", "placeholder", "groom", "grown", "share", "colour_set", "garment_fur", "surface_mesh"):
             if key in ex:
                 ob[key] = ex[key] if not isinstance(ex[key], (list, dict)) else json.dumps(ex[key])
         cv.materials.append(hair_material(coloured))
@@ -240,11 +241,62 @@ def is_skin_mesh_name(name):
     return not any(tok in low for tok in _NON_SKIN_TOKENS)
 
 
+def is_garment_fur_piece(ex):
+    """True when a strand piece is clothing-with-fur (novelty animal costumes,
+    tails, gloves, masks, fur-trimmed garments) that should bind to its
+    underlying clothing mesh via `Deform Curves on Surface`."""
+    if ex.get("garment_fur"):
+        return True
+    slot = (ex.get("slot") or "").lower()
+    if not slot or slot in _HEAD_SLOTS or slot.startswith("fur") or any(tok in slot for tok in _BODY_HAIR_TOKENS):
+        return False
+    return bool(ex.get("surface_mesh") or ex.get("placeholder"))
+
+
+def matches_surface_placeholder(mesh_name, placeholder):
+    """True when a Blender mesh object name belongs to `placeholder`
+    (matching `<placeholder>`, `<placeholder>/geom00_0`, `<placeholder>.001`,
+    or `<placeholder_stem>` without `_full`)."""
+    if not mesh_name or not placeholder:
+        return False
+    m_lo = mesh_name.lower()
+    p_lo = placeholder.lower()
+    if m_lo == p_lo or m_lo.startswith(p_lo + "/") or m_lo.startswith(p_lo + "."):
+        return True
+    m_base = m_lo.split("/", 1)[0].split(".", 1)[0]
+    p_stem = p_lo[:-5] if p_lo.endswith("_full") else p_lo
+    m_stem = m_base[:-5] if m_base.endswith("_full") else m_base
+    return m_stem == p_stem
+
+
+def packed_tri_uvs(tri_index, grid_n, margin=0.05):
+    """Return 3 non-overlapping `(u, v)` corners for `tri_index` packed into
+    a `grid_n x grid_n` atlas (2 right triangles per cell, inset by `margin`
+    so neighbouring triangles never touch in Blender's `Deform Curves on Surface`)."""
+    cell = tri_index // 2
+    upper = tri_index & 1
+    gx = cell % grid_n
+    gy = cell // grid_n
+    inv = 1.0 / max(1, grid_n)
+    m = margin
+    if upper == 0:
+        a = ((gx + m) * inv, (gy + m) * inv)
+        b = ((gx + 1.0 - 2.0 * m) * inv, (gy + m) * inv)
+        c = ((gx + m) * inv, (gy + 1.0 - 2.0 * m) * inv)
+    else:
+        a = ((gx + 1.0 - m) * inv, (gy + 1.0 - m) * inv)
+        b = ((gx + 2.0 * m) * inv, (gy + 1.0 - m) * inv)
+        c = ((gx + 1.0 - m) * inv, (gy + 2.0 * m) * inv)
+    return (a, b, c)
+
+
 def is_surface_deform_piece(ex, named_bones, arm_bones):
     """True when a hair/fur piece should deform via Blender's `Deform Curves on
-    Surface` modifier on its skin mesh rather than riding on a single rigid bone:
-    facial hair (`brows`, `lashes`, `beard` — follows head shape keys as well as
-    armature posing), multi-bone animal fur, and human body/limb hair."""
+    Surface` modifier on its skin or clothing mesh rather than riding on a single
+    rigid bone: facial hair (`brows`, `lashes`, `beard`), clothing-with-fur,
+    multi-bone animal fur, and human body/limb hair."""
+    if is_garment_fur_piece(ex):
+        return True
     slot = (ex.get("slot") or "").lower()
     if slot in _FACIAL_HAIR_SLOTS:
         return True
@@ -312,15 +364,49 @@ def _rest_mesh_bvh(mesh_ob):
 
 
 def _pick_surface_mesh(ob, ex, skin_bvhs):
-    """Choose the skin mesh a hair or fur piece grows on. Head pieces use
-    `head_mesh`; animal body fur, birds without a separate head mesh, and human
-    body hair pick the nearest skin mesh by sampled rest-pose root distance."""
+    """Choose the skin or clothing mesh a hair or fur piece grows on. Clothing
+    fur matches its `surface_mesh` / `placeholder` clothing mesh first; head
+    pieces use `head_mesh`; animal body fur, birds without a separate head mesh,
+    and human body hair pick the nearest skin mesh by sampled rest-pose root
+    distance."""
     slot = (ex.get("slot") or "").lower()
     named = ex.get("head_mesh", "")
     if named:
         cand = bpy.data.objects.get(named)
         if cand is not None and cand.type == "MESH" and cand.data.uv_layers and is_skin_mesh_name(cand.name):
             return cand
+    surf_target = ex.get("surface_mesh") or (ex.get("placeholder") if is_garment_fur_piece(ex) else "")
+    if surf_target:
+        matched = [
+            o for o in bpy.data.objects
+            if o.type == "MESH" and len(o.data.vertices) >= 3 and matches_surface_placeholder(o.name, surf_target)
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        if len(matched) > 1:
+            bvh_map = {o: b for o, b in skin_bvhs}
+            sub_bvhs = [(o, bvh_map.get(o) or _rest_mesh_bvh(o)) for o in matched]
+            cv = ob.data
+            pos = cv.attributes["position"].data
+            nc = len(cv.curves)
+            if nc == 0:
+                return sub_bvhs[0][0]
+            step = max(1, nc // 32)
+            roots = [pos[cv.curves[i].first_point_index].vector.copy() for i in range(0, nc, step)]
+            best_ob, best_med = sub_bvhs[0][0], float("inf")
+            for cand, bvh in sub_bvhs:
+                ds = []
+                for r in roots:
+                    _, _, _, d = bvh.find_nearest(r)
+                    if d is not None:
+                        ds.append(d)
+                if ds:
+                    ds.sort()
+                    med = ds[len(ds) // 2]
+                    if med < best_med:
+                        best_med = med
+                        best_ob = cand
+            return best_ob
     if slot in _HEAD_SLOTS or slot == "fur head":
         hm = head_mesh()
         if hm is not None and hm.data.uv_layers:
@@ -407,7 +493,43 @@ def _nearest_surface_hit(bvh, tri_normals, root, strand_dir):
     return loc, idx
 
 
-def surface_uvs(ob, head, rest_space=False):
+def _ensure_unique_surface_uv_map(mesh_ob):
+    """Create (or reuse) a non-overlapping per-triangle UV map `SixNG_FurUV` on
+    `mesh_ob` so Blender's `Deform Curves on Surface` binds every strand root to
+    its exact underlying clothing triangle even when the garment's artwork UV0
+    overlaps across left/right symmetry or UDIM tiles."""
+    name = "SixNG_FurUV"
+    me = mesh_ob.data
+    layer = me.uv_layers.get(name)
+    if layer is not None:
+        return layer.name
+    layer = me.uv_layers.new(name=name)
+    polys = me.polygons
+    n_polys = len(polys)
+    if n_polys == 0:
+        return layer.name
+    # Pack each triangle (or polygon fan) into its own disjoint grid cell.
+    grid_n = max(1, int(math.ceil(math.sqrt((n_polys + 1) / 2.0))))
+    flat_uv = [0.0] * (len(me.loops) * 2)
+    for pi, poly in enumerate(polys):
+        a, b, c = packed_tri_uvs(pi, grid_n)
+        lids = poly.loop_indices
+        k = len(lids)
+        if k == 3:
+            corners = (a, b, c)
+        else:
+            corners = []
+            for i in range(k):
+                t = i / max(1, k - 1)
+                corners.append((a[0] + (b[0] - a[0]) * t, a[1] + (c[1] - a[1]) * (1.0 - t)))
+        for li, uv in zip(lids, corners):
+            flat_uv[2 * li] = uv[0]
+            flat_uv[2 * li + 1] = uv[1]
+    layer.data.foreach_set("uv", flat_uv)
+    return layer.name
+
+
+def surface_uvs(ob, head, rest_space=False, uv_layer_name=None):
     """The surface mesh's UV under each strand root. Uses rest-space coordinates
     when `rest_space=True` (matching `rest_position` for `Deform Curves on Surface`),
     or evaluated world-space coordinates otherwise."""
@@ -418,7 +540,7 @@ def surface_uvs(ob, head, rest_space=False):
         verts = [v.co.copy() for v in me.vertices]
         bvh = BVHTree.FromPolygons(verts, [t.vertices[:] for t in tris])
         tri_normals = [(verts[t.vertices[1]] - verts[t.vertices[0]]).cross(verts[t.vertices[2]] - verts[t.vertices[0]]).normalized() for t in tris]
-        uvl = me.uv_layers[0].data
+        uvl = (me.uv_layers[uv_layer_name] if uv_layer_name else me.uv_layers[0]).data
         cv = ob.data
         pos = cv.attributes["position"].data
         out = []
@@ -445,7 +567,7 @@ def surface_uvs(ob, head, rest_space=False):
         verts = [mw @ v.co for v in me.vertices]
         bvh = BVHTree.FromPolygons(verts, [t.vertices[:] for t in tris])
         tri_normals = [(verts[t.vertices[1]] - verts[t.vertices[0]]).cross(verts[t.vertices[2]] - verts[t.vertices[0]]).normalized() for t in tris]
-        uvl = me.uv_layers[0].data
+        uvl = (me.uv_layers[uv_layer_name] if uv_layer_name else me.uv_layers[0]).data
         cv = ob.data
         pos = cv.attributes["position"].data
         out = []
@@ -572,7 +694,7 @@ def attach(made, surface_deform=True):
 
     deform_ng = None
     for ob, ex, surf, deform in piece_meta:
-        if surf is not None and surf.data.uv_layers:
+        if surf is not None:
             ob.data.surface = surf
             layers = surf.data.uv_layers
             n = ex.get("head_uv_set")
@@ -585,14 +707,24 @@ def attach(made, surface_deform=True):
                 uv = [0.0] * (2 * len(ob.data.curves))
                 ob.data.attributes["root_uv"].data.foreach_get("vector", uv)
                 if uv_misplacement(ob, surf, layers[n].name, uv, rest_space=deform) > 0.005:
-                    print(f"{ob.name}: its UV set overlaps itself under the roots; using the first UV map")
+                    print(f"{ob.name}: its UV set overlaps itself under the roots; using root-projected UVs")
                     uv = None
             if uv is not None:
                 ob.data.surface_uv_map = layers[n].name
                 add_attr(ob.data, "surface_uv_coordinate", "FLOAT2", "CURVE", uv)
             else:
-                ob.data.surface_uv_map = layers[0].name
-                add_attr(ob.data, "surface_uv_coordinate", "FLOAT2", "CURVE", surface_uvs(ob, surf, rest_space=deform))
+                chosen_layer = layers[0].name if len(layers) > 0 else None
+                use_unique = chosen_layer is None or (deform and is_garment_fur_piece(ex))
+                projected = None if use_unique else surface_uvs(ob, surf, rest_space=deform, uv_layer_name=chosen_layer)
+                if use_unique or (deform and uv_misplacement(ob, surf, chosen_layer, projected, rest_space=True) > 0.005):
+                    # Clothing artwork UV0 routinely mirrors left/right or uses UDIM
+                    # tiles, which breaks Blender's `Deform Curves on Surface` lookup:
+                    # bind garment fur through a disjoint per-triangle UV map instead
+                    # (leaving the mesh's active artwork `UVMap` untouched).
+                    chosen_layer = _ensure_unique_surface_uv_map(surf)
+                    projected = surface_uvs(ob, surf, rest_space=deform, uv_layer_name=chosen_layer)
+                ob.data.surface_uv_map = chosen_layer
+                add_attr(ob.data, "surface_uv_coordinate", "FLOAT2", "CURVE", projected)
             if deform:
                 _ensure_rest_position(surf)
                 if deform_ng is None:
