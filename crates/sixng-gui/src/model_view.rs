@@ -1708,6 +1708,7 @@ pub(crate) type PedUsersSlot<K> = Arc<Mutex<Option<(K, Result<Vec<sixng_core::pe
 pub(crate) fn rig_mode_label(mode: sixng_core::outfit::RigMode) -> &'static str {
     match mode {
         sixng_core::outfit::RigMode::Native => "Native",
+        sixng_core::outfit::RigMode::Clean => "Clean (no clutter)",
         sixng_core::outfit::RigMode::BakedHelpers => "Baked + helpers",
         sixng_core::outfit::RigMode::Simple => "Simple SKEL",
     }
@@ -1719,8 +1720,11 @@ pub(crate) fn rig_mode_hover(mode: sixng_core::outfit::RigMode) -> &'static str 
         sixng_core::outfit::RigMode::Native => {
             "Full native RAGE skeleton (`SKEL_*`, `BM_*`, `GM_*`, `MH_*`, `RB_*`, `FACIAL_*`).\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
         }
+        sixng_core::outfit::RigMode::Clean => {
+            "Export with `--rig clean`: keeps the full native deform/morph skeleton (`SKEL_*`, `BM_*`, `GM_*`, `MH_*`, `RB_*`, `FB_*`, `SEC_*`, `EarRig_*`, `EarJaw_*`, `FACIAL_*`, plus skinned accessory bones) without baking geometry, pruning only zero-weight gameplay/camera/holster/IK clutter.\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
+        }
         sixng_core::outfit::RigMode::BakedHelpers => {
-            "Export with `--rig helpers`: bakes `BM_*`/`GM_*` body-shape deformation into rest geometry and normalizes bind scales to 1.0 while keeping deform/corrective/facial helper bones (`SKEL_*`, `MH_*`, `RB_*`, `PH_*`, `FB_*`, `FACIAL_*`) and up to 8 weights/vertex.\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
+            "Export with `--rig helpers`: bakes `BM_*`/`GM_*` body-shape deformation into rest geometry and normalizes bind scales to 1.0 while keeping `SKEL_*`, `MH_*`, `RB_*`, `FB_*`, actively skinned bend-joint `GM_*` volume helpers, and up to 8 weights/vertex (dropping gameplay clutter).\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
         }
         sixng_core::outfit::RigMode::Simple => {
             "Export with `--rig simple`: bakes body-shape / `BM_*` / `GM_*` into rest-pose geometry and merges all helper bone weights onto a clean ~68-bone `SKEL_*` humanoid skeleton (for Blender Rigify, Mixamo, Unity, Unreal).\nTip: in Blender's glTF importer, set Armature -> Bone Dir to Temperance or Blender for visually connected bones."
@@ -1738,9 +1742,9 @@ pub(crate) fn rig_mode_combo_ui(
     ui.label("Rig:");
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(rig_mode_label(*mode))
-        .width(118.0)
+        .width(126.0)
         .show_ui(ui, |ui| {
-            for choice in [RigMode::Native, RigMode::BakedHelpers, RigMode::Simple] {
+            for choice in [RigMode::Native, RigMode::Clean, RigMode::BakedHelpers, RigMode::Simple] {
                 ui.selectable_value(mode, choice, rig_mode_label(choice))
                     .on_hover_text(rig_mode_hover(choice));
             }
@@ -4613,6 +4617,9 @@ impl ModelView {
         }
         match self.export_rig_mode {
             sixng_core::outfit::RigMode::Native => {}
+            sixng_core::outfit::RigMode::Clean => {
+                args.extend(["--rig".into(), "clean".into()]);
+            }
             sixng_core::outfit::RigMode::BakedHelpers => {
                 args.extend(["--rig".into(), "helpers".into()]);
             }
@@ -15817,6 +15824,9 @@ pub(crate) fn build_clip_export_for_loaded(
         }
         match rig_mode {
             sixng_core::outfit::RigMode::Native => {}
+            sixng_core::outfit::RigMode::Clean => {
+                args.extend(["--rig".into(), "clean".into()]);
+            }
             sixng_core::outfit::RigMode::BakedHelpers => {
                 args.extend(["--rig".into(), "helpers".into()]);
             }
@@ -16098,6 +16108,13 @@ mod tests {
         assert_eq!(aall[idx + 1], "all");
         assert!(!aall.iter().any(|x| x == "--obj"));
         assert!(!aall.iter().any(|x| x == "--rig"));
+
+        let mut mv_clean = super::ModelView::new("", "");
+        mv_clean.export_rig_mode = sixng_core::outfit::RigMode::Clean;
+        let (_, aclean) = mv_clean.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        let cidx = aclean.iter().position(|x| x == "--rig").unwrap();
+        assert_eq!(aclean[cidx + 1], "clean");
+        assert_eq!(super::rig_mode_label(sixng_core::outfit::RigMode::Clean), "Clean (no clutter)");
 
         let mut mv_helpers = super::ModelView::new("", "");
         mv_helpers.export_rig_mode = sixng_core::outfit::RigMode::BakedHelpers;

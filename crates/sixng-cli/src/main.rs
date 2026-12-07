@@ -1812,13 +1812,15 @@ enum Cmd {
         /// head diffuse texture (same effect as `SIXNG_NO_UNDER=1`).
         #[arg(long)]
         no_hair_under: bool,
-        /// Target skeleton mode: `native` (full RAGE skeleton), `helpers`
-        /// (bakes active body-shape / `BM_*` / `GM_*` into rest-pose geometry
-        /// with unit-scale binds while preserving helper/corrective bones such
-        /// as `MH_*`, `RB_*`, `PH_*`, `FACIAL_*`, `FB_*` and up to 8 weights),
-        /// or `simple` (clean ~68-bone `SKEL_*` humanoid rig with helper
-        /// weights merged onto their nearest `SKEL_*` parent — ideal for
-        /// Blender Rigify, Mixamo, Unity Humanoid, and Unreal).
+        /// Target skeleton mode: `native` (full RAGE skeleton), `clean`
+        /// (native deform/morph skeleton with zero-weight gameplay, camera,
+        /// holster, and IK clutter pruned without baking `BM_*`/`GM_*`),
+        /// `helpers` (bakes active body-shape / `BM_*` / `GM_*` into rest-pose
+        /// geometry with unit-scale binds while preserving `SKEL_*`, `MH_*`,
+        /// `RB_*`, `FB_*`, actively skinned bend-joint `GM_*` volume helpers,
+        /// and up to 8 weights), or `simple` (clean ~68-bone `SKEL_*` humanoid
+        /// rig with helper weights merged onto their nearest `SKEL_*` parent —
+        /// ideal for Blender Rigify, Mixamo, Unity Humanoid, and Unreal).
         #[arg(long, default_value = "native")]
         rig: String,
         /// Also export worn garments' retail `phVerletCloth` soft-body meshes
