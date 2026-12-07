@@ -1728,6 +1728,15 @@ pub fn is_gm_joint_volume_bone(name: &str) -> bool {
     .any(|tok| name.contains(tok))
 }
 
+/// True for body-morph neck/shoulder trapezius bridge bones (`BM_*` containing
+/// `_Trapezius`, i.e. `BM_L_Trapezius` and `BM_R_Trapezius`). Retained by
+/// [`RigMode::BakedHelpers`] only when actively skinned to at least one mesh
+/// vertex, reparenting cleanly onto `SKEL_{L,R}_Clavicle` with body-shape pose
+/// baked and bind transforms orthonormalized.
+pub fn is_bm_joint_volume_bone(name: &str) -> bool {
+    name.starts_with("BM_") && name.contains("_Trapezius")
+}
+
 /// True for native deformation, morph, and facial bones kept unconditionally
 /// by [`RigMode::Clean`] (before also keeping any actively skinned accessory
 /// bones and required ancestor joints).
@@ -2038,7 +2047,8 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
             RigMode::Simple => is_simple_skel_bone(&j.name),
             RigMode::BakedHelpers => {
                 is_baked_helper_bone(&j.name)
-                    || (is_gm_joint_volume_bone(&j.name) && skinned_joints[i])
+                    || ((is_gm_joint_volume_bone(&j.name) || is_bm_joint_volume_bone(&j.name))
+                        && skinned_joints[i])
             }
             RigMode::Native | RigMode::Clean => unreachable!(),
         };
@@ -3782,6 +3792,64 @@ mod tests {
         }
         assert!(!names.contains(&"GM_CULL_C_Pelvis_CF"), "GM_CULL_* must stay excluded");
         assert!(!names.contains(&"GM_L01_R_Thigh01_CB.5"), "unskinned GM duplicate must stay excluded");
+    }
+
+    #[test]
+    fn baked_helpers_keeps_active_bm_trapezius_and_drops_unskinned() {
+        use glam::{Mat4, Vec3};
+        let id = Mat4::IDENTITY.to_cols_array();
+        let trap_bind = Mat4::from_translation(Vec3::new(0.1, 0.0, 1.50));
+        let trap_pose = Mat4::from_translation(Vec3::new(0.1, 0.0, 1.52)) * Mat4::from_scale(Vec3::splat(1.05));
+        let mut joints = vec![
+            Joint { name: "SKEL_ROOT".into(), parent: None, bind: id, pose: None },               // 0: keep
+            Joint { name: "SKEL_L_Clavicle".into(), parent: Some(0), bind: id, pose: None },      // 1: keep
+            Joint { name: "BM_L_Clavicle".into(), parent: Some(1), bind: id, pose: None },        // 2: drop (collapses -> SKEL_L_Clavicle)
+            Joint { name: "BM_L_Trapezius".into(), parent: Some(2), bind: trap_bind.to_cols_array(), pose: Some(trap_pose.to_cols_array()) }, // 3: keep (skinned!)
+            Joint { name: "BM_R_Trapezius".into(), parent: Some(1), bind: id, pose: None },       // 4: drop (unskinned!)
+            Joint { name: "BM_L_Trap".into(), parent: Some(1), bind: id, pose: None },            // 5: drop (not _Trapezius)
+        ];
+        // v0 weighted 100% to BM_L_Trapezius (3); v1 weighted to BM_L_Clavicle (2) + BM_L_Trap (5)
+        let prim = TriPrim {
+            name: "torso".into(),
+            material: None,
+            positions: vec![[0.1, 0.0, 1.60], [0.0, 0.0, 1.45]],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 2]),
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            joints: Some(vec![[3, 0, 0, 0], [2, 5, 0, 0]]),
+            weights: Some(vec![[255, 0, 0, 0], [128, 127, 0, 0]]),
+            joints1: None,
+            weights1: None,
+            indices: vec![0, 1, 0],
+            morphs: vec![],
+            regions: None,
+            tint: None,
+        };
+        let mut groups = vec![NodeGroup { name: "part".into(), prims: vec![prim] }];
+        let rep = bake_rig_with_helpers(&mut groups, &mut joints).expect("should simplify");
+        assert_eq!(rep.kept_joints, 3); // SKEL_ROOT, SKEL_L_Clavicle, BM_L_Trapezius
+        assert!(rep.baked_body_shape);
+        let names: Vec<&str> = joints.iter().map(|j| j.name.as_str()).collect();
+        assert!(names.contains(&"BM_L_Trapezius"));
+        assert!(!names.contains(&"BM_R_Trapezius"));
+        assert!(!names.contains(&"BM_L_Clavicle"));
+        assert!(!names.contains(&"BM_L_Trap"));
+        // BM_L_Trapezius reparented from collapsed BM_L_Clavicle onto SKEL_L_Clavicle, orthonormalized, pose=None
+        let clav_i = joints.iter().position(|j| j.name == "SKEL_L_Clavicle").unwrap();
+        let trap_i = joints.iter().position(|j| j.name == "BM_L_Trapezius").unwrap();
+        let trap = &joints[trap_i];
+        assert_eq!(trap.parent, Some(clav_i));
+        assert!(trap.pose.is_none());
+        let tb = Mat4::from_cols_array(&trap.bind);
+        assert!((tb.x_axis.truncate().length() - 1.0).abs() < 1e-5);
+        assert!((tb.w_axis.z - 1.52).abs() < 1e-5);
+        // v0 position baked by BM_L_Trapezius: 1.52 + (1.60 - 1.50) * 1.05 = 1.625, stays skinned to BM_L_Trapezius
+        let p = &groups[0].prims[0];
+        assert!((p.positions[0][2] - 1.625).abs() < 1e-4, "{:?}", p.positions[0]);
+        assert_eq!(p.joints.as_ref().unwrap()[0][0], trap_i as u16);
+        assert_eq!(p.joints.as_ref().unwrap()[1][0], clav_i as u16);
     }
 
     #[test]
