@@ -226,10 +226,10 @@ pub const BAKE_RES_PRESETS: &[u32] = &[0, 1024, 2048, 4096, 8192];
 /// (like [`REGION`] and `rawtex`) so all procedural/composited bakers share the
 /// setting without altering [`ExportOptions`]'s struct layout.
 static BAKE_RES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static BAKE_RES_TEST_LOCK: Mutex<()> = Mutex::new(());
 static HIGH_RES_BAKE_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
+    static BAKE_RES_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static IN_HIGH_RES_BAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -249,9 +249,12 @@ pub fn set_bake_res(res: u32) {
     BAKE_RES.store(normalize_bake_res(res), Ordering::Relaxed);
 }
 
-/// Current process-wide baked texture resolution override (`0` = `Auto`).
+/// Current baked texture resolution override (`0` = `Auto`), honoring any
+/// thread-local [`enter_bake_res`] override first before the process-wide setting.
 pub fn bake_res() -> u32 {
-    BAKE_RES.load(Ordering::Relaxed)
+    BAKE_RES_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or_else(|| BAKE_RES.load(Ordering::Relaxed))
 }
 
 /// Parse a CLI `--bake-res` string (`auto`, `0`, `1k`, `1024`, `2k`, `2048`,
@@ -279,25 +282,24 @@ pub fn format_bake_res(res: u32) -> &'static str {
     }
 }
 
-/// Scoped RAII guard for [`set_bake_res`], serialized across threads so unit
-/// tests and temporary overrides never race on the global atomic.
+/// Scoped RAII guard for a thread-local [`bake_res`] override, restoring the
+/// previous thread-local state on drop without mutating the process-wide atomic
+/// (preventing cross-thread races during parallel unit tests).
 pub struct BakeResGuard {
-    prev: u32,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Option<u32>,
 }
 
 impl Drop for BakeResGuard {
     fn drop(&mut self) {
-        BAKE_RES.store(self.prev, Ordering::Relaxed);
+        BAKE_RES_OVERRIDE.with(|c| c.set(self.prev));
     }
 }
 
-/// Temporarily set [`bake_res`] to `res` for the lifetime of the returned guard
-/// (restoring the previous value on drop).
+/// Temporarily override [`bake_res`] on the current thread for the lifetime of
+/// the returned guard (restoring the previous override on drop).
 pub fn enter_bake_res(res: u32) -> BakeResGuard {
-    let lock = BAKE_RES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = BAKE_RES.swap(normalize_bake_res(res), Ordering::Relaxed);
-    BakeResGuard { prev, _lock: lock }
+    let prev = BAKE_RES_OVERRIDE.with(|c| c.replace(Some(normalize_bake_res(res))));
+    BakeResGuard { prev }
 }
 
 /// Re-entrant process-wide serialization guard for `>= 4K` procedural bakes.
@@ -8287,10 +8289,12 @@ mod dictionary_tests {
         assert_eq!(format_bake_res(4096), "4K");
         assert_eq!(format_bake_res(8192), "8K");
 
-        // RAII guard sets and restores process-wide atomic cleanly.
+        // RAII guard overrides only the calling thread (never races sibling parallel tests) and restores on drop.
         {
             let _g = enter_bake_res(4096);
             assert_eq!(bake_res(), 4096);
+            let other = std::thread::spawn(bake_res).join().unwrap();
+            assert_eq!(other, 0);
             // Re-entrant high-res guard on the same thread must never deadlock.
             let _outer = high_res_bake_guard(4096, 4096);
             let _inner = high_res_bake_guard(8192, 4096);
