@@ -23,6 +23,10 @@ def _sample_rage_hierarchy() -> dict[str, str | None]:
         "FACIAL_C_Jaw": "BM_Head",
         "FB_L_Eye": "FACIAL_C_Jaw",
         "SKEL_L_Clavicle": "SKEL_Spine0",
+        "BM_L_Clavicle": "SKEL_L_Clavicle",
+        "BM_L_Trapezius": "BM_L_Clavicle",
+        "BM_R_Trapezius": "SKEL_Spine0",
+        "BM_L_Trap": "SKEL_Spine0",
         "SKEL_L_Acromion": "SKEL_L_Clavicle",
         "SKEL_L_Scapula": "SKEL_L_Clavicle",
         "SKEL_L_Collarbone": "SKEL_L_Clavicle",
@@ -177,6 +181,15 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
         self.assertFalse(bsa.is_baked_helper_bone("GM_L01_L_Knee_CF", active))
         self.assertFalse(bsa.is_baked_helper_bone("GM_U01_L_Armpit", active))
 
+        # BM_*_Trapezius neck/shoulder bridge kept ONLY when actively skinned
+        self.assertTrue(bsa.is_bm_trapezius_bone("BM_L_Trapezius"))
+        self.assertTrue(bsa.is_bm_trapezius_bone("BM_R_Trapezius"))
+        self.assertFalse(bsa.is_bm_trapezius_bone("BM_L_Trap"))
+        self.assertFalse(bsa.is_bm_trapezius_bone("BM_L_Clavicle"))
+        self.assertFalse(bsa.is_bm_trapezius_bone("GM_U01_L_Trap"))
+        self.assertTrue(bsa.is_baked_helper_bone("BM_L_Trapezius", {"BM_L_Trapezius"}))
+        self.assertFalse(bsa.is_baked_helper_bone("BM_R_Trapezius", {"BM_L_Trapezius"}))
+
     def test_build_collapse_map_simple_mode(self):
         hier = _sample_rage_hierarchy()
         kept, old_to_kept, kept_parents = bsa.build_collapse_map(hier, "simple")
@@ -228,6 +241,7 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
             "GM_U01_L_Trap",
             "GM_U01_L_UpperArm01_CF",
             "GM_CULL_L_Elbow_CF",
+            "BM_L_Trapezius",
         }
         kept, old_to_kept, kept_parents = bsa.build_collapse_map(
             hier,
@@ -236,10 +250,13 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
         )
         kept_set = set(kept)
 
-        # BM_*, non-volume GM_*, GM_CULL_*, unskinned GM duplicates, and gameplay clutter removed
+        # BM_* (except active BM_*_Trapezius), non-volume GM_*, GM_CULL_*, unskinned GM duplicates, and gameplay clutter removed
         for removed in (
             "BM_Head",
             "BM_Pelvis",
+            "BM_L_Clavicle",
+            "BM_R_Trapezius",
+            "BM_L_Trap",
             "GM_L01_C_Spine0_CF",
             "GM_U01_L_Elbow_CB.5",
             "GM_CULL_L_Elbow_CF",
@@ -253,13 +270,14 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
         ):
             self.assertNotIn(removed, kept_set)
 
-        # SKEL_*, MH_*, RB_*, FB_* and actively skinned joint-volume GM_* helpers kept
+        # SKEL_*, MH_*, RB_*, FB_*, active BM_*_Trapezius, and actively skinned joint-volume GM_* helpers kept
         for bone in (
             "FB_L_Eye",
             "MH_L_Elbow",
             "RB_L_ArmRoll",
             "SKEL_L_Acromion",
             "SKEL_L_Toe10",
+            "BM_L_Trapezius",
             "GM_U01_L_Elbow_CB",
             "GM_L01_L_Knee_CF",
             "GM_L01_L_Thigh01_CF",
@@ -273,6 +291,8 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
             self.assertIn(bone, kept_set)
             self.assertEqual(old_to_kept[bone], bone)
 
+        # BM_L_Trapezius reparents past collapsed BM_L_Clavicle straight onto SKEL_L_Clavicle
+        self.assertEqual(kept_parents["BM_L_Trapezius"], "SKEL_L_Clavicle")
         # FB_L_Eye reparents past collapsed FACIAL_C_Jaw + BM_Head straight onto SKEL_Head
         self.assertEqual(kept_parents["FB_L_Eye"], "SKEL_Head")
         self.assertEqual(old_to_kept["BM_Head"], "SKEL_Head")

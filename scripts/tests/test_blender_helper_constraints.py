@@ -16,7 +16,8 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "BM_pelvis": "SKEL_Pelvis",
         "SKEL_Spine4": "SKEL_Pelvis",
         "SKEL_Spine5": "SKEL_Spine4",
-        "SKEL_Head": "SKEL_Spine5",
+        "SKEL_Neck0": "SKEL_Spine5",
+        "SKEL_Head": "SKEL_Neck0",
         "RB_Neck_1": "SKEL_Spine5",
         # Left arm
         "SKEL_L_Clavicle": "SKEL_Spine5",
@@ -46,19 +47,21 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "BM_L_Calf": "SKEL_L_Calf",
         "SKEL_L_Foot": "SKEL_L_Calf",
         "SKEL_L_Toe0": "SKEL_L_Foot",
-        # Right leg (partial, to verify R-side symmetry)
+        # Right leg (partial, without RB_R_Thigh03 to verify SKEL_R_Thigh fallback)
         "SKEL_R_Thigh": "SKEL_Pelvis",
         "SKEL_R_Calf": "SKEL_R_Thigh",
-        # MH_* helpers (mix of proximal and distal parenting)
+        # MH_* helpers
         "MH_L_ElbowUpper": "SKEL_L_UpperArm",
         "MH_L_ElbowLower": "SKEL_L_Forearm",
         "MH_L_OuterElbow": "BM_L_Forearm",
         "MH_L_KneeRear": "RB_L_Thigh03",
         "MH_L_Knee": "BM_L_Calf",
         "MH_L_KneeCrease": "BM_L_Calf",
+        "MH_R_Knee": "SKEL_R_Calf",
         "MH_L_HumerusHead": "SKEL_L_Clavicle",
         "MH_L_ArmPit": "SKEL_Spine4",
         "MH_L_HipFront": "BM_pelvis",
+        "MH_L_Butt": "SKEL_Pelvis",
         "MH_L_WristVolumeTop": "RB_L_Wrist01",
         "MH_L_Wrist": "SKEL_L_Forearm",
         "MH_L_Finger00": "SKEL_L_Hand",
@@ -66,6 +69,7 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "MH_L_Finger10Bulge": "SKEL_L_Finger10",
         "MH_L_Finger11": "SKEL_L_Finger11",
         "MH_L_Toe": "SKEL_L_Foot",
+        "MH_L_HiToe": "SKEL_L_Foot",
         # GM_* helpers (including merged .3 duplicate and excluded GM_CULL_*)
         "GM_U01_L_Elbow_CF": "SKEL_L_Forearm",
         "GM_U01_L_Elbow_O": "SKEL_L_Forearm",
@@ -76,11 +80,24 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "GM_U01_L_Armpit": "SKEL_Spine4",
         "GM_U01_L_Trap": "SKEL_Spine5",
         "GM_L01_C_Pelvis_LF": "SKEL_Pelvis",
-        "GM_L01_C_Pelvis_RB": "SKEL_Pelvis",
         "GM_L01_C_Pelvis_CF": "SKEL_Pelvis",
         # Already driven via RB_L_Thigh01 / RB_L_Shoulder01 parenting -> must NOT be double-constrained
         "GM_L01_L_Thigh01_CF": "RB_L_Thigh01",
         "GM_U01_L_UpperArm01_O": "RB_L_Shoulder01",
+        # Pre-existing mechanism bone must be ignored by planner
+        "SixNG_PIVOT_L_Old": "SKEL_L_UpperArm",
+    }
+
+
+def _sample_limb_heads() -> dict[str, bhc.Vec3]:
+    return {
+        "SKEL_Neck0": (0.0, 0.0, 1.50),
+        "SKEL_Head": (0.0, 0.0, 1.65),
+        "SKEL_L_UpperArm": (0.20, 0.0, 1.40),
+        "SKEL_L_Forearm": (0.50, 0.0, 1.40),
+        "SKEL_L_Hand": (0.75, 0.0, 1.40),
+        "SKEL_L_Thigh": (0.10, 0.0, 0.90),
+        "SKEL_L_Calf": (0.10, 0.0, 0.45),
     }
 
 
@@ -107,11 +124,82 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 bhc.parse_args(bad)
 
-    def test_strip_duplicate_suffix(self):
+    def test_strip_duplicate_suffix_and_mech_names(self):
         self.assertEqual(bhc.strip_duplicate_suffix("GM_U01_L_Elbow_CB.3"), "GM_U01_L_Elbow_CB")
         self.assertEqual(bhc.strip_duplicate_suffix("GM_U01_L_Elbow_CB.12"), "GM_U01_L_Elbow_CB")
         self.assertEqual(bhc.strip_duplicate_suffix("GM_U01_L_Elbow_CB"), "GM_U01_L_Elbow_CB")
         self.assertEqual(bhc.strip_duplicate_suffix("SKEL_Head.alt"), "SKEL_Head.alt")
+
+        short = bhc.make_mechanism_target_name("GM_U01_L_Elbow_CB")
+        self.assertEqual(short, "SixNG_TGT_GM_U01_L_Elbow_CB")
+        self.assertLessEqual(len(short.encode("utf-8")), 63)
+
+        very_long = bhc.make_mechanism_target_name("GM_" + "VeryLongGarmentBoneName" * 4)
+        self.assertTrue(very_long.startswith("SixNG_TGT_"))
+        self.assertLessEqual(len(very_long.encode("utf-8")), 63)
+
+    def test_detect_twist_axis_across_orientations(self):
+        # Raw glTF / RAGE (+X along limb)
+        axes_x = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        self.assertEqual(bhc.detect_twist_axis(axes_x, (1.0, 0.0, 0.0)), ("X", 1))
+        self.assertEqual(bhc.twist_euler_order("X"), "XZY")
+
+        # Re-oriented Blender TEMPERANCE/FORTUNE (+Y along limb)
+        axes_y = ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+        self.assertEqual(bhc.detect_twist_axis(axes_y, (1.0, 0.0, 0.0)), ("Y", 1))
+        self.assertEqual(bhc.twist_euler_order("Y"), "YXZ")
+
+        # Flipped bone (-Y along limb)
+        axes_neg_y = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+        self.assertEqual(bhc.detect_twist_axis(axes_neg_y, (1.0, 0.0, 0.0)), ("Y", -1))
+
+        # +Z along limb
+        axes_z = ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0))
+        self.assertEqual(bhc.detect_twist_axis(axes_z, (1.0, 0.0, 0.0)), ("Z", 1))
+        self.assertEqual(bhc.twist_euler_order("Z"), "ZYX")
+
+    def test_roll_and_wrist_swing_adapt_to_reoriented_and_mixed_rigs(self):
+        hier = _sample_ped_hierarchy()
+        heads = _sample_limb_heads()
+
+        # Re-oriented rig (+Y along +X arm and -Z leg)
+        arm_y_axes = ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+        leg_y_axes = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
+        bone_axes = {
+            "SKEL_L_Hand": arm_y_axes,
+            "RB_L_Wrist01": arm_y_axes,
+            "RB_L_Wrist02": arm_y_axes,
+            "RB_L_Wrist03": arm_y_axes,
+            "MH_L_WristVolumeTop": arm_y_axes,
+            "SKEL_L_UpperArm": arm_y_axes,
+            "RB_L_Shoulder01": arm_y_axes,
+            "SKEL_L_Thigh": leg_y_axes,
+            "RB_L_Thigh01": leg_y_axes,
+        }
+        plan = bhc.plan_helper_rig(hier, bone_heads=heads, bone_axes=bone_axes)
+        by_bone = {c.bone: c for c in plan.constraints}
+
+        for rb in ("RB_L_Wrist01", "RB_L_Wrist02", "RB_L_Wrist03", "RB_L_Shoulder01", "RB_L_Thigh01"):
+            self.assertEqual(by_bone[rb].axis, "Y")
+            self.assertFalse(by_bone[rb].use_owner_orient)
+        self.assertEqual(by_bone["MH_L_WristVolumeTop"].kind, "bend_swing")
+        self.assertEqual(by_bone["MH_L_WristVolumeTop"].axis, "Y")
+
+        # Mixed-orientation rig: SKEL_L_Hand re-oriented to +Y while RB_L_Wrist01 stayed +X
+        mixed_axes = dict(bone_axes)
+        mixed_axes["RB_L_Wrist01"] = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        plan_mixed = bhc.plan_helper_rig(hier, bone_heads=heads, bone_axes=mixed_axes)
+        c_mixed = {c.bone: c for c in plan_mixed.constraints}["RB_L_Wrist01"]
+        self.assertEqual(c_mixed.axis, "X")
+        self.assertTrue(c_mixed.use_owner_orient)
+
+        # Flipped RB_L_Wrist02 (-Y vs Hand +Y) flips invert sign
+        flipped_axes = dict(bone_axes)
+        flipped_axes["RB_L_Wrist02"] = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+        plan_flip = bhc.plan_helper_rig(hier, bone_heads=heads, bone_axes=flipped_axes)
+        c_flip = {c.bone: c for c in plan_flip.constraints}["RB_L_Wrist02"]
+        self.assertEqual(c_flip.axis, "Y")
+        self.assertTrue(c_flip.invert)
 
     def test_roll_constraints_exact_weights_and_directions(self):
         hier = _sample_ped_hierarchy()
@@ -145,80 +233,92 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         self.assertAlmostEqual(specs["RB_Neck_1"].influence, 0.50)
         self.assertFalse(specs["RB_Neck_1"].invert)
 
-        # All constraints tagged with SixNG_ prefix
         for spec in specs.values():
             self.assertTrue(spec.name.startswith(bhc.CONSTRAINT_PREFIX))
             self.assertEqual(spec.kind, "roll_twist")
 
-    def test_bend_constraints_proximal_vs_distal_and_filters(self):
+    def test_orbit_pivots_and_direct_bend_filters(self):
         hier = _sample_ped_hierarchy()
-        specs = {s.bone: s for s in bhc.plan_helper_constraints(hier, enable_roll=False, enable_bend=True)}
+        plan = bhc.plan_helper_rig(hier, enable_roll=False, enable_bend=True)
 
-        # Distal-parented elbow & knee helpers -> bend_counter (invert=True)
-        for distal_bone, expected_target in (
-            ("GM_U01_L_Elbow_CF", "SKEL_L_Forearm"),
-            ("GM_U01_L_Elbow_O", "SKEL_L_Forearm"),
-            ("GM_U01_L_Elbow_CB.3", "SKEL_L_Forearm"),
-            ("MH_L_ElbowLower", "SKEL_L_Forearm"),
-            ("MH_L_OuterElbow", "SKEL_L_Forearm"),
-            ("MH_L_Knee", "SKEL_L_Calf"),
-            ("MH_L_KneeCrease", "SKEL_L_Calf"),
+        pivots = {p.name: p for p in plan.pivots}
+        orbits = {o.bone: o for o in plan.orbits}
+        direct = {c.bone: c for c in plan.constraints}
+
+        # Exact joint-center pivots created with preferred RB_* parent or SKEL_* fallback
+        self.assertEqual(pivots["SixNG_PIVOT_L_Elbow"].parent, "RB_L_Shoulder03")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Elbow"].driver, "SKEL_L_Forearm")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Knee"].parent, "RB_L_Thigh03")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Knee"].driver, "SKEL_L_Calf")
+        self.assertEqual(pivots["SixNG_PIVOT_R_Knee"].parent, "SKEL_R_Thigh")  # fallback when RB_R_Thigh03 absent
+        self.assertEqual(pivots["SixNG_PIVOT_L_Shoulder"].parent, "SKEL_L_Clavicle")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Shoulder"].driver, "SKEL_L_UpperArm")
+
+        # Surface-offset elbow, knee, and deltoid/shoulder helpers route to orbit pivots (NOT in-place rotation)
+        for bone, exp_pivot in (
+            ("GM_U01_L_Elbow_CF", "SixNG_PIVOT_L_Elbow"),
+            ("GM_U01_L_Elbow_O", "SixNG_PIVOT_L_Elbow"),
+            ("GM_U01_L_Elbow_CB.3", "SixNG_PIVOT_L_Elbow"),
+            ("MH_L_ElbowUpper", "SixNG_PIVOT_L_Elbow"),
+            ("MH_L_ElbowLower", "SixNG_PIVOT_L_Elbow"),
+            ("MH_L_OuterElbow", "SixNG_PIVOT_L_Elbow"),
+            ("GM_L01_L_Knee_CF", "SixNG_PIVOT_L_Knee"),
+            ("MH_L_KneeRear", "SixNG_PIVOT_L_Knee"),
+            ("MH_L_Knee", "SixNG_PIVOT_L_Knee"),
+            ("MH_L_KneeCrease", "SixNG_PIVOT_L_Knee"),
+            ("MH_R_Knee", "SixNG_PIVOT_R_Knee"),
+            ("GM_U01_L_Delt_O", "SixNG_PIVOT_L_Shoulder"),
+            ("MH_L_HumerusHead", "SixNG_PIVOT_L_Shoulder"),
         ):
-            self.assertIn(distal_bone, specs)
-            self.assertEqual(specs[distal_bone].target, expected_target)
-            self.assertEqual(specs[distal_bone].kind, "bend_counter")
-            self.assertTrue(specs[distal_bone].invert)
-            self.assertAlmostEqual(specs[distal_bone].influence, 0.50)
+            self.assertIn(bone, orbits)
+            self.assertNotIn(bone, direct)
+            self.assertEqual(orbits[bone].pivot_name, exp_pivot)
+            self.assertTrue(orbits[bone].target_name.startswith("SixNG_TGT_"))
 
-        # Proximal-parented helpers -> bend_follow (invert=False)
-        for prox_bone, expected_target, expected_inf in (
-            ("MH_L_ElbowUpper", "SKEL_L_Forearm", 0.50),
-            ("GM_L01_L_Knee_CF", "SKEL_L_Calf", 0.50),
-            ("MH_L_KneeRear", "SKEL_L_Calf", 0.50),
-            ("GM_U01_L_Delt_O", "SKEL_L_UpperArm", 0.50),
-            ("MH_L_HumerusHead", "SKEL_L_UpperArm", 0.50),
-            ("GM_U01_L_Armpit", "SKEL_L_UpperArm", 0.35),
-            ("MH_L_ArmPit", "SKEL_L_UpperArm", 0.35),
-            ("GM_U01_L_Trap", "SKEL_L_Clavicle", 0.50),
-            ("MH_L_HipFront", "SKEL_L_Thigh", 0.40),
-            ("GM_L01_C_Pelvis_LF", "SKEL_L_Thigh", 0.25),
-            ("GM_L01_C_Pelvis_RB", "SKEL_R_Thigh", 0.25),
-            ("MH_L_Wrist", "SKEL_L_Hand", 0.50),
-            ("MH_L_Finger00", "SKEL_L_Finger00", 0.50),
-            ("MH_L_Finger01Bulge", "SKEL_L_Finger01", 0.50),
-            ("MH_L_Finger10Bulge", "SKEL_L_Finger11", 0.50),
-            ("MH_L_Finger11", "SKEL_L_Finger12", 0.50),
-            ("MH_L_Toe", "SKEL_L_Toe0", 0.50),
+        # Joint-centered direct helpers: Toe at 1.0, Butt at 0.40, Wrist/Fingers at 0.50
+        self.assertAlmostEqual(direct["MH_L_Toe"].influence, 1.00)
+        self.assertEqual(direct["MH_L_Toe"].target, "SKEL_L_Toe0")
+        self.assertAlmostEqual(direct["MH_L_Butt"].influence, 0.40)
+        self.assertEqual(direct["MH_L_WristVolumeTop"].kind, "bend_swing")
+        self.assertEqual(direct["MH_L_Wrist"].kind, "bend_follow")
+        for fbone, ftarget in (
+            ("MH_L_Finger00", "SKEL_L_Finger00"),
+            ("MH_L_Finger01Bulge", "SKEL_L_Finger01"),
+            ("MH_L_Finger10Bulge", "SKEL_L_Finger11"),
+            ("MH_L_Finger11", "SKEL_L_Finger12"),
         ):
-            self.assertIn(prox_bone, specs)
-            self.assertEqual(specs[prox_bone].target, expected_target)
-            self.assertEqual(specs[prox_bone].kind, "bend_follow")
-            self.assertFalse(specs[prox_bone].invert)
-            self.assertAlmostEqual(specs[prox_bone].influence, expected_inf)
+            self.assertEqual(direct[fbone].target, ftarget)
+            self.assertAlmostEqual(direct[fbone].influence, 0.50)
 
-        # Wrist volume helper parented to RB_L_Wrist01 uses bend_swing_yz to avoid double-twist
-        self.assertEqual(specs["MH_L_WristVolumeTop"].kind, "bend_swing_yz")
-        self.assertEqual(specs["MH_L_WristVolumeTop"].target, "SKEL_L_Hand")
-
-        # Excluded: GM_CULL_*, center pelvis CF, and RB-parented Thigh01/UpperArm01 (already roll-driven)
+        # Far-offset surface bones & GM_CULL_* & RB-parented Thigh01/UpperArm01 are NOT constrained
         for skipped in (
             "GM_CULL_L_Elbow_CF",
+            "GM_L01_C_Pelvis_LF",
             "GM_L01_C_Pelvis_CF",
+            "GM_U01_L_Armpit",
+            "GM_U01_L_Trap",
+            "MH_L_ArmPit",
+            "MH_L_HipFront",
+            "MH_L_HiToe",
             "GM_L01_L_Thigh01_CF",
             "GM_U01_L_UpperArm01_O",
+            "SixNG_PIVOT_L_Old",
         ):
-            self.assertNotIn(skipped, specs)
+            self.assertNotIn(skipped, orbits)
+            self.assertNotIn(skipped, direct)
 
     def test_planner_forbids_cycles_and_missing_targets(self):
-        # Pathological hierarchy where MH_L_ElbowUpper is an ancestor of SKEL_L_Forearm -> must be skipped
         cyclic_hier = {
             "SKEL_ROOT": None,
-            "MH_L_ElbowUpper": "SKEL_ROOT",
-            "SKEL_L_Forearm": "MH_L_ElbowUpper",
-            "RB_L_Wrist01": "SKEL_L_Forearm",  # SKEL_L_Hand is missing -> must be skipped
+            "SKEL_L_UpperArm": "SKEL_ROOT",
+            "MH_L_ElbowUpper": "SKEL_L_UpperArm",
+            "SKEL_L_Forearm": "MH_L_ElbowUpper",  # pathological: helper is ancestor of Forearm -> must skip
+            "RB_L_Wrist01": "SKEL_L_Forearm",  # SKEL_L_Hand missing -> must skip
         }
-        specs = bhc.plan_helper_constraints(cyclic_hier)
-        self.assertEqual(specs, [])
+        plan = bhc.plan_helper_rig(cyclic_hier)
+        self.assertEqual(plan.constraints, ())
+        self.assertEqual(plan.pivots, ())
+        self.assertEqual(plan.orbits, ())
 
 
 if __name__ == "__main__":

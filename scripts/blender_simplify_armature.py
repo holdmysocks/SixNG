@@ -19,9 +19,10 @@ multiple exports from SixNG:
   `FB_*` bones plus actively skinned joint-volume `GM_*` helpers across elbows,
   knees, upper thighs, pelvis, and shoulders (`_Elbow`, `_Knee`, `_Thigh01`,
   `_ThighButt`, `_Pelvis`, `_Delt`, `_Armpit`, `_Trap`, `_UpperArm01`,
-  excluding `GM_CULL_*`), stripping static `BM_*` / other `GM_*` morph layers
-  and zero-weight gameplay/camera/holster clutter (`PH_*`, `OH_*`, `HH_*`,
-  `XH_*`, etc.) (max 8 influences/vertex).
+  excluding `GM_CULL_*`) and actively skinned `BM_*_Trapezius` neck/shoulder
+  bridge bones, stripping static `BM_*` / other `GM_*` morph layers and
+  zero-weight gameplay/camera/holster clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`,
+  etc.) (max 8 influences/vertex).
 - `--mode clean`: keeps the full raw deformation/morph rig (`SKEL_*`, `BM_*`,
   `GM_*`, `MH_*`, `RB_*`, `FB_*`, `SEC_*`, `EarRig_*`, `EarJaw_*`, `FACIAL_*`),
   any actively skinned bone, and all required ancestor bones WITHOUT baking
@@ -215,6 +216,16 @@ def is_elbow_knee_gm_bone(name: str) -> bool:
     return is_gm_joint_volume_bone(name)
 
 
+def is_bm_trapezius_bone(name: str) -> bool:
+    """True for `BM_*` trapezius neck/shoulder bridge bones (`BM_{L,R}_Trapezius`).
+
+    Retained by `--rig helpers` / `--mode helpers` only when actively skinned
+    so neck-to-shoulder deformation stays smooth without keeping static `BM_*`
+    body-shape layers.
+    """
+    return name.startswith("BM_") and "_Trapezius" in name
+
+
 def is_baked_helper_bone(
     name: str,
     active_bones: set[str] | frozenset[str] | None = None,
@@ -225,14 +236,15 @@ def is_baked_helper_bone(
     - Keeps core & deformation helper prefixes: `SKEL_`, `MH_`, `RB_`, `FB_`.
     - Keeps joint-volume `GM_*` helpers (`_Elbow`, `_Knee`, `_Thigh01`,
       `_ThighButt`, `_Pelvis`, `_Delt`, `_Armpit`, `_Trap`, `_UpperArm01`,
-      excluding `GM_CULL_*`) only when actively skinned (`active_bones`
-      contains `name`, or when `active_bones` is `None` in hierarchy-only checks).
+      excluding `GM_CULL_*`) and `BM_*_Trapezius` neck/shoulder bridge bones
+      only when actively skinned (`active_bones` contains `name`, or when
+      `active_bones` is `None` in hierarchy-only checks).
     - Drops static `BM_*` / other `GM_*` morph bones and gameplay/camera/holster
       clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`, `EO_*`, `IK_*`, etc.).
     """
     if name.startswith(BAKED_HELPER_PREFIXES):
         return True
-    if is_gm_joint_volume_bone(name):
+    if is_gm_joint_volume_bone(name) or is_bm_trapezius_bone(name):
         return active_bones is None or name in active_bones
     return False
 
@@ -1186,7 +1198,7 @@ def _define_ui_classes():
                     (
                         "helpers",
                         "Helpers",
-                        "Keep SKEL/MH/RB/FB + active elbow/knee/thigh/pelvis/shoulder GM helpers (max 8 weights)",
+                        "Keep SKEL/MH/RB/FB + active elbow/knee/thigh/pelvis/shoulder GM & BM_Trapezius helpers (max 8 weights)",
                     ),
                     (
                         "clean",
