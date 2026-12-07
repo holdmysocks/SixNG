@@ -1,11 +1,11 @@
-"""Simplify a raw SixNG character armature and fold vertex weights inside Blender.
+"""Simplify or clean a raw SixNG character armature inside Blender.
 
     blender --background --python scripts/blender_simplify_armature.py -- \\
-        [model.glb] [--mode simple|helpers|both] [--duplicate] \\
+        [model.glb] [--mode simple|helpers|clean|both] [--duplicate] \\
         [--max-influences N] [--save out.blend] [--export-glb out.glb]
 
-Matches SixNG Extractor's built-in `--rig simple` and `--rig helpers` passes
-(`crates/sixng-core/src/outfit.rs::simplify_rig_with`) 1:1 without requiring
+Matches SixNG Extractor's built-in `--rig simple`, `--rig helpers`, and
+`--rig clean` passes (`crates/sixng-core/src/outfit.rs`) 1:1 without requiring
 multiple exports from SixNG:
 
 - `--mode simple` (default): keeps the ~68 core humanoid `SKEL_*` bones
@@ -16,10 +16,17 @@ multiple exports from SixNG:
   their nearest kept ancestor (max 4 influences/vertex), and orthonormalizes
   the kept bone rest transforms.
 - `--mode helpers`: keeps deformation-relevant `SKEL_*`, `MH_*`, `RB_*`, and
-  `FB_*` bones plus actively skinned elbow/knee volume-helper `GM_*` bones
-  (`_Elbow` / `_Knee`), stripping static `BM_*` / other `GM_*` morph layers and
-  zero-weight gameplay/camera/holster clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`,
-  etc.) (max 8 influences/vertex).
+  `FB_*` bones plus actively skinned joint-volume `GM_*` helpers across elbows,
+  knees, upper thighs, pelvis, and shoulders (`_Elbow`, `_Knee`, `_Thigh01`,
+  `_ThighButt`, `_Pelvis`, `_Delt`, `_Armpit`, `_Trap`, `_UpperArm01`,
+  excluding `GM_CULL_*`), stripping static `BM_*` / other `GM_*` morph layers
+  and zero-weight gameplay/camera/holster clutter (`PH_*`, `OH_*`, `HH_*`,
+  `XH_*`, etc.) (max 8 influences/vertex).
+- `--mode clean`: keeps the full raw deformation/morph rig (`SKEL_*`, `BM_*`,
+  `GM_*`, `MH_*`, `RB_*`, `FB_*`, `SEC_*`, `EarRig_*`, `EarJaw_*`, `FACIAL_*`),
+  any actively skinned bone, and all required ancestor bones WITHOUT baking
+  body-shape offsets or collapsing `BM_*`/`GM_*`, stripping only zero-weight
+  gameplay/camera/holster/IK clutter.
 - `--mode both`: duplicates the raw native armature + meshes into two
   independent variants (`<Name>_Helpers` and `<Name>_Simple`) while keeping the
   original native armature untouched in the scene.
@@ -28,22 +35,23 @@ Options:
     <model.glb>           Optional path to a SixNG character GLB. If omitted
                           when run inside Blender, operates on the active or
                           selected SixNG armature already in the scene.
-    --mode <mode>         Target rig mode: `simple` (default), `helpers`, or
-                          `both` (creates both variants non-destructively).
+    --mode <mode>         Target rig mode: `simple` (default), `helpers`,
+                          `clean`, or `both` (creates Helpers + Simple copies
+                          non-destructively).
     --duplicate           Keep the original native armature untouched and
-                          simplify a deep copy (always implied by `--mode both`).
+                          process a deep copy (always implied by `--mode both`).
     --max-influences <N>  Override maximum bone weights per vertex (default: 4
-                          for `simple`, 8 for `helpers`).
-    --name <name>         Custom object name for the simplified armature (single
+                          for `simple`, 8 for `helpers`; unused by `clean`).
+    --name <name>         Custom object name for the resulting armature (single
                           mode only).
     --save <path>         Save the resulting Blender scene as a `.blend` file.
-    --export-glb <path>   Export simplified armature + meshes as `.glb` (for
+    --export-glb <path>   Export resulting armature + meshes as `.glb` (for
                           `--mode both`, writes `<stem>_helpers.glb` and
                           `<stem>_simple.glb`).
 
-Run from Blender's Scripting tab as well: either leave `ARGS` empty to simplify
-the selected SixNG armature in-place, or set `ARGS` below (e.g.
-`["--mode", "both"]`).
+Run from Blender's Scripting tab as well: either leave `ARGS` empty to open the
+`SixNG` 3D View sidebar panel (N -> SixNG -> Simplify Armature), or set `ARGS`
+below (e.g. `["--mode", "helpers"]` or `["--mode", "clean"]`).
 """
 
 from __future__ import annotations
@@ -78,19 +86,21 @@ TOE_OVERRIDES: dict[str, str] = {
     "SKEL_R_Toe20": "SKEL_R_Toe0",
 }
 
-VALID_MODES: frozenset[str] = frozenset({"simple", "helpers", "both"})
+VALID_MODES: frozenset[str] = frozenset({"simple", "helpers", "clean", "both"})
 
 
 def normalize_mode(raw: str) -> str:
-    """Normalize CLI/UI mode aliases to `simple`, `helpers`, or `both`."""
+    """Normalize CLI/UI mode aliases to `simple`, `helpers`, `clean`, or `both`."""
     low = raw.strip().lower()
     if low in ("simple", "skel", "humanoid"):
         return "simple"
     if low in ("helpers", "baked-helpers", "baked_helpers", "simple-helpers", "simple_helpers"):
         return "helpers"
+    if low in ("clean", "raw-clean", "raw_clean", "native-clean", "native_clean"):
+        return "clean"
     if low in ("both", "all"):
         return "both"
-    raise ValueError(f"unknown --mode {raw!r} (expected 'simple', 'helpers', or 'both')")
+    raise ValueError(f"unknown --mode {raw!r} (expected 'simple', 'helpers', 'clean', or 'both')")
 
 
 def parse_args(argv: list[str]) -> dict:
@@ -110,7 +120,7 @@ def parse_args(argv: list[str]) -> dict:
             try:
                 opts["mode"] = normalize_mode(next(it))
             except StopIteration:
-                raise SystemExit("--mode requires 'simple', 'helpers', or 'both'")
+                raise SystemExit("--mode requires 'simple', 'helpers', 'clean', or 'both'")
             except ValueError as exc:
                 raise SystemExit(str(exc))
         elif arg == "--duplicate":
@@ -154,15 +164,55 @@ def parse_args(argv: list[str]) -> dict:
 
 BAKED_HELPER_PREFIXES: tuple[str, ...] = ("SKEL_", "MH_", "RB_", "FB_")
 
+# Exact parity with `crates/sixng-core/src/outfit.rs::is_gm_joint_volume_bone`.
+GM_JOINT_VOLUME_TOKENS: tuple[str, ...] = (
+    "_Elbow",
+    "_Knee",
+    "_Thigh01",
+    "_ThighButt",
+    "_Pelvis",
+    "_Delt",
+    "_Armpit",
+    "_Trap",
+    "_UpperArm01",
+)
+
+# Exact parity with `crates/sixng-core/src/outfit.rs::RigMode::Clean`.
+CLEAN_KEEP_PREFIXES: tuple[str, ...] = (
+    "SKEL_",
+    "BM_",
+    "GM_",
+    "MH_",
+    "RB_",
+    "FB_",
+    "SEC_",
+    "EarRig_",
+    "EarJaw_",
+    "FACIAL_",
+)
+
 
 def is_simple_skel_bone(name: str) -> bool:
     """True for core humanoid `SKEL_*` bones kept by SixNG's `--rig simple`."""
     return name.startswith("SKEL_") and name not in SIMPLE_EXCLUDED_SKEL
 
 
+def is_gm_joint_volume_bone(name: str) -> bool:
+    """True for joint-volume `GM_*` bones kept by `--rig helpers` when actively skinned.
+
+    Covers elbows, knees, upper thighs, pelvis, and shoulders while always
+    excluding `GM_CULL_*` visibility-cull helpers.
+    """
+    return (
+        name.startswith("GM_")
+        and not name.startswith("GM_CULL_")
+        and any(tok in name for tok in GM_JOINT_VOLUME_TOKENS)
+    )
+
+
 def is_elbow_knee_gm_bone(name: str) -> bool:
-    """True for elbow/knee volume-helper `GM_*` bones kept when actively skinned."""
-    return name.startswith("GM_") and ("_Elbow" in name or "_Knee" in name)
+    """Backwards-compatible alias for `is_gm_joint_volume_bone`."""
+    return is_gm_joint_volume_bone(name)
 
 
 def is_baked_helper_bone(
@@ -173,22 +223,43 @@ def is_baked_helper_bone(
 
     Matches `crates/sixng-core/src/outfit.rs::RigMode::BakedHelpers`:
     - Keeps core & deformation helper prefixes: `SKEL_`, `MH_`, `RB_`, `FB_`.
-    - Keeps elbow/knee `GM_*` volume-preservation helpers (`_Elbow` / `_Knee`)
-      only when actively skinned (`active_bones` contains `name`, or when
-      `active_bones` is `None` in hierarchy-only checks).
+    - Keeps joint-volume `GM_*` helpers (`_Elbow`, `_Knee`, `_Thigh01`,
+      `_ThighButt`, `_Pelvis`, `_Delt`, `_Armpit`, `_Trap`, `_UpperArm01`,
+      excluding `GM_CULL_*`) only when actively skinned (`active_bones`
+      contains `name`, or when `active_bones` is `None` in hierarchy-only checks).
     - Drops static `BM_*` / other `GM_*` morph bones and gameplay/camera/holster
       clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`, `EO_*`, `IK_*`, etc.).
     """
     if name.startswith(BAKED_HELPER_PREFIXES):
         return True
-    if is_elbow_knee_gm_bone(name):
+    if is_gm_joint_volume_bone(name):
         return active_bones is None or name in active_bones
     return False
 
 
+def is_clean_deform_bone(
+    name: str,
+    active_bones: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """True for bones kept directly by SixNG's `--rig clean` (before ancestor closure).
+
+    Matches `crates/sixng-core/src/outfit.rs::RigMode::Clean`:
+    - Keeps all native deformation/morph skeleton prefixes (`SKEL_`, `BM_`,
+      `GM_`, `MH_`, `RB_`, `FB_`, `SEC_`, `EarRig_`, `EarJaw_`, `FACIAL_`).
+    - Keeps any actively skinned bone (`active_bones` contains `name`), such as
+      skinned accessories (`Watch_*`, `PH_Glasses*`, etc.).
+    - Strips zero-weight gameplay/camera/holster/IK clutter (`PH_*`, `OH_*`,
+      `HH_*`, `XH_*`, `EO_*`, `IK_*`, `LOC_*`, `GRP_*`, `Camera_*`, `Capsule_*`,
+      etc.) unless required as an ancestor of a kept bone.
+    """
+    if name.startswith(CLEAN_KEEP_PREFIXES):
+        return True
+    return active_bones is not None and name in active_bones
+
+
 def default_max_influences(mode: str) -> int:
-    """Default per-vertex bone limit matching SixNG (`4` for simple, `8` for helpers)."""
-    return 8 if mode == "helpers" else 4
+    """Default per-vertex bone limit matching SixNG (`4` for simple, `8` for helpers/clean)."""
+    return 8 if mode in ("helpers", "clean") else 4
 
 
 def build_collapse_map(
@@ -199,24 +270,40 @@ def build_collapse_map(
     """Compute kept bones, old->kept mapping, and reparented kept hierarchy.
 
     Returns `(kept_order, old_to_kept, kept_parents)` matching
-    `crates/sixng-core/src/outfit.rs::simplify_rig_with`.
+    `crates/sixng-core/src/outfit.rs::simplify_rig_with` / `RigMode::Clean`.
     Raises `ValueError` if no core humanoid `SKEL_*` bones exist.
     """
     norm_mode = normalize_mode(mode)
     if norm_mode == "both":
-        raise ValueError("build_collapse_map expects 'simple' or 'helpers', not 'both'")
+        raise ValueError("build_collapse_map expects 'simple', 'helpers', or 'clean', not 'both'")
     if not bone_parents or not any(is_simple_skel_bone(n) for n in bone_parents):
         raise ValueError("armature contains no core SKEL_* humanoid bones to simplify")
 
+    max_steps = len(bone_parents) + 1
+
     if norm_mode == "simple":
         kept_order = [n for n in bone_parents if is_simple_skel_bone(n)]
-    else:
+    elif norm_mode == "helpers":
         kept_order = [n for n in bone_parents if is_baked_helper_bone(n, active_bones)]
+    else:
+        kept_set_seed = {n for n in bone_parents if is_clean_deform_bone(n, active_bones)}
+        # Ancestor closure: keep every ancestor of every kept bone so native
+        # parent-child chains and bind poses remain 100% untouched.
+        kept_with_ancestors = set(kept_set_seed)
+        for name in list(kept_set_seed):
+            cur = bone_parents.get(name)
+            steps = 0
+            while cur is not None and cur not in kept_with_ancestors and steps < max_steps:
+                if cur in bone_parents:
+                    kept_with_ancestors.add(cur)
+                cur = bone_parents.get(cur)
+                steps += 1
+        kept_order = [n for n in bone_parents if n in kept_with_ancestors]
+
     if not kept_order:
         raise ValueError(f"no bones matched keep rule for mode={norm_mode!r}")
     kept_set = set(kept_order)
     root_kept = "SKEL_ROOT" if "SKEL_ROOT" in kept_set else kept_order[0]
-    max_steps = len(bone_parents) + 1
 
     old_to_kept: dict[str, str] = {}
     for name in bone_parents:
@@ -830,23 +917,82 @@ def _collect_skinned_bone_names(skinned_meshes: list) -> set[str]:
     return active
 
 
+def _prune_clutter_bones(
+    arm,
+    kept_order: list[str],
+    kept_parents: dict[str, str | None],
+    old_to_kept: dict[str, str],
+    bone_children: list,
+) -> tuple[int, int]:
+    """Remove only pruned clutter bones without baking or altering kept rest/pose transforms."""
+    import bpy
+
+    kept_set = set(kept_order)
+    orig_count = len(arm.data.bones)
+
+    reparent_children = []
+    for child in bone_children:
+        old_bone = child.parent_bone
+        if old_bone in old_to_kept and old_bone not in kept_set:
+            reparent_children.append((child, child.matrix_world.copy(), old_to_kept[old_bone]))
+
+    if bpy.context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    prev_hidden = arm.hide_viewport
+    arm.hide_viewport = False
+    bpy.ops.object.select_all(action="DESELECT")
+    arm.select_set(True)
+    bpy.context.view_layer.objects.active = arm
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm.data.edit_bones
+
+    # Reparent any kept bone whose parent was pruned (should be a no-op under ancestor closure).
+    for name in kept_order:
+        b = eb.get(name)
+        if b is None:
+            continue
+        p_name = kept_parents.get(name)
+        target_parent = eb.get(p_name) if p_name is not None else None
+        if b.parent != target_parent:
+            b.use_connect = False
+            b.parent = target_parent
+
+    for b in list(eb):
+        if b.name not in kept_set:
+            eb.remove(b)
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    for child, world_mat, new_bone in reparent_children:
+        child.parent = arm
+        child.parent_type = "BONE"
+        child.parent_bone = new_bone
+        bpy.context.view_layer.update()
+        child.matrix_world = world_mat
+
+    arm.hide_viewport = prev_hidden
+    bpy.context.view_layer.update()
+    return orig_count, len(arm.data.bones)
+
+
 def simplify_armature_in_place(
     arm,
     *,
     mode: str = "simple",
     max_influences: int | None = None,
 ) -> dict:
-    """Simplify `arm` and all meshes bound to it in-place for `mode` (`simple` or `helpers`)."""
+    """Simplify or clean `arm` and all meshes bound to it in-place (`simple`, `helpers`, or `clean`)."""
     import bpy
 
     norm_mode = normalize_mode(mode)
     if norm_mode == "both":
-        raise ValueError("simplify_armature_in_place expects 'simple' or 'helpers'")
+        raise ValueError("simplify_armature_in_place expects 'simple', 'helpers', or 'clean'")
     limit = max_influences if max_influences is not None else default_max_influences(norm_mode)
 
     bpy.context.view_layer.update()
     skinned_meshes, bone_children = _collect_bound_objects(arm)
-    active_bones = _collect_skinned_bone_names(skinned_meshes) if norm_mode == "helpers" else None
+    active_bones = _collect_skinned_bone_names(skinned_meshes) if norm_mode in ("helpers", "clean") else None
     bone_parents = {b.name: (b.parent.name if b.parent is not None else None) for b in arm.data.bones}
     kept_order, old_to_kept, kept_parents = build_collapse_map(
         bone_parents,
@@ -856,31 +1002,48 @@ def simplify_armature_in_place(
     kept_set = set(kept_order)
     root_kept = "SKEL_ROOT" if "SKEL_ROOT" in kept_set else kept_order[0]
 
-    skin_mats, any_delta = _compute_skin_deltas(arm)
-
     total_verts = 0
     total_removed_vgs = 0
-    for mesh_obj in skinned_meshes:
-        nv, rg = _bake_mesh_geometry_and_fold_weights(
-            mesh_obj,
+    if norm_mode == "clean":
+        # Non-baking prune: preserve 100% of native geometry, shape keys, weights, and BM_/GM_ poses.
+        any_delta = False
+        for mesh_obj in skinned_meshes:
+            total_verts += len(mesh_obj.data.vertices)
+            for vg in list(mesh_obj.vertex_groups):
+                if vg.name in old_to_kept and vg.name not in kept_set:
+                    mesh_obj.vertex_groups.remove(vg)
+                    total_removed_vgs += 1
+        orig_bones, kept_bones = _prune_clutter_bones(
             arm,
-            skin_mats,
-            any_delta,
+            kept_order,
+            kept_parents,
             old_to_kept,
-            kept_set,
-            root_kept,
-            limit,
+            bone_children,
         )
-        total_verts += nv
-        total_removed_vgs += rg
+    else:
+        skin_mats, any_delta = _compute_skin_deltas(arm)
 
-    orig_bones, kept_bones = _rebuild_armature_bones(
-        arm,
-        kept_order,
-        kept_parents,
-        old_to_kept,
-        bone_children,
-    )
+        for mesh_obj in skinned_meshes:
+            nv, rg = _bake_mesh_geometry_and_fold_weights(
+                mesh_obj,
+                arm,
+                skin_mats,
+                any_delta,
+                old_to_kept,
+                kept_set,
+                root_kept,
+                limit,
+            )
+            total_verts += nv
+            total_removed_vgs += rg
+
+        orig_bones, kept_bones = _rebuild_armature_bones(
+            arm,
+            kept_order,
+            kept_parents,
+            old_to_kept,
+            bone_children,
+        )
 
     report = {
         "armature": arm.name,
@@ -962,7 +1125,7 @@ def simplify_armature(
     else:
         target_arm = src_arm
         if duplicate:
-            suffix = "Helpers" if norm_mode == "helpers" else "Simple"
+            suffix = {"helpers": "Helpers", "clean": "Clean"}.get(norm_mode, "Simple")
             target_arm = _duplicate_character(src_arm, suffix, custom_name=name)
         elif name:
             target_arm.name = name
@@ -1020,7 +1183,16 @@ def _define_ui_classes():
             "mode": EnumProperty(
                 name="Mode",
                 items=[
-                    ("helpers", "Helpers", "Keep SKEL/MH/RB/FB + active elbow/knee GM helpers (max 8 weights)"),
+                    (
+                        "helpers",
+                        "Helpers",
+                        "Keep SKEL/MH/RB/FB + active elbow/knee/thigh/pelvis/shoulder GM helpers (max 8 weights)",
+                    ),
+                    (
+                        "clean",
+                        "Clean (no clutter)",
+                        "Keep full native deform/morph rig without baking; strip zero-weight gameplay/camera/holster clutter",
+                    ),
                     ("simple", "Simple", "Keep ~68 core humanoid SKEL bones (max 4 weights)"),
                     ("both", "Both", "Create both Helpers and Simple copies non-destructively"),
                 ],
@@ -1078,7 +1250,8 @@ def _define_ui_classes():
             layout.prop(p, "mode")
             if p.mode != "both":
                 layout.prop(p, "duplicate")
-            layout.prop(p, "max_influences")
+            if p.mode != "clean":
+                layout.prop(p, "max_influences")
             layout.separator()
             layout.operator("sixng.simplify_armature", icon="ARMATURE_DATA")
 
