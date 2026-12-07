@@ -60,7 +60,7 @@ const VERSION: u32 = 2;
 /// Bake algorithm version mixed into [`fingerprint`] so changes to compositing
 /// math refresh baked `*_skinov_<fp>.png` caches without rebuilding
 /// `<work>/index/skin_overlays.json` when the JSON schema is unchanged.
-const BAKE_VERSION: u32 = 4;
+const BAKE_VERSION: u32 = 5;
 
 fn one_f32() -> f32 {
     1.0
@@ -787,63 +787,100 @@ pub fn bake_rgba_with(
     let _high_res_guard = crate::export::high_res_bake_guard(w as u32, h as u32);
 
     // Rasterize UV0 triangles once to build a `(uv2, foot)` map per UV0 texel
-    // + 4px gutter dilation into uncovered seam margins (same strategy as
+    // + BFS gutter dilation into uncovered seam margins (same strategy as
     // fabric/hairtone; `foot` = UV2 distance covered by one output texel for
     // hardware-matching trilinear mip selection).
+    // On `Space::BodyUpper` (UV1 base vs UV2 overlay), un-split waistline-cull
+    // strips share `uv_base ≈ uv2` and overlap the forearms in UV1; when the
+    // mesh maps distinct UV spaces (`uv0 != uv2`), rasterize un-split triangles
+    // first so normal forearm/torso triangles always win.
     let mut uv2_map: Vec<Option<[f32; 2]>> = vec![None; w * h];
     let mut foot_map: Vec<f32> = vec![0.0; w * h];
     let mut uv0_occupied = vec![false; w * h];
-    for tri in indices.chunks_exact(3) {
+    let mut from_unsplit = vec![false; w * h];
+    let has_distinct_uv = indices.chunks_exact(3).any(|tri| {
         let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        if v.iter().any(|&i| i >= uv0.len()) {
-            continue;
-        }
-        let a = v.map(|i| [uv0[i][0] * w as f32, uv0[i][1] * h as f32]);
-        let b = v.map(|i| uv2[i]);
-        let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
-        if area.abs() < 1e-6 || !area.is_finite() {
-            continue;
-        }
-        let d = |k: usize| {
-            let (e1, e2) = (b[1][k] - b[0][k], b[2][k] - b[0][k]);
-            [
-                (e1 * (a[2][1] - a[0][1]) - e2 * (a[1][1] - a[0][1])) / area,
-                (e2 * (a[1][0] - a[0][0]) - e1 * (a[2][0] - a[0][0])) / area,
-            ]
-        };
-        let (du, dv) = (d(0), d(1));
-        let tri_foot = (du[0] * du[0] + dv[0] * dv[0]).sqrt().max((du[1] * du[1] + dv[1] * dv[1]).sqrt());
-        let tri_foot = if tri_foot.is_finite() { tri_foot } else { 0.0 };
-        let lo = |c: usize| a.iter().map(|p| p[c]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-        let hi = |c: usize, n: usize| (a.iter().map(|p| p[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n.saturating_sub(1));
-        for py in lo(1)..=hi(1, h) {
-            for pxx in lo(0)..=hi(0, w) {
-                let p = [pxx as f32 + 0.5, py as f32 + 0.5];
-                let e = |i: usize, j: usize| ((a[j][0] - a[i][0]) * (p[1] - a[i][1]) - (a[j][1] - a[i][1]) * (p[0] - a[i][0])) / area;
-                let bw = [e(1, 2), e(2, 0), e(0, 1)];
-                if bw.iter().any(|&x| x < -0.02) {
-                    continue;
-                }
-                let o = py * w + pxx;
-                uv0_occupied[o] = true;
-                if uv2_map[o].is_none() || bw.iter().all(|&x| x >= 0.0) {
-                    uv2_map[o] = Some([
-                        bw[0] * b[0][0] + bw[1] * b[1][0] + bw[2] * b[2][0],
-                        bw[0] * b[0][1] + bw[1] * b[1][1] + bw[2] * b[2][1],
-                    ]);
-                    foot_map[o] = tri_foot;
+        v.iter().all(|&i| i < uv0.len())
+            && v.iter().any(|&i| (uv2[i][0] - uv0[i][0]).abs() > 0.05 || (uv2[i][1] - uv0[i][1]).abs() > 0.05)
+    });
+    let is_unsplit = |v: [usize; 3]| -> bool {
+        has_distinct_uv
+            && v.iter().all(|&i| (uv2[i][0] - uv0[i][0]).abs() < 0.025 && (uv2[i][1] - uv0[i][1]).abs() < 0.025)
+    };
+    for want_unsplit in [true, false] {
+        for tri in indices.chunks_exact(3) {
+            let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            if v.iter().any(|&i| i >= uv0.len()) || is_unsplit(v) != want_unsplit {
+                continue;
+            }
+            let a = v.map(|i| [uv0[i][0] * w as f32, uv0[i][1] * h as f32]);
+            let b = v.map(|i| uv2[i]);
+            let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
+            if area.abs() < 1e-6 || !area.is_finite() {
+                continue;
+            }
+            let d = |k: usize| {
+                let (e1, e2) = (b[1][k] - b[0][k], b[2][k] - b[0][k]);
+                [
+                    (e1 * (a[2][1] - a[0][1]) - e2 * (a[1][1] - a[0][1])) / area,
+                    (e2 * (a[1][0] - a[0][0]) - e1 * (a[2][0] - a[0][0])) / area,
+                ]
+            };
+            let (du, dv) = (d(0), d(1));
+            let tri_foot = (du[0] * du[0] + dv[0] * dv[0]).sqrt().max((du[1] * du[1] + dv[1] * dv[1]).sqrt());
+            let tri_foot = if tri_foot.is_finite() { tri_foot } else { 0.0 };
+            let lo = |c: usize| a.iter().map(|p| p[c]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let hi = |c: usize, n: usize| (a.iter().map(|p| p[c]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n.saturating_sub(1));
+            for py in lo(1)..=hi(1, h) {
+                for pxx in lo(0)..=hi(0, w) {
+                    let p = [pxx as f32 + 0.5, py as f32 + 0.5];
+                    let e = |i: usize, j: usize| ((a[j][0] - a[i][0]) * (p[1] - a[i][1]) - (a[j][1] - a[i][1]) * (p[0] - a[i][0])) / area;
+                    let bw = [e(1, 2), e(2, 0), e(0, 1)];
+                    if bw.iter().any(|&x| x < -0.02) {
+                        continue;
+                    }
+                    let o = py * w + pxx;
+                    uv0_occupied[o] = true;
+                    if uv2_map[o].is_none() || (!want_unsplit && from_unsplit[o]) || bw.iter().all(|&x| x >= 0.0) {
+                        uv2_map[o] = Some([
+                            bw[0] * b[0][0] + bw[1] * b[1][0] + bw[2] * b[2][0],
+                            bw[0] * b[0][1] + bw[1] * b[1][1] + bw[2] * b[2][1],
+                        ]);
+                        foot_map[o] = tri_foot;
+                        from_unsplit[o] = want_unsplit;
+                    }
                 }
             }
         }
     }
 
-    // Dilate uv2_map & foot_map up to 4 pixels into uncovered UV0 seam gutters.
-    let mut frontier: Vec<usize> = (0..w * h).filter(|&i| uv2_map[i].is_some()).collect();
-    if frontier.is_empty() {
+    // Dilate uv2_map & foot_map up to 16 pixels (32 at 4K/8K) into uncovered
+    // UV seam gutters so narrow inter-island margins and lower mip levels
+    // never bleed un-overlaid skin across UV borders.
+    let mut filled = uv0_occupied;
+    let mut any_covered = false;
+    let mut frontier: Vec<usize> = Vec::new();
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let o = row + x;
+            if !filled[o] {
+                continue;
+            }
+            any_covered = true;
+            let touches_empty = (x > 0 && !filled[o - 1])
+                || (x + 1 < w && !filled[o + 1])
+                || (y > 0 && !filled[o - w])
+                || (y + 1 < h && !filled[o + w]);
+            if touches_empty {
+                frontier.push(o);
+            }
+        }
+    }
+    if !any_covered {
         return 0;
     }
-    let mut filled = uv0_occupied;
-    let gutter_iters = (4 * (w.max(h) / 2048).max(1)).min(16);
+    let gutter_iters = (16 * (w.max(h) / 2048).max(1)).min(32);
     for _ in 0..gutter_iters {
         let mut next = Vec::new();
         for o in frontier {
@@ -1820,5 +1857,106 @@ mod tests {
         let rs: Vec<u8> = px.chunks_exact(4).map(|p| p[0]).collect();
         let spread = rs.iter().copied().max().unwrap() - rs.iter().copied().min().unwrap();
         assert!(spread <= 4, "expected smooth mip-filtered result, got R spread={spread} ({rs:?})");
+    }
+
+    #[test]
+    fn bake_gutter_dilation_fills_wide_inter_island_seam_margin() {
+        // 32x32 canvas with a single covered strip at y in [0, 8) (v in [0, 0.25))
+        // leaving an uncovered seam margin at y in [8, 24). With 16px BFS gutter
+        // dilation, rows up to y = 23 must receive the overlay tint instead of
+        // stopping at 4px (y = 11).
+        let (w, h) = (32, 32);
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.25], [0.0, 0.25]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let layer = OverlayLayer {
+            mode: 8,
+            slot: 10,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 0,
+            tile: 0,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 0.0,
+            use_gradient: false,
+            tint: 0xff20_4060,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.1,
+            bright_range: 0.55,
+            use_threshold: false,
+        };
+        let mut px = vec![200, 170, 150, 255].repeat(w * h);
+        assert_eq!(bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, |_| None), 1);
+        // 8 pixels outside the island (y = 15, x = 16) must be dilated and tinted (was untouched at 4px).
+        let o_mid = (15 * w + 16) * 4;
+        assert!(px[o_mid] < 120, "expected gutter at y=15 to be tinted, got {:?}", &px[o_mid..o_mid + 4]);
+        // Far outside the 16px dilation reach (y = 30, x = 16) stays untouched.
+        let o_far = (30 * w + 16) * 4;
+        assert_eq!(px[o_far], 200);
+    }
+
+    #[test]
+    fn bake_prioritizes_distinct_uv2_forearm_over_later_unsplit_waist_tri() {
+        // Forearm tri occupies UV1 [0.5..0.8, 0.0..0.25] mapping to UV2 bottom half (v2 in [0.75..1.0], mask=255).
+        // Un-split waist tri appears LATER in the exact same UV1 region with UV2 == UV1 (v2 in [0.0..0.25], mask=0).
+        // Forearm must win so waist does not punch a pale ghost across the forearm.
+        let (w, h) = (32, 32);
+        let uv_base = [
+            [0.5, 0.0], [0.8, 0.0], [0.8, 0.25], // forearm
+            [0.5, 0.0], [0.8, 0.0], [0.8, 0.25], // un-split waist overlapping same UV1
+        ];
+        let uv2 = [
+            [0.5, 0.75], [0.8, 0.75], [0.8, 1.0], // forearm UV2 -> bottom half (mask = 255)
+            [0.5, 0.0], [0.8, 0.0], [0.8, 0.25],  // un-split waist UV2 == UV1 -> top half (mask = 0)
+        ];
+        let idx = [0, 1, 2, 3, 4, 5];
+        let mut mask_px = vec![0u8; 8 * 8 * 4];
+        for y in 4..8 {
+            for x in 0..8 {
+                let o = (y * 8 + x) * 4;
+                mask_px[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let layer = OverlayLayer {
+            mode: 8,
+            slot: 10,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 0,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 0.0,
+            use_gradient: false,
+            tint: 0xff20_4060,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.1,
+            bright_range: 0.55,
+            use_threshold: false,
+        };
+        let mut px = vec![200, 170, 150, 255].repeat(w * h);
+        let load = |hash: u64| (hash == 1).then(|| Tex { w: 8, h: 8, px: mask_px.clone() });
+        assert_eq!(bake_rgba_with(&mut px, None, w, h, true, &uv_base, &uv2, &idx, &[layer], DEFAULT_CHROMOPHORE, None, load), 1);
+        // Inside the overlapping forearm/waist triangle (x = 22, y = 2): must use forearm's UV2 (mask = 255, tinted).
+        let o = (2 * w + 22) * 4;
+        assert!(px[o] < 120, "forearm UV2 must win over later un-split waist tri, got {:?}", &px[o..o + 4]);
     }
 }

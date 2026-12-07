@@ -145,7 +145,7 @@ pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4
 
 const VERSION: u32 = 9;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 18;
+pub const BAKE_RULE: u32 = 19;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -523,29 +523,47 @@ pub fn uv_layout_to(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]], out_w: u32
         })
         .collect();
     let mut covered = vec![false; w * h];
-    for t in tris {
-        let p: [[f32; 2]; 3] = std::array::from_fn(|k| [t[k].1[0] * w as f32, t[k].1[1] * h as f32]);
-        let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
-        if d.abs() < 1e-12 {
-            continue;
-        }
-        let x0 = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-        let x1 = (p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(w);
-        let y0 = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-        let y1 = (p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(h);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let b1 = ((px - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (py - p[0][1])) / d;
-                let b2 = ((p[1][0] - p[0][0]) * (py - p[0][1]) - (px - p[0][0]) * (p[1][1] - p[0][1])) / d;
-                let b0 = 1.0 - b1 - b2;
-                // texel centres inside the triangle
-                if b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4 {
-                    continue;
+    // On `Space::BodyUpper` (`k == 2`), un-split waistline-cull strips share
+    // `u1 ≈ u0` and overlap the split-mapped (`u1 ≈ u0/2` or `0.5 + u0/2`)
+    // forearm islands in `UV1`. Rasterize un-split waist triangles first so
+    // split-mapped arm and torso triangles always win regardless of index order.
+    let is_unsplit_waist = |t: &[([f32; 2], [f32; 2]); 3]| -> bool {
+        k == 2
+            && t.iter().all(|&(a, b)| (b[0] - a[0]).abs() < 0.025)
+            && t.iter().any(|&(a, b)| {
+                let err_lo = (b[0] - a[0] * 0.5).abs();
+                let err_hi = (b[0] - (0.5 + a[0] * 0.5)).abs();
+                err_lo.min(err_hi) > 0.025
+            })
+    };
+    for want_unsplit in [true, false] {
+        for t in tris {
+            if is_unsplit_waist(t) != want_unsplit {
+                continue;
+            }
+            let p: [[f32; 2]; 3] = std::array::from_fn(|c| [t[c].1[0] * w as f32, t[c].1[1] * h as f32]);
+            let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+            if d.abs() < 1e-12 {
+                continue;
+            }
+            let x0 = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let x1 = (p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(w);
+            let y0 = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let y1 = (p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(h);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let b1 = ((px - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (py - p[0][1])) / d;
+                    let b2 = ((p[1][0] - p[0][0]) * (py - p[0][1]) - (px - p[0][0]) * (p[1][1] - p[0][1])) / d;
+                    let b0 = 1.0 - b1 - b2;
+                    // texel centres inside the triangle
+                    if b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4 {
+                        continue;
+                    }
+                    let a = [t[0].0, t[1].0, t[2].0];
+                    uv0[y * w + x] = [b0 * a[0][0] + b1 * a[1][0] + b2 * a[2][0], b0 * a[0][1] + b1 * a[1][1] + b2 * a[2][1]];
+                    covered[y * w + x] = true;
                 }
-                let a = [t[0].0, t[1].0, t[2].0];
-                uv0[y * w + x] = [b0 * a[0][0] + b1 * a[1][0] + b2 * a[2][0], b0 * a[0][1] + b1 * a[1][1] + b2 * a[2][1]];
-                covered[y * w + x] = true;
             }
         }
     }
@@ -2741,5 +2759,44 @@ mod tests {
         // Leftmost quarter samples left half of base (reddish); next quarter samples right half (bluish).
         assert!(out.rgba[0] > out.rgba[2], "left={:?}", &out.rgba[0..4]);
         assert!(out.rgba[6 * 4 + 2] > out.rgba[6 * 4], "right={:?}", &out.rgba[6 * 4..6 * 4 + 4]);
+    }
+
+    #[test]
+    fn uv_layout_to_prioritizes_split_mapped_arms_over_unsplit_waist_strip() {
+        // Base 4x4 texture: left half (u0 < 0.5) is bright forearm skin (200, 160, 150);
+        // right half (u0 >= 0.5) is dark reddish waist skin (120, 60, 50).
+        let mut base_px = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let o = (y * 4 + x) * 4;
+                if x < 2 {
+                    base_px[o..o + 4].copy_from_slice(&[200, 160, 150, 255]);
+                } else {
+                    base_px[o..o + 4].copy_from_slice(&[120, 60, 50, 255]);
+                }
+            }
+        }
+        let base = Image { w: 4, h: 4, rgba: base_px, srgb: true };
+        // Right-forearm triangle (split-mapped: u0 in [0.1, 0.4] -> u1 = 0.5 + u0/2 in [0.55, 0.70])
+        let arm_tri = [
+            ([0.10, 0.0], [0.55, 0.0]),
+            ([0.40, 0.0], [0.70, 0.0]),
+            ([0.40, 0.5], [0.70, 0.5]),
+        ];
+        // Un-split waistline-cull triangle appearing LATER in index order, overlapping the exact same UV1 region
+        // with u1 == u0 in [0.55, 0.70] (which samples the dark reddish right half of base).
+        let waist_tri = [
+            ([0.55, 0.0], [0.55, 0.0]),
+            ([0.70, 0.0], [0.70, 0.0]),
+            ([0.70, 0.5], [0.70, 0.5]),
+        ];
+        let out = uv_layout_to(&base, &[arm_tri, waist_tri], 32, 16, 2);
+        // Sample inside the overlapping region (u1 = 0.65 -> x = 20, v1 = 0.1 -> y = 1).
+        let o = (1 * 32 + 20) * 4;
+        assert!(
+            out.rgba[o] >= 190 && out.rgba[o + 1] >= 150,
+            "split-mapped forearm must win over later un-split waist tri, got {:?}",
+            &out.rgba[o..o + 4]
+        );
     }
 }

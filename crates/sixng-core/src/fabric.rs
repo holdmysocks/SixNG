@@ -757,6 +757,347 @@ pub struct Baked {
     pub main: Option<usize>,
 }
 
+/// Direct repeating tile texture for a single-sub `ped_standard_muv_cutout*`
+/// material whose `UV0` triangles stack/overlap with conflicting `UV1`
+/// coordinates (e.g. multi-card frayed denim hems). Bound to `TEXCOORD_1`
+/// pre-transformed by [`transform_tile_uv`] so stacked cards sample their own
+/// exact repeating cutout alpha without overwriting each other in `UV0`.
+pub struct CutoutTile {
+    pub w: u32,
+    pub h: u32,
+    /// RGBA8 sRGB repeating tile with cutout alpha (`tilematerialmap.A` + optional `hard_alpha`).
+    pub px: Vec<u8>,
+    /// Optional 4×4 uniform glTF 2.0 `metallicRoughnessTexture` (linear `G = roughness, B = metallic`).
+    pub mr_px: Option<(u32, u32, Vec<u8>)>,
+    /// `tilescale` applied to `TEXCOORD_1` before rotation.
+    pub scale: f32,
+    /// `(sin(tilerotation), cos(tilerotation))` matching `Fabric::colour_sets` / `Fabric::cover`.
+    pub rot: (f32, f32),
+    /// Single sub-material index (`0..8`) baked into this tile.
+    pub sub: usize,
+}
+
+/// Transform a garment `TEXCOORD_1` coordinate into repeating tile UV space
+/// matching `ped_standard_muv`'s `rot(uv * scale)`.
+pub fn transform_tile_uv(uv: [f32; 2], scale: f32, rot: (f32, f32)) -> [f32; 2] {
+    let p = [uv[0] * scale, uv[1] * scale];
+    [p[0] * rot.1 - p[1] * rot.0, p[0] * rot.0 + p[1] * rot.1]
+}
+
+/// Detect whether `tris` stack/overlap heavily in `UV0` with conflicting
+/// wrapped `UV1 * scale` tile coordinates (at least 16 cells and `>= 10%` of
+/// covered `256×256` UV0 cells), which would corrupt a `UV1 -> UV0` fabric bake.
+pub fn has_conflicting_uv0_overlap(tris: &[Tri], scale: f32) -> bool {
+    const G: usize = 256;
+    if tris.is_empty() || !scale.is_finite() || scale.abs() <= 1e-4 {
+        return false;
+    }
+    let mut seen: Vec<Option<[f32; 2]>> = vec![None; G * G];
+    let mut conflict = vec![false; G * G];
+    let mut covered = 0usize;
+    let mut conflicts = 0usize;
+    let multi_tri = tris.len() > 16;
+    for t in tris {
+        let du0 = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
+            - t.uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+        let dv0 = t.uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max)
+            - t.uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+        if (t.mixed_sub && (du0 > 0.25 || dv0 > 0.25)) || (multi_tri && du0 > 0.30 && dv0 > 0.30) {
+            continue;
+        }
+        let p = t.uv0.map(|q| [q[0] * G as f32, q[1] * G as f32]);
+        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if area.abs() < 1e-6 || !area.is_finite() {
+            continue;
+        }
+        let x0 = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor() as i64;
+        let x1 = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil() as i64;
+        let y0 = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor() as i64;
+        let y1 = p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil() as i64;
+        if (x1 - x0) > 4 * G as i64 || (y1 - y0) > 4 * G as i64 {
+            continue;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let q = [x as f32 + 0.5, y as f32 + 0.5];
+                let b1 = ((q[0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (q[1] - p[0][1])) / area;
+                let b2 = ((p[1][0] - p[0][0]) * (q[1] - p[0][1]) - (q[0] - p[0][0]) * (p[1][1] - p[0][1])) / area;
+                if b1 < 0.0 || b2 < 0.0 || b1 + b2 > 1.0 {
+                    continue;
+                }
+                let k = (y.rem_euclid(G as i64) * G as i64 + x.rem_euclid(G as i64)) as usize;
+                let uv1 = [0, 1].map(|i| t.uv1[0][i] + (t.uv1[1][i] - t.uv1[0][i]) * b1 + (t.uv1[2][i] - t.uv1[0][i]) * b2);
+                let tu = uv1[0] * scale;
+                let tv = uv1[1] * scale;
+                match seen[k] {
+                    None => {
+                        seen[k] = Some([tu, tv]);
+                        covered += 1;
+                    }
+                    Some([pu, pv]) if !conflict[k] => {
+                        let du = (tu - pu).rem_euclid(1.0);
+                        let du = du.min(1.0 - du);
+                        let dv = (tv - pv).rem_euclid(1.0);
+                        let dv = dv.min(1.0 - dv);
+                        if du > 0.15 || dv > 0.15 {
+                            conflict[k] = true;
+                            conflicts += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    conflicts >= 16 && conflicts * 10 >= covered
+}
+
+impl Fabric {
+    /// Bake a direct repeating tile (`CutoutTile`) for a single-sub
+    /// `ped_standard_muv_cutout*` primitive whose cutout alpha comes from
+    /// `tilematerialmap.A` (not `speculartex.A`) and whose `UV0` triangles
+    /// collide heavily with conflicting `UV1` coordinates. Returns `None` when
+    /// the standard `UV0` fabric bake should be used instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake_cutout_tile(
+        &self,
+        tris: &[Tri],
+        spec: Option<(u32, u32, &[u8])>,
+        spec2: Option<(u32, u32, &[u8])>,
+        ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
+        bake_mr: bool,
+    ) -> Option<CutoutTile> {
+        const G: usize = 256;
+        if tris.is_empty() || !tris.iter().all(|t| t.cutout) {
+            return None;
+        }
+        let s = (tris[0].sub & 7) as usize;
+        if !tris.iter().all(|t| !t.mixed_sub && (t.sub & 7) as usize == s) {
+            return None;
+        }
+        let sub = self.subs.get(s).filter(|sr| sr.stops.is_some())?;
+        if !sub.scale.is_finite() || sub.scale.abs() <= 1e-4 {
+            return None;
+        }
+        let cover = sub.cover.as_ref()?;
+        if !cover.mips[0].2.iter().any(|&a| a < 128) {
+            return None;
+        }
+        if !has_conflicting_uv0_overlap(tris, sub.scale) {
+            return None;
+        }
+        // Rasterize covered UV0 cells at 256×256 to verify single-sub `ids`,
+        // opaque `speculartex.A`, mean `speculartex` / `speculartex2.G`, and
+        // mean `UV1` (for low-frequency wash/pattern layers on stacked fringe cards).
+        let mut cov = vec![false; G * G];
+        let mut cov_count = 0usize;
+        let mut uv1_sum = [0.0f64; 2];
+        let mut uv1_cnt = 0usize;
+        let multi_tri = tris.len() > 16;
+        for t in tris {
+            let du0 = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
+                - t.uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+            let dv0 = t.uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max)
+                - t.uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+            if multi_tri && du0 > 0.30 && dv0 > 0.30 {
+                continue;
+            }
+            for q in t.uv1 {
+                uv1_sum[0] += q[0] as f64;
+                uv1_sum[1] += q[1] as f64;
+                uv1_cnt += 1;
+            }
+            let p = t.uv0.map(|q| [q[0] * G as f32, q[1] * G as f32]);
+            let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+            if area.abs() < 1e-6 || !area.is_finite() {
+                continue;
+            }
+            let x0 = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor() as i64;
+            let x1 = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil() as i64;
+            let y0 = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor() as i64;
+            let y1 = p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil() as i64;
+            if (x1 - x0) > 4 * G as i64 || (y1 - y0) > 4 * G as i64 {
+                continue;
+            }
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let q = [x as f32 + 0.5, y as f32 + 0.5];
+                    let b1 = ((q[0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (q[1] - p[0][1])) / area;
+                    let b2 = ((p[1][0] - p[0][0]) * (q[1] - p[0][1]) - (q[0] - p[0][0]) * (p[1][1] - p[0][1])) / area;
+                    if b1 < 0.0 || b2 < 0.0 || b1 + b2 > 1.0 {
+                        continue;
+                    }
+                    let k = (y.rem_euclid(G as i64) * G as i64 + x.rem_euclid(G as i64)) as usize;
+                    if !cov[k] {
+                        cov[k] = true;
+                        cov_count += 1;
+                    }
+                }
+            }
+        }
+        if cov_count == 0 {
+            return None;
+        }
+        let mean_uv1 = if uv1_cnt > 0 {
+            [(uv1_sum[0] / uv1_cnt as f64) as f32, (uv1_sum[1] / uv1_cnt as f64) as f32]
+        } else {
+            [0.5, 0.5]
+        };
+        if !tris[0].per_vertex {
+            if let Some(id_map) = ids(G as u32, G as u32) {
+                if id_map.len() >= G * G {
+                    let matching = (0..G * G).filter(|&k| cov[k] && id_map[k] as usize == s).count();
+                    if matching * 20 < cov_count * 19 {
+                        return None;
+                    }
+                }
+            }
+        }
+        let spec = spec.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
+        let mean_spec_rgb = if let Some((spw, sph, spx)) = spec {
+            let mut sum = [0.0f64; 3];
+            let mut cut_cells = 0usize;
+            for k in 0..G * G {
+                if !cov[k] {
+                    continue;
+                }
+                let uf = ((k % G) as f32 + 0.5) / G as f32;
+                let vf = ((k / G) as f32 + 0.5) / G as f32;
+                let sp = sample_rgba_bilinear(spw, sph, spx, uf, vf);
+                if sp[3] < 0.5 {
+                    cut_cells += 1;
+                }
+                for ch in 0..3 {
+                    sum[ch] += sp[ch] as f64;
+                }
+            }
+            // If `speculartex.A` itself punches silhouette holes in UV0, keep the UV0 bake.
+            if cut_cells * 100 > cov_count {
+                return None;
+            }
+            let inv = 1.0 / cov_count as f64;
+            Some([(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32])
+        } else {
+            None
+        };
+        let spec2 = spec2.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
+        let mean_spec2_g = spec2.map(|(s2w, s2h, s2p)| {
+            let mut sum = 0.0f64;
+            for k in 0..G * G {
+                if !cov[k] {
+                    continue;
+                }
+                let uf = ((k % G) as f32 + 0.5) / G as f32;
+                let vf = ((k / G) as f32 + 0.5) / G as f32;
+                sum += sample_rgba_bilinear(s2w, s2h, s2p, uf, vf)[1] as f64;
+            }
+            (sum / cov_count as f64) as f32
+        });
+        let (cw, ch) = (cover.mips[0].0, cover.mips[0].1);
+        let (tw, th) = sub
+            .tile
+            .as_ref()
+            .map_or((cw, ch), |t| (cw.max(t.mips[0].0), ch.max(t.mips[0].1)));
+        if tw == 0 || th == 0 {
+            return None;
+        }
+        let stops = sub.stops.as_ref().unwrap();
+        let hard_alpha = tris[0].hard_alpha;
+        let want_b = mean_spec_rgb.is_some_and(|sp| self.albedo_var > 0.0 && sp[0] > 0.0);
+        let turn = |p: [f32; 2], (sn, cs): (f32, f32)| [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs];
+        let matches_tile_xform = |scale: [f32; 2], rot: (f32, f32)| {
+            (scale[0] - sub.scale).abs() < 1e-3
+                && (scale[1] - sub.scale).abs() < 1e-3
+                && (rot.0 - sub.rot.0).abs() < 1e-3
+                && (rot.1 - sub.rot.1).abs() < 1e-3
+        };
+        let eval_set = |base_stops: &[[f32; 3]; 3], base_alpha: f32, is_b: bool, g: f32, u: f32, v: f32| -> [f32; 3] {
+            let mut c = gradient(base_stops, g).map(|x| x * base_alpha + (1.0 - base_alpha) * g);
+            if let Some(pat) = &sub.pattern {
+                let rgba = if matches_tile_xform(pat.scale, pat.rot) {
+                    pat.map.level(0, u + pat.shift[0], v + pat.shift[1])
+                } else {
+                    let p = turn([mean_uv1[0] * pat.scale[0], mean_uv1[1] * pat.scale[1]], pat.rot);
+                    pat.map.sample(p[0] + pat.shift[0], p[1] + pat.shift[1], 0.0)
+                };
+                let tints = if is_b && pat.tints_b[0].is_some() { &pat.tints_b } else { &pat.tints };
+                let p_col = if let Some((st0, a0)) = tints[0] {
+                    let g_pat = overlay_scalar(g, rgba[1]);
+                    let k0 = gradient(&st0, g_pat);
+                    let mut pc = [0, 1, 2].map(|i| rgba[i] * (1.0 - a0) + k0[i] * a0);
+                    if let Some((st1, a1)) = tints[1] {
+                        let t1 = (a1 * rgba[0]).clamp(0.0, 1.0);
+                        let k1 = gradient(&st1, g_pat);
+                        pc = [0, 1, 2].map(|i| pc[i] + (k1[i] - pc[i]) * t1);
+                    }
+                    if let Some((st2, a2)) = tints[2] {
+                        let t2 = (a2 * rgba[2]).clamp(0.0, 1.0);
+                        let k2 = gradient(&st2, g_pat);
+                        pc = [0, 1, 2].map(|i| pc[i] + (k2[i] - pc[i]) * t2);
+                    }
+                    pc
+                } else {
+                    [0, 1, 2].map(|i| overlay_scalar(g, rgba[i]))
+                };
+                let w = (pat.opacity * rgba[3]).clamp(0.0, 1.0);
+                c = [0, 1, 2].map(|i| c[i] + (p_col[i] - c[i]) * w);
+            }
+            for l in &sub.layers {
+                let (l_stops, l_weight) = if is_b {
+                    match l.stops_b {
+                        Some((st, w)) => (st, w),
+                        None => continue,
+                    }
+                } else {
+                    if l.weight <= 0.0 {
+                        continue;
+                    }
+                    (l.stops, l.weight)
+                };
+                let m = if matches_tile_xform(l.scale, l.rot) {
+                    l.mask.level(0, u + l.shift[0], v + l.shift[1])
+                } else {
+                    let p = turn([mean_uv1[0] * l.scale[0], mean_uv1[1] * l.scale[1]], l.rot);
+                    l.mask.sample(p[0] + l.shift[0], p[1] + l.shift[1], 0.0)
+                };
+                let t = (if l.invert { 1.0 - m } else { m }) * l_weight;
+                let k = gradient(&l_stops, g);
+                c = [0, 1, 2].map(|i| c[i] + (k[i] - c[i]) * t);
+            }
+            c
+        };
+        let mut px = vec![0u8; (tw as usize) * (th as usize) * 4];
+        for y in 0..th as usize {
+            let v = (y as f32 + 0.5) / th as f32;
+            for x in 0..tw as usize {
+                let u = (x as f32 + 0.5) / tw as f32;
+                let g = sub.tile.as_ref().map_or(0.5, |t| t.level(0, u, v));
+                let ca = eval_set(stops, sub.alpha, false, g, u, v);
+                let cb = want_b
+                    .then(|| sub.stops_b.as_ref().map(|sb| eval_set(sb, sub.alpha_b, true, g, u, v)))
+                    .flatten();
+                let c = match mean_spec_rgb {
+                    Some(sp) => self.apply_specular(sub, ca, cb, sp),
+                    None => ca,
+                };
+                let a = apply_hard_alpha_blend(cover.level(0, u, v), hard_alpha);
+                let o = (y * tw as usize + x) * 4;
+                px[o] = (srgb(c[0]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[o + 1] = (srgb(c[1]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[o + 2] = (srgb(c[2]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[o + 3] = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+        let mr_px = bake_mr.then(|| {
+            let [r, m] = self.surface_mr(sub, [0.0, 0.0], 0.0, true, mean_spec2_g);
+            let rb = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let mb = (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            (4u32, 4u32, [255u8, rb, mb, 255u8].repeat(16))
+        });
+        Some(CutoutTile { w: tw, h: th, px, mr_px, scale: sub.scale, rot: sub.rot, sub: s })
+    }
+}
+
 /// Bake the fabric into a garment texture.
 ///
 /// When `spec` (`speculartex`, slot `c6f46e79`, RGBA8) is provided, its R/G/B
@@ -2020,5 +2361,88 @@ mod tests {
         let _g = crate::export::enter_bake_res(1024);
         let b_guard = bake(16, 16, &shade_16, None, None, &[tri], &fab, &|_, _| None, false, false).unwrap();
         assert_eq!((b_guard.w, b_guard.h), (1024, 1024));
+    }
+
+    #[test]
+    fn cutout_tile_handles_overlapping_uv0_fringe_cards_and_skips_non_overlapping_or_spec_cutouts() {
+        // 8x8 tile: top half opaque (255), bottom half transparent (0)
+        let mut cover_px = vec![0u8; 64];
+        for y in 0..4 {
+            for x in 0..8 {
+                cover_px[y * 8 + x] = 255;
+            }
+        }
+        let tile_px = vec![128u8; 64];
+        let rough_px = vec![180u8; 64];
+        let fab = Fabric {
+            subs: vec![Sub {
+                stops: Some([[0.05, 0.05, 0.05], [0.5, 0.5, 0.5], [0.9, 0.9, 0.9]]),
+                alpha: 1.0,
+                tile: Some(Arc::new(Tex::new(8, 8, tile_px))),
+                tile_rough: Some(Arc::new(Tex::new(8, 8, rough_px))),
+                cover: Some(Arc::new(Tex::new(8, 8, cover_px))),
+                scale: 100.0,
+                rot: (0.0, 1.0),
+                rough_mult: 1.0,
+                metallic: 0.0,
+                ..Default::default()
+            }],
+            albedo_var: 0.0,
+            curv_pivot_lin: 0.5,
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        // Two stacked fringe cards sharing the exact same UV0 quad with shifted UV1.
+        let card = |u1_off: f32| -> [Tri; 2] {
+            let mk = |uv0: [[f32; 2]; 3], uv1: [[f32; 2]; 3]| Tri {
+                uv0,
+                uv1,
+                sub: 0,
+                mixed_sub: false,
+                per_vertex: false,
+                glass: false,
+                cutout: true,
+                hard_alpha: 0.0,
+            };
+            [
+                mk([[0.1, 0.8], [0.9, 0.8], [0.9, 0.98]], [[u1_off, 0.0], [u1_off + 0.1, 0.0], [u1_off + 0.1, 0.01]]),
+                mk([[0.1, 0.8], [0.9, 0.98], [0.1, 0.98]], [[u1_off, 0.0], [u1_off + 0.1, 0.01], [u1_off, 0.01]]),
+            ]
+        };
+        let single_card = card(0.0);
+        // Single non-overlapping card stays on the standard UV0 bake path.
+        assert!(!has_conflicting_uv0_overlap(&single_card, 100.0));
+        assert!(fab.bake_cutout_tile(&single_card, None, None, &|_, _| None, true).is_none());
+
+        // Two overlapping cards with conflicting wrapped UV1*100 trigger direct tile bake.
+        let mut stacked = Vec::new();
+        stacked.extend_from_slice(&card(0.0));
+        stacked.extend_from_slice(&card(0.0045)); // +0.45 tile shift!
+        assert!(has_conflicting_uv0_overlap(&stacked, 100.0));
+        let opaque_spec = vec![42u8, 128, 120, 255].repeat(16 * 16);
+        let tile = fab
+            .bake_cutout_tile(&stacked, Some((16, 16, &opaque_spec)), None, &|_, _| None, true)
+            .expect("overlapping cutout cards should produce a repeating CutoutTile");
+        assert_eq!((tile.w, tile.h), (8, 8));
+        assert_eq!(tile.scale, 100.0);
+        assert_eq!(tile.rot, (0.0, 1.0));
+        assert_eq!(tile.sub, 0);
+        // Top half opaque, bottom half transparent
+        assert_eq!(tile.px[3], 255);
+        assert_eq!(tile.px[(6 * 8 + 4) * 4 + 3], 0);
+        assert!(tile.mr_px.is_some());
+
+        // If speculartex.A itself cuts silhouette holes in UV0, do NOT switch to UV1.
+        let mut holey_spec = opaque_spec.clone();
+        for p in holey_spec.chunks_exact_mut(4) {
+            p[3] = 0;
+        }
+        assert!(fab.bake_cutout_tile(&stacked, Some((16, 16, &holey_spec)), None, &|_, _| None, true).is_none());
+
+        // transform_tile_uv matches (uv * scale) rotated by (sin, cos).
+        let rot90 = (1.0f32, 0.0f32);
+        let t = transform_tile_uv([0.5, 0.25], 10.0, rot90);
+        assert!((t[0] - -2.5).abs() < 1e-5 && (t[1] - 5.0).abs() < 1e-5);
     }
 }

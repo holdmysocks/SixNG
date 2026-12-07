@@ -3374,7 +3374,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         .copied()
         .or(cloth_fallback.preset);
     if let Some(preset) = part_preset.filter(|&p| p != 0 && o.png) {
-        let baked = bake_fabric(
+        let (baked, tiled_uv1) = bake_fabric(
             a,
             &mut shader_tex,
             &info.shaders,
@@ -3390,6 +3390,13 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
             if p.material.is_some_and(|m| baked.contains(&m)) {
                 p.tint = None;
+            }
+            if let Some(&(_, scale, rot)) = p.material.and_then(|m| tiled_uv1.iter().find(|&&(si, _, _)| si == m)) {
+                if let Some(u1) = p.uvs.get_mut(1) {
+                    for uv in u1.iter_mut() {
+                        *uv = crate::fabric::transform_tile_uv(*uv, scale, rot);
+                    }
+                }
             }
         }
         for mm in mesh_meta.iter_mut() {
@@ -3764,8 +3771,9 @@ fn bake_fabric(
     warnings: &mut Vec<String>,
     triangles: &dyn Fn(usize) -> Vec<crate::fabric::Tri>,
     stitch_tris: &dyn Fn(usize) -> Vec<crate::fabric::StitchTri>,
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<(usize, f32, (f32, f32))>) {
     let mut done = Vec::new();
+    let mut tiled_uv1 = Vec::new();
     let bake_res = bake_res();
     let root = game_root(a);
     let Some(fab) = crate::fabric::fabric(&root, preset) else {
@@ -3774,7 +3782,7 @@ fn bake_fabric(
         } else {
             warnings.push(format!("fabric bake skipped for {part}: preset {preset:08x} not found in layered-material library"));
         }
-        return done;
+        return (done, tiled_uv1);
     };
     let stitch_atlas = (fab.stitches.blend > 0.0).then(|| crate::fabric::stitch_atlas(&root).ok()).flatten();
     let mut any_stitches = false;
@@ -3913,11 +3921,52 @@ fn bake_fabric(
         let p = tdir.join(format!("fabric_{preset:08x}_{key:08x}.png"));
         let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
         let p_nrm = tdir.join(format!("fabric_{preset:08x}_{key:08x}_nrm.png"));
+        let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+        let spec2_arg = spec2_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+        // Single-sub `ped_standard_muv_cutout*` primitives whose cutout alpha comes
+        // from `tilematerialmap.A` and whose `UV0` cards overlap with conflicting
+        // `UV1` coordinates (e.g. stacked frayed denim hems) cannot be rasterized
+        // into `UV0` without later cards overwriting earlier cards' cutout alpha.
+        // Bake the repeating tile directly and bind `baseColorTexture` to
+        // pre-scaled/rotated `TEXCOORD_1` instead.
+        if cutout {
+            if let Some(tile) = fab.bake_cutout_tile(&tris, spec_arg, spec2_arg, &ids, true) {
+                let p_tile = tdir.join(format!("fabric_{preset:08x}_{key:08x}_tileuv1.png"));
+                let p_tile_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_tileuv1_mr.png"));
+                if o.force || !p_tile.exists() {
+                    if texture::save_png(&p_tile, &tile.px, tile.w, tile.h).is_err() {
+                        continue;
+                    }
+                }
+                if let Some((mw, mh, ref mr)) = tile.mr_px {
+                    if o.force || !p_tile_mr.exists() {
+                        let _ = texture::save_png(&p_tile_mr, mr, mw, mh);
+                    }
+                }
+                let sf = fab.specular_factor(tile.sub);
+                if (sf - 1.0).abs() > 0.01 {
+                    st.muv_specular_factor = Some(sf);
+                    rec["specular_factor"] = serde_json::json!(sf);
+                }
+                st.base = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_tile)));
+                st.base_uv = 1;
+                if p_tile_mr.exists() {
+                    st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_tile_mr)));
+                    rec["metallic_roughness_png"] = rel(&o.out, &p_tile_mr).into();
+                }
+                rec["png"] = rel(&o.out, &p_tile).into();
+                rec["per_vertex"] = false.into();
+                rec["preset"] = format!("{preset:08x}").into();
+                rec["tiled_cutout_uv1"] = true.into();
+                rec["applied"] = "base colour = direct repeating cutout tile (single-sub ped_standard_muv_cutout with overlapping UV0 cards, sampled on pre-scaled/rotated TEXCOORD_1 so stacked fringe cards keep independent tilematerialmap.A cutout alpha); metallicRoughnessTexture = uniform sub-material roughness/metallic".into();
+                tiled_uv1.push((si, tile.scale, tile.rot));
+                done.push(si);
+                continue;
+            }
+        }
         let mut main_sub: Option<usize> = None;
         if o.force || !p.exists() || !p_mr.exists() {
             let (w, h) = shade.dimensions();
-            let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
-            let spec2_arg = spec2_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
             let Some(mut b) = crate::fabric::bake(w, h, shade.as_raw(), spec_arg, spec2_arg, &tris, &fab, &ids, false, true) else {
                 // `bake_ped_tint` deferred writing the fallback PNG when `fab` loaded;
                 // write it now so the GLB never references a missing file if no UV1 tris exist.
@@ -4024,7 +4073,7 @@ fn bake_fabric(
             );
         }
     }
-    done
+    (done, tiled_uv1)
 }
 
 /// A shader's triangle corners for the bake's region caps, placed in UV
