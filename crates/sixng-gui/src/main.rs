@@ -635,6 +635,7 @@ struct App {
     loaded_index: Arc<Mutex<Option<ArchiveIndex>>>,
     tex_png: bool,
     tex_dds: bool,
+    bake_res: u32,
     /// Body shape for ped clothing exports (`gcweightbelly=0.5,...`).
     body_shape: String,
     /// Face variant for ped head exports.
@@ -808,6 +809,7 @@ impl App {
             loaded_index: Arc::new(Mutex::new(None)),
             tex_png: true,
             tex_dds: false,
+            bake_res: 0,
             body_shape: String::new(),
             head_skin: 0,
             extract_lod: None,
@@ -1117,10 +1119,19 @@ Optional layers not exported yet (the map works without them): {}.", opt.join(",
             paint: None,
             tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default(),
         };
+        let bake_res = self.bake_res;
         self.start_task(
             &format!("Extracting {} entries", idxs.len()),
             ctx,
             move |pr| {
+                struct ResetBakeRes;
+                impl Drop for ResetBakeRes {
+                    fn drop(&mut self) {
+                        export::set_bake_res(0);
+                    }
+                }
+                export::set_bake_res(bake_res);
+                let _reset_bake = ResetBakeRes;
                 let sel: Vec<&Entry> = idxs.iter().map(|&i| &ix.entries[i]).collect();
                 let items = export::export_many_in_index(&a, &ix, &sel, &opts, pr).map_err(|e| e.to_string())?;
                 let ok = items.iter().filter(|i| i.status == "ok").count();
@@ -1538,12 +1549,14 @@ impl App {
                 let out = self.out.clone();
                 self.model.export_tex_png = self.tex_png;
                 self.model.export_tex_dds = self.tex_dds;
+                self.model.export_bake_res = self.bake_res;
                 let mut act = None;
                 egui::CentralPanel::default().show(ui, |ui| {
                     act = self.library.ui(ui, render_state, &mut self.model, &out)
                 });
                 self.tex_png = self.model.export_tex_png;
                 self.tex_dds = self.model.export_tex_dds;
+                self.bake_res = self.model.export_bake_res;
                 match act {
                     Some(library::Action::OpenModel(id)) => {
                         self.model.open(&id, 0, &ctx);
@@ -1583,9 +1596,11 @@ impl App {
             self.model.out = self.out.clone();
             self.model.export_tex_png = self.tex_png;
             self.model.export_tex_dds = self.tex_dds;
+            self.model.export_bake_res = self.bake_res;
             egui::CentralPanel::default().show(ui, |ui| self.model.ui(ui, render_state));
             self.tex_png = self.model.export_tex_png;
             self.tex_dds = self.model.export_tex_dds;
+            self.bake_res = self.model.export_bake_res;
             if let Some(h) = self.model.view_texture.take() {
                 self.textures.show_hash(h);
                 self.tab = Tab::Textures;
@@ -1735,6 +1750,7 @@ impl App {
                     .on_hover_text("Write decoded PNG textures on export (synced with the Tex: format selector in Library and Model viewer)");
                 ui.checkbox(&mut self.tex_dds, "DDS")
                     .on_hover_text("Write lossless native DX10 .dds textures on export (synced with the Tex: format selector in Library and Model viewer)");
+                model_view::bake_res_combo_ui(ui, "archives_bake_res", &mut self.bake_res);
                 ui.label("Body shape:").on_hover_text("Ped clothing: pose the shared ped skeleton with the game's body-shape rig, e.g. gcweightbelly=0.5,gcmusclechest=1 (gcweight* -1..1, gcmuscle* 0..1, gcbutt, gcbreasts, gcbreastheight, gcbreastspacing, gcchestheight, gccleavage, gchipheight, gchipwidth, gcbellyround, gcheadscale, gcmusclebiceps, gcmuscletriceps; allweight=v, allmuscle=v). Empty = neutral. Needs packs.rpf and anim.rpf indexed.");
                 ui.add(egui::TextEdit::singleline(&mut self.body_shape).hint_text("neutral").desired_width(160.0));
                 ui.label("Head skin:").on_hover_text("Ped heads: face variant (0 = first). A head gets the face the game links to it, or one of the faces of the same sex, body type and ethnicity. The model viewer has arrows to switch through them.");

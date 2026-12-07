@@ -886,6 +886,7 @@ impl Library {
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                         crate::model_view::tex_format_combo_ui(ui, "lib_char_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
+                        crate::model_view::bake_res_combo_ui(ui, "lib_char_export_bake_res", &mut mv.export_bake_res);
                         crate::model_view::outfit_export_options_ui(
                             ui,
                             "lib_char_export",
@@ -898,7 +899,7 @@ impl Library {
                     let _ = mv.vehicles.get(&mv.game, &mv.work, ui.ctx());
                     mv.can_vehicle_export(&name)
                 } {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let hover = if mv.shows_vehicle(&name) {
                             format!("Queues a job: the assembled vehicle as shown in the 3D viewer (configuration, parts, paint, wheels, brakes and livery) as a rigged GLB (glTF + textures) in {out_root}/vehicles/<vehicle>/ at the selected LOD level")
                         } else {
@@ -924,6 +925,7 @@ impl Library {
                         ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                         crate::model_view::tex_format_combo_ui(ui, "lib_veh_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
+                        crate::model_view::bake_res_combo_ui(ui, "lib_veh_export_bake_res", &mut mv.export_bake_res);
                     });
                 } else {
                 if it.is_some_and(|i| i.cat == Cat::Interiors) {
@@ -959,7 +961,7 @@ impl Library {
                             .on_hover_text("Decode and write PNG textures; uncheck for fast geometry-only export (--no-textures)");
                     });
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let (ids, hover) = match &parts {
                         Some(p) => (p.join(","), format!("Queues a job: extract the {} parts to {out_root} at the selected LOD level (one glTF each, in the same bind pose, so they line up when imported together)", p.len())),
                         None => (id.to_string(), format!("Queues a job: extract to {out_root} at the selected LOD level")),
@@ -975,6 +977,9 @@ impl Library {
                         }
                         if mv.export_raw_textures {
                             args.push("--raw-textures".into());
+                        }
+                        if let Some(br) = crate::model_view::bake_res_cli_arg(mv.export_bake_res) {
+                            args.extend(["--bake-res".into(), br.into()]);
                         }
                         *act = Some(Action::Job(format!("export {name}"), args));
                     }
@@ -993,6 +998,7 @@ impl Library {
                     ui.checkbox(&mut mv.export_raw_textures, "+ Raw tex")
                         .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                     crate::model_view::tex_format_combo_ui(ui, "lib_model_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
+                    crate::model_view::bake_res_combo_ui(ui, "lib_model_export_bake_res", &mut mv.export_bake_res);
                 });
                 }
             });

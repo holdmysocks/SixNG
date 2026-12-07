@@ -1579,6 +1579,9 @@ pub struct ModelView {
     pub export_tex_png: bool,
     /// Also write lossless native DX10 `.dds` textures when queueing GUI model exports (`--tex dds` / `both`).
     pub export_tex_dds: bool,
+    /// Minimum target resolution for baked diffuse/normal/MR/decal/overlay textures on export
+    /// (`0` = `Auto`, or `1024`/`2048`/`4096`/`8192` -> `--bake-res 1k|2k|4k|8k`).
+    pub export_bake_res: u32,
     /// Target skeleton mode for character outfit exports (`sixng outfit --rig`).
     pub export_rig_mode: sixng_core::outfit::RigMode,
     /// Also export companion `.cloth.glb` (`--cloth`: garment Verlet cloth
@@ -1834,6 +1837,55 @@ pub(crate) fn tex_format_combo_ui(
     if picked {
         (*png, *dds) = fmt.to_flags();
     }
+}
+
+/// CLI `--bake-res` argument value for a GUI bake resolution setting (`None` for `Auto`).
+pub(crate) fn bake_res_cli_arg(res: u32) -> Option<&'static str> {
+    match sixng_core::export::normalize_bake_res(res) {
+        0 => None,
+        1024 => Some("1k"),
+        2048 => Some("2k"),
+        4096 => Some("4k"),
+        8192 => Some("8k"),
+        _ => None,
+    }
+}
+
+fn bake_res_hover(res: u32) -> &'static str {
+    match sixng_core::export::normalize_bake_res(res) {
+        0 => "Auto (default): uses 2K for tiled fabric bakes and native dimensions for decals/overlays. Applies to baked diffuse/normal/MR textures on export; raw textures and lossless .dds stay untouched. Synced across Library, Model viewer, and Archives.",
+        1024 => "1K (1024 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (never downscales larger sources; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
+        2048 => "2K (2048 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (never downscales larger sources; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
+        4096 => "4K (4096 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (UDIM 2W×H clamped to 4096 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
+        8192 => "8K (8192 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (high RAM/export time; UDIM 2W×H clamped to 8192 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
+        _ => "Minimum target resolution for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export.",
+    }
+}
+
+/// Compact `Bake:` combo box (`Auto` / `1K` / `2K` / `4K` / `8K`) shared by
+/// Model Viewer export bar, Library export rows, and Archives bar.
+pub(crate) fn bake_res_combo_ui(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    bake_res: &mut u32,
+) {
+    let cur = sixng_core::export::normalize_bake_res(*bake_res);
+    ui.label("Bake:");
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(sixng_core::export::format_bake_res(cur))
+        .width(62.0)
+        .show_ui(ui, |ui| {
+            for &choice in sixng_core::export::BAKE_RES_PRESETS {
+                ui.selectable_value(
+                    bake_res,
+                    choice,
+                    sixng_core::export::format_bake_res(choice),
+                )
+                .on_hover_text(bake_res_hover(choice));
+            }
+        })
+        .response
+        .on_hover_text(bake_res_hover(cur));
 }
 
 /// Format a `PedUser` link label: `"cs_ali (Ali)"` when a distinct display name is known,
@@ -2739,6 +2791,7 @@ impl ModelView {
             export_raw_textures: false,
             export_tex_png: true,
             export_tex_dds: false,
+            export_bake_res: 0,
             export_rig_mode: sixng_core::outfit::RigMode::Native,
             export_cloth: false,
             export_hair_abc: false,
@@ -4555,6 +4608,9 @@ impl ModelView {
         if self.export_raw_textures {
             args.push("--raw-textures".into());
         }
+        if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
+            args.extend(["--bake-res".into(), br.into()]);
+        }
         match self.export_rig_mode {
             sixng_core::outfit::RigMode::Native => {}
             sixng_core::outfit::RigMode::BakedHelpers => {
@@ -4892,7 +4948,7 @@ impl ModelView {
         };
         let data = crate::vehicle_db::VehicleDb::path(&self.work);
         let data = data.is_file().then_some(data);
-        Some(build_vehicle_export_args(
+        let (file, mut args) = build_vehicle_export_args(
             &model,
             archive,
             out_root,
@@ -4903,7 +4959,11 @@ impl ModelView {
             obj,
             self.export_raw_textures,
             tex_cli_arg(self.export_tex_png, self.export_tex_dds),
-        ))
+        );
+        if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
+            args.extend(["--bake-res".into(), br.into()]);
+        }
+        Some((file, args))
     }
 
     /// Build a `sixng weapon` export command for the modular weapon currently
@@ -4987,6 +5047,9 @@ impl ModelView {
         }
         if self.export_raw_textures {
             args.push("--raw-textures".into());
+        }
+        if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
+            args.extend(["--bake-res".into(), br.into()]);
         }
         Some((stem, args))
     }
@@ -5097,6 +5160,9 @@ impl ModelView {
         }
         if self.export_raw_textures {
             args.push("--raw-textures".into());
+        }
+        if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
+            args.extend(["--bake-res".into(), br.into()]);
         }
         Some((name_tok.to_string(), args))
     }
@@ -8099,6 +8165,7 @@ impl ModelView {
             ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
                 .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
             tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
+            bake_res_combo_ui(ui, "mv_export_bake_res", &mut self.export_bake_res);
             if self.loaded.as_ref().is_some_and(Loaded::is_outfit) {
                 outfit_export_options_ui(
                     ui,
@@ -16536,6 +16603,34 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!((png, dds), (false, false));
+
+        // Bake resolution CLI mapping, outfit_export forwarding, and headless combo render.
+        assert_eq!(super::bake_res_cli_arg(0), None);
+        assert_eq!(super::bake_res_cli_arg(1024), Some("1k"));
+        assert_eq!(super::bake_res_cli_arg(2048), Some("2k"));
+        assert_eq!(super::bake_res_cli_arg(4096), Some("4k"));
+        assert_eq!(super::bake_res_cli_arg(8192), Some("8k"));
+        assert_eq!(super::bake_res_cli_arg(16384), Some("8k"));
+        fn bake_of(a: &[String]) -> Option<&str> {
+            a.iter().position(|x| x == "--bake-res").map(|i| a[i + 1].as_str())
+        }
+        assert_eq!(bake_of(&args_png), None);
+        mv.export_bake_res = 4096;
+        let (_, args_4k) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(bake_of(&args_4k), Some("4k"));
+        for &preset in sixng_core::export::BAKE_RES_PRESETS {
+            let ctx = eframe::egui::Context::default();
+            let mut cur = preset;
+            let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        super::bake_res_combo_ui(ui, ("test_bake_res", preset), &mut cur);
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(cur, preset);
+        }
     }
 
     #[test]

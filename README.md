@@ -555,7 +555,7 @@ sets the colour of car-paint materials (linear `baseColorFactor`, and
 `paint.colour` in `model.json`). Map wreck props (`prop_am_wreck_*`) have no
 car-paint material: their colour is in their textures.
 
-Output options: `--tex png|dds|both|none` (DDS = original BCn with a mip chain; `none` writes no texture files, which is useful for geometry-only re-exports), `--raw` (also write the decompressed
+Output options: `--tex png|dds|both|none` (DDS = original BCn with a mip chain; `none` writes no texture files, which is useful for geometry-only re-exports), `--bake-res auto|1k|2k|4k|8k` (minimum target resolution for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures across `extract`, `extract-category`, `outfit`, `vehicle`, and `weapon`; also accepts `1024`/`2048`/`4096`/`8192`, preserves aspect ratio and UDIM `2W × H` bounds, and leaves raw unbaked textures and lossless `.dds` untouched), `--raw` (also write the decompressed
 bytes), `--force` (redo items already done), `--no-embedded-textures`,
 `--dry-run`.
 
