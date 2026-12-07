@@ -412,6 +412,19 @@ def _enable_rigify() -> None:
         bpy.ops.preferences.addon_enable(module="rigify")
 
 
+def _armature_of_object(obj):
+    if obj is None:
+        return None
+    if obj.type == "ARMATURE":
+        return obj
+    if obj.parent is not None and obj.parent.type == "ARMATURE":
+        return obj.parent
+    for mod in getattr(obj, "modifiers", ()):
+        if mod.type == "ARMATURE" and mod.object is not None:
+            return mod.object
+    return None
+
+
 def _find_native_armature(preferred=None):
     import bpy
 
@@ -421,20 +434,22 @@ def _find_native_armature(preferred=None):
         bones = obj.data.bones
         return "SKEL_Pelvis" in bones or "SKEL_Head" in bones or "SKEL_Spine0" in bones
 
-    if is_sixng_arm(preferred):
-        return preferred
-    act = bpy.context.view_layer.objects.active
-    if is_sixng_arm(act):
-        return act
+    pref_arm = _armature_of_object(preferred)
+    if is_sixng_arm(pref_arm):
+        return pref_arm
+    act_arm = _armature_of_object(bpy.context.view_layer.objects.active)
+    if is_sixng_arm(act_arm):
+        return act_arm
     for obj in bpy.context.selected_objects:
-        if is_sixng_arm(obj):
-            return obj
+        sel_arm = _armature_of_object(obj)
+        if is_sixng_arm(sel_arm):
+            return sel_arm
     for obj in bpy.data.objects:
         if is_sixng_arm(obj):
             return obj
     raise SystemExit(
         "No SixNG character armature found (expected SKEL_Pelvis / SKEL_Head). "
-        "Pass <model.glb> or select an imported SixNG armature."
+        "Pass <model.glb> or select an imported SixNG armature or child mesh."
     )
 
 
@@ -898,6 +913,105 @@ def main(argv: list[str]) -> None:
         print(f"saved: {opts['save']}")
 
 
+_REGISTERED_CLASSES: tuple = ()
+
+
+def _define_ui_classes():
+    import bpy
+    from bpy.props import BoolProperty, StringProperty
+    from bpy.types import Operator, Panel, PropertyGroup
+
+    class SIXNGRigifySettings(PropertyGroup):
+        __annotations__ = {
+            "rig_name": StringProperty(
+                name="Rig Name",
+                default="",
+                description="Optional custom name for the generated Rigify control rig (blank = auto)",
+            ),
+            "keep_metarig": BoolProperty(
+                name="Keep Metarig",
+                default=False,
+                description="Keep the intermediate metarig after generating the Rigify rig",
+            ),
+            "hide_native": BoolProperty(
+                name="Hide Native Armature",
+                default=True,
+                description="Hide the native SixNG armature in the viewport once constrained to Rigify",
+            ),
+        }
+
+    class SIXNG_OT_rigify_character(Operator):
+        bl_idname = "sixng.rigify_character"
+        bl_label = "Generate Rigify Control Rig"
+        bl_description = "Generate a Rigify control rig driving the selected SixNG character (select armature or any child mesh)"
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context):
+            p = context.scene.sixng_rigify_settings
+            try:
+                rig = rigify_character(
+                    rig_name=p.rig_name.strip() or None,
+                    keep_metarig=p.keep_metarig,
+                    hide_native=p.hide_native,
+                )
+            except (Exception, SystemExit) as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            self.report({"INFO"}, f"Generated Rigify rig '{rig.name}'")
+            return {"FINISHED"}
+
+    class SIXNG_PT_rigify(Panel):
+        bl_label = "Rigify Control Rig"
+        bl_idname = "SIXNG_PT_rigify"
+        bl_space_type = "VIEW_3D"
+        bl_region_type = "UI"
+        bl_category = "SixNG"
+
+        def draw(self, context):
+            layout = self.layout
+            p = context.scene.sixng_rigify_settings
+            layout.prop(p, "rig_name")
+            layout.prop(p, "keep_metarig")
+            layout.prop(p, "hide_native")
+            layout.separator()
+            layout.operator("sixng.rigify_character", icon="OUTLINER_OB_ARMATURE")
+
+    return (SIXNGRigifySettings, SIXNG_OT_rigify_character, SIXNG_PT_rigify)
+
+
+def register() -> None:
+    global _REGISTERED_CLASSES
+    import bpy
+    from bpy.props import PointerProperty
+
+    unregister()
+    classes = _define_ui_classes()
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.sixng_rigify_settings = PointerProperty(type=classes[0])
+    _REGISTERED_CLASSES = classes
+
+
+def unregister() -> None:
+    global _REGISTERED_CLASSES
+    import bpy
+
+    if hasattr(bpy.types.Scene, "sixng_rigify_settings"):
+        del bpy.types.Scene.sixng_rigify_settings
+    for cls in reversed(_REGISTERED_CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass
+    _REGISTERED_CLASSES = ()
+
+
 if __name__ == "__main__":
-    raw_argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else ARGS
-    main(raw_argv)
+    if "--" in sys.argv:
+        main(sys.argv[sys.argv.index("--") + 1 :])
+    else:
+        import bpy
+
+        if not bpy.app.background:
+            register()
+        main(list(ARGS))

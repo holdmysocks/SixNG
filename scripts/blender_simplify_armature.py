@@ -15,9 +15,11 @@ multiple exports from SixNG:
   while preserving all facial/jaw shape keys, folds collapsed bone weights onto
   their nearest kept ancestor (max 4 influences/vertex), and orthonormalizes
   the kept bone rest transforms.
-- `--mode helpers`: keeps all `SKEL_*` and corrective/helper bones (`MH_*`,
-  `RB_*`, `PH_*`, `FACIAL_*`, `FB_*`, etc.), collapsing only static `BM_*`
-  (body-morph) and `GM_*` (garment-morph) shape layers (max 8 influences/vertex).
+- `--mode helpers`: keeps deformation-relevant `SKEL_*`, `MH_*`, `RB_*`, and
+  `FB_*` bones plus actively skinned elbow/knee volume-helper `GM_*` bones
+  (`_Elbow` / `_Knee`), stripping static `BM_*` / other `GM_*` morph layers and
+  zero-weight gameplay/camera/holster clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`,
+  etc.) (max 8 influences/vertex).
 - `--mode both`: duplicates the raw native armature + meshes into two
   independent variants (`<Name>_Helpers` and `<Name>_Simple`) while keeping the
   original native armature untouched in the scene.
@@ -150,14 +152,38 @@ def parse_args(argv: list[str]) -> dict:
     return opts
 
 
+BAKED_HELPER_PREFIXES: tuple[str, ...] = ("SKEL_", "MH_", "RB_", "FB_")
+
+
 def is_simple_skel_bone(name: str) -> bool:
     """True for core humanoid `SKEL_*` bones kept by SixNG's `--rig simple`."""
     return name.startswith("SKEL_") and name not in SIMPLE_EXCLUDED_SKEL
 
 
-def is_baked_helper_bone(name: str) -> bool:
-    """True for bones kept by SixNG's `--rig helpers` (all non-`BM_*`/`GM_*`)."""
-    return not name.startswith("BM_") and not name.startswith("GM_")
+def is_elbow_knee_gm_bone(name: str) -> bool:
+    """True for elbow/knee volume-helper `GM_*` bones kept when actively skinned."""
+    return name.startswith("GM_") and ("_Elbow" in name or "_Knee" in name)
+
+
+def is_baked_helper_bone(
+    name: str,
+    active_bones: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """True for bones kept by SixNG's `--rig helpers`.
+
+    Matches `crates/sixng-core/src/outfit.rs::RigMode::BakedHelpers`:
+    - Keeps core & deformation helper prefixes: `SKEL_`, `MH_`, `RB_`, `FB_`.
+    - Keeps elbow/knee `GM_*` volume-preservation helpers (`_Elbow` / `_Knee`)
+      only when actively skinned (`active_bones` contains `name`, or when
+      `active_bones` is `None` in hierarchy-only checks).
+    - Drops static `BM_*` / other `GM_*` morph bones and gameplay/camera/holster
+      clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`, `EO_*`, `IK_*`, etc.).
+    """
+    if name.startswith(BAKED_HELPER_PREFIXES):
+        return True
+    if is_elbow_knee_gm_bone(name):
+        return active_bones is None or name in active_bones
+    return False
 
 
 def default_max_influences(mode: str) -> int:
@@ -168,6 +194,7 @@ def default_max_influences(mode: str) -> int:
 def build_collapse_map(
     bone_parents: dict[str, str | None],
     mode: str,
+    active_bones: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, str | None]]:
     """Compute kept bones, old->kept mapping, and reparented kept hierarchy.
 
@@ -181,8 +208,10 @@ def build_collapse_map(
     if not bone_parents or not any(is_simple_skel_bone(n) for n in bone_parents):
         raise ValueError("armature contains no core SKEL_* humanoid bones to simplify")
 
-    keep_pred = is_simple_skel_bone if norm_mode == "simple" else is_baked_helper_bone
-    kept_order = [n for n in bone_parents if keep_pred(n)]
+    if norm_mode == "simple":
+        kept_order = [n for n in bone_parents if is_simple_skel_bone(n)]
+    else:
+        kept_order = [n for n in bone_parents if is_baked_helper_bone(n, active_bones)]
     if not kept_order:
         raise ValueError(f"no bones matched keep rule for mode={norm_mode!r}")
     kept_set = set(kept_order)
@@ -350,25 +379,33 @@ def _matrix_is_identity(mat, eps: float = 1e-5) -> bool:
     return True
 
 
+def _armature_of_object(obj):
+    if obj is None:
+        return None
+    if obj.type == "ARMATURE":
+        return obj
+    if obj.parent is not None and obj.parent.type == "ARMATURE":
+        return obj.parent
+    for mod in getattr(obj, "modifiers", ()):
+        if mod.type == "ARMATURE" and mod.object is not None:
+            return mod.object
+    return None
+
+
 def _find_target_armature(explicit=None):
     import bpy
 
     if explicit is not None:
         return explicit
 
-    active = bpy.context.active_object
-    if active is not None:
-        if active.type == "ARMATURE":
-            return active
-        if active.parent is not None and active.parent.type == "ARMATURE":
-            return active.parent
-        for mod in getattr(active, "modifiers", ()):
-            if mod.type == "ARMATURE" and mod.object is not None:
-                return mod.object
+    arm = _armature_of_object(bpy.context.active_object)
+    if arm is not None:
+        return arm
 
     for obj in bpy.context.selected_objects:
-        if obj.type == "ARMATURE":
-            return obj
+        arm = _armature_of_object(obj)
+        if arm is not None:
+            return arm
 
     armatures = [obj for obj in bpy.context.scene.objects if obj.type == "ARMATURE"]
     for arm in armatures:
@@ -775,6 +812,24 @@ def _rebuild_armature_bones(
     return orig_count, len(arm.data.bones)
 
 
+def _collect_skinned_bone_names(skinned_meshes: list) -> set[str]:
+    """Return all bone/vertex-group names with at least one non-zero vertex weight."""
+    active: set[str] = set()
+    for mesh_obj in skinned_meshes:
+        me = mesh_obj.data
+        vg_names = [vg.name for vg in mesh_obj.vertex_groups]
+        if not vg_names:
+            continue
+        used_idx: set[int] = set()
+        for v in me.vertices:
+            for g in v.groups:
+                if g.weight > 0.0 and g.group < len(vg_names):
+                    used_idx.add(g.group)
+        for idx in used_idx:
+            active.add(vg_names[idx])
+    return active
+
+
 def simplify_armature_in_place(
     arm,
     *,
@@ -790,13 +845,18 @@ def simplify_armature_in_place(
     limit = max_influences if max_influences is not None else default_max_influences(norm_mode)
 
     bpy.context.view_layer.update()
+    skinned_meshes, bone_children = _collect_bound_objects(arm)
+    active_bones = _collect_skinned_bone_names(skinned_meshes) if norm_mode == "helpers" else None
     bone_parents = {b.name: (b.parent.name if b.parent is not None else None) for b in arm.data.bones}
-    kept_order, old_to_kept, kept_parents = build_collapse_map(bone_parents, norm_mode)
+    kept_order, old_to_kept, kept_parents = build_collapse_map(
+        bone_parents,
+        norm_mode,
+        active_bones=active_bones,
+    )
     kept_set = set(kept_order)
     root_kept = "SKEL_ROOT" if "SKEL_ROOT" in kept_set else kept_order[0]
 
     skin_mats, any_delta = _compute_skin_deltas(arm)
-    skinned_meshes, bone_children = _collect_bound_objects(arm)
 
     total_verts = 0
     total_removed_vgs = 0
@@ -947,6 +1007,125 @@ def main(argv: list[str]) -> None:
         print(f"saved blend: {opts['save']}")
 
 
+_REGISTERED_CLASSES: tuple = ()
+
+
+def _define_ui_classes():
+    import bpy
+    from bpy.props import BoolProperty, EnumProperty, IntProperty
+    from bpy.types import Operator, Panel, PropertyGroup
+
+    class SIXNGSimplifySettings(PropertyGroup):
+        __annotations__ = {
+            "mode": EnumProperty(
+                name="Mode",
+                items=[
+                    ("helpers", "Helpers", "Keep SKEL/MH/RB/FB + active elbow/knee GM helpers (max 8 weights)"),
+                    ("simple", "Simple", "Keep ~68 core humanoid SKEL bones (max 4 weights)"),
+                    ("both", "Both", "Create both Helpers and Simple copies non-destructively"),
+                ],
+                default="helpers",
+            ),
+            "duplicate": BoolProperty(
+                name="Duplicate (keep original)",
+                default=True,
+                description="Keep the original native armature untouched and simplify a copy",
+            ),
+            "max_influences": IntProperty(
+                name="Max Influences",
+                default=0,
+                min=0,
+                max=16,
+                description="0 = automatic (4 for Simple, 8 for Helpers)",
+            ),
+        }
+
+    class SIXNG_OT_simplify_armature(Operator):
+        bl_idname = "sixng.simplify_armature"
+        bl_label = "Simplify Selected Armature"
+        bl_description = "Simplify the active/selected SixNG character armature (select armature or any child mesh)"
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context):
+            p = context.scene.sixng_simplify_settings
+            limit = p.max_influences if p.max_influences > 0 else None
+            try:
+                results = simplify_armature(
+                    mode=p.mode,
+                    duplicate=p.duplicate,
+                    max_influences=limit,
+                )
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            summary = ", ".join(
+                f"{rep['armature']} ({rep['original_bones']}->{rep['kept_bones']} bones)"
+                for _, rep in results
+            )
+            self.report({"INFO"}, f"Simplified: {summary}")
+            return {"FINISHED"}
+
+    class SIXNG_PT_simplify_armature(Panel):
+        bl_label = "Simplify Armature"
+        bl_idname = "SIXNG_PT_simplify_armature"
+        bl_space_type = "VIEW_3D"
+        bl_region_type = "UI"
+        bl_category = "SixNG"
+
+        def draw(self, context):
+            layout = self.layout
+            p = context.scene.sixng_simplify_settings
+            layout.prop(p, "mode")
+            if p.mode != "both":
+                layout.prop(p, "duplicate")
+            layout.prop(p, "max_influences")
+            layout.separator()
+            layout.operator("sixng.simplify_armature", icon="ARMATURE_DATA")
+
+    return (SIXNGSimplifySettings, SIXNG_OT_simplify_armature, SIXNG_PT_simplify_armature)
+
+
+def register() -> None:
+    global _REGISTERED_CLASSES
+    import bpy
+    from bpy.props import PointerProperty
+
+    unregister()
+    classes = _define_ui_classes()
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.sixng_simplify_settings = PointerProperty(type=classes[0])
+    _REGISTERED_CLASSES = classes
+
+
+def unregister() -> None:
+    global _REGISTERED_CLASSES
+    import bpy
+
+    if hasattr(bpy.types.Scene, "sixng_simplify_settings"):
+        del bpy.types.Scene.sixng_simplify_settings
+    for cls in reversed(_REGISTERED_CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass
+    _REGISTERED_CLASSES = ()
+
+
 if __name__ == "__main__":
-    raw_argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else ARGS
-    main(raw_argv)
+    if "--" in sys.argv:
+        main(sys.argv[sys.argv.index("--") + 1 :])
+    else:
+        import bpy
+
+        if not bpy.app.background:
+            register()
+            if ARGS:
+                main(list(ARGS))
+            else:
+                print(
+                    "[SixNG Simplify Armature] Registered 3D View sidebar panel (press N -> SixNG -> Simplify Armature). "
+                    "Select an imported armature or child mesh and click 'Simplify Selected Armature'."
+                )
+        else:
+            main(list(ARGS))

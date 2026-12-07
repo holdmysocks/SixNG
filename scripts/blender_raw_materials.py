@@ -1339,6 +1339,55 @@ def discover_raw_dir(explicit: str | None, model_path: Path | None) -> Path | No
     return None
 
 
+def _armature_of_object(obj: Any) -> Any | None:
+    if obj is None:
+        return None
+    if obj.type == "ARMATURE":
+        return obj
+    if obj.parent is not None and obj.parent.type == "ARMATURE":
+        return obj.parent
+    for mod in getattr(obj, "modifiers", ()):
+        if mod.type == "ARMATURE" and mod.object is not None:
+            return mod.object
+    return None
+
+
+def _collect_target_meshes(scoped_to_selection: bool) -> list[Any]:
+    """Return mesh objects to rewire: scoped to active/selected character if selected, else all meshes."""
+    all_meshes = [o for o in bpy.data.objects if o.type == "MESH" and o.data is not None]
+    if not scoped_to_selection:
+        return all_meshes
+
+    selected = list(getattr(bpy.context, "selected_objects", ()))
+    active = getattr(bpy.context, "active_object", None)
+    if active is not None and active not in selected:
+        selected.insert(0, active)
+    if not selected:
+        return all_meshes
+
+    # If any armature (or child/bound mesh of an armature) is selected, target all meshes of those armatures.
+    arms: list[Any] = []
+    for obj in selected:
+        arm = _armature_of_object(obj)
+        if arm is not None and arm not in arms:
+            arms.append(arm)
+    if arms:
+        arm_set = set(arms)
+        scoped = [
+            o
+            for o in all_meshes
+            if o.parent in arm_set
+            or any(m.type == "ARMATURE" and m.object in arm_set for m in o.modifiers)
+            or o in selected
+        ]
+        if scoped:
+            return scoped
+
+    # Otherwise scope to directly selected meshes (if any).
+    sel_meshes = [o for o in selected if o.type == "MESH" and o.data is not None]
+    return sel_meshes if sel_meshes else all_meshes
+
+
 def process_scene(opts: dict[str, Any]) -> dict[str, Any]:
     """Import optional GLB, build reusable raw PBR groups, and rewire matching materials."""
     if bpy is None:
@@ -1365,12 +1414,10 @@ def process_scene(opts: dict[str, Any]) -> dict[str, Any]:
     name_filter = re.compile(opts["materials"]) if opts.get("materials") else None
     groups = ensure_all_groups()
 
-    # Collect target materials from scene mesh objects (preserving deterministic order).
+    # Collect target materials from target character meshes (preserving deterministic order).
     seen: set[str] = set()
     target_mats: list[Any] = []
-    for obj in bpy.data.objects:
-        if obj.type != "MESH" or obj.data is None:
-            continue
+    for obj in _collect_target_meshes(scoped_to_selection=(model_path is None)):
         for mat in obj.data.materials:
             if mat is None or mat.name in seen:
                 continue
@@ -1440,5 +1487,107 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+_REGISTERED_CLASSES: tuple = ()
+
+
+def _define_ui_classes():
+    from bpy.props import BoolProperty, StringProperty
+    from bpy.types import Operator, Panel, PropertyGroup
+
+    class SIXNGRawMatSettings(PropertyGroup):
+        __annotations__ = {
+            "raw_dir": StringProperty(
+                name="Raw Textures Folder",
+                default="",
+                subtype="DIR_PATH",
+                description="Optional path to raw_textures/ (blank = auto-detect from loaded textures or .blend folder)",
+            ),
+            "keep_baked_albedo": BoolProperty(
+                name="Keep Baked Albedo",
+                default=False,
+                description="Keep the GLB's baked Base Color while wiring raw spec/normal/SSS/AO/MUV node groups",
+            ),
+            "directx_flip": BoolProperty(
+                name="DirectX Normal Flip (1 - G)",
+                default=True,
+                description="Flip normal map green channel from DirectX to OpenGL tangent space",
+            ),
+        }
+
+    class SIXNG_OT_apply_raw_materials(Operator):
+        bl_idname = "sixng.apply_raw_materials"
+        bl_label = "Apply Raw PBR Materials"
+        bl_description = "Wire untouched SixNG --raw-textures into reusable Raw PBR shader node groups on the selected character"
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context):
+            p = context.scene.sixng_rawmat_settings
+            opts = {
+                "model": None,
+                "raw_dir": bpy.path.abspath(p.raw_dir) if p.raw_dir.strip() else None,
+                "keep_baked_albedo": p.keep_baked_albedo,
+                "directx_flip": p.directx_flip,
+                "materials": None,
+                "save": None,
+                "export_glb": None,
+            }
+            try:
+                summary = process_scene(opts)
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            self.report(
+                {"INFO"},
+                f"Rewired {summary['materials_rewired']} materials ({summary['family_counts']})",
+            )
+            return {"FINISHED"}
+
+    class SIXNG_PT_raw_materials(Panel):
+        bl_label = "Raw PBR Materials"
+        bl_idname = "SIXNG_PT_raw_materials"
+        bl_space_type = "VIEW_3D"
+        bl_region_type = "UI"
+        bl_category = "SixNG"
+
+        def draw(self, context):
+            layout = self.layout
+            p = context.scene.sixng_rawmat_settings
+            layout.prop(p, "raw_dir")
+            layout.prop(p, "keep_baked_albedo")
+            layout.prop(p, "directx_flip")
+            layout.separator()
+            layout.operator("sixng.apply_raw_materials", icon="NODE_MATERIAL")
+
+    return (SIXNGRawMatSettings, SIXNG_OT_apply_raw_materials, SIXNG_PT_raw_materials)
+
+
+def register() -> None:
+    global _REGISTERED_CLASSES
+    from bpy.props import PointerProperty
+
+    unregister()
+    classes = _define_ui_classes()
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.sixng_rawmat_settings = PointerProperty(type=classes[0])
+    _REGISTERED_CLASSES = classes
+
+
+def unregister() -> None:
+    global _REGISTERED_CLASSES
+    if hasattr(bpy.types.Scene, "sixng_rawmat_settings"):
+        del bpy.types.Scene.sixng_rawmat_settings
+    for cls in reversed(_REGISTERED_CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass
+    _REGISTERED_CLASSES = ()
+
+
 if __name__ == "__main__":
+    if "--" in sys.argv:
+        raise SystemExit(main())
+    if bpy is not None and not bpy.app.background:
+        register()
     raise SystemExit(main())

@@ -119,6 +119,58 @@ class TestBlenderHairCurvesHelpers(unittest.TestCase):
         self.assertTrue(all(u + v < diag - 1e-6 for u, v in lo))
         self.assertTrue(all(u + v > diag + 1e-6 for u, v in hi))
 
+    def test_in_scene_hair_mesh_detection_extras_and_case_selection(self):
+        self.assertTrue(
+            bhc.is_imported_hair_mesh_extras(
+                {"points_per_strand": 4, "slot": "brows", "strands": 757}
+            )
+        )
+        self.assertFalse(bhc.is_imported_hair_mesh_extras({"points_per_strand": 1, "slot": "brows"}))
+        self.assertFalse(bhc.is_imported_hair_mesh_extras({"slot": "brows"}))
+        self.assertFalse(bhc.is_imported_hair_mesh_extras({}))
+
+        ex = bhc.extract_extras_from_custom_props(
+            {
+                "slot": "brows",
+                "bones": '["BM_Head", "SKEL_Head"]',
+                "points_per_strand": 4.0,
+                "garment_fur": 1,
+                "guides": 0,
+                "head_uv_set": 2,
+            }
+        )
+        self.assertEqual(ex["bones"], ["BM_Head", "SKEL_Head"])
+        self.assertEqual(ex["points_per_strand"], 4)
+        self.assertTrue(ex["garment_fur"])
+        self.assertFalse(ex["guides"])
+        self.assertEqual(ex["head_uv_set"], 2)
+
+        # Case A / B / C / headless selection matrix
+        self.assertEqual(bhc.select_in_scene_hair_mode(["m1"], ["c1"], True), "convert_meshes")
+        self.assertEqual(bhc.select_in_scene_hair_mode(["m1"], [], False), "convert_meshes")
+        self.assertEqual(bhc.select_in_scene_hair_mode([], ["c1"], False), "rebind_curves")
+        self.assertEqual(bhc.select_in_scene_hair_mode([], [], True), "pick_file")
+        self.assertEqual(bhc.select_in_scene_hair_mode([], [], False), "usage")
+
+    def test_parse_args_supports_armature_and_zero_args(self):
+        empty = bhc.parse_args([])
+        self.assertEqual(empty["hair"], [])
+        self.assertIsNone(empty["model"])
+        self.assertIsNone(empty["armature"])
+        self.assertTrue(empty["surface_deform"])
+
+        full = bhc.parse_args(
+            ["a.hair.glb", "b.hair.glb", "--model", "char.glb", "--armature", "Arm_A", "--no-surface-deform", "--save", "out.blend"]
+        )
+        self.assertEqual(full["hair"], ["a.hair.glb", "b.hair.glb"])
+        self.assertEqual(full["model"], "char.glb")
+        self.assertEqual(full["armature"], "Arm_A")
+        self.assertFalse(full["surface_deform"])
+        self.assertEqual(full["save"], "out.blend")
+
+        with self.assertRaises(SystemExit):
+            bhc.parse_args(["--unknown-flag"])
+
 
 if __name__ == "__main__":
     unittest.main()

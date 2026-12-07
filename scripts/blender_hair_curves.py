@@ -1,7 +1,17 @@
 """Make Blender hair curves of strand GLBs written by `sixng outfit --hair`
 (or `sixng grooms --full`, one file per groom).
 
-    blender --python scripts/blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--save <file.blend>] [--no-surface-deform]
+    blender --python scripts/blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--armature <name>] [--save <file.blend>] [--no-surface-deform]
+
+In Blender's Scripting tab (`ARGS = []`), click an already-imported character
+armature or any of its meshes and press Run Script:
+- **Case A:** Converts already-imported `.hair.glb` line-strip meshes in the
+  scene directly into Blender Hair Curves and attaches them to the selected
+  character.
+- **Case B:** Re-binds existing Hair Curves objects to the selected character
+  (e.g. after running `blender_simplify_armature.py`).
+- **Case C:** Registers the `SixNG -> Hair Curves` 3D View sidebar panel and
+  opens Blender's native file picker to import and attach a `.hair.glb` file.
 
 Each strand piece of the GLB becomes one hair curves object with these
 attributes:
@@ -208,12 +218,252 @@ def build(path):
         ob = bpy.data.objects.new(mesh["name"], cv)
         if mi in node_mats:
             ob.matrix_world = node_mats[mi]
-        for key in ("slot", "placeholder", "groom", "grown", "share", "colour_set", "garment_fur", "surface_mesh"):
+        for key in ("slot", "placeholder", "groom", "grown", "guides", "share", "colour_set", "garment_fur", "surface_mesh", "bones", "head_uv_set"):
             if key in ex:
                 ob[key] = ex[key] if not isinstance(ex[key], (list, dict)) else json.dumps(ex[key])
         cv.materials.append(hair_material(coloured))
         made.append((ob, ex))
     return made
+
+
+def _to_plain_prop(val):
+    if hasattr(val, "to_dict"):
+        return {k: _to_plain_prop(v) for k, v in val.to_dict().items()}
+    if hasattr(val, "to_list"):
+        return [_to_plain_prop(v) for v in val.to_list()]
+    if isinstance(val, (list, tuple)):
+        return [_to_plain_prop(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _to_plain_prop(v) for k, v in val.items()}
+    return val
+
+
+def extract_extras_from_custom_props(props):
+    """Normalize Blender custom properties into the `ex` metadata dict used by `attach()`."""
+    ex = {}
+    for key in (
+        "slot",
+        "placeholder",
+        "groom",
+        "grown",
+        "guides",
+        "share",
+        "colour_set",
+        "garment_fur",
+        "surface_mesh",
+        "bones",
+        "head_uv_set",
+        "points_per_strand",
+        "strands",
+    ):
+        if key not in props:
+            continue
+        val = _to_plain_prop(props[key])
+        if key == "bones" and isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, list):
+                    val = parsed
+            except Exception:
+                val = [val] if val else []
+        elif key in ("garment_fur", "guides", "grown"):
+            val = bool(val)
+        elif key in ("points_per_strand", "strands", "head_uv_set") and isinstance(val, (int, float)):
+            val = int(val)
+        ex[key] = val
+    return ex
+
+
+def is_imported_hair_mesh_extras(props):
+    """True when a Blender `MESH` object's custom properties identify an imported `.hair.glb` line-strip mesh."""
+    if not props:
+        return False
+    k = props.get("points_per_strand")
+    if not isinstance(k, (int, float)) or int(k) < 2:
+        return False
+    return any(key in props for key in ("slot", "groom", "strands", "guides", "placeholder"))
+
+
+def select_in_scene_hair_mode(imported_hair_meshes, existing_hair_curves, interactive):
+    """Choose zero-arg Scripting-tab action: `convert_meshes`, `rebind_curves`, `pick_file`, or `usage`."""
+    if imported_hair_meshes:
+        return "convert_meshes"
+    if existing_hair_curves:
+        return "rebind_curves"
+    if interactive:
+        return "pick_file"
+    return "usage"
+
+
+def parse_args(argv):
+    """Parse CLI arguments after `--` (or `ARGS` in Blender's Scripting tab)."""
+    opts = {
+        "model": None,
+        "save": None,
+        "armature": None,
+        "surface_deform": True,
+        "hair": [],
+    }
+    it = iter(argv)
+    for a in it:
+        if a == "--model":
+            try:
+                opts["model"] = next(it)
+            except StopIteration:
+                raise SystemExit("--model requires a path")
+        elif a == "--save":
+            try:
+                opts["save"] = next(it)
+            except StopIteration:
+                raise SystemExit("--save requires a path")
+        elif a == "--armature":
+            try:
+                opts["armature"] = next(it)
+            except StopIteration:
+                raise SystemExit("--armature requires an object name")
+        elif a == "--no-surface-deform":
+            opts["surface_deform"] = False
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            raise SystemExit(0)
+        elif a.startswith("-"):
+            raise SystemExit(f"unknown option: {a}")
+        else:
+            opts["hair"].append(a)
+    return opts
+
+
+def _armature_of_object(obj):
+    if obj is None:
+        return None
+    if obj.type == "ARMATURE":
+        return obj
+    if obj.parent is not None and obj.parent.type == "ARMATURE":
+        return obj.parent
+    for mod in getattr(obj, "modifiers", ()):
+        if mod.type == "ARMATURE" and mod.object is not None:
+            return mod.object
+    return None
+
+
+def resolve_target_armature(explicit_name=None):
+    """Resolve the target character armature from explicit name, active/selected armature or child mesh, or scene."""
+    if explicit_name:
+        ob = bpy.data.objects.get(explicit_name)
+        if ob is not None:
+            arm = _armature_of_object(ob)
+            if arm is not None:
+                return arm
+    active = getattr(bpy.context, "active_object", None)
+    arm = _armature_of_object(active)
+    if arm is not None:
+        return arm
+    for obj in getattr(bpy.context, "selected_objects", ()):
+        arm = _armature_of_object(obj)
+        if arm is not None:
+            return arm
+    arms = [o for o in bpy.data.objects if o.type == "ARMATURE"]
+    for a in arms:
+        if any(b.name.startswith("SKEL_") for b in a.data.bones):
+            return a
+    return arms[0] if arms else None
+
+
+def convert_imported_hair_mesh(mesh_ob):
+    """Convert an already-imported `.hair.glb` line-strip `MESH` object into a Blender `CURVES` object."""
+    me = mesh_ob.data
+    raw_props = {}
+    for k in me.keys():
+        if not k.startswith("_"):
+            raw_props[k] = me[k]
+    for k in mesh_ob.keys():
+        if not k.startswith("_"):
+            raw_props[k] = mesh_ob[k]
+    ex = extract_extras_from_custom_props(raw_props)
+    k = int(ex.get("points_per_strand") or 0)
+    n_verts = len(me.vertices)
+    if k < 2 or n_verts < k or n_verts % k != 0:
+        return None
+    n = n_verts // k
+    base_name = mesh_ob.name
+    mesh_ob.name = f"__sixng_tmp_hair_{base_name}"
+
+    cv = bpy.data.hair_curves.new(base_name)
+    cv.add_curves([k] * n)
+    flat = [0.0] * (n_verts * 3)
+    me.vertices.foreach_get("co", flat)
+    cv.attributes["position"].data.foreach_set("vector", flat)
+
+    if "_WIDTH" in me.attributes and len(me.attributes["_WIDTH"].data) == n_verts:
+        widths = [0.0] * n_verts
+        me.attributes["_WIDTH"].data.foreach_get("value", widths)
+        add_attr(cv, "radius", "FLOAT", "POINT", [w * 0.5 for w in widths])
+
+    for src_attr, dst_attr in (("_CLUMP", "clump"), ("_VARIANT", "variant")):
+        if src_attr in me.attributes and len(me.attributes[src_attr].data) == n_verts:
+            vals = [0.0] * n_verts
+            me.attributes[src_attr].data.foreach_get("value", vals)
+            add_attr(cv, dst_attr, "INT", "CURVE", [int(round(vals[s * k])) for s in range(n)])
+
+    col_attr = me.attributes.get("Color") or me.attributes.get("COLOR_0")
+    coloured = col_attr is not None and len(col_attr.data) == n_verts
+    if coloured:
+        col = [0.0] * (n_verts * 4)
+        col_attr.data.foreach_get("color", col)
+        add_attr(cv, "colour", "FLOAT_COLOR", "POINT", col)
+
+    ob = bpy.data.objects.new(base_name, cv)
+    ob.matrix_world = mesh_ob.matrix_world.copy()
+    for key in ("slot", "placeholder", "groom", "grown", "guides", "share", "colour_set", "garment_fur", "surface_mesh", "bones", "head_uv_set"):
+        if key in ex:
+            ob[key] = ex[key] if not isinstance(ex[key], (list, dict)) else json.dumps(ex[key])
+    cv.materials.append(hair_material(coloured))
+
+    # Remove the converted raw line-strip mesh so it does not double-render.
+    old_mesh = mesh_ob.data
+    bpy.data.objects.remove(mesh_ob, do_unlink=True)
+    if old_mesh.users == 0:
+        bpy.data.meshes.remove(old_mesh)
+    return ob, ex
+
+
+def _find_imported_hair_meshes():
+    selected = [
+        o for o in getattr(bpy.context, "selected_objects", ())
+        if o.type == "MESH" and (is_imported_hair_mesh_extras(o) or is_imported_hair_mesh_extras(o.data))
+    ]
+    if selected:
+        return selected
+    return [
+        o for o in bpy.data.objects
+        if o.type == "MESH" and (is_imported_hair_mesh_extras(o) or is_imported_hair_mesh_extras(o.data))
+    ]
+
+
+def _find_scene_hair_curves(arm=None):
+    selected = [o for o in getattr(bpy.context, "selected_objects", ()) if o.type == "CURVES"]
+    if selected:
+        return selected
+    curves = [o for o in bpy.data.objects if o.type == "CURVES"]
+    if arm is not None and len(curves) > 0:
+        arm_meshes = {
+            o for o in bpy.data.objects
+            if o.type == "MESH" and (o.parent == arm or any(m.type == "ARMATURE" and m.object == arm for m in o.modifiers))
+        }
+        scoped = [o for o in curves if o.parent == arm or o.parent in arm_meshes]
+        if scoped:
+            return scoped
+    return curves
+
+
+def _ensure_hair_collections():
+    coll = bpy.data.collections.get("hair") or bpy.data.collections.new("hair")
+    guides = bpy.data.collections.get("hair guides") or bpy.data.collections.new("hair guides")
+    if coll.name not in bpy.context.scene.collection.children:
+        bpy.context.scene.collection.children.link(coll)
+    if guides.name not in bpy.context.scene.collection.children:
+        bpy.context.scene.collection.children.link(guides)
+    return coll, guides
 
 
 _NON_SKIN_TOKENS = (
@@ -334,9 +584,10 @@ def pick_bone_name(ex, arm_bones):
     return named[0] if len(named) == 1 else None
 
 
-def head_mesh():
+def head_mesh(arm=None):
     best = None
-    for ob in bpy.data.objects:
+    candidates = _skin_mesh_candidates(arm) if arm is not None else list(bpy.data.objects)
+    for ob in candidates:
         low = ob.name.lower()
         if ob.type == "MESH" and ("_head_" in low or low.startswith("head_")) and is_skin_mesh_name(ob.name):
             if best is None or len(ob.data.vertices) > len(best.data.vertices):
@@ -648,8 +899,9 @@ def _pick_bone(ex, arm):
     return pick_bone_name(ex, set(arm.data.bones.keys()))
 
 
-def attach(made, surface_deform=True):
-    arm = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+def attach(made, surface_deform=True, arm=None):
+    if arm is None:
+        arm = resolve_target_armature()
     arm_bones = set(arm.data.bones.keys()) if arm is not None else set()
     skin_bvhs = [(o, _rest_mesh_bvh(o)) for o in _skin_mesh_candidates(arm)]
 
@@ -733,37 +985,194 @@ def attach(made, surface_deform=True):
                 mod.node_group = deform_ng
 
 
-def main(argv):
-    if not argv:
-        raise SystemExit("usage: blender --python blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--save <file.blend>] [--no-surface-deform]")
-    model, save, hair, surface_deform = None, None, [], True
-    it = iter(argv)
-    for a in it:
-        if a == "--model":
-            model = next(it)
-        elif a == "--save":
-            save = next(it)
-        elif a == "--no-surface-deform":
-            surface_deform = False
-        else:
-            hair.append(a)
-    if model:
-        bpy.ops.import_scene.gltf(filepath=model)
-    made = [m for h in hair for m in build(h)]
-    coll = bpy.data.collections.new("hair")
-    guides = bpy.data.collections.new("hair guides")
-    bpy.context.scene.collection.children.link(coll)
-    bpy.context.scene.collection.children.link(guides)
+def import_and_attach_hair_files(hair_paths, *, surface_deform=True, arm=None):
+    """Build hair curves from `.hair.glb` files and attach to `arm` (or active/selected character)."""
+    if arm is None:
+        arm = resolve_target_armature()
+    made = [m for h in hair_paths for m in build(h)]
+    coll, guides = _ensure_hair_collections()
     for ob, ex in made:
-        (guides if ex.get("guides") else coll).objects.link(ob)
-    attach(made, surface_deform=surface_deform)
+        target = guides if ex.get("guides") else coll
+        if ob.name not in target.objects:
+            target.objects.link(ob)
+    attach(made, surface_deform=surface_deform, arm=arm)
     for ob, ex in made:
         ob.hide_render = ob.hide_viewport = bool(ex.get("guides"))
+    return made
+
+
+def process_in_scene_hair(*, surface_deform=True, arm=None):
+    """Case A (convert imported `.hair.glb` line-strip meshes) or Case B (re-bind existing `CURVES`)."""
+    if arm is None:
+        arm = resolve_target_armature()
+    raw_meshes = _find_imported_hair_meshes()
+    if raw_meshes:
+        coll, guides = _ensure_hair_collections()
+        made = []
+        for mesh_ob in raw_meshes:
+            res = convert_imported_hair_mesh(mesh_ob)
+            if res is None:
+                continue
+            ob, ex = res
+            target = guides if ex.get("guides") else coll
+            if ob.name not in target.objects:
+                target.objects.link(ob)
+            made.append((ob, ex))
+        if made:
+            attach(made, surface_deform=surface_deform, arm=arm)
+            for ob, ex in made:
+                ob.hide_render = ob.hide_viewport = bool(ex.get("guides"))
+        return "convert_meshes", made
+
+    curves = _find_scene_hair_curves(arm)
+    if curves:
+        made = []
+        for ob in curves:
+            props = {k: ob[k] for k in ob.keys() if not k.startswith("_")}
+            ex = extract_extras_from_custom_props(props)
+            made.append((ob, ex))
+        attach(made, surface_deform=surface_deform, arm=arm)
+        return "rebind_curves", made
+
+    return "none", []
+
+
+def main(argv):
+    opts = parse_args(argv)
+    if opts["model"]:
+        bpy.ops.import_scene.gltf(filepath=opts["model"])
+    arm = resolve_target_armature(opts["armature"])
+
+    if opts["hair"]:
+        made = import_and_attach_hair_files(
+            opts["hair"],
+            surface_deform=opts["surface_deform"],
+            arm=arm,
+        )
+    else:
+        raw_meshes = _find_imported_hair_meshes()
+        curves = _find_scene_hair_curves(arm)
+        action = select_in_scene_hair_mode(raw_meshes, curves, interactive=not bpy.app.background)
+        if action in ("convert_meshes", "rebind_curves"):
+            action, made = process_in_scene_hair(surface_deform=opts["surface_deform"], arm=arm)
+            print(f"hair curves ({action}): {len(made)} objects")
+        elif action == "pick_file":
+            bpy.ops.sixng.import_hair_curves("INVOKE_DEFAULT")
+            return
+        else:
+            raise SystemExit(
+                "usage: blender --python blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] "
+                "[--model <model.glb>] [--armature <name>] [--save <file.blend>] [--no-surface-deform]"
+            )
+
     strands = sum(len(ob.data.curves) for ob, ex in made if not ex.get("guides"))
     print(f"hair curves: {len(made)} objects, {strands} strands")
-    if save:
-        bpy.ops.wm.save_as_mainfile(filepath=save)
+    if opts["save"]:
+        bpy.ops.wm.save_as_mainfile(filepath=opts["save"])
+
+
+_REGISTERED_CLASSES = ()
+
+
+def _define_ui_classes():
+    from bpy.props import BoolProperty, StringProperty
+    from bpy.types import Operator, Panel, PropertyGroup
+    from bpy_extras.io_utils import ImportHelper
+
+    class SIXNGHairSettings(PropertyGroup):
+        surface_deform: BoolProperty(
+            name="Deform Curves on Surface",
+            default=True,
+            description="Bind facial hair, garment fur, and body hair to the mesh surface for shape keys and posing",
+        )
+
+    class SIXNG_OT_import_hair_curves(Operator, ImportHelper):
+        bl_idname = "sixng.import_hair_curves"
+        bl_label = "Import & Attach Hair (.hair.glb)"
+        bl_description = "Import a SixNG .hair.glb file and attach hair/fur curves to the selected character"
+        bl_options = {"REGISTER", "UNDO"}
+        filename_ext = ".glb"
+        filter_glob: StringProperty(default="*.glb;*.hair.glb", options={"HIDDEN"})
+
+        def execute(self, context):
+            p = context.scene.sixng_hair_settings
+            try:
+                made = import_and_attach_hair_files(
+                    [self.filepath],
+                    surface_deform=p.surface_deform,
+                )
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            strands = sum(len(ob.data.curves) for ob, ex in made if not ex.get("guides"))
+            self.report({"INFO"}, f"Attached {len(made)} hair objects ({strands} strands)")
+            return {"FINISHED"}
+
+    class SIXNG_OT_attach_scene_hair(Operator):
+        bl_idname = "sixng.attach_scene_hair"
+        bl_label = "Convert / Re-bind In-Scene Hair"
+        bl_description = "Convert already-imported .hair.glb line meshes to Curves or re-bind existing Hair Curves to the selected character"
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context):
+            p = context.scene.sixng_hair_settings
+            try:
+                action, made = process_in_scene_hair(surface_deform=p.surface_deform)
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            if not made:
+                self.report({"WARNING"}, "No imported .hair.glb meshes or Hair Curves found; use 'Import & Attach Hair (.hair.glb)'")
+                return {"CANCELLED"}
+            self.report({"INFO"}, f"Hair {action}: {len(made)} objects attached")
+            return {"FINISHED"}
+
+    class SIXNG_PT_hair_curves(Panel):
+        bl_label = "Hair Curves"
+        bl_idname = "SIXNG_PT_hair_curves"
+        bl_space_type = "VIEW_3D"
+        bl_region_type = "UI"
+        bl_category = "SixNG"
+
+        def draw(self, context):
+            layout = self.layout
+            p = context.scene.sixng_hair_settings
+            layout.prop(p, "surface_deform")
+            layout.separator()
+            layout.operator("sixng.import_hair_curves", icon="IMPORT")
+            layout.operator("sixng.attach_scene_hair", icon="CURVES")
+
+    return (SIXNGHairSettings, SIXNG_OT_import_hair_curves, SIXNG_OT_attach_scene_hair, SIXNG_PT_hair_curves)
+
+
+def register():
+    global _REGISTERED_CLASSES
+    from bpy.props import PointerProperty
+
+    unregister()
+    classes = _define_ui_classes()
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.sixng_hair_settings = PointerProperty(type=classes[0])
+    _REGISTERED_CLASSES = classes
+
+
+def unregister():
+    global _REGISTERED_CLASSES
+    if hasattr(bpy.types.Scene, "sixng_hair_settings"):
+        del bpy.types.Scene.sixng_hair_settings
+    for cls in reversed(_REGISTERED_CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass
+    _REGISTERED_CLASSES = ()
 
 
 if __name__ == "__main__":
-    main(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else ARGS)
+    if "--" in sys.argv:
+        main(sys.argv[sys.argv.index("--") + 1 :])
+    else:
+        if bpy is not None and not bpy.app.background:
+            register()
+        main(list(ARGS))

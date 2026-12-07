@@ -682,6 +682,19 @@ def _meshes_for_armature(bpy, main_rig) -> list:
     return out
 
 
+def _armature_of_object(obj):
+    if obj is None:
+        return None
+    if obj.type == "ARMATURE":
+        return obj
+    if obj.parent is not None and obj.parent.type == "ARMATURE":
+        return obj.parent
+    for mod in getattr(obj, "modifiers", ()):
+        if mod.type == "ARMATURE" and mod.object is not None:
+            return mod.object
+    return None
+
+
 def detect_character_targets(
     bpy,
     main_rig=None,
@@ -690,10 +703,16 @@ def detect_character_targets(
 ) -> tuple:
     """Auto-detect `(main_rig, head_mesh, teeth_mesh)` in the current Blender scene."""
     if main_rig is None:
-        active = getattr(bpy.context, "active_object", None)
-        if active is not None and active.type == "ARMATURE" and _find_head_bone(active):
-            main_rig = active
+        active_arm = _armature_of_object(getattr(bpy.context, "active_object", None))
+        if active_arm is not None and _find_head_bone(active_arm):
+            main_rig = active_arm
         else:
+            for sel in getattr(bpy.context, "selected_objects", ()):
+                sel_arm = _armature_of_object(sel)
+                if sel_arm is not None and _find_head_bone(sel_arm):
+                    main_rig = sel_arm
+                    break
+        if main_rig is None:
             cands = [
                 ob
                 for ob in bpy.context.scene.objects
@@ -1406,11 +1425,11 @@ def _define_addon_classes():
                 return {"CANCELLED"}
 
     class SIXNG_PT_facerig(Panel):
-        bl_label = "GTA Face Rig"
+        bl_label = "Face Rig"
         bl_idname = "SIXNG_PT_facerig"
         bl_space_type = "VIEW_3D"
         bl_region_type = "UI"
-        bl_category = "GTA Face Rig"
+        bl_category = "SixNG"
 
         def draw(self, context):
             layout = self.layout

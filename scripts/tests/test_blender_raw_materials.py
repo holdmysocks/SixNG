@@ -295,6 +295,29 @@ class TestBlenderRawMaterials(unittest.TestCase):
         self.assertTrue(brm.extract_muv_is_cutout_or_alpha("standard", "00000000", {"alphaMode": "MASK"}))
         self.assertFalse(brm.extract_muv_is_cutout_or_alpha("ped_standard_muv", "d5ed50f4", {"alphaMode": "OPAQUE"}))
 
+    def test_armature_of_object_resolves_armature_parent_and_modifier(self):
+        class FakeMod:
+            def __init__(self, mtype, obj):
+                self.type = mtype
+                self.object = obj
+
+        class FakeObj:
+            def __init__(self, otype, parent=None, modifiers=()):
+                self.type = otype
+                self.parent = parent
+                self.modifiers = modifiers
+
+        arm = FakeObj("ARMATURE")
+        child = FakeObj("MESH", parent=arm)
+        mod_mesh = FakeObj("MESH", modifiers=(FakeMod("ARMATURE", arm),))
+        loose = FakeObj("MESH")
+
+        self.assertIs(brm._armature_of_object(arm), arm)
+        self.assertIs(brm._armature_of_object(child), arm)
+        self.assertIs(brm._armature_of_object(mod_mesh), arm)
+        self.assertIsNone(brm._armature_of_object(loose))
+        self.assertIsNone(brm._armature_of_object(None))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,9 @@ def _sample_rage_hierarchy() -> dict[str, str | None]:
         "SKEL_L_UpperArm": "SKEL_L_Clavicle",
         "MH_L_Elbow": "SKEL_L_UpperArm",
         "RB_L_ArmRoll": "SKEL_L_UpperArm",
+        "GM_U01_L_Elbow_CB": "SKEL_L_UpperArm",
+        "GM_U01_L_Elbow_CB.5": "SKEL_L_UpperArm",
+        "GM_L01_L_Knee_CF": "SKEL_L_Foot",
         "SKEL_L_Foot": "SKEL_Pelvis",
         "SKEL_L_Toe0": "SKEL_L_Foot",
         "SKEL_L_Toe10": "SKEL_L_Foot",
@@ -38,6 +41,9 @@ def _sample_rage_hierarchy() -> dict[str, str | None]:
         "SKEL_R_Toe10": "SKEL_R_Foot",
         "SKEL_R_Toe20": "SKEL_R_Foot",
         "PH_L_Hand": "SKEL_L_UpperArm",
+        "OH_LookTarget": "SKEL_ROOT",
+        "HH_Weapon": "SKEL_L_UpperArm",
+        "XH_SecondarySurface": "SKEL_ROOT",
     }
 
 
@@ -112,13 +118,23 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
             self.assertFalse(bsa.is_simple_skel_bone(excluded))
             self.assertTrue(bsa.is_baked_helper_bone(excluded))
 
-        for helper in ("MH_L_Elbow", "RB_L_ArmRoll", "FACIAL_C_Jaw", "FB_L_Eye", "PH_L_Hand"):
+        for helper in ("MH_L_Elbow", "RB_L_ArmRoll", "FB_L_Eye"):
             self.assertFalse(bsa.is_simple_skel_bone(helper))
             self.assertTrue(bsa.is_baked_helper_bone(helper))
 
-        for morph in ("BM_Head", "BM_Pelvis", "GM_L01_C_Spine0_CF"):
-            self.assertFalse(bsa.is_simple_skel_bone(morph))
-            self.assertFalse(bsa.is_baked_helper_bone(morph))
+        # Gameplay/camera/holster/morph clutter dropped from helpers
+        for dropped in ("BM_Head", "BM_Pelvis", "GM_L01_C_Spine0_CF", "PH_L_Hand", "OH_LookTarget", "HH_Weapon", "XH_SecondarySurface", "FACIAL_C_Jaw"):
+            self.assertFalse(bsa.is_simple_skel_bone(dropped))
+            self.assertFalse(bsa.is_baked_helper_bone(dropped))
+
+        # Elbow/knee GM_* volume helpers kept ONLY when actively skinned
+        self.assertTrue(bsa.is_elbow_knee_gm_bone("GM_U01_L_Elbow_CB"))
+        self.assertTrue(bsa.is_elbow_knee_gm_bone("GM_L01_L_Knee_CF"))
+        self.assertFalse(bsa.is_elbow_knee_gm_bone("GM_L01_C_Spine0_CF"))
+        active = {"GM_U01_L_Elbow_CB", "SKEL_Head"}
+        self.assertTrue(bsa.is_baked_helper_bone("GM_U01_L_Elbow_CB", active))
+        self.assertFalse(bsa.is_baked_helper_bone("GM_U01_L_Elbow_CB.5", active))
+        self.assertFalse(bsa.is_baked_helper_bone("GM_L01_L_Knee_CF", active))
 
     def test_build_collapse_map_simple_mode(self):
         hier = _sample_rage_hierarchy()
@@ -158,22 +174,47 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
 
     def test_build_collapse_map_helpers_mode(self):
         hier = _sample_rage_hierarchy()
-        kept, old_to_kept, kept_parents = bsa.build_collapse_map(hier, "helpers")
+        active_bones = {"SKEL_Head", "MH_L_Elbow", "GM_U01_L_Elbow_CB", "GM_L01_L_Knee_CF"}
+        kept, old_to_kept, kept_parents = bsa.build_collapse_map(
+            hier,
+            "helpers",
+            active_bones=active_bones,
+        )
         kept_set = set(kept)
 
-        # BM_* and GM_* removed; all helpers & FACIAL_* kept
-        self.assertNotIn("BM_Head", kept_set)
-        self.assertNotIn("BM_Pelvis", kept_set)
-        self.assertNotIn("GM_L01_C_Spine0_CF", kept_set)
-        for bone in ("FACIAL_C_Jaw", "FB_L_Eye", "MH_L_Elbow", "RB_L_ArmRoll", "SKEL_L_Acromion", "SKEL_L_Toe10"):
+        # BM_*, non-elbow/knee GM_*, unskinned GM elbow duplicates, and gameplay clutter removed
+        for removed in (
+            "BM_Head",
+            "BM_Pelvis",
+            "GM_L01_C_Spine0_CF",
+            "GM_U01_L_Elbow_CB.5",
+            "PH_L_Hand",
+            "OH_LookTarget",
+            "HH_Weapon",
+            "XH_SecondarySurface",
+            "FACIAL_C_Jaw",
+        ):
+            self.assertNotIn(removed, kept_set)
+
+        # SKEL_*, MH_*, RB_*, FB_* and actively skinned GM_* elbow/knee helpers kept
+        for bone in (
+            "FB_L_Eye",
+            "MH_L_Elbow",
+            "RB_L_ArmRoll",
+            "SKEL_L_Acromion",
+            "SKEL_L_Toe10",
+            "GM_U01_L_Elbow_CB",
+            "GM_L01_L_Knee_CF",
+        ):
             self.assertIn(bone, kept_set)
             self.assertEqual(old_to_kept[bone], bone)
 
-        # FACIAL_C_Jaw reparents past collapsed BM_Head straight onto SKEL_Head
-        self.assertEqual(kept_parents["FACIAL_C_Jaw"], "SKEL_Head")
-        self.assertEqual(kept_parents["FB_L_Eye"], "FACIAL_C_Jaw")
+        # FB_L_Eye reparents past collapsed FACIAL_C_Jaw + BM_Head straight onto SKEL_Head
+        self.assertEqual(kept_parents["FB_L_Eye"], "SKEL_Head")
         self.assertEqual(old_to_kept["BM_Head"], "SKEL_Head")
         self.assertEqual(old_to_kept["GM_L01_C_Spine0_CF"], "SKEL_Pelvis")
+        self.assertEqual(old_to_kept["GM_U01_L_Elbow_CB.5"], "SKEL_L_UpperArm")
+        self.assertEqual(old_to_kept["PH_L_Hand"], "SKEL_L_UpperArm")
 
     def test_build_collapse_map_rejects_non_humanoid(self):
         with self.assertRaises(ValueError):
