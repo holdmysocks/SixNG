@@ -215,6 +215,307 @@ pub fn in_region(min: [f32; 3], max: [f32; 3]) -> bool {
     }
 }
 
+/// Maximum explicit bake resolution supported on any edge (`8K`).
+pub const MAX_BAKE_RES: u32 = 8192;
+
+/// Valid `--bake-res` presets in pixels (`0` = `Auto`).
+pub const BAKE_RES_PRESETS: &[u32] = &[0, 1024, 2048, 4096, 8192];
+
+/// Process-wide baked texture resolution override (`0` = `Auto`, or an explicit
+/// target edge such as `1024` / `2048` / `4096` / `8192`). Stored process-wide
+/// (like [`REGION`] and `rawtex`) so all procedural/composited bakers share the
+/// setting without altering [`ExportOptions`]'s struct layout.
+static BAKE_RES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BAKE_RES_TEST_LOCK: Mutex<()> = Mutex::new(());
+static HIGH_RES_BAKE_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static IN_HIGH_RES_BAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Normalize a requested bake resolution (`0` = `Auto`, otherwise clamped to
+/// `1..=MAX_BAKE_RES`).
+pub fn normalize_bake_res(res: u32) -> u32 {
+    if res == 0 {
+        0
+    } else {
+        res.min(MAX_BAKE_RES)
+    }
+}
+
+/// Set the process-wide baked texture resolution override (`0` = `Auto`,
+/// `1024` = `1K`, `2048` = `2K`, `4096` = `4K`, `8192` = `8K`).
+pub fn set_bake_res(res: u32) {
+    BAKE_RES.store(normalize_bake_res(res), Ordering::Relaxed);
+}
+
+/// Current process-wide baked texture resolution override (`0` = `Auto`).
+pub fn bake_res() -> u32 {
+    BAKE_RES.load(Ordering::Relaxed)
+}
+
+/// Parse a CLI `--bake-res` string (`auto`, `0`, `1k`, `1024`, `2k`, `2048`,
+/// `4k`, `4096`, `8k`, `8192`, case-insensitive).
+pub fn parse_bake_res(s: &str) -> Result<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" | "0" => Ok(0),
+        "1k" | "1024" => Ok(1024),
+        "2k" | "2048" => Ok(2048),
+        "4k" | "4096" => Ok(4096),
+        "8k" | "8192" => Ok(8192),
+        other => Err(anyhow!("unsupported --bake-res {other:?} (expected auto, 1k, 2k, 4k, or 8k)")),
+    }
+}
+
+/// Human-readable label for a [`BAKE_RES_PRESETS`] value.
+pub fn format_bake_res(res: u32) -> &'static str {
+    match res {
+        0 => "Auto",
+        1024 => "1K",
+        2048 => "2K",
+        4096 => "4K",
+        8192 => "8K",
+        _ => "Custom",
+    }
+}
+
+/// Scoped RAII guard for [`set_bake_res`], serialized across threads so unit
+/// tests and temporary overrides never race on the global atomic.
+pub struct BakeResGuard {
+    prev: u32,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for BakeResGuard {
+    fn drop(&mut self) {
+        BAKE_RES.store(self.prev, Ordering::Relaxed);
+    }
+}
+
+/// Temporarily set [`bake_res`] to `res` for the lifetime of the returned guard
+/// (restoring the previous value on drop).
+pub fn enter_bake_res(res: u32) -> BakeResGuard {
+    let lock = BAKE_RES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = BAKE_RES.swap(normalize_bake_res(res), Ordering::Relaxed);
+    BakeResGuard { prev, _lock: lock }
+}
+
+/// Re-entrant process-wide serialization guard for `>= 4K` procedural bakes.
+/// Because each baker already parallelizes across rows via Rayon, serializing
+/// `>= 4K` bakes across parts keeps peak RAM bounded without stalling throughput.
+pub struct HighResBakeGuard {
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for HighResBakeGuard {
+    fn drop(&mut self) {
+        if self._lock.is_some() {
+            IN_HIGH_RES_BAKE.with(|c| c.set(false));
+        }
+    }
+}
+
+/// Acquire [`HighResBakeGuard`] when `max(w, h) >= 4096` (re-entrant safe on
+/// the same thread; no-op for `<= 2K` bakes).
+pub fn high_res_bake_guard(w: u32, h: u32) -> HighResBakeGuard {
+    if w.max(h) < 4096 {
+        return HighResBakeGuard { _lock: None };
+    }
+    let already = IN_HIGH_RES_BAKE.with(|c| c.get());
+    if already {
+        return HighResBakeGuard { _lock: None };
+    }
+    let lock = HIGH_RES_BAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    IN_HIGH_RES_BAKE.with(|c| c.set(true));
+    HighResBakeGuard { _lock: Some(lock) }
+}
+
+/// Compute target dimensions `(out_w, out_h)` for a baked texture of native
+/// size `(w, h)` under override `bake_res` (`0` = keep `(w, h)`). Preserves
+/// aspect ratio, guarantees `max(out_w, out_h) >= bake_res.min(MAX_BAKE_RES)`,
+/// and never downscales inputs already larger than `bake_res`.
+pub fn bake_target_dims(w: u32, h: u32, bake_res: u32) -> (u32, u32) {
+    if bake_res == 0 || w == 0 || h == 0 {
+        return (w, h);
+    }
+    let target = bake_res.min(MAX_BAKE_RES);
+    if w.max(h) >= target {
+        return (w, h);
+    }
+    if w >= h {
+        let out_h = ((h as u64 * target as u64 + (w as u64 / 2)) / w as u64).max(1) as u32;
+        (target, out_h)
+    } else {
+        let out_w = ((w as u64 * target as u64 + (h as u64 / 2)) / h as u64).max(1) as u32;
+        (out_w, target)
+    }
+}
+
+/// Compute target dimensions `(out_w, out_h)` for a `wide_k * w` by `h` canvas
+/// (such as `Space::BodyUpper` or `udim_unfold`, `wide_k = 2`) under override
+/// `bake_res` (`0` = keep `(w * wide_k, h)`). Clamps the final longer edge so
+/// `2W × H` canvases never exceed `MAX_BAKE_RES` (e.g. `8192 × 4096`, never
+/// `16384 × 8192`) and keeps `out_w` an exact multiple of `wide_k`.
+pub fn bake_wide_target_dims(w: u32, h: u32, wide_k: u32, bake_res: u32) -> (u32, u32) {
+    let k = wide_k.max(1);
+    let nat_w = w.saturating_mul(k);
+    if bake_res == 0 || w == 0 || h == 0 {
+        return (nat_w, h);
+    }
+    let cap = bake_res.min(MAX_BAKE_RES);
+    let target = cap.max(w.max(h)).min(MAX_BAKE_RES);
+    if nat_w.max(h) == target {
+        return (nat_w, h);
+    }
+    if nat_w >= h {
+        let out_w = ((target / k).max(1) * k).min(MAX_BAKE_RES);
+        let out_h = ((h as u64 * out_w as u64 + (nat_w as u64 / 2)) / nat_w as u64).max(1) as u32;
+        (out_w, out_h)
+    } else {
+        let out_h = target;
+        let raw_w = ((nat_w as u64 * out_h as u64 + (h as u64 / 2)) / h as u64).max(1) as u32;
+        let out_w = (((raw_w + k / 2) / k).max(1) * k).min(MAX_BAKE_RES);
+        (out_w, out_h)
+    }
+}
+
+/// Rayon-parallel bilinear (`Triangle`) resize for RGBA8 diffuse/MR/spec maps.
+pub fn resize_rgba_bilinear(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    if w == 0 || h == 0 || nw == 0 || nh == 0 {
+        return Vec::new();
+    }
+    if w == nw && h == nh {
+        return rgba.to_vec();
+    }
+    let (wi, hi) = (w as usize, h as usize);
+    let (nwi, nhi) = (nw as usize, nh as usize);
+    let mut out = vec![0u8; nwi * nhi * 4];
+    out.par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(y, row)| {
+        let v = ((y as f32 + 0.5) / nh as f32) * h as f32 - 0.5;
+        let y0 = v.floor().clamp(0.0, (hi - 1) as f32) as usize;
+        let y1 = (y0 + 1).min(hi - 1);
+        let fy = (v - y0 as f32).clamp(0.0, 1.0);
+        let wy0 = 1.0 - fy;
+        let row0 = y0 * wi;
+        let row1 = y1 * wi;
+        for x in 0..nwi {
+            let u = ((x as f32 + 0.5) / nw as f32) * w as f32 - 0.5;
+            let x0 = u.floor().clamp(0.0, (wi - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(wi - 1);
+            let fx = (u - x0 as f32).clamp(0.0, 1.0);
+            let wx0 = 1.0 - fx;
+            let o00 = (row0 + x0) * 4;
+            let o10 = (row0 + x1) * 4;
+            let o01 = (row1 + x0) * 4;
+            let o11 = (row1 + x1) * 4;
+            let dst = x * 4;
+            for ch in 0..4 {
+                let top = rgba[o00 + ch] as f32 * wx0 + rgba[o10 + ch] as f32 * fx;
+                let bot = rgba[o01 + ch] as f32 * wx0 + rgba[o11 + ch] as f32 * fx;
+                row[dst + ch] = (top * wy0 + bot * fy + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+    out
+}
+
+/// Rayon-parallel nearest-neighbor resize for discrete-ID RGBA8 maps
+/// (such as `speculartex2`, whose `G` channel holds discrete region IDs).
+pub fn resize_rgba_nearest(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    if w == 0 || h == 0 || nw == 0 || nh == 0 {
+        return Vec::new();
+    }
+    if w == nw && h == nh {
+        return rgba.to_vec();
+    }
+    let (wi, hi) = (w as usize, h as usize);
+    let (nwi, nhi) = (nw as usize, nh as usize);
+    let mut out = vec![0u8; nwi * nhi * 4];
+    out.par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(y, row)| {
+        let sy = ((y as u64 * h as u64) / nh as u64).min((hi - 1) as u64) as usize;
+        let srow = sy * wi;
+        for x in 0..nwi {
+            let sx = ((x as u64 * w as u64) / nw as u64).min((wi - 1) as u64) as usize;
+            let src = (srow + sx) * 4;
+            let dst = x * 4;
+            row[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    });
+    out
+}
+
+/// Rayon-parallel bilinear resize for tangent-space RGBA8 normal maps with
+/// per-texel unit-length renormalization (preserving crisp creases without
+/// flattening normals).
+pub fn resize_normal_rgba(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    if w == 0 || h == 0 || nw == 0 || nh == 0 {
+        return Vec::new();
+    }
+    if w == nw && h == nh {
+        return rgba.to_vec();
+    }
+    let (wi, hi) = (w as usize, h as usize);
+    let (nwi, nhi) = (nw as usize, nh as usize);
+    let mut out = vec![0u8; nwi * nhi * 4];
+    out.par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(y, row)| {
+        let v = ((y as f32 + 0.5) / nh as f32) * h as f32 - 0.5;
+        let y0 = v.floor().clamp(0.0, (hi - 1) as f32) as usize;
+        let y1 = (y0 + 1).min(hi - 1);
+        let fy = (v - y0 as f32).clamp(0.0, 1.0);
+        let wy0 = 1.0 - fy;
+        let row0 = y0 * wi;
+        let row1 = y1 * wi;
+        for x in 0..nwi {
+            let u = ((x as f32 + 0.5) / nw as f32) * w as f32 - 0.5;
+            let x0 = u.floor().clamp(0.0, (wi - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(wi - 1);
+            let fx = (u - x0 as f32).clamp(0.0, 1.0);
+            let wx0 = 1.0 - fx;
+            let o00 = (row0 + x0) * 4;
+            let o10 = (row0 + x1) * 4;
+            let o01 = (row1 + x0) * 4;
+            let o11 = (row1 + x1) * 4;
+            let sample = |ch: usize| -> f32 {
+                let top = rgba[o00 + ch] as f32 * wx0 + rgba[o10 + ch] as f32 * fx;
+                let bot = rgba[o01 + ch] as f32 * wx0 + rgba[o11 + ch] as f32 * fx;
+                (top * wy0 + bot * fy) / 255.0
+            };
+            let nx = sample(0) * 2.0 - 1.0;
+            let ny = sample(1) * 2.0 - 1.0;
+            let nz = (sample(2) * 2.0 - 1.0).max(0.0);
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            let (ux, uy, uz) = if len > 1e-5 { (nx / len, ny / len, nz / len) } else { (0.0, 0.0, 1.0) };
+            let dst = x * 4;
+            row[dst] = ((ux * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            row[dst + 1] = ((uy * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            row[dst + 2] = ((uz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            row[dst + 3] = 255;
+        }
+    });
+    out
+}
+
+/// Resolution suffix folded into disk cache filenames only when `bake_res != 0`
+/// (preserving 100% of existing `Auto` cache filenames).
+pub(crate) fn bake_res_suffix(bake_res: u32) -> String {
+    if bake_res == 0 {
+        String::new()
+    } else {
+        format!("_r{bake_res}")
+    }
+}
+
+fn deco_bake_cache_key(skin_tone: u32, names: &[u32], bake_res: u32) -> u64 {
+    let mut key = [skin_tone].iter().chain(names).fold(
+        (0xcbf2_9ce4_8422_2325u64 ^ crate::peddeco::BAKE_RULE as u64).wrapping_mul(0x100_0000_01b3),
+        |h, &n| (h ^ n as u64).wrapping_mul(0x100_0000_01b3),
+    );
+    if bake_res != 0 {
+        key = (key ^ (0xba4e_0000_0000_0000u64 | bake_res as u64)).wrapping_mul(0x100_0000_01b3);
+    }
+    key
+}
+
 /// One key per slot or parameter: its name, else its hash; a second use of
 /// a name gets its hash appended, and any key still taken gets a number, so
 /// no entry replaces another.
@@ -3463,6 +3764,7 @@ fn bake_fabric(
     stitch_tris: &dyn Fn(usize) -> Vec<crate::fabric::StitchTri>,
 ) -> Vec<usize> {
     let mut done = Vec::new();
+    let bake_res = bake_res();
     let root = game_root(a);
     let Some(fab) = crate::fabric::fabric(&root, preset) else {
         if let Some(err) = crate::fabric::library_error(&root) {
@@ -3517,7 +3819,8 @@ fn bake_fabric(
                     let m = image::imageops::resize(&m, iw, ih, image::imageops::FilterType::Nearest);
                     Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
                 };
-                let key = crate::meta7a::joaat(&format!("v8mr:{part}/{si}/{preset:08x}/{}/{}/{}", ids_png.is_some(), spec_img.is_some(), spec2_img.is_some()));
+                let res_tag = bake_res_suffix(bake_res);
+                let key = crate::meta7a::joaat(&format!("v8mr:{part}/{si}/{preset:08x}/{}/{}/{}{res_tag}", ids_png.is_some(), spec_img.is_some(), spec2_img.is_some()));
                 let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
                 if o.force || !p_mr.exists() {
                     let flat_shade = vec![128u8, 128, 128, 255].repeat((w as usize) * (h as usize));
@@ -3594,8 +3897,9 @@ fn bake_fabric(
             let m = image::imageops::resize(&m, w, h, image::imageops::FilterType::Nearest);
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
+        let res_tag = bake_res_suffix(bake_res);
         let key = crate::meta7a::joaat(&format!(
-            "v8:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}",
+            "v8:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}{res_tag}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
@@ -3651,7 +3955,12 @@ fn bake_fabric(
                     .map(|im| {
                         let rgba = im.to_rgba8();
                         let (nw, nh) = rgba.dimensions();
-                        (nw, nh, rgba.into_raw())
+                        let raw = rgba.into_raw();
+                        if nw.max(nh) < b.w.max(b.h) {
+                            (b.w, b.h, resize_normal_rgba(&raw, nw, nh, b.w, b.h))
+                        } else {
+                            (nw, nh, raw)
+                        }
                     })
                     .unwrap_or_else(|| {
                         let mut px = vec![0u8; (b.w as usize) * (b.h as usize) * 4];
@@ -3860,7 +4169,8 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
     // head makeup starts from the skin tone (the game's default when the
     // look names none)
     let tone = cat.skin_tone_word(if o.skin_tone == 0 { crate::peddeco::DEFAULT_SKIN_TONE } else { o.skin_tone });
-    let key = [o.skin_tone].iter().chain(names).fold((0xcbf2_9ce4_8422_2325u64 ^ crate::peddeco::BAKE_RULE as u64).wrapping_mul(0x100_0000_01b3), |h, &n| (h ^ n as u64).wrapping_mul(0x100_0000_01b3));
+    let bake_res = bake_res();
+    let key = deco_bake_cache_key(o.skin_tone, names, bake_res);
     let body = found.iter().any(|d| crate::peddeco::is_body_upper(d.category));
     let legs = found.iter().any(|d| crate::peddeco::skin_slot(d.category) == Some("body lower") && d.projection != 0);
     // Per layer: for non-skin (garment) decorations whose record lives in a
@@ -4044,12 +4354,46 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             (|| -> anyhow::Result<crate::peddeco::PbrStats> {
                 let img = image::open(&src)?.to_rgba8();
                 let (w, h) = img.dimensions();
+                let (target_w, target_h) = match space {
+                    crate::peddeco::Space::BodyUpper => bake_wide_target_dims(w, h, 2, bake_res),
+                    crate::peddeco::Space::SecondSet => bake_target_dims(w, h, bake_res),
+                    crate::peddeco::Space::Part if udim_unfold => bake_wide_target_dims(w, h, 2, bake_res),
+                    crate::peddeco::Space::Part => bake_target_dims(w, h, bake_res),
+                };
+                let _high_res_guard = high_res_bake_guard(target_w, target_h);
                 let mut skin = crate::peddeco::Image { w, h, rgba: img.into_raw(), srgb: true };
                 match space {
-                    crate::peddeco::Space::BodyUpper => skin = crate::peddeco::uv_layout(&skin, &triangles(si, 1)),
-                    crate::peddeco::Space::SecondSet => skin = crate::peddeco::uv_layout_wide(&skin, &triangles(si, 1), 1),
-                    crate::peddeco::Space::Part if udim_unfold => skin = crate::peddeco::tile_image_2x_wide(&skin),
-                    crate::peddeco::Space::Part => {}
+                    crate::peddeco::Space::BodyUpper => {
+                        skin = if bake_res == 0 {
+                            crate::peddeco::uv_layout(&skin, &triangles(si, 1))
+                        } else {
+                            crate::peddeco::uv_layout_to(&skin, &triangles(si, 1), target_w, target_h, 2)
+                        };
+                    }
+                    crate::peddeco::Space::SecondSet => {
+                        skin = if bake_res == 0 {
+                            crate::peddeco::uv_layout_wide(&skin, &triangles(si, 1), 1)
+                        } else {
+                            crate::peddeco::uv_layout_to(&skin, &triangles(si, 1), target_w, target_h, 1)
+                        };
+                    }
+                    crate::peddeco::Space::Part if udim_unfold => {
+                        if bake_res == 0 {
+                            skin = crate::peddeco::tile_image_2x_wide(&skin);
+                        } else {
+                            let half_w = (target_w / 2).max(1);
+                            let half_rgba = resize_rgba_bilinear(&skin.rgba, skin.w, skin.h, half_w, target_h);
+                            let half = crate::peddeco::Image { w: half_w, h: target_h, rgba: half_rgba, srgb: skin.srgb };
+                            skin = crate::peddeco::tile_image_2x_wide(&half);
+                        }
+                    }
+                    crate::peddeco::Space::Part => {
+                        if (target_w, target_h) != (skin.w, skin.h) {
+                            skin.rgba = resize_rgba_bilinear(&skin.rgba, skin.w, skin.h, target_w, target_h);
+                            skin.w = target_w;
+                            skin.h = target_h;
+                        }
+                    }
                 }
                 let caps: std::collections::HashMap<(crate::peddeco::Region, u32), Vec<u8>> = if capped == 0 {
                     std::collections::HashMap::new()
@@ -4063,12 +4407,13 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 // in its own UV, UV1 for the upper body and the legs
                 let layout = if second { 1 } else { 0 };
                 let mine = |p: &(u64, usize, usize)| p.1 == layout;
+                let dilate_px = (8 * (skin.w.max(skin.h) / 2048).max(1)).min(16) as usize;
                 let mut maps: HashMap<(u64, usize, usize), crate::peddeco::UvMap> = HashMap::new();
                 for &(id, at, carry) in projected.iter().flatten().filter(|p| mine(p) && p.1 != p.2) {
                     let Some(Some(m)) = projections.get(&id) else { continue };
                     maps.entry((id, at, carry)).or_insert_with(|| {
                         let mut map = crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &m.pairs(at, carry));
-                        map.dilate_gutters(&m.at_tris(at), 8);
+                        map.dilate_gutters(&m.at_tris(at), dilate_px);
                         map
                     });
                 }
@@ -4087,7 +4432,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                         }
                         let at_tris: Vec<[[f32; 2]; 3]> = t.iter().map(|tri| [tri[0].0, tri[1].0, tri[2].0]).collect();
                         let mut map = crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &t);
-                        map.dilate_gutters(&at_tris, 8);
+                        map.dilate_gutters(&at_tris, dilate_px);
                         map
                     });
                 }
@@ -4111,7 +4456,27 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 let mut overlay = any_garment.then(|| vec![0u8; (skin.w as usize) * (skin.h as usize) * 4]);
                 let mut nrm_synthesized = false;
                 let mut nrm_img = nrm_paths.as_ref().and_then(|(_, nsrc, _)| match nsrc {
-                    Some(p) => load_linear(p).map(|im| if udim_unfold { crate::peddeco::tile_image_2x_wide(&im) } else { im }),
+                    Some(p) => load_linear(p).map(|mut im| {
+                        if udim_unfold {
+                            if bake_res == 0 {
+                                crate::peddeco::tile_image_2x_wide(&im)
+                            } else {
+                                let (ntw, nth) = bake_wide_target_dims(im.w, im.h, 2, bake_res);
+                                let half_w = (ntw / 2).max(1);
+                                let half_rgba = resize_normal_rgba(&im.rgba, im.w, im.h, half_w, nth);
+                                let half = crate::peddeco::Image { w: half_w, h: nth, rgba: half_rgba, srgb: false };
+                                crate::peddeco::tile_image_2x_wide(&half)
+                            }
+                        } else {
+                            let (ntw, nth) = bake_target_dims(im.w, im.h, bake_res);
+                            if (ntw, nth) != (im.w, im.h) {
+                                im.rgba = resize_normal_rgba(&im.rgba, im.w, im.h, ntw, nth);
+                                im.w = ntw;
+                                im.h = nth;
+                            }
+                            im
+                        }
+                    }),
                     None => {
                         nrm_synthesized = true;
                         let mut rgba = vec![0u8; (skin.w as usize) * (skin.h as usize) * 4];
@@ -4123,7 +4488,27 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 });
                 let mut mr_synthesized = false;
                 let mut mr_img = mr_paths.as_ref().and_then(|(_, msrc, _)| match msrc {
-                    Some(p) => load_linear(p).map(|im| if udim_unfold { crate::peddeco::tile_image_2x_wide(&im) } else { im }),
+                    Some(p) => load_linear(p).map(|mut im| {
+                        if udim_unfold {
+                            if bake_res == 0 {
+                                crate::peddeco::tile_image_2x_wide(&im)
+                            } else {
+                                let (mtw, mth) = bake_wide_target_dims(im.w, im.h, 2, bake_res);
+                                let half_w = (mtw / 2).max(1);
+                                let half_rgba = resize_rgba_bilinear(&im.rgba, im.w, im.h, half_w, mth);
+                                let half = crate::peddeco::Image { w: half_w, h: mth, rgba: half_rgba, srgb: false };
+                                crate::peddeco::tile_image_2x_wide(&half)
+                            }
+                        } else {
+                            let (mtw, mth) = bake_target_dims(im.w, im.h, bake_res);
+                            if (mtw, mth) != (im.w, im.h) {
+                                im.rgba = resize_rgba_bilinear(&im.rgba, im.w, im.h, mtw, mth);
+                                im.w = mtw;
+                                im.h = mth;
+                            }
+                            im
+                        }
+                    }),
                     None => {
                         mr_synthesized = true;
                         let mut rgba = vec![0u8; (skin.w as usize) * (skin.h as usize) * 4];
@@ -4133,8 +4518,29 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                         Some(crate::peddeco::Image { w: skin.w, h: skin.h, rgba, srgb: false })
                     }
                 });
-                let mut spec_img = spec_paths.as_ref().and_then(|(_, ssrc, _)| load_linear(ssrc));
-                let mut spec2_img = spec2_paths.as_ref().and_then(|(_, s2src, _)| load_linear(s2src));
+                let mut spec_img = spec_paths.as_ref().and_then(|(_, ssrc, _)| {
+                    load_linear(ssrc).map(|mut im| {
+                        let (stw, sth) = bake_target_dims(im.w, im.h, bake_res);
+                        if (stw, sth) != (im.w, im.h) {
+                            im.rgba = resize_rgba_bilinear(&im.rgba, im.w, im.h, stw, sth);
+                            im.w = stw;
+                            im.h = sth;
+                        }
+                        im
+                    })
+                });
+                let mut spec2_img = spec2_paths.as_ref().and_then(|(_, s2src, _)| {
+                    load_linear(s2src).map(|mut im| {
+                        // `speculartex2.G` carries discrete detail-atlas region IDs and MUST use Nearest.
+                        let (s2w, s2h) = bake_target_dims(im.w, im.h, bake_res);
+                        if (s2w, s2h) != (im.w, im.h) {
+                            im.rgba = resize_rgba_nearest(&im.rgba, im.w, im.h, s2w, s2h);
+                            im.w = s2w;
+                            im.h = s2h;
+                        }
+                        im
+                    })
+                });
                 let spec_target = if let Some(im) = mr_img.as_mut() {
                     Some(crate::peddeco::SpecTarget::GltfMetallicRoughness(im))
                 } else {
@@ -7866,5 +8272,98 @@ mod dictionary_tests {
         // Raw R=metallic, G=roughness repacking matches glTF G=roughness, B=metallic.
         let packed = pack_rg_to_gltf_mr(&[200, 40, 128, 255, 0, 230, 255, 128]);
         assert_eq!(packed, vec![255, 40, 200, 255, 255, 230, 0, 255]);
+    }
+
+    #[test]
+    fn bake_res_parse_guard_and_target_sizing_rules() {
+        assert_eq!(parse_bake_res("auto").unwrap(), 0);
+        assert_eq!(parse_bake_res("0").unwrap(), 0);
+        assert_eq!(parse_bake_res("1K").unwrap(), 1024);
+        assert_eq!(parse_bake_res("2048").unwrap(), 2048);
+        assert_eq!(parse_bake_res("4k").unwrap(), 4096);
+        assert_eq!(parse_bake_res("8K").unwrap(), 8192);
+        assert!(parse_bake_res("16k").is_err());
+        assert_eq!(format_bake_res(0), "Auto");
+        assert_eq!(format_bake_res(4096), "4K");
+        assert_eq!(format_bake_res(8192), "8K");
+
+        // RAII guard sets and restores process-wide atomic cleanly.
+        {
+            let _g = enter_bake_res(4096);
+            assert_eq!(bake_res(), 4096);
+            // Re-entrant high-res guard on the same thread must never deadlock.
+            let _outer = high_res_bake_guard(4096, 4096);
+            let _inner = high_res_bake_guard(8192, 4096);
+        }
+        assert_eq!(bake_res(), 0);
+
+        // Standard target sizing: preserve aspect, upscale up to target, never downscale.
+        assert_eq!(bake_target_dims(512, 512, 0), (512, 512));
+        assert_eq!(bake_target_dims(512, 512, 1024), (1024, 1024));
+        assert_eq!(bake_target_dims(512, 1024, 4096), (2048, 4096));
+        assert_eq!(bake_target_dims(1024, 512, 8192), (8192, 4096));
+        assert_eq!(bake_target_dims(2048, 2048, 1024), (2048, 2048));
+        assert_eq!(bake_target_dims(512, 512, 16384), (8192, 8192));
+
+        // 2W x H (Space::BodyUpper / udim_unfold): clamp longer edge so 8K never becomes 16384x8192.
+        assert_eq!(bake_wide_target_dims(1024, 1024, 2, 0), (2048, 1024));
+        assert_eq!(bake_wide_target_dims(1024, 1024, 2, 4096), (4096, 2048));
+        assert_eq!(bake_wide_target_dims(2048, 2048, 2, 8192), (8192, 4096));
+        assert_eq!(bake_wide_target_dims(4096, 4096, 2, 4096), (4096, 2048));
+        assert_eq!(bake_wide_target_dims(8192, 8192, 2, 8192), (8192, 4096));
+        assert_eq!(bake_wide_target_dims(512, 512, 2, 1024), (1024, 512));
+    }
+
+    #[test]
+    fn bake_res_resize_helpers_preserve_nearest_ids_and_unit_normals() {
+        // Nearest resize for `speculartex2` keeps discrete region IDs strictly untouched.
+        let src_ids = vec![
+            10, 16, 0, 255, 20, 240, 0, 255,
+            30, 32, 0, 255, 40, 128, 0, 255,
+        ];
+        let up_ids = resize_rgba_nearest(&src_ids, 2, 2, 8, 8);
+        assert_eq!(up_ids.len(), 8 * 8 * 4);
+        for px in up_ids.chunks_exact(4) {
+            assert!(matches!(px[1], 16 | 32 | 128 | 240), "unexpected blended spec2.G id: {}", px[1]);
+        }
+
+        // Bilinear normal resize renormalizes every interpolated tangent vector to unit length.
+        // Left pixel = (-0.707, 0, 0.707), right pixel = (+0.707, 0, 0.707); linear midpoint has
+        // Z = 0.707 (< 1.0), which renormalization restores to (0, 0, 1) -> [128, 128, 255].
+        let n_left = [(((-0.7071_f32) * 0.5 + 0.5) * 255.0).round() as u8, 128, ((0.7071_f32 * 0.5 + 0.5) * 255.0).round() as u8, 255];
+        let n_right = [((0.7071_f32 * 0.5 + 0.5) * 255.0).round() as u8, 128, ((0.7071_f32 * 0.5 + 0.5) * 255.0).round() as u8, 255];
+        let mut src_n = Vec::new();
+        src_n.extend_from_slice(&n_left);
+        src_n.extend_from_slice(&n_right);
+        let up_n = resize_normal_rgba(&src_n, 2, 1, 5, 1);
+        for px in up_n.chunks_exact(4) {
+            let nx = px[0] as f32 / 255.0 * 2.0 - 1.0;
+            let ny = px[1] as f32 / 255.0 * 2.0 - 1.0;
+            let nz = px[2] as f32 / 255.0 * 2.0 - 1.0;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            assert!((len - 1.0).abs() < 0.03, "expected unit normal, got {px:?} len={len}");
+            assert_eq!(px[3], 255);
+        }
+        // Center pixel (x = 2 of 0..5) sits halfway between left and right: must point straight +Z.
+        let mid = &up_n[2 * 4..2 * 4 + 4];
+        assert!((mid[0] as i32 - 128).abs() <= 1 && mid[2] >= 254, "expected +Z center normal, got {mid:?}");
+    }
+
+    #[test]
+    fn bake_res_cache_keys_keep_auto_unchanged_and_separate_explicit_resolutions() {
+        assert_eq!(bake_res_suffix(0), "");
+        assert_eq!(bake_res_suffix(1024), "_r1024");
+        assert_eq!(bake_res_suffix(4096), "_r4096");
+        assert_eq!(bake_res_suffix(8192), "_r8192");
+
+        let names = [0x1111_2222u32, 0x3333_4444];
+        let legacy = [0u32].iter().chain(&names).fold(
+            (0xcbf2_9ce4_8422_2325u64 ^ crate::peddeco::BAKE_RULE as u64).wrapping_mul(0x100_0000_01b3),
+            |h, &n| (h ^ n as u64).wrapping_mul(0x100_0000_01b3),
+        );
+        // Auto (0) must remain byte-for-byte identical to the legacy hash.
+        assert_eq!(deco_bake_cache_key(0, &names, 0), legacy);
+        let keys: std::collections::HashSet<u64> = BAKE_RES_PRESETS.iter().map(|&r| deco_bake_cache_key(0, &names, r)).collect();
+        assert_eq!(keys.len(), BAKE_RES_PRESETS.len());
     }
 }

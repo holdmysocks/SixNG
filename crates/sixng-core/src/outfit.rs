@@ -2345,6 +2345,8 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         .unwrap_or(crate::skinoverlay::DEFAULT_CHROMOPHORE);
                     let fp = crate::skinoverlay::fingerprint(&zone_ovs, base_chromo) as u32;
                     let want_normal = zone_ovs.iter().any(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4);
+                    let bake_res = crate::export::bake_res();
+                    let res_tag = crate::export::bake_res_suffix(bake_res);
                     for (mi, m) in b.materials.iter_mut().enumerate() {
                         let Some(uri) = m.base_color_uri.clone() else { continue };
                         let Some(stem) = uri.strip_suffix(".png") else { continue };
@@ -2355,14 +2357,26 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
                         let Ok(img) = image::open(dir.join(&uri)) else { continue };
                         let rgba = img.to_rgba8();
-                        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                        let mut px = rgba.into_raw();
+                        let (src_w, src_h) = rgba.dimensions();
+                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, bake_res);
+                        let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
+                        let (w, h) = (tw as usize, th as usize);
+                        let mut px = if (tw, th) != (src_w, src_h) {
+                            crate::export::resize_rgba_bilinear(rgba.as_raw(), src_w, src_h, tw, th)
+                        } else {
+                            rgba.into_raw()
+                        };
                         let mut norm_buf = if want_normal && base_uv_idx == 0 {
                             m.normal_uri.as_deref().and_then(|nu| {
                                 let nimg = image::open(dir.join(nu)).ok()?.to_rgba8();
-                                let (nw, nh) = (nimg.width() as usize, nimg.height() as usize);
-                                let raw = nimg.into_raw();
-                                Some((nu.to_string(), nw, nh, raw.clone(), raw))
+                                let (snw, snh) = nimg.dimensions();
+                                let (tnw, tnh) = crate::export::bake_target_dims(snw, snh, bake_res);
+                                let raw = if (tnw, tnh) != (snw, snh) {
+                                    crate::export::resize_normal_rgba(nimg.as_raw(), snw, snh, tnw, tnh)
+                                } else {
+                                    nimg.into_raw()
+                                };
+                                Some((nu.to_string(), tnw as usize, tnh as usize, raw.clone(), raw))
                             })
                         } else {
                             None
@@ -2376,14 +2390,14 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                             painted += crate::skinoverlay::bake_rgba(&mut px, ntarget, w, h, true, uv_base, uv2, bake_idx, &zone_ovs, base_chromo, &game);
                         }
                         if painted > 0 {
-                            let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}.png");
+                            let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
                             if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
                                 m.base_color_uri = Some(baked_uri.clone());
                                 let mut baked_norm: Option<String> = None;
                                 if let Some((nu, nw, nh, orig_n, cur_n)) = norm_buf {
                                     if cur_n != orig_n {
                                         if let Some(nstem) = nu.strip_suffix(".png") {
-                                            let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}.png");
+                                            let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
                                             if crate::texture::save_png(&dir.join(&n_uri), &cur_n, nw as u32, nh as u32).is_ok() {
                                                 m.normal_uri = Some(n_uri.clone());
                                                 baked_norm = Some(n_uri);
@@ -2418,6 +2432,8 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                     }
                     let fp = crate::hairtone::under_paint_fingerprint(&zone_under) as u32;
                     let raw_meta = if pz == 0 { crate::hairtone::export_under_layer_textures(&dir, &zone_under, &game) } else { Vec::new() };
+                    let bake_res = crate::export::bake_res();
+                    let res_tag = crate::export::bake_res_suffix(bake_res);
                     for (mi, m) in b.materials.iter_mut().enumerate() {
                         let Some(uri) = m.base_color_uri.clone() else { continue };
                         let Some(stem) = uri.strip_suffix(".png") else { continue };
@@ -2428,8 +2444,15 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
                         let Ok(img) = image::open(dir.join(&uri)) else { continue };
                         let rgba = img.to_rgba8();
-                        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                        let mut px = rgba.into_raw();
+                        let (src_w, src_h) = rgba.dimensions();
+                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, bake_res);
+                        let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
+                        let (w, h) = (tw as usize, th as usize);
+                        let mut px = if (tw, th) != (src_w, src_h) {
+                            crate::export::resize_rgba_bilinear(rgba.as_raw(), src_w, src_h, tw, th)
+                        } else {
+                            rgba.into_raw()
+                        };
                         let mut overlay = (pz == 0).then(|| vec![0u8; w * h * 4]);
                         let mut painted = 0usize;
                         for p in matching {
@@ -2440,13 +2463,13 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         }
                         if painted > 0 {
                             let baked_uri = if pz == 0 {
-                                format!("{stem}_hairunder_{fp:08x}.png")
+                                format!("{stem}_hairunder_{fp:08x}{res_tag}.png")
                             } else {
-                                format!("{stem}_hairunder_{fp:08x}_{part_tag:04x}.png")
+                                format!("{stem}_hairunder_{fp:08x}_{part_tag:04x}{res_tag}.png")
                             };
                             if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
                                 let overlay_uri = overlay.as_ref().and_then(|ov| {
-                                    let u = format!("{stem}_scalp_overlay_{fp:08x}.png");
+                                    let u = format!("{stem}_scalp_overlay_{fp:08x}{res_tag}.png");
                                     crate::texture::save_png(&dir.join(&u), ov, w as u32, h as u32).ok().map(|()| u)
                                 });
                                 m.base_color_uri = Some(baked_uri.clone());

@@ -801,6 +801,7 @@ pub fn bake_under_rgba_with(
     if layers.is_empty() || w == 0 || h == 0 || px.len() < w * h * 4 || uv0.is_empty() {
         return 0;
     }
+    let _high_res_guard = crate::export::high_res_bake_guard(w as u32, h as u32);
     let lin = |x: f32| if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
     let enc = |x: f32| if x < 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
     // Track which UV0 texels belong to any triangle of the mesh so gutter
@@ -931,7 +932,8 @@ pub fn bake_under_rgba_with(
             for &o in &frontier {
                 filled[o] = true;
             }
-            for _ in 0..4 {
+            let gutter_iters = (4 * (w.max(h) / 2048).max(1)).min(16);
+            for _ in 0..gutter_iters {
                 let mut next = Vec::new();
                 for o in frontier {
                     let val = acc[&o];

@@ -505,7 +505,16 @@ pub fn uv_layout(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]]) -> Image {
 /// [`Space::SecondSet`]); with no triangles, `u0 = fract(k u)`.
 pub fn uv_layout_wide(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]], k: usize) -> Image {
     let k = k.max(1);
-    let (w, h) = (base.w as usize * k, base.h as usize);
+    uv_layout_to(base, tris, base.w.saturating_mul(k as u32), base.h, k)
+}
+
+/// Like [`uv_layout_wide`], sampling `base` directly into an explicit
+/// `(out_w, out_h)` canvas in a single pass (avoiding a double resample when
+/// baking at a higher target resolution).
+pub fn uv_layout_to(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]], out_w: u32, out_h: u32, k: usize) -> Image {
+    let k = k.max(1);
+    let (w, h) = (out_w.max(1) as usize, out_h.max(1) as usize);
+    let _high_res_guard = crate::export::high_res_bake_guard(out_w, out_h);
     let mut uv0: Vec<[f32; 2]> = (0..w * h)
         .map(|i| {
             let (x, y) = (i % w, i / w);
@@ -1539,6 +1548,7 @@ pub fn bake_pbr_mapped(
     skin_tone: Option<u32>,
     space: Space,
 ) -> PbrStats {
+    let _high_res_guard = crate::export::high_res_bake_guard(skin.w, skin.h);
     let mut stats = PbrStats::default();
     let (w, h) = (skin.w as usize, skin.h as usize);
     let mut ov = targets.overlay.take().filter(|o| o.len() == w * h * 4);
@@ -2715,5 +2725,21 @@ mod tests {
         assert_eq!((wide.w, wide.h), (4, 2));
         assert_eq!(&wide.rgba[0..8], &wide.rgba[8..16]);
         assert_eq!(&wide.rgba[16..24], &wide.rgba[24..32]);
+    }
+
+    #[test]
+    fn uv_layout_to_renders_directly_at_requested_resolution() {
+        let mut base_px = vec![0u8; 2 * 2 * 4];
+        base_px[0..4].copy_from_slice(&[200, 100, 50, 255]);
+        base_px[4..8].copy_from_slice(&[50, 100, 200, 255]);
+        base_px[8..12].copy_from_slice(&[200, 100, 50, 255]);
+        base_px[12..16].copy_from_slice(&[50, 100, 200, 255]);
+        let base = Image { w: 2, h: 2, rgba: base_px, srgb: true };
+        let out = uv_layout_to(&base, &[], 16, 8, 2);
+        assert_eq!((out.w, out.h), (16, 8));
+        assert_eq!(out.rgba.len(), 16 * 8 * 4);
+        // Leftmost quarter samples left half of base (reddish); next quarter samples right half (bluish).
+        assert!(out.rgba[0] > out.rgba[2], "left={:?}", &out.rgba[0..4]);
+        assert!(out.rgba[6 * 4 + 2] > out.rgba[6 * 4], "right={:?}", &out.rgba[6 * 4..6 * 4 + 4]);
     }
 }

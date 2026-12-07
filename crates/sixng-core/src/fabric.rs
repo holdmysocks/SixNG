@@ -791,6 +791,29 @@ pub fn bake(
     detail: bool,
     bake_mr: bool,
 ) -> Option<Baked> {
+    bake_at_res(sw, sh, shade, spec, spec2, tris, fab, ids, detail, bake_mr, crate::export::bake_res())
+}
+
+/// Like [`bake`], targeting explicit `target_res` (`0` = `Auto`, keeping the
+/// legacy `2048` floor; otherwise scaling via [`crate::export::bake_target_dims`]).
+#[allow(clippy::too_many_arguments)]
+pub fn bake_at_res(
+    sw: u32,
+    sh: u32,
+    shade: &[u8],
+    spec: Option<(u32, u32, &[u8])>,
+    spec2: Option<(u32, u32, &[u8])>,
+    tris: &[Tri],
+    fab: &Fabric,
+    ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
+    detail: bool,
+    bake_mr: bool,
+    target_res: u32,
+) -> Option<Baked> {
+    const FLAG_OWN: u8 = 1 << 0;
+    const FLAG_CLEAR: u8 = 1 << 1;
+    const FLAG_CUT: u8 = 1 << 2;
+
     let spec = spec.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
     let spec2 = spec2.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
     let (bw, bh) = match spec {
@@ -803,20 +826,23 @@ pub fn bake(
         }
     };
     // the weave wants more texels than most shade maps have
-    let up = (2048 / bw.max(bh)).max(1);
-    let (w, h) = (bw * up, bh * up);
-    let n = (w * h) as usize;
+    let (w, h) = if target_res == 0 {
+        let up = (2048 / bw.max(bh)).max(1);
+        (bw * up, bh * up)
+    } else {
+        crate::export::bake_target_dims(bw, bh, target_res)
+    };
+    let _high_res_guard = crate::export::high_res_bake_guard(w, h);
+    let n = (w as usize) * (h as usize);
     let ids = ids(w, h);
     // per texel: tiling UV, its footprint, sub-material (255 = no triangle)
     let mut uv = vec![[0f32; 2]; n];
     let mut foot = vec![0f32; n];
     let mut sub = vec![255u8; n];
-    // texels whose sub-material is the triangle's part number (`per_vertex`)
-    let mut own = vec![false; n];
-    // texels of alpha-blended (`ped_standard_muv_alpha*`) and cutout (`ped_standard_muv_cutout*`)
-    let mut clear = vec![false; n];
-    let mut cut = vec![false; n];
-    let mut hard = vec![0f32; n];
+    // packed per-texel flags: bit 0 = own (`per_vertex`), bit 1 = clear (alpha), bit 2 = cut (cutout)
+    let mut flags = vec![0u8; n];
+    let any_hard = tris.iter().any(|t| t.cutout && t.hard_alpha > 0.0);
+    let mut hard = if any_hard { vec![0f32; n] } else { Vec::new() };
     let multi_tri = tris.len() > 16;
     for t in tris {
         let du0 = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
@@ -836,6 +862,9 @@ pub fn bake(
             continue;
         }
         let s = t.sub & 7;
+        let tflag = (u8::from(t.per_vertex) * FLAG_OWN)
+            | (u8::from(t.glass) * FLAG_CLEAR)
+            | (u8::from(t.cutout) * FLAG_CUT);
         // how far the tiling UV moves per texel, along x and along y
         let d = |k: usize| {
             let (a, b) = (t.uv1[1][k] - t.uv1[0][k], t.uv1[2][k] - t.uv1[0][k]);
@@ -862,37 +891,62 @@ pub fn bake(
                 uv[k] = [0, 1].map(|i| t.uv1[0][i] + (t.uv1[1][i] - t.uv1[0][i]) * b1 + (t.uv1[2][i] - t.uv1[0][i]) * b2);
                 foot[k] = f;
                 sub[k] = s;
-                own[k] = t.per_vertex;
-                clear[k] = t.glass;
-                cut[k] = t.cutout;
-                hard[k] = t.hard_alpha;
+                flags[k] = tflag;
+                if any_hard {
+                    hard[k] = t.hard_alpha;
+                }
             }
         }
     }
     if sub.iter().all(|&s| s == 255) {
         return None;
     }
-    // grow the islands a few texels into the gutters (filtering and mips reach there)
-    for _ in 0..4 {
-        let prev = sub.clone();
-        for y in 0..h as i64 {
-            for x in 0..w as i64 {
-                let k = (y * w as i64 + x) as usize;
-                if prev[k] != 255 {
-                    continue;
-                }
-                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let j = ((y + dy).rem_euclid(h as i64) * w as i64 + (x + dx).rem_euclid(w as i64)) as usize;
-                    if prev[j] != 255 {
-                        (uv[k], foot[k], sub[k], own[k], clear[k], cut[k], hard[k]) = (uv[j], foot[j], prev[j], own[j], clear[j], cut[j], hard[j]);
-                        break;
-                    }
-                }
+    // Grow UV islands into uncovered gutters via BFS frontier (scales modestly
+    // with resolution up to 16 texels so 4K/8K mipmaps don't bleed seams).
+    let gutter_iters = (4 * (w.max(h) / 2048).max(1)).min(16);
+    let (wi, hi) = (w as i64, h as i64);
+    let mut frontier: Vec<usize> = Vec::new();
+    for y in 0..hi {
+        let row_off = y * wi;
+        for x in 0..wi {
+            let k = (row_off + x) as usize;
+            if sub[k] == 255 {
+                continue;
+            }
+            let touches_empty = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dy)| {
+                let j = ((y + dy).rem_euclid(hi) * wi + (x + dx).rem_euclid(wi)) as usize;
+                sub[j] == 255
+            });
+            if touches_empty {
+                frontier.push(k);
             }
         }
     }
+    for _ in 0..gutter_iters {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for k in frontier {
+            let (x, y) = ((k as i64) % wi, (k as i64) / wi);
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let j = ((y + dy).rem_euclid(hi) * wi + (x + dx).rem_euclid(wi)) as usize;
+                if sub[j] == 255 {
+                    uv[j] = uv[k];
+                    foot[j] = foot[k];
+                    sub[j] = sub[k];
+                    flags[j] = flags[k];
+                    if any_hard {
+                        hard[j] = hard[k];
+                    }
+                    next.push(j);
+                }
+            }
+        }
+        frontier = next;
+    }
     let sub_at = |k: usize| match (&ids, sub[k]) {
-        (Some(v), _) if !own[k] => v[k] as usize,
+        (Some(v), _) if (flags[k] & FLAG_OWN) == 0 => v[k] as usize,
         (Some(_), s) => s as usize,
         (None, 255) => 0,
         (None, s) => s as usize,
@@ -909,6 +963,7 @@ pub fn bake(
     use rayon::prelude::*;
     px.par_chunks_exact_mut(4 * w as usize).enumerate().for_each(|(y, row)| {
         let vf = (y as f32 + 0.5) / h as f32;
+        let sy_fb = ((y as u64 * sh as u64) / h as u64).min(sh.saturating_sub(1) as u64) as u32;
         for x in 0..w as usize {
             let k = y * w as usize + x;
             let s = sub_at(k);
@@ -939,19 +994,22 @@ pub fn bake(
                 } else {
                     [0.5; 3]
                 };
-                let g = shade[((y as u32 / up) * sw + x as u32 / up) as usize * 4 + 1] as f32 / 125.0;
+                let sx_fb = ((x as u64 * sw as u64) / w as u64).min(sw.saturating_sub(1) as u64) as u32;
+                let g = shade[(sy_fb * sw + sx_fb) as usize * 4 + 1] as f32 / 125.0;
                 for i in 0..3 {
                     row[x * 4 + i] = (srgb(c[i]) * g * 255.0).min(255.0) as u8;
                 }
                 1.0
             };
-            row[x * 4 + 3] = if cut[k] {
+            let fl = flags[k];
+            row[x * 4 + 3] = if (fl & FLAG_CUT) != 0 {
                 // `ped_standard_muv_cutout*`: min(speculartex.A, tilematerialmap.A),
                 // optionally sharpened by `hardalphablend` around 0.5.
                 let tile_a = if sub[k] == 255 { 1.0 } else { fab.cover(s, uv[k], foot[k]).unwrap_or(1.0) };
-                let a = apply_hard_alpha_blend(spec_a.min(tile_a), hard[k]);
+                let ha = if any_hard { hard[k] } else { 0.0 };
+                let a = apply_hard_alpha_blend(spec_a.min(tile_a), ha);
                 (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-            } else if clear[k] {
+            } else if (fl & FLAG_CLEAR) != 0 {
                 // `ped_standard_muv_alpha*`: speculartex.A * tilematerialmap.A
                 let tile_a = if sub[k] == 255 { 1.0 } else { fab.cover(s, uv[k], foot[k]).unwrap_or(1.0) };
                 let a = (spec_a * tile_a).clamp(0.0, 1.0);
@@ -1104,7 +1162,7 @@ pub fn bake_stitches(
     w: u32,
     h: u32,
     diffuse_px: &mut [u8],
-    mut mr_px: Option<&mut [u8]>,
+    mr_px: Option<&mut [u8]>,
     mut normal_px: Option<(&mut [u8], u32, u32)>,
     tris: &[StitchTri],
     atlas: &StitchAtlas,
@@ -1114,6 +1172,7 @@ pub fn bake_stitches(
     if blend <= 0.0 || w == 0 || h == 0 || diffuse_px.len() < (w * h * 4) as usize || tris.is_empty() {
         return 0;
     }
+    let _high_res_guard = crate::export::high_res_bake_guard(w, h);
     let tints: [Option<([[f32; 3]; 3], f32)>; 3] = params.tints.map(|c| {
         c.filter(|x| x[3] > 0).map(|x| (matlib::stops([x[0], x[1], x[2]]), x[3] as f32 / 255.0))
     });
@@ -1168,63 +1227,84 @@ pub fn bake_stitches(
         return 0;
     }
 
-    let mut painted = 0usize;
-    let mr_valid = mr_px.as_ref().is_some_and(|m| m.len() >= n * 4);
-    for k in 0..n {
-        let [u2, v2] = uv2_map[k];
-        if !u2.is_finite() || !v2.is_finite() {
-            continue;
-        }
-        let d = StitchAtlas::sample(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
-        let weight = (blend * d[3]).clamp(0.0, 1.0);
-        if weight <= 1e-4 {
-            continue;
-        }
-        painted += 1;
-        let o = k * 4;
-        // Retail `ped_standard_muv` PS gates the stitch albedo blend on
-        // `stitchtint[0].a >= 1/255`; when `stitchtint[0]` is unset, base
-        // diffuse is preserved while metallic/roughness and normal still blend.
-        if let Some((st0, a0)) = tints[0] {
-            let g = d[1].clamp(0.0, 1.0);
-            let g_lin = srgb_to_linear(g);
-            let k0 = gradient(&st0, g);
-            let mut sc = [0, 1, 2].map(|i| g_lin * (1.0 - a0) + k0[i] * a0);
-            if let Some((st1, a1)) = tints[1] {
-                let t1 = (a1 * d[0]).clamp(0.0, 1.0);
-                let k1 = gradient(&st1, g);
-                sc = [0, 1, 2].map(|i| sc[i] + (k1[i] - sc[i]) * t1);
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let painted = AtomicUsize::new(0);
+    let wi = w as usize;
+    let paint_row = |y: usize, drow: &mut [u8], mut mrow: Option<&mut [u8]>| {
+        let mut row_painted = 0usize;
+        let base_k = y * wi;
+        for x in 0..wi {
+            let [u2, v2] = uv2_map[base_k + x];
+            if !u2.is_finite() || !v2.is_finite() {
+                continue;
             }
-            if let Some((st2, a2)) = tints[2] {
-                let t2 = (a2 * d[2]).clamp(0.0, 1.0);
-                let k2 = gradient(&st2, g);
-                sc = [0, 1, 2].map(|i| sc[i] + (k2[i] - sc[i]) * t2);
+            let d = StitchAtlas::sample(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
+            let weight = (blend * d[3]).clamp(0.0, 1.0);
+            if weight <= 1e-4 {
+                continue;
             }
-            for i in 0..3 {
-                let base = srgb_to_linear(diffuse_px[o + i] as f32 / 255.0);
-                diffuse_px[o + i] = (srgb(base + (sc[i] - base) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+            row_painted += 1;
+            let o = x * 4;
+            // Retail `ped_standard_muv` PS gates the stitch albedo blend on
+            // `stitchtint[0].a >= 1/255`; when `stitchtint[0]` is unset, base
+            // diffuse is preserved while metallic/roughness and normal still blend.
+            if let Some((st0, a0)) = tints[0] {
+                let g = d[1].clamp(0.0, 1.0);
+                let g_lin = srgb_to_linear(g);
+                let k0 = gradient(&st0, g);
+                let mut sc = [0, 1, 2].map(|i| g_lin * (1.0 - a0) + k0[i] * a0);
+                if let Some((st1, a1)) = tints[1] {
+                    let t1 = (a1 * d[0]).clamp(0.0, 1.0);
+                    let k1 = gradient(&st1, g);
+                    sc = [0, 1, 2].map(|i| sc[i] + (k1[i] - sc[i]) * t1);
+                }
+                if let Some((st2, a2)) = tints[2] {
+                    let t2 = (a2 * d[2]).clamp(0.0, 1.0);
+                    let k2 = gradient(&st2, g);
+                    sc = [0, 1, 2].map(|i| sc[i] + (k2[i] - sc[i]) * t2);
+                }
+                for i in 0..3 {
+                    let base = srgb_to_linear(drow[o + i] as f32 / 255.0);
+                    drow[o + i] = (srgb(base + (sc[i] - base) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            if let Some(mp) = mrow.as_deref_mut() {
+                let ma = StitchAtlas::sample(&atlas.ma, atlas.w, atlas.h, u2, v2);
+                let dst_r = mp[o + 1] as f32 / 255.0;
+                let dst_m = mp[o + 2] as f32 / 255.0;
+                // ped_stitches_ma: R = metallic -> glTF B; G = roughness -> glTF G.
+                mp[o + 1] = ((dst_r + (ma[1] - dst_r) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+                mp[o + 2] = ((dst_m + (ma[0] - dst_m) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
+                mp[o + 3] = 255;
             }
         }
-        if mr_valid {
-            let ma = StitchAtlas::sample(&atlas.ma, atlas.w, atlas.h, u2, v2);
-            let mp = mr_px.as_deref_mut().unwrap();
-            let dst_r = mp[o + 1] as f32 / 255.0;
-            let dst_m = mp[o + 2] as f32 / 255.0;
-            // ped_stitches_ma: R = metallic -> glTF B; G = roughness -> glTF G.
-            mp[o + 1] = ((dst_r + (ma[1] - dst_r) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
-            mp[o + 2] = ((dst_m + (ma[0] - dst_m) * weight).clamp(0.0, 1.0) * 255.0).round() as u8;
-            mp[o + 3] = 255;
+        if row_painted > 0 {
+            painted.fetch_add(row_painted, Ordering::Relaxed);
         }
+    };
+    if let Some(mp) = mr_px.filter(|m| m.len() >= n * 4) {
+        diffuse_px[..n * 4]
+            .par_chunks_exact_mut(wi * 4)
+            .zip(mp[..n * 4].par_chunks_exact_mut(wi * 4))
+            .enumerate()
+            .for_each(|(y, (drow, mrow))| paint_row(y, drow, Some(mrow)));
+    } else {
+        diffuse_px[..n * 4]
+            .par_chunks_exact_mut(wi * 4)
+            .enumerate()
+            .for_each(|(y, drow)| paint_row(y, drow, None));
     }
 
     // Optional tangent-space normal composite at the normal map's own resolution `(nw, nh)`.
     if let Some((npx, nw, nh)) = normal_px.as_mut() {
-        if *nw > 0 && *nh > 0 && npx.len() >= (*nw * *nh * 4) as usize {
-            for ny in 0..*nh {
+        let (nwi, nhi) = (*nw as usize, *nh as usize);
+        if nwi > 0 && nhi > 0 && npx.len() >= nwi * nhi * 4 {
+            npx[..nwi * nhi * 4].par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(ny, row)| {
                 let sy = (((ny as f32 + 0.5) / *nh as f32) * h as f32).floor().clamp(0.0, (h - 1) as f32) as usize;
-                for nx in 0..*nw {
+                for nx in 0..nwi {
                     let sx = (((nx as f32 + 0.5) / *nw as f32) * w as f32).floor().clamp(0.0, (w - 1) as f32) as usize;
-                    let [u2, v2] = uv2_map[sy * w as usize + sx];
+                    let [u2, v2] = uv2_map[sy * wi + sx];
                     if !u2.is_finite() || !v2.is_finite() {
                         continue;
                     }
@@ -1234,17 +1314,17 @@ pub fn bake_stitches(
                         continue;
                     }
                     let sn = StitchAtlas::sample(&atlas.normal, atlas.w, atlas.h, u2, v2);
-                    let o = (ny as usize * *nw as usize + nx as usize) * 4;
-                    let out = crate::peddeco::blend_normal_rnm([npx[o], npx[o + 1], npx[o + 2]], sn[0] * 2.0 - 1.0, sn[1] * 2.0 - 1.0, 1.0, weight, false);
-                    npx[o] = out[0];
-                    npx[o + 1] = out[1];
-                    npx[o + 2] = out[2];
-                    npx[o + 3] = 255;
+                    let o = nx * 4;
+                    let out = crate::peddeco::blend_normal_rnm([row[o], row[o + 1], row[o + 2]], sn[0] * 2.0 - 1.0, sn[1] * 2.0 - 1.0, 1.0, weight, false);
+                    row[o] = out[0];
+                    row[o + 1] = out[1];
+                    row[o + 2] = out[2];
+                    row[o + 3] = 255;
                 }
-            }
+            });
         }
     }
-    painted
+    painted.into_inner()
 }
 
 /// Export raw native-resolution fabric preset source textures (`tilematerialmap`,
@@ -1895,5 +1975,50 @@ mod tests {
         assert!(dir.join("fabric").join("stitch_atlas_ma.png").is_file());
         assert!(dir.join("fabric").join("stitch_atlas_normal.png").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_at_res_respects_auto_and_explicit_target_resolutions() {
+        let fab = Fabric {
+            subs: vec![Sub {
+                stops: Some([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]),
+                alpha: 1.0,
+                scale: 1.0,
+                rot: (0.0, 1.0),
+                rough_mult: 1.0,
+                ..Default::default()
+            }],
+            albedo_var: 0.0,
+            curv_pivot_lin: 0.5,
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        let tri = Tri {
+            uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            uv1: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            sub: 0,
+            mixed_sub: false,
+            per_vertex: false,
+            glass: false,
+            cutout: false,
+            hard_alpha: 0.0,
+        };
+        let shade_16 = vec![125u8; 16 * 16 * 4];
+        // Auto (0) keeps the legacy 2048 floor.
+        let b_auto = bake_at_res(16, 16, &shade_16, None, None, &[tri], &fab, &|_, _| None, false, false, 0).unwrap();
+        assert_eq!((b_auto.w, b_auto.h), (2048, 2048));
+        // Explicit 1024 (1K) targets 1024x1024 on smaller inputs.
+        let b_1k = bake_at_res(16, 16, &shade_16, None, None, &[tri], &fab, &|_, _| None, false, true, 1024).unwrap();
+        assert_eq!((b_1k.w, b_1k.h), (1024, 1024));
+        assert_eq!(b_1k.mr_px.as_ref().map(Vec::len), Some(1024 * 1024 * 4));
+        // Explicit 512 on a 256x512 non-square input preserves 1:2 aspect ratio (256x512, never downscales).
+        let shade_rect = vec![125u8; 16 * 32 * 4];
+        let b_rect = bake_at_res(16, 32, &shade_rect, None, None, &[tri], &fab, &|_, _| None, false, false, 1024).unwrap();
+        assert_eq!((b_rect.w, b_rect.h), (512, 1024));
+        // Process-wide RAII guard flows into `bake(...)`.
+        let _g = crate::export::enter_bake_res(1024);
+        let b_guard = bake(16, 16, &shade_16, None, None, &[tri], &fab, &|_, _| None, false, false).unwrap();
+        assert_eq!((b_guard.w, b_guard.h), (1024, 1024));
     }
 }

@@ -784,6 +784,7 @@ pub fn bake_rgba_with(
     if layers.is_empty() || w == 0 || h == 0 || px.len() < w * h * 4 || uv0.is_empty() || uv2.len() != uv0.len() {
         return 0;
     }
+    let _high_res_guard = crate::export::high_res_bake_guard(w as u32, h as u32);
 
     // Rasterize UV0 triangles once to build a `(uv2, foot)` map per UV0 texel
     // + 4px gutter dilation into uncovered seam margins (same strategy as
@@ -842,7 +843,8 @@ pub fn bake_rgba_with(
         return 0;
     }
     let mut filled = uv0_occupied;
-    for _ in 0..4 {
+    let gutter_iters = (4 * (w.max(h) / 2048).max(1)).min(16);
+    for _ in 0..gutter_iters {
         let mut next = Vec::new();
         for o in frontier {
             let Some(val) = uv2_map[o] else { continue };
