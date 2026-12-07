@@ -1731,7 +1731,19 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
             if !matches!(e.group.as_str(), "deformation" | "deformation[1]" | "deformation[2]") {
                 continue;
             }
-            if e.rig.contains("Bounds") || e.rig.contains("PoseDeformation") || e.rig.contains("BaseDeformation") || e.rig.contains("Body_Shapes") {
+            if e.rig.contains("Bounds") || e.rig.contains("PoseDeformation") || e.rig.contains("Body_Shapes") {
+                continue;
+            }
+            // Most `*_BaseDeformation*` rigs in `deformation*` are runtime
+            // pose/attachment offsets (e.g. `GunAttach_Holsters_*`), which must
+            // stay skipped; however, Layer-2 surface-copy `Garment_BaseDeformation`
+            // rigs (`*Upper02*_Garment_BaseDeformation*` / `*Lower02*_Garment_BaseDeformation*`,
+            // e.g. `RegularUpper02Waist_CullVolumes_Garment_BaseDeformation_*`)
+            // are pure `0x24`/`0x25` copies that propagate posed `GM_U01_*` onto
+            // `GM_U02_*` before Layer-2 holster/belt `Accessory_Shapes` run.
+            let layer2_surface_base = e.rig.contains("Garment_BaseDeformation")
+                && (e.rig.contains("Upper02") || e.rig.contains("Lower02"));
+            if e.rig.contains("BaseDeformation") && !layer2_surface_base {
                 continue;
             }
             if e.dictionary == "canonical@source" {
@@ -1747,7 +1759,7 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
             let muffin = e.rig.contains("MuffinDrape");
             let surface = e.rig.contains("GarmentSurface");
             let cull_shapes = e.rig.contains("Garment_Shapes") && e.rig.contains("Cull") && !e.rig.contains("SleeveRoll");
-            if acc_only || muffin || surface || cull_shapes {
+            if acc_only || muffin || surface || cull_shapes || layer2_surface_base {
                 picks.push((e.priority, e.rig.clone()));
             }
         }
@@ -1830,6 +1842,88 @@ fn ensure_lower_surface_source(paths: &mut Vec<String>, has_l01: bool, female: b
     if !has_lower {
         paths.insert(0, hips_waistband_rig_path(female).to_string());
     }
+}
+
+/// Like [`garment_rigs_for_skeleton`], also inheriting the worn Layer-1 upper
+/// (`top`/`full`) or lower (`bottom`/`full`) garment's non-cull `GarmentSurface`
+/// + `Garment_Shapes` rig chain when `drawable_name` carries `GM_U01_*` or
+/// `GM_L01_*` helper bones but has no own `PROP_RIGSETS` entry (e.g. shirt
+/// badges, ties, and name tags that ride on the worn shirt's shared `GM_U01_*`
+/// skeleton in RAGE).
+pub fn garment_rigs_for_skeleton_with_fallback(
+    game_root: &Path,
+    drawable_name: &str,
+    own_bones: &[Bone],
+    upper_source: Option<&str>,
+    lower_source: Option<&str>,
+) -> Result<Vec<(String, &'static Rig)>, String> {
+    let own_rigs = garment_rigs_for_skeleton(game_root, drawable_name, own_bones)?;
+    if !own_rigs.is_empty() || own_bones.is_empty() {
+        return Ok(own_rigs);
+    }
+    let has_u01 = own_bones.iter().any(|b| b.name.starts_with("GM_U01_"));
+    let has_l01 = own_bones.iter().any(|b| b.name.starts_with("GM_L01_"));
+    let src = if has_u01 {
+        upper_source
+    } else if has_l01 {
+        lower_source
+    } else {
+        None
+    };
+    let Some(src) = src.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(drawable_name)) else {
+        return Ok(Vec::new());
+    };
+    let assets = asset_rigsets(game_root)?;
+    let hashes = garment_rig_hashes(assets, src);
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let table = rig_sets(game_root)?;
+    let mut paths: Vec<String> = select_garment_rig_paths(table, &hashes)
+        .into_iter()
+        .filter(|p| !p.contains("Cull"))
+        .collect();
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let female = crate::pedskel::is_female_name(drawable_name) || paths.iter().any(|p| p.contains("Female"));
+    ensure_lower_surface_source(&mut paths, has_l01, female);
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Ok(r) = get_rig_by_path(game_root, &p) {
+            out.push((p, r));
+        }
+    }
+    Ok(out)
+}
+
+/// Pick the worn Layer-1 `(upper, lower)` garment drawable names from an
+/// outfit's `(slot, drawable_name)` list so `GM_U01_*` / `GM_L01_*` accessories
+/// with no own `PROP_RIGSETS` (e.g. badges, ties, name tags) can inherit the
+/// worn Layer-1 shirt/pants rig chain.
+pub fn outfit_layer_rig_sources(parts: &[(&str, &str)]) -> (Option<String>, Option<String>) {
+    let valid = |d: &str| {
+        let l = d.to_ascii_lowercase();
+        !d.is_empty() && !l.contains("_nude_") && !l.starts_with("head_")
+    };
+    let upper = parts
+        .iter()
+        .find(|&&(s, d)| s == "top" && valid(d))
+        .or_else(|| parts.iter().find(|&&(s, d)| s == "full" && valid(d)))
+        .map(|&(_, d)| d.to_string());
+    let lower = parts
+        .iter()
+        .find(|&&(s, d)| s == "bottom" && valid(d))
+        .or_else(|| parts.iter().find(|&&(s, d)| s == "full" && valid(d)))
+        .map(|&(_, d)| d.to_string());
+    (upper, lower)
+}
+
+/// Whether `rig` reads any float input key in `inputs` (either via its float
+/// `inputs` map or via a scalar type-3 channel in `bone_in`).
+pub fn rig_uses_inputs(rig: &Rig, inputs: &HashMap<u32, f32>) -> bool {
+    rig.inputs.keys().any(|h| inputs.contains_key(h))
+        || rig.bone_in.iter().any(|c| c.t == 3 && inputs.contains_key(&c.hash))
 }
 
 /// Resolve the garment / accessory shaping rigs for a drawable name from
@@ -2098,13 +2192,18 @@ pub fn outfit_accessory_controls(
             continue;
         }
         for path in select_garment_rig_paths(table, &hashes) {
-            if !path.contains("Accessory_Shapes") {
+            if !path.contains("Accessory_Shapes") && !path.contains("Accessory_BaseDeformation") {
                 continue;
             }
             if let Ok(r) = get_rig_by_path(game_root, &path) {
                 for &h in r.inputs.keys() {
                     if !body_hashes.contains(&h) {
                         allowed.insert(h);
+                    }
+                }
+                for c in &r.bone_in {
+                    if c.t == 3 && !body_hashes.contains(&c.hash) {
+                        allowed.insert(c.hash);
                     }
                 }
             }
@@ -2130,7 +2229,7 @@ pub fn drawable_uses_extra_controls(game_root: &Path, drawable_name: &str, contr
         return false;
     }
     let Ok(rigs) = garment_rigs_for(game_root, drawable_name) else { return false };
-    rigs.iter().any(|(_, r)| r.inputs.keys().any(|h| inputs.contains_key(h)))
+    rigs.iter().any(|(_, r)| rig_uses_inputs(r, &inputs))
 }
 
 #[cfg(test)]
@@ -2802,5 +2901,67 @@ mod tests {
         // Merge overlays explicit overrides on top of a preset.
         let merged = merge_controls(expected, &[("gcweightbelly".into(), -0.25), ("gcheadscale".into(), 0.1)]);
         assert_eq!(merged, vec![("gcmusclechest".into(), 1.0), ("gcweightbelly".into(), -0.25), ("gcheadscale".into(), 0.1)]);
+    }
+
+    #[test]
+    fn select_garment_rig_paths_keeps_layer2_upper02_base_deformation_only() {
+        let xml = r#"<rage__crRigSetManager>
+  <RigSet>
+    <Item key="anim/rigset/test/layer2_belt">
+      <Entries>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/garment/surface/AbdomenFront_Upper_GarmentSurface_Female</Rig><Group>deformation[2]</Group><Priority value="2003"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/garment/cullVolumes/RegularUpper02Waist_CullVolumes_Garment_BaseDeformation_Female</Rig><Group>deformation[2]</Group><Priority value="2200"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/accessory/holsters/Test_Holsters_Accessory_Shapes_Female</Rig><Group>deformation[2]</Group><Priority value="2600"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/accessory/holsters/GunAttach_Holsters_Accessory_BaseDeformation_Female</Rig><Group>deformation[2]</Group><Priority value="2601"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/ped/human/female/accessory/holsters/Test_Holsters_Accessory_PoseDeformation_Female</Rig><Group>deformation[2]</Group><Priority value="2602"/></Item>
+      </Entries>
+    </Item>
+  </RigSet>
+</rage__crRigSetManager>"#;
+        let table = parse_rig_sets_xml(xml);
+        let paths = select_garment_rig_paths(&table, &[joaat("anim/rigset/test/layer2_belt")]);
+        assert_eq!(
+            paths,
+            vec![
+                "anim/rig/generated/source/ped/human/female/garment/surface/AbdomenFront_Upper_GarmentSurface_Female",
+                "anim/rig/generated/source/ped/human/female/garment/cullVolumes/RegularUpper02Waist_CullVolumes_Garment_BaseDeformation_Female",
+                "anim/rig/generated/source/ped/human/female/accessory/holsters/Test_Holsters_Accessory_Shapes_Female",
+            ]
+        );
+    }
+
+    #[test]
+    fn outfit_layer_rig_sources_picks_layer1_top_and_bottom() {
+        let (u, l) = outfit_layer_rig_sources(&[
+            ("head", "head_test_000_full"),
+            ("body upper", "hand_test_000_nude_cull"),
+            ("badge", "badge_test_000_full"),
+            ("top", "shirt_test_000_full"),
+            ("bottom", "pants_test_000_full"),
+        ]);
+        assert_eq!(u.as_deref(), Some("shirt_test_000_full"));
+        assert_eq!(l.as_deref(), Some("pants_test_000_full"));
+        // Full-body outfit falls back cleanly when top/bottom are absent.
+        let (u2, l2) = outfit_layer_rig_sources(&[("full", "dress_test_000_full"), ("neck", "tie_test_000_full")]);
+        assert_eq!(u2.as_deref(), Some("dress_test_000_full"));
+        assert_eq!(l2.as_deref(), Some("dress_test_000_full"));
+    }
+
+    #[test]
+    fn rig_uses_inputs_detects_type3_scalar_bone_in_channel() {
+        let rig = Rig {
+            registers: 4,
+            inputs: HashMap::from([(0x1111_0001, 0)]),
+            bone_in: vec![
+                Channel { t: 0, reg: 1, hash: 0x2222_0002 },
+                Channel { t: 3, reg: 4, hash: 0x3333_0003 },
+            ],
+            bone_out: vec![],
+            prog: vec![],
+            blocks: vec![],
+        };
+        assert!(rig_uses_inputs(&rig, &HashMap::from([(0x1111_0001, 1.0)])));
+        assert!(rig_uses_inputs(&rig, &HashMap::from([(0x3333_0003, 1.0)])));
+        assert!(!rig_uses_inputs(&rig, &HashMap::from([(0x2222_0002, 1.0)])));
     }
 }

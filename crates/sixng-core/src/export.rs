@@ -566,6 +566,17 @@ pub struct PartLayer {
     /// are not over-culled above the boot shaft.
     #[serde(default)]
     pub feet_masks: Vec<String>,
+    /// Optional worn Layer-1 upper garment drawable name (`top`/`full`) whose
+    /// non-cull `GarmentSurface` + `Garment_Shapes` rig chain poses this part's
+    /// `GM_U01_*` helper bones when this part has no own `PROP_RIGSETS` entry
+    /// (e.g. shirt badges, ties, name tags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_source_upper: Option<String>,
+    /// Optional worn Layer-1 lower garment drawable name (`bottom`/`full`)
+    /// whose non-cull `GarmentSurface` + `Garment_Shapes` rig chain poses this
+    /// part's `GM_L01_*` helper bones when this part has no own `PROP_RIGSETS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_source_lower: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4881,12 +4892,17 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
                 }
             }
             let has_garment_helpers = skeleton.iter().any(|b| b.parent.is_none() && b.parent_hash.is_some());
+            let layer_src = o.part_layers.get(&dname.to_ascii_lowercase());
+            let upper_src = layer_src.and_then(|l| l.rig_source_upper.as_deref());
+            let lower_src = layer_src.and_then(|l| l.rig_source_lower.as_deref());
             let mut garment_rigs_loaded = if !child {
-                crate::bodyshape::garment_rigs_for_skeleton(&root, dname, skeleton).ok().unwrap_or_default()
+                crate::bodyshape::garment_rigs_for_skeleton_with_fallback(&root, dname, skeleton, upper_src, lower_src)
+                    .ok()
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let garment_uses_inputs = garment_rigs_loaded.iter().any(|(_, r)| r.inputs.keys().any(|h| inputs.contains_key(h)));
+            let garment_uses_inputs = garment_rigs_loaded.iter().any(|(_, r)| crate::bodyshape::rig_uses_inputs(r, &inputs));
             let run_garment_chain = !child && ((body_ran && (has_garment_helpers || !garment_rigs_loaded.is_empty())) || garment_uses_inputs);
             if !rigs.is_empty() || run_garment_chain {
                 match crate::bodyshape::pose_chain(&p.bones, &rigs, &inputs) {

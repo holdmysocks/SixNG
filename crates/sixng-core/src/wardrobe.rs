@@ -520,66 +520,10 @@ pub fn variations(m: &Meta, pre: &HashMap<u32, (String, String)>, tu: &TexUsers,
                     }
                 }
             }
-            // Collect state-level `PROP_RIG_PRESETS` (`0x179c8d5c`) tags and
-            // auxiliary deform/rig-preset asset GUIDs (`Asset.b70a22c1` key
-            // `0x46e1a048`), inheriting from each chain item's base state when
-            // the requested state entry carries empty `PropertyTags` / `b70a22c1`.
-            let mut rig_presets: Vec<String> = Vec::new();
-            let mut rig_asset_guids: Vec<String> = Vec::new();
-            let prop_tags_key = f(0x3297_830d);
-            let aux_assets_key = f(0xb70a_22c1);
-            let asset_name_key = f(0xc028_5c24);
-            let collect_state_rig = |s: &Value, presets: &mut Vec<String>, guids: &mut Vec<String>| {
-                let pt = s.get("PropertyTags").or_else(|| s.get(&prop_tags_key)).and_then(Value::as_array);
-                if let Some(arr) = pt {
-                    for entry in arr {
-                        if entry["Key"].as_u64() == Some(crate::bodyshape::PROP_RIG_PRESETS as u64) {
-                            for h in entry["Item"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
-                                let hex = format!("{:08x}", h as u32);
-                                if !presets.contains(&hex) {
-                                    presets.push(hex);
-                                }
-                            }
-                        }
-                    }
-                }
-                let b7 = s[f(0xe7cb_9e1b)].get(&aux_assets_key).or_else(|| s[f(0xe7cb_9e1b)].get("b70a22c1")).and_then(Value::as_array);
-                if let Some(arr) = b7 {
-                    for entry in arr {
-                        if entry["Key"].as_u64() == Some(0x46e1_a048) {
-                            let item = &entry["Item"];
-                            if let Some(g) = item
-                                .get("AssetName")
-                                .or_else(|| item.get(&asset_name_key))
-                                .and_then(Value::as_str)
-                                .filter(|g| g.chars().any(|ch| ch != '0'))
-                            {
-                                let gl = g.to_ascii_lowercase();
-                                if !guids.contains(&gl) {
-                                    guids.push(gl);
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            for c in &chain {
-                let Some(st) = c[f(0xebac_f18c)].as_array() else { continue };
-                let chosen = st.iter().find(|s| s["StateName"].as_u64() == Some(want_state)).or_else(|| st.first());
-                let Some(s) = chosen else { continue };
-                let before_p = rig_presets.len();
-                let before_g = rig_asset_guids.len();
-                collect_state_rig(s, &mut rig_presets, &mut rig_asset_guids);
-                // If the chosen state is an empty override stub, inherit from
-                // the item's base state (`st.first()`, typically `44e21c90`).
-                let pt_empty = s.get("PropertyTags").or_else(|| s.get(&prop_tags_key)).and_then(Value::as_array).is_none_or(Vec::is_empty);
-                let b7_empty = s[f(0xe7cb_9e1b)].get(&aux_assets_key).or_else(|| s[f(0xe7cb_9e1b)].get("b70a22c1")).and_then(Value::as_array).is_none_or(Vec::is_empty);
-                if rig_presets.len() == before_p && rig_asset_guids.len() == before_g && pt_empty && b7_empty {
-                    if let Some(base) = st.first() {
-                        collect_state_rig(base, &mut rig_presets, &mut rig_asset_guids);
-                    }
-                }
-            }
+            // Collect state-level `PROP_RIG_PRESETS` tags and auxiliary deform /
+            // rig-preset asset GUIDs for `want_state` across the item chain,
+            // falling back to base states only when `want_state` carries none.
+            let (rig_presets, rig_asset_guids) = chain_state_rigs(&chain, want_state);
             parts.push(Part { layer, hides, hides_sub, state_guids, rig_presets, rig_asset_guids, item: format!("{:08x}", it[f(0x6512_1749)].as_u64().unwrap_or(0)), category, name: name.map(|p| p.0.clone()), drawable, tex_remap, tags: tg, tint, named, guid, colour, colour_tag, hair_preset, hair_colour_set, material_map_preset, layer_set, strand_colour, strand_colour_family, preset, state: format!("{want_state:08x}"), skins, decorations, category_hash, candidates: counts });
         }
         let mut tags = BTreeMap::new();
@@ -587,6 +531,78 @@ pub fn variations(m: &Meta, pre: &HashMap<u32, (String, String)>, tu: &TexUsers,
         out.push(Variation { id: format!("{:08x}", v[f(0x6512_1749)].as_u64().unwrap_or(0)), scale: v["Scale"].clone(), tags, parts, includes });
     }
     out
+}
+
+/// Collect state-level `PROP_RIG_PRESETS` tags and auxiliary deform asset GUIDs
+/// across an item inheritance chain.
+///
+/// Pass 1 scans exact `StateName == want_state` entries across the whole chain;
+/// Pass 2 falls back to each item's base state (`st.first()`) ONLY when Pass 1
+/// yielded neither rig presets nor deform asset GUIDs. This prevents a parent
+/// template's default state (e.g. tucked-under) from leaking conflicting rig
+/// presets onto a child item's distinct active state (e.g. over-collar) that
+/// already provides its own deform asset.
+fn chain_state_rigs(chain: &[&Value], want_state: u64) -> (Vec<String>, Vec<String>) {
+    let f = crate::meta7a::field_name;
+    let mut rig_presets: Vec<String> = Vec::new();
+    let mut rig_asset_guids: Vec<String> = Vec::new();
+    let prop_tags_key = f(0x3297_830d);
+    let aux_assets_key = f(0xb70a_22c1);
+    let asset_name_key = f(0xc028_5c24);
+    let collect_state_rig = |s: &Value, presets: &mut Vec<String>, guids: &mut Vec<String>| {
+        let pt = s.get("PropertyTags").or_else(|| s.get(&prop_tags_key)).and_then(Value::as_array);
+        if let Some(arr) = pt {
+            for entry in arr {
+                if entry["Key"].as_u64() == Some(crate::bodyshape::PROP_RIG_PRESETS as u64) {
+                    for h in entry["Item"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+                        let hex = format!("{:08x}", h as u32);
+                        if !presets.contains(&hex) {
+                            presets.push(hex);
+                        }
+                    }
+                }
+            }
+        }
+        let b7 = s[f(0xe7cb_9e1b)]
+            .get(&aux_assets_key)
+            .or_else(|| s[f(0xe7cb_9e1b)].get("b70a22c1"))
+            .and_then(Value::as_array);
+        if let Some(arr) = b7 {
+            for entry in arr {
+                if entry["Key"].as_u64() == Some(0x46e1_a048) {
+                    let item = &entry["Item"];
+                    if let Some(g) = item
+                        .get("AssetName")
+                        .or_else(|| item.get(&asset_name_key))
+                        .and_then(Value::as_str)
+                        .filter(|g| g.chars().any(|ch| ch != '0'))
+                    {
+                        let gl = g.to_ascii_lowercase();
+                        if !guids.contains(&gl) {
+                            guids.push(gl);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if want_state != 0 {
+        for c in chain {
+            let Some(st) = c[f(0xebac_f18c)].as_array() else { continue };
+            if let Some(s) = st.iter().find(|s| s["StateName"].as_u64() == Some(want_state)) {
+                collect_state_rig(s, &mut rig_presets, &mut rig_asset_guids);
+            }
+        }
+    }
+    if rig_presets.is_empty() && rig_asset_guids.is_empty() {
+        for c in chain {
+            let Some(st) = c[f(0xebac_f18c)].as_array() else { continue };
+            if let Some(base) = st.first() {
+                collect_state_rig(base, &mut rig_presets, &mut rig_asset_guids);
+            }
+        }
+    }
+    (rig_presets, rig_asset_guids)
 }
 
 #[cfg(test)]
@@ -774,5 +790,58 @@ mod dirt_tests {
         super::tag_words(&leaf, &std::collections::HashMap::new(), &mut out);
         assert_eq!(out.get("37192355"), Some(&vec!["323937a8".to_string()]));
         assert_eq!(out.get("ae947435"), Some(&vec!["20".to_string()]));
+    }
+
+    #[test]
+    fn active_state_deform_asset_does_not_leak_parent_default_state_preset() {
+        let f = crate::meta7a::field_name;
+        let state_over = 0xaaaa_0001u64;
+        let state_default = 0xbbbb_0002u64;
+        let state_empty = 0xcccc_0003u64;
+        let parent = serde_json::json!({
+            f(0xebac_f18c): [{
+                "StateName": state_default,
+                "PropertyTags": [
+                    {"Key": crate::bodyshape::PROP_RIG_PRESETS as u64, "Item": [0xdead_0001u64]}
+                ],
+                f(0xe7cb_9e1b): {
+                    "Drawable": "0000000000000001",
+                    f(0xb70a_22c1): [
+                        {"Key": 0x46e1_a048u64, "Item": {"AssetName": "1111222233334444"}}
+                    ]
+                }
+            }]
+        });
+        let child = serde_json::json!({
+            f(0xebac_f18c): [
+                {
+                    "StateName": state_default,
+                    f(0xe7cb_9e1b): {"Drawable": "0000000000000002"}
+                },
+                {
+                    "StateName": state_over,
+                    "PropertyTags": [],
+                    f(0xe7cb_9e1b): {
+                        "Drawable": "0000000000000002",
+                        f(0xb70a_22c1): [
+                            {"Key": 0x46e1_a048u64, "Item": {"AssetName": "aaaa555566667777"}}
+                        ]
+                    }
+                },
+                {
+                    "StateName": state_empty,
+                    f(0xe7cb_9e1b): {"Drawable": "0000000000000002"}
+                }
+            ]
+        });
+        // Active state `state_over` carried its own deform asset; it must NOT
+        // pull `dead0001` or `1111222233334444` from parent's `state_default`.
+        let (presets, guids) = super::chain_state_rigs(&[&child, &parent], state_over);
+        assert!(presets.is_empty(), "unexpected leaked rig_presets: {:?}", presets);
+        assert_eq!(guids, vec!["aaaa555566667777".to_string()]);
+        // An empty override state with no rig data falls back to base states.
+        let (fb_presets, fb_guids) = super::chain_state_rigs(&[&child, &parent], state_empty);
+        assert_eq!(fb_presets, vec!["dead0001".to_string()]);
+        assert_eq!(fb_guids, vec!["1111222233334444".to_string()]);
     }
 }

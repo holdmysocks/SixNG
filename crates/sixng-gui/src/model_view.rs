@@ -10045,6 +10045,16 @@ fn load_parts(
         }
         ctrl
     };
+    let outfit_layer_rigs: (Option<String>, Option<String>) = {
+        let slot_names: Vec<(String, &str)> = parts
+            .iter()
+            .filter_map(|e| e.name.as_deref())
+            .map(|n| (sixng_core::pedlook::slot_of(&n.to_ascii_lowercase()), n))
+            .collect();
+        let slot_pairs: Vec<(&str, &str)> = slot_names.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+        sixng_core::bodyshape::outfit_layer_rig_sources(&slot_pairs)
+    };
+    let outfit_layer_rigs_ref = (outfit_layer_rigs.0.as_deref(), outfit_layer_rigs.1.as_deref());
     let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
     let mut skeletal_fur_skins: HashMap<u64, HashMap<u32, glam::Mat4>> = HashMap::new();
     let mut field: Vec<([f32; 3], [f32; 3])> = Vec::new();
@@ -10055,7 +10065,7 @@ fn load_parts(
         for e in parts {
             let Some(f) = fx.get(&e.off) else { continue };
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f));
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), outfit_layer_rigs_ref);
             if f.skeletal {
                 if let Ok((m, skin2, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
@@ -10095,7 +10105,7 @@ fn load_parts(
                 continue;
             }
             let Some(f) = fx.get(&e.off) else { continue };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f));
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), outfit_layer_rigs_ref);
             if let Ok((m, skin2, _, _)) = &mut r {
                 if f.skeletal || (m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty()) {
                     apply_pose(m, skin2);
@@ -10122,6 +10132,7 @@ fn load_parts(
                 f.map_or(&[], |f| &f.tex_remap),
                 f.and_then(fx_export_tint),
                 f.and_then(fx_export_preset),
+                (None, None),
             ),
         };
         match r {
@@ -13397,6 +13408,7 @@ fn load_query_sel(
             &f.tex_remap,
             fx_export_tint(f),
             fx_export_preset(f),
+            (None, None),
         )?;
         let _ = colour_part(&mut m, f, &ws.game, cache);
         if !f.decorations.is_empty() {
@@ -15251,7 +15263,7 @@ fn export_load_skin(
     skins: &[(u64, u64)],
     decorations: (&[u32], u32),
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
-    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None, None)
+    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None, None, (None, None))
         .map(|(m, _, lods, info)| (m, lods, info))
 }
 
@@ -15319,6 +15331,7 @@ fn export_load_shaped(
     tex_remap: &[(u64, u64)],
     ped_tint: Option<(u32, [u8; 3])>,
     part_preset: Option<u32>,
+    layer_rig_sources: (Option<&str>, Option<&str>),
 ) -> anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)> {
     // a content-pack part of an outfit is read from its own archive
     let a = &*sixng_core::packparts::archive_of(a, e);
@@ -15441,7 +15454,23 @@ fn export_load_shaped(
             .into_iter()
             .collect(),
         part_flat_colours: Default::default(),
-        part_hidden: Default::default(), part_layers: Default::default(),
+        part_hidden: Default::default(),
+        part_layers: e
+            .name
+            .as_ref()
+            .filter(|_| layer_rig_sources.0.is_some() || layer_rig_sources.1.is_some())
+            .map(|n| {
+                (
+                    n.to_ascii_lowercase(),
+                    sixng_core::export::PartLayer {
+                        rig_source_upper: layer_rig_sources.0.map(str::to_string),
+                        rig_source_lower: layer_rig_sources.1.map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+            })
+            .into_iter()
+            .collect(),
     };
     let item = export::export_entry(a, e, &opts)?;
     let lods = lods_in(&dir);

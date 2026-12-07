@@ -2799,7 +2799,7 @@ mod tests {
                 regions: region.map(|r| vec![[r, 0, 0, 0]; 3]), tint: None, indices: vec![0, 1, 2], material: None, joints: None, weights: None, joints1: None, weights1: None, morphs: Vec::new(),
             }],
         };
-        let layer = |l: &str, insert: bool, garment: bool, hides: &[&str]| PartLayer { layer: l.into(), insert, garment, hides: hides.iter().map(|h| h.to_string()).collect(), feet_masks: Vec::new() };
+        let layer = |l: &str, insert: bool, garment: bool, hides: &[&str]| PartLayer { layer: l.into(), insert, garment, hides: hides.iter().map(|h| h.to_string()).collect(), feet_masks: Vec::new(), ..Default::default() };
         // masked: region 5 of layer "low" is hidden for the insert
         let mut groups = vec![tri("skin", 0.0, Some(5)), tri("genitals", 0.005, None)];
         let layers = HashMap::from([("skin".to_string(), layer("low", false, false, &[])), ("genitals".to_string(), layer("low", true, false, &[]))]);
@@ -3450,7 +3450,7 @@ mod tests {
         let mut layers = HashMap::new();
         layers.insert(
             pants.name.clone(),
-            PartLayer { layer: "1".into(), insert: false, garment: true, hides: vec![], feet_masks: vec![mask_r1] },
+            PartLayer { layer: "1".into(), insert: false, garment: true, hides: vec![], feet_masks: vec![mask_r1], ..Default::default() },
         );
         let mut groups = vec![boot, pants];
         let culled = cull_footwear_masks(&mut groups, &layers);

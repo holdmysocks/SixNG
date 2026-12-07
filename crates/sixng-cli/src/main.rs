@@ -2723,7 +2723,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         let insert = sixng_core::pedlook::is_skin_insert(&p.slot);
                         let garment = !insert && !matches!(p.slot.as_str(), "body upper" | "body lower" | "head" | "eyes" | "teeth");
                         let hides = p.hides.iter().filter(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER).map(|h| h.0.clone()).collect();
-                        layers.insert(twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), sixng_core::export::PartLayer { layer: layer.clone(), insert, garment, hides, feet_masks: Vec::new() });
+                        layers.insert(twins.get(&p.drawable).unwrap_or(&p.drawable).clone(), sixng_core::export::PartLayer { layer: layer.clone(), insert, garment, hides, feet_masks: Vec::new(), ..Default::default() });
                     }
                 }
                 hide_parts = all;
@@ -2922,6 +2922,22 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 if let Some((pal, t)) = p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t))) {
                     eo.ped_tints.entry(key.clone()).or_insert((pal, t.rows));
+                }
+            }
+            if !animal {
+                let slot_names: Vec<(String, &str)> = sel
+                    .iter()
+                    .filter_map(|e| e.name.as_deref())
+                    .map(|n| (sixng_core::pedlook::slot_of(&n.to_ascii_lowercase()), n))
+                    .collect();
+                let slot_pairs: Vec<(&str, &str)> = slot_names.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+                let (rig_upper, rig_lower) = sixng_core::bodyshape::outfit_layer_rig_sources(&slot_pairs);
+                if rig_upper.is_some() || rig_lower.is_some() {
+                    for &(_, dname) in &slot_pairs {
+                        let entry = layers.entry(dname.to_ascii_lowercase()).or_default();
+                        entry.rig_source_upper = rig_upper.clone();
+                        entry.rig_source_lower = rig_lower.clone();
+                    }
                 }
             }
             eo.part_layers = layers;
