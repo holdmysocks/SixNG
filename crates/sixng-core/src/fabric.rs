@@ -223,9 +223,32 @@ impl RgbaTex {
 /// below Nyquist, while preserving sharp weave relief at high bake resolutions.
 pub struct NormalTex {
     mips: Vec<(u32, u32, Vec<[u8; 2]>)>,
+    /// Per-mip tangent-space normal variance `1 - |E[N]|^2` (`0` for flat or
+    /// uniform-tilt tiles, larger for high-relief woven micro-normals). Used by
+    /// `Fabric::surface_mr` to fold sub-texel normal variance lost to mip-averaging
+    /// back into roughness (Toksvig / LEADR variance conservation).
+    mip_var: Vec<f32>,
 }
 
 impl NormalTex {
+    fn level_variance(px: &[[u8; 2]]) -> f32 {
+        if px.is_empty() {
+            return 0.0;
+        }
+        let (mut sx, mut sy, mut sz) = (0.0f64, 0.0f64, 0.0f64);
+        for &[r, g] in px {
+            let x = (r as f64 / 255.0) * 2.0 - 1.0;
+            let y = (g as f64 / 255.0) * 2.0 - 1.0;
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            sx += x;
+            sy += y;
+            sz += z;
+        }
+        let inv = 1.0 / px.len() as f64;
+        let (mx, my, mz) = (sx * inv, sy * inv, sz * inv);
+        (1.0 - (mx * mx + my * my + mz * mz)).clamp(0.0, 1.0) as f32
+    }
+
     fn from_rgba(w: u32, h: u32, px: &[u8]) -> NormalTex {
         let mut base = Vec::with_capacity((w as usize) * (h as usize));
         for p in px.chunks_exact(4).take((w as usize) * (h as usize)) {
@@ -254,7 +277,8 @@ impl NormalTex {
             }
             mips.push((nw, nh, next));
         }
-        NormalTex { mips }
+        let mip_var = mips.iter().map(|(_, _, p)| Self::level_variance(p)).collect();
+        NormalTex { mips, mip_var }
     }
 
     fn level(&self, l: usize, u: f32, v: f32) -> [f32; 2] {
@@ -289,6 +313,31 @@ impl NormalTex {
         let b = self.level(l + 1, u, v);
         let f = lod - l as f32;
         [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+    }
+
+    /// Normal variance (`1 - |E[N]|^2`) lost when `tilenormalmap` is mip-filtered
+    /// at footprint `foot` (`baked_normal = true`), or the full mip-0 variance
+    /// when `tilenormalmap` is not baked into a normal map (`baked_normal = false`).
+    fn lost_variance(&self, foot: f32, baked_normal: bool) -> f32 {
+        let Some(&v0) = self.mip_var.first() else {
+            return 0.0;
+        };
+        if v0 <= 1e-6 {
+            return 0.0;
+        }
+        if !baked_normal {
+            return v0;
+        }
+        let base_dim = self.mips[0].0.max(self.mips[0].1) as f32;
+        let lod = (foot * base_dim).max(1.0).log2().min((self.mip_var.len() - 1) as f32);
+        let l = lod.floor() as usize;
+        let v_at = if l + 1 >= self.mip_var.len() {
+            self.mip_var[l]
+        } else {
+            let f = lod - l as f32;
+            self.mip_var[l] + (self.mip_var[l + 1] - self.mip_var[l]) * f
+        };
+        (v0 - v_at).max(0.0)
     }
 }
 
@@ -762,7 +811,11 @@ impl Fabric {
     ///    blended by `roughnessmapblendamount`.
     /// 3. Up to 4 tint-mask layers (`tintmaskroughness` / `tintmaskmetallic` ×
     ///    their respective opacities).
-    fn surface_mr(&self, sub: &Sub, uv: [f32; 2], foot: f32, gutter: bool, spec2_g: Option<f32>) -> [f32; 2] {
+    /// 4. Toksvig / LEADR normal-to-roughness variance conservation for sub-texel
+    ///    `tilenormalmap` micro-weave lost to mip-averaging (matching retail
+    ///    `ped_standard_muv`'s pre-GBuffer normal-variance `spec_AA`):
+    ///    `r_eff = (r^4 + 2 * var_lost)^(1/4)`.
+    fn surface_mr(&self, sub: &Sub, uv: [f32; 2], foot: f32, gutter: bool, spec2_g: Option<f32>, baked_normal: bool) -> [f32; 2] {
         let turn = |p: [f32; 2], (sn, cs): (f32, f32)| [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs];
         let tile_uv = turn([uv[0] * sub.scale, uv[1] * sub.scale], sub.rot);
         let tile_foot = foot * sub.scale.abs();
@@ -803,6 +856,16 @@ impl Fabric {
                 if l.metal_weight > 0.0 {
                     let w = (mask * l.metal_weight).clamp(0.0, 1.0);
                     m = (m + (l.metal - m) * w).clamp(0.0, 1.0);
+                }
+            }
+        }
+        if let Some(ntex) = sub.tile_normal.as_deref() {
+            let b = sub.detail_normal_blend.clamp(0.0, 2.0);
+            if b > 1e-4 {
+                let var_lost = (ntex.lost_variance(tile_foot, baked_normal && !gutter) * b * b).min(0.5);
+                if var_lost > 1e-6 {
+                    let r2 = r * r;
+                    r = (r2 * r2 + 2.0 * var_lost).sqrt().sqrt().clamp(0.0, 1.0);
                 }
             }
         }
@@ -1325,7 +1388,7 @@ impl Fabric {
             }
         }
         let mr_px = bake_mr.then(|| {
-            let [r, m] = self.surface_mr(sub, [0.0, 0.0], 0.0, true, mean_spec2_g);
+            let [r, m] = self.surface_mr(sub, [0.0, 0.0], 0.0, true, mean_spec2_g, false);
             let rb = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             let mb = (m * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             (4u32, 4u32, [255u8, rb, mb, 255u8].repeat(16))
@@ -1696,7 +1759,7 @@ pub fn bake_with_normal_udim(
                         let uf = (tx as f32 + 0.5) / tile_w as f32;
                         sample_rgba_bilinear(s2w, s2h, s2p, uf, vf)[1]
                     });
-                    fab.surface_mr(sr, uv[k], foot[k], sub[k] == 255, s2g)
+                    fab.surface_mr(sr, uv[k], foot[k], sub[k] == 255, s2g, want_nrm)
                 } else {
                     [1.0, 0.0]
                 };
@@ -2973,5 +3036,109 @@ mod tests {
         assert!((unfold_udim2_u(0.5, -1) - 0.75).abs() < 1e-6);
         assert!((unfold_udim2_u(0.5, 0) - 0.25).abs() < 1e-6);
         assert!((unfold_udim2_u(1.5, 0) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn toksvig_normal_variance_raises_minified_twill_and_preserves_flat_metal() {
+        // High-relief woven twill tile (alternating +/-0.45 X/Y slopes -> mip-0 variance > 0.15)
+        // vs flat polished metal tile (128, 128 everywhere -> mip-0 variance == 0).
+        let mut twill_px = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8 {
+            for x in 0..8 {
+                let rx = if (x + y) % 2 == 0 { 186u8 } else { 70u8 };
+                let ry = if x % 2 == 0 { 170u8 } else { 86u8 };
+                twill_px.extend_from_slice(&[rx, ry, 255, 255]);
+            }
+        }
+        let twill_nrm = Arc::new(NormalTex::from_rgba(8, 8, &twill_px));
+        let flat_metal_nrm = Arc::new(NormalTex::from_rgba(8, 8, &[128, 128, 255, 255].repeat(64)));
+        assert!(twill_nrm.mip_var[0] > 0.15, "twill mip0 variance={}", twill_nrm.mip_var[0]);
+        assert!(flat_metal_nrm.mip_var[0] < 1e-5, "flat metal mip0 variance={}", flat_metal_nrm.mip_var[0]);
+
+        let fab = Fabric {
+            subs: vec![
+                // Sub 0: cotton twill (raw r = 0.85 * 0.65 = 0.5525, spec2.G = 0.58 @ p=0.682 -> 0.470 pre-Toksvig)
+                Sub {
+                    stops: Some([[0.1; 3], [0.5; 3], [0.8; 3]]),
+                    alpha: 1.0,
+                    tile_rough: Some(flat(217)), // ~0.851
+                    tile_normal: Some(Arc::clone(&twill_nrm)),
+                    scale: 100.0,
+                    rot: (0.0, 1.0),
+                    curv_mult: 1.0,
+                    rough_mult: 0.648,
+                    metallic: 0.0,
+                    rough_blend: 1.0,
+                    detail_normal_blend: 0.713,
+                    ..Default::default()
+                },
+                // Sub 1: smooth metal zipper (raw r = 1.0 * 0.20 = 0.20, metallic = 0.90)
+                Sub {
+                    stops: Some([[0.1; 3], [0.5; 3], [0.8; 3]]),
+                    alpha: 1.0,
+                    tile_rough: Some(flat(255)),
+                    tile_normal: Some(flat_metal_nrm),
+                    scale: 120.0,
+                    rot: (0.0, 1.0),
+                    curv_mult: 1.0,
+                    rough_mult: 0.20,
+                    metallic: 0.90,
+                    rough_blend: 1.0,
+                    detail_normal_blend: 0.216,
+                    ..Default::default()
+                },
+            ],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+            rough_pivot: 0.682,
+            stitches: matlib::StitchParams::default(),
+        };
+        let shade = [128u8, 128, 128, 255].repeat(8 * 8);
+        let spec2 = [255u8, 148, 82, 128].repeat(8 * 8); // G = 148/255 ~= 0.580
+        let flat_nrm = [128u8, 128, 255, 255].repeat(8 * 8);
+
+        // Sub 0 minified weave: both with bake_normal=true (coarse mip) and bake_normal=false,
+        // Toksvig lifts twill roughness well above the glossy 0.47 (~120) floor into matte cotton (>= 0.68 / 173).
+        let b_twill = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(0), &fab, &|_, _| None, false, true, true, 8).unwrap();
+        let r_twill = b_twill.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4 + 1] as f32 / 255.0;
+        assert!(r_twill >= 0.68 && r_twill <= 0.92, "minified twill should fold Toksvig variance into matte roughness, got {r_twill:.3}");
+
+        // Sub 1 flat metal zipper: zero lost variance -> roughness stays shiny (~0.17) and metallic stays ~0.90.
+        let b_zip = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(1), &fab, &|_, _| None, false, true, true, 8).unwrap();
+        let zip_mr = &b_zip.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4];
+        let r_zip = zip_mr[1] as f32 / 255.0;
+        let m_zip = zip_mr[2] as f32 / 255.0;
+        assert!((r_zip - 0.170).abs() <= 0.02, "flat metal zipper roughness must stay shiny (~0.17), got {r_zip:.3}");
+        assert!((m_zip - 0.90).abs() <= 0.02, "metal zipper metallic must stay ~0.90, got {m_zip:.3}");
+
+        // Resolved 1:1 normal (scale=1 on 8x8 canvas with 8x8 tile -> lod=0): zero double-counting!
+        let mut fab_1to1 = Fabric {
+            subs: vec![Sub {
+                stops: Some([[0.1; 3], [0.5; 3], [0.8; 3]]),
+                alpha: 1.0,
+                tile_rough: Some(flat(217)),
+                tile_normal: Some(twill_nrm),
+                scale: 1.0,
+                rot: (0.0, 1.0),
+                curv_mult: 1.0,
+                rough_mult: 0.648,
+                rough_blend: 1.0,
+                detail_normal_blend: 0.713,
+                ..Default::default()
+            }],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+            rough_pivot: 0.682,
+            stitches: matlib::StitchParams::default(),
+        };
+        let b_res = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(0), &fab_1to1, &|_, _| None, false, true, true, 8).unwrap();
+        let r_res = b_res.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4 + 1] as f32 / 255.0;
+        assert!((r_res - 0.470).abs() <= 0.02, "fully resolved 1:1 normal should not double-count Toksvig variance, got {r_res:.3}");
+        fab_1to1.subs[0].detail_normal_blend = 0.0;
+        let b_zero = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), None, &full_quad(0), &fab_1to1, &|_, _| None, false, true, false, 8).unwrap();
+        let r_zero = b_zero.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4 + 1] as f32 / 255.0;
+        assert!((r_zero - 0.470).abs() <= 0.02, "zero detail_normal_blend should not add Toksvig roughness, got {r_zero:.3}");
     }
 }

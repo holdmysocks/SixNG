@@ -112,15 +112,74 @@ pub fn bake(
             }
         }
     }
-    let mut b = sixng_core::fabric::bake(sw, sh, &m.images[image].mips[0].2, spec, spec2, &tris, fab, ids, detail, true)?;
-    let mut stitched_nrm: Option<(u32, u32, Vec<u8>)> = None;
-    if let Some(atlas) = stitch_atlas.filter(|_| !stitch_tris.is_empty()) {
-        let mut nrm = normal.unwrap_or_else(|| {
-            let mut px = vec![0u8; (b.w as usize) * (b.h as usize) * 4];
-            for chunk in px.chunks_exact_mut(4) {
-                chunk.copy_from_slice(&[128, 128, 255, 255]);
+    let udim2_base = sixng_core::fabric::detect_udim2_u_base(&tris);
+    let want_nrm = fab.has_tile_normal();
+    let base_normal = normal.or_else(|| {
+        if !want_nrm && udim2_base.is_none() {
+            return None;
+        }
+        mats.iter().find_map(|&k| m.materials[k].normal).and_then(|ni| {
+            let im = m.images.get(ni)?;
+            if im.bc.is_none() && !im.mips.is_empty() && !im.mips[0].2.is_empty() {
+                let (nw, nh, ref px) = im.mips[0];
+                Some((nw, nh, px.clone()))
+            } else {
+                let path_str = im.key.split('#').next().unwrap_or(&im.key);
+                image::open(path_str).ok().map(|img| {
+                    let rgba = img.to_rgba8();
+                    let (nw, nh) = rgba.dimensions();
+                    (nw, nh, rgba.into_raw())
+                })
             }
-            (b.w, b.h, px)
+        })
+    });
+    let base_nrm_arg = base_normal.as_ref().map(|(nw, nh, px)| (*nw, *nh, px.as_slice()));
+    let mut b = sixng_core::fabric::bake_with_normal_udim(
+        sw,
+        sh,
+        &m.images[image].mips[0].2,
+        spec,
+        spec2,
+        base_nrm_arg,
+        &tris,
+        fab,
+        ids,
+        detail,
+        true,
+        want_nrm,
+        sixng_core::export::bake_res(),
+        udim2_base,
+    )?;
+    let had_tile_nrm = b.nrm_px.is_some();
+    let mut final_nrm: Option<(u32, u32, Vec<u8>)> = b.nrm_px.take().map(|px| (b.w, b.h, px));
+    if let Some(atlas) = stitch_atlas.filter(|_| !stitch_tris.is_empty()) {
+        if let Some(base) = udim2_base {
+            for st in &mut stitch_tris {
+                for q in &mut st.uv0 {
+                    q[0] = sixng_core::fabric::unfold_udim2_u(q[0], base);
+                }
+            }
+        }
+        let mut nrm = final_nrm.take().unwrap_or_else(|| {
+            if let Some((nw, nh, npx)) = base_normal {
+                if udim2_base.is_some() {
+                    let tile_w = (b.w / 2).max(1);
+                    let (sw, sh, single) = if nw.max(nh) < tile_w.max(b.h) {
+                        (tile_w, b.h, sixng_core::export::resize_normal_rgba(&npx, nw, nh, tile_w, b.h))
+                    } else {
+                        (nw, nh, npx)
+                    };
+                    (sw * 2, sh, sixng_core::fabric::tile_rgba_2x_wide(&single, sw, sh))
+                } else {
+                    (nw, nh, npx)
+                }
+            } else {
+                let mut px = vec![0u8; (b.w as usize) * (b.h as usize) * 4];
+                for chunk in px.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&[128, 128, 255, 255]);
+                }
+                (b.w, b.h, px)
+            }
         });
         let painted = sixng_core::fabric::bake_stitches(
             b.w,
@@ -132,12 +191,23 @@ pub fn bake(
             atlas,
             &fab.stitches,
         );
-        if painted > 0 {
-            stitched_nrm = Some(nrm);
+        if painted > 0 || had_tile_nrm {
+            final_nrm = Some(nrm);
+        }
+    } else if final_nrm.is_none() && udim2_base.is_some() {
+        if let Some((nw, nh, npx)) = base_normal {
+            final_nrm = Some((nw * 2, nh, sixng_core::fabric::tile_rgba_2x_wide(&npx, nw, nh)));
+        }
+    }
+    if let Some(base) = udim2_base {
+        for me in m.meshes.iter_mut().filter(|me| me.material.is_some_and(|k| mats.contains(&k)) && me.uv_sets >= 2) {
+            for v in &mut me.verts {
+                v.uv0[0] = sixng_core::fabric::unfold_udim2_u(v.uv0[0], base);
+            }
         }
     }
     m.images[image].mips = glb::mip_chain(b.w, b.h, b.px);
-    if let Some((nw, nh, nrm_px)) = stitched_nrm {
+    if let Some((nw, nh, nrm_px)) = final_nrm {
         let key = format!("{}#fabric4_{preset:08x}#nrm", m.images[image].key);
         m.images.push(glb::Image { key, mips: glb::mip_chain(nw, nh, nrm_px), srgb: false, bc: None });
         let nrm_idx = m.images.len() - 1;
