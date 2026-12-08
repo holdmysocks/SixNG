@@ -21,6 +21,15 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "RB_Neck_1": "SKEL_Spine5",
         # Left arm
         "SKEL_L_Clavicle": "SKEL_Spine5",
+        "BM_L_Clavicle": "SKEL_L_Clavicle",
+        "BM_L_DeltoidBack": "BM_L_Clavicle",
+        "BM_L_DeltoidFront": "BM_L_Clavicle",
+        "BM_L_DeltoidMid": "BM_L_Clavicle",
+        "BM_L_Pectoralis": "SKEL_Spine5",
+        "BM_L_PectoralisLo": "SKEL_Spine4",
+        "BM_L_Scapula": "BM_L_Clavicle",
+        "BM_L_Trapezius": "BM_L_Clavicle",
+        "BM_L_Tricep": "SKEL_L_UpperArm",
         "SKEL_L_UpperArm": "SKEL_L_Clavicle",
         "RB_L_Shoulder01": "SKEL_L_UpperArm",
         "RB_L_Shoulder02": "SKEL_L_UpperArm",
@@ -36,6 +45,13 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "SKEL_L_Finger10": "SKEL_L_Hand",
         "SKEL_L_Finger11": "SKEL_L_Finger10",
         "SKEL_L_Finger12": "SKEL_L_Finger11",
+        # Right arm (for L/R mirror tests)
+        "SKEL_R_Clavicle": "SKEL_Spine5",
+        "SKEL_R_UpperArm": "SKEL_R_Clavicle",
+        "SKEL_R_Forearm": "SKEL_R_UpperArm",
+        "BM_R_Pectoralis": "SKEL_Spine5",
+        "BM_R_DeltoidFront": "SKEL_R_Clavicle",
+        "BM_R_Trapezius": "SKEL_R_Clavicle",
         # Left leg
         "SKEL_L_Thigh": "SKEL_Pelvis",
         "RB_L_Hip": "SKEL_L_Thigh",
@@ -57,10 +73,16 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "MH_L_KneeRear": "RB_L_Thigh03",
         "MH_L_Knee": "BM_L_Calf",
         "MH_L_KneeCrease": "BM_L_Calf",
+        "MH_L_Calf": "BM_L_Calf",
         "MH_R_Knee": "SKEL_R_Calf",
         "MH_L_HumerusHead": "SKEL_L_Clavicle",
         "MH_L_ArmPit": "SKEL_Spine4",
+        "MH_L_Bicep": "RB_L_Shoulder01",
+        "MH_L_TricepLower": "RB_L_Shoulder03",
+        "MH_L_Latissimus": "SKEL_Spine4",
         "MH_L_HipFront": "BM_pelvis",
+        "MH_L_HipSide": "BM_pelvis",
+        "MH_R_HipSide": "BM_pelvis",
         "MH_L_Butt": "SKEL_Pelvis",
         "MH_L_WristVolumeTop": "RB_L_Wrist01",
         "MH_L_Wrist": "SKEL_L_Forearm",
@@ -108,17 +130,20 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         self.assertFalse(opts["clear"])
         self.assertTrue(opts["enable_roll"])
         self.assertTrue(opts["enable_bend"])
+        self.assertTrue(opts["enable_correctives"])
         self.assertIsNone(opts["save"])
 
-        opts2 = bhc.parse_args(["char.glb", "--no-roll", "--save", "out.blend"])
+        opts2 = bhc.parse_args(["char.glb", "--no-roll", "--no-correctives", "--save", "out.blend"])
         self.assertEqual(opts2["model"], "char.glb")
         self.assertFalse(opts2["enable_roll"])
         self.assertTrue(opts2["enable_bend"])
+        self.assertFalse(opts2["enable_correctives"])
         self.assertEqual(opts2["save"], "out.blend")
 
-        opts3 = bhc.parse_args(["--clear", "--no-bend"])
+        opts3 = bhc.parse_args(["--clear", "--no-bend", "--correctives"])
         self.assertTrue(opts3["clear"])
         self.assertFalse(opts3["enable_bend"])
+        self.assertTrue(opts3["enable_correctives"])
 
         for bad in (["--unknown"], ["--save"], ["a.glb", "b.glb"]):
             with self.assertRaises(SystemExit):
@@ -239,7 +264,9 @@ class TestBlenderHelperConstraints(unittest.TestCase):
 
     def test_orbit_pivots_and_direct_bend_filters(self):
         hier = _sample_ped_hierarchy()
-        plan = bhc.plan_helper_rig(hier, enable_roll=False, enable_bend=True)
+        # With correctives disabled, MH_*_Knee and MH_*_KneeCrease fall back cleanly to orbit pivots
+        plan = bhc.plan_helper_rig(hier, enable_roll=False, enable_bend=True, enable_correctives=False)
+        self.assertEqual(plan.correctives, ())
 
         pivots = {p.name: p for p in plan.pivots}
         orbits = {o.bone: o for o in plan.orbits}
@@ -307,6 +334,69 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             self.assertNotIn(skipped, orbits)
             self.assertNotIn(skipped, direct)
 
+    def test_corrective_muscles_mirror_symmetry_axis_remap_and_no_orphans(self):
+        import math
+
+        hier = _sample_ped_hierarchy()
+        plan = bhc.plan_helper_rig(hier, enable_roll=False, enable_bend=True, enable_correctives=True)
+        orbits = {o.bone: o for o in plan.orbits}
+        corrs = plan.correctives
+        self.assertGreater(len(corrs), 25)
+
+        # Every corrective constraint starts with SixNG_Corr_, has from_min <= from_max, and safe scale >= 0.35
+        for c in corrs:
+            self.assertTrue(c.name.startswith(bhc.CORR_PREFIX))
+            self.assertLessEqual(c.from_min_rad, c.from_max_rad)
+            if c.map_to == "SCALE":
+                for _ax, lo, hi in c.outputs:
+                    self.assertGreaterEqual(min(lo, hi), 0.35)
+
+        # MH_*_Knee and MH_*_KneeCrease are superseded by SixNG_Corr_* -> zero orphaned orbit targets!
+        for superseded in ("MH_L_Knee", "MH_L_KneeCrease", "MH_R_Knee"):
+            self.assertNotIn(superseded, orbits)
+        # GM_L01_L_Knee_CF and MH_L_KneeRear remain on SixNG_PIVOT_L_Knee
+        self.assertIn("GM_L01_L_Knee_CF", orbits)
+        self.assertIn("MH_L_KneeRear", orbits)
+
+        # Verify exact L/R mirror symmetry on canonical fallback:
+        # MH_L_HipSide abduction is Z in [-180, 0] -> MH_R_HipSide MUST mirror to Z in [0, +180]!
+        hip_l = [c for c in corrs if c.bone == "MH_L_HipSide" and c.map_to == "ROTATION"][0]
+        hip_r = [c for c in corrs if c.bone == "MH_R_HipSide" and c.map_to == "ROTATION"][0]
+        self.assertAlmostEqual(math.degrees(hip_l.from_min_rad), -180.0, places=3)
+        self.assertAlmostEqual(math.degrees(hip_l.from_max_rad), 0.0, places=3)
+        self.assertAlmostEqual(math.degrees(hip_r.from_min_rad), 0.0, places=3)
+        self.assertAlmostEqual(math.degrees(hip_r.from_max_rad), 180.0, places=3)
+        self.assertAlmostEqual(math.degrees(hip_l.outputs[0][1]), 90.0, places=3)
+        self.assertAlmostEqual(math.degrees(hip_l.outputs[0][2]), 0.0, places=3)
+        self.assertAlmostEqual(math.degrees(hip_r.outputs[0][1]), 0.0, places=3)
+        self.assertAlmostEqual(math.degrees(hip_r.outputs[0][2]), 90.0, places=3)
+
+        # BM_L_DeltoidFront location flips Y sign on Right side
+        df_l = [c for c in corrs if c.bone == "BM_L_DeltoidFront" and c.map_to == "LOCATION"][0]
+        df_r = [c for c in corrs if c.bone == "BM_R_DeltoidFront" and c.map_to == "LOCATION"][0]
+        self.assertAlmostEqual(df_l.outputs[0][1], -0.20, places=4)
+        self.assertAlmostEqual(df_r.outputs[0][1], +0.20, places=4)
+
+        # Verify dynamic axis remapping under TEMPERANCE (+Y along limb, +X back, +Z flex)
+        heads = _sample_limb_heads()
+        heads["SKEL_L_Clavicle"] = (0.05, 0.0, 1.40)
+        # TEMPERANCE clavicle: X_t = +Y_world (back), Y_t = +X_world (along), Z_t = +Z_world (flex)
+        clav_temp = ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        # TEMPERANCE pectoralis: Y_bl (-back) maps to -Y_t (flipped!)
+        pec_temp = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        plan_t = bhc.plan_helper_rig(
+            hier,
+            bone_heads=heads,
+            bone_axes={"SKEL_L_Clavicle": clav_temp, "BM_L_Pectoralis": pec_temp},
+            enable_roll=False,
+            enable_bend=False,
+            enable_correctives=True,
+        )
+        pec_c = [c for c in plan_t.correctives if c.bone == "BM_L_Pectoralis"][0]
+        self.assertEqual(pec_c.from_axis, "X")  # Z_bl -> +X under TEMPERANCE
+        self.assertEqual(pec_c.outputs[0][0], "Y")
+        self.assertAlmostEqual(math.degrees(pec_c.outputs[0][1]), -90.0, places=3)  # flipped because Y_t = +back = -Y_bl
+
     def test_planner_forbids_cycles_and_missing_targets(self):
         cyclic_hier = {
             "SKEL_ROOT": None,
@@ -319,6 +409,7 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         self.assertEqual(plan.constraints, ())
         self.assertEqual(plan.pivots, ())
         self.assertEqual(plan.orbits, ())
+        self.assertEqual(plan.correctives, ())
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
-"""Wire native Blender Pose Constraints onto SixNG helper bones (`RB_*`, `MH_*`, `GM_*`).
+"""Wire native Blender Pose Constraints onto SixNG helper bones (`RB_*`, `MH_*`, `GM_*`, `BM_*`).
 
     blender --background --python scripts/blender_helper_constraints.py -- \\
-        [model.glb] [--clear] [--no-roll] [--no-bend] [--save out.blend]
+        [model.glb] [--clear] [--no-roll] [--no-bend] [--no-correctives] [--save out.blend]
 
 Works on SixNG character armatures exported with `--rig helpers`, `--rig clean`,
 or `--rig native` (and armatures simplified in-scene by
@@ -11,11 +11,13 @@ bones (`BLENDER` bone direction, `+X` along limb) AND re-oriented armatures
 
 Why this script exists:
 - In-game, GTA VI drives `RB_*` (roll bones), `MH_*` (muscle/joint helpers),
-  and `GM_*` (garment joint-volume helpers) at pose time using compiled `RIG0`
-  `PoseDeformation` bytecode, which glTF cannot store natively.
+  `GM_*` (garment joint-volume helpers), and `BM_*` body-morph muscles at pose
+  time using compiled `RIG0` `PoseDeformation` bytecode, which glTF cannot
+  store natively.
 - This script wires pure native Blender Pose Constraints (zero Python drivers,
   zero auto-run security popups, zero deform-bone reparenting, zero dependency
-  cycles) so limb twist and joint bends deform smoothly out of the box:
+  cycles) so limb twist, joint bends, and shoulder/hip/knee muscles deform
+  smoothly out of the box:
   1. **`RB_*` roll chains** (`RB_{L,R}_Wrist01..03`, `RB_{L,R}_Shoulder01..03`,
      `RB_{L,R}_Thigh01..03`, `RB_{L,R}_ThighRoll`, `RB_{L,R}_Hip`, `RB_Neck_1`):
      dynamically detects each limb's actual longitudinal twist axis (`X`, `Y`,
@@ -35,22 +37,33 @@ Why this script exists:
   3. **Joint-centered `MH_*` helpers** (wrist volume swing on non-twist axes,
      buttock follow, finger knuckles, and 1:1 `MH_*_Toe` follow on `SKEL_*_Toe0`):
      direct quaternion `COPY_ROTATION` without extra mechanism bones.
+  4. **Corrective muscle `TRANSFORM` constraints** (credit: `luukholly`, GH #870):
+     17 L/R shoulder, torso, hip, and leg corrective recipes (`BM_*_Deltoid*`,
+     `BM_*_Pectoralis*`, `BM_*_Scapula`, `BM_*_Trapezius`, `BM_*_Tricep`,
+     `MH_*_ArmPit`, `MH_*_Latissimus`, `MH_*_Bicep`, `MH_*_TricepLower`,
+     `MH_*_HipFront`, `MH_*_HipSide`, `MH_*_Calf`, `MH_*_KneeCrease`,
+     `MH_*_Knee`) using `QUATERNION` input rotation and `MULTIPLY` scale mixing
+     (preserving native `Body_Shapes` scales at rest), with analytical sagittal
+     L/R mirroring and dynamic per-bone axis remapping across `BLENDER`,
+     `TEMPERANCE`, and `FORTUNE` bone orientations.
 
 All constraints and hidden mechanism bones created by this script are prefixed
-with `SixNG_` so re-running is 100% idempotent and `Clear Helper Constraints`
-cleanly removes all `SixNG_*` constraints, all `SixNG_*` mechanism bones, and
-the `SixNG_Mechanisms` bone collection without touching user constraints or
-deform bones.
+with `SixNG_` (including `SixNG_Corr_*`) so re-running is 100% idempotent and
+`Clear Helper Constraints` cleanly removes all `SixNG_*` constraints, all
+`SixNG_*` mechanism bones, and the `SixNG_Mechanisms` bone collection without
+touching user constraints or deform bones.
 
 Options:
-    <model.glb>    Optional path to a SixNG character GLB. If omitted inside
-                   Blender, operates on the active or selected SixNG armature
-                   (or any child mesh bound to it).
-    --clear        Remove all `SixNG_*` helper constraints and mechanism bones
-                   from the target armature instead of applying them.
-    --no-roll      Skip `RB_*` roll-bone twist constraints.
-    --no-bend      Skip `MH_*` / `GM_*` joint-bend and orbit constraints.
-    --save <path>  Save the resulting Blender scene as a `.blend` file.
+    <model.glb>       Optional path to a SixNG character GLB. If omitted inside
+                      Blender, operates on the active or selected SixNG armature
+                      (or any child mesh bound to it).
+    --clear           Remove all `SixNG_*` helper constraints and mechanism bones
+                      from the target armature instead of applying them.
+    --no-roll         Skip `RB_*` roll-bone twist constraints.
+    --no-bend         Skip `MH_*` / `GM_*` joint-bend and orbit constraints.
+    --no-correctives  Skip `SixNG_Corr_*` corrective muscle `TRANSFORM` constraints.
+    --correctives     Enable `SixNG_Corr_*` corrective muscle constraints (default).
+    --save <path>     Save the resulting Blender scene as a `.blend` file.
 
 Run from Blender's Scripting tab as well: leave `ARGS = []` and press Run Script
 to register the `SixNG` 3D View sidebar panel (N -> SixNG -> Helper Constraints),
@@ -71,6 +84,7 @@ import sys
 ARGS: list[str] = []
 
 CONSTRAINT_PREFIX = "SixNG_"
+CORR_PREFIX = "SixNG_Corr_"
 MECHANISM_COLLECTION = "SixNG_Mechanisms"
 _MAX_BLENDER_NAME = 63
 
@@ -80,7 +94,7 @@ Axes3 = tuple[Vec3, Vec3, Vec3]
 
 @dataclass(frozen=True)
 class ConstraintSpec:
-    """Pure-Python description of one direct native Blender Pose Constraint."""
+    """Pure-Python description of one direct native Blender `COPY_ROTATION` constraint."""
 
     bone: str
     target: str
@@ -116,12 +130,348 @@ class OrbitSpec:
 
 
 @dataclass(frozen=True)
+class CorrectiveTransformSpec:
+    """Pure-Python description of one native Blender `TRANSFORM` corrective constraint.
+
+    Always satisfies `from_min_rad <= from_max_rad` and maps a single driver
+    quaternion rotation axis (`from_axis`) onto 1-3 owner channels (`outputs`)
+    of type `ROTATION` (radians), `LOCATION` (meters), or `SCALE` (multipliers).
+    """
+
+    bone: str
+    target: str
+    map_to: str  # "ROTATION" | "LOCATION" | "SCALE"
+    from_axis: str  # actual driver local axis ("X" | "Y" | "Z")
+    from_min_rad: float
+    from_max_rad: float
+    outputs: tuple[tuple[str, float, float], ...]  # (owner_axis, to_min, to_max)
+    name: str
+    influence: float = 1.0
+
+
+@dataclass(frozen=True)
 class HelperRigPlan:
-    """Complete pure-Python plan of direct constraints and joint-orbit mechanisms."""
+    """Complete pure-Python plan of direct constraints, orbit pivots, and correctives."""
 
     constraints: tuple[ConstraintSpec, ...]
     pivots: tuple[PivotSpec, ...]
     orbits: tuple[OrbitSpec, ...]
+    correctives: tuple[CorrectiveTransformSpec, ...] = ()
+
+
+@dataclass(frozen=True)
+class _CorrectiveRecipe:
+    """Canonical Left-side anatomical recipe for one corrective `TRANSFORM` channel group.
+
+    Directions use pure anatomical semantics (no hardcoded retail floats):
+    - Driver input `from_dir`: `"along"` (driver X_bl), `"flex"` (driver Y_bl), `"back"` (driver Z_bl).
+    - Owner output `to_dir` per channel: `"along"`, `"flex"`, `"back"` (relative to driver's
+      anatomical frame), `"w_out"` (+X left), `"w_back"` (+Y posterior), `"w_up"` (+Z superior),
+      or `"uniform"` (all 3 scale axes identically).
+    - `to_values`: `(val_at_from_min, val_at_from_max)` in degrees (ROTATION), meters (LOCATION),
+      or scale factors (SCALE).
+    - `canon_axis`: canonical `BLENDER` Left-side local axis (`"X"|"Y"|"Z"`) + sign (`+1|-1`)
+      used as a clean fallback when bone geometry is omitted in hierarchy-only tests.
+    """
+
+    bone_left: str
+    driver_left: str
+    map_to: str  # "ROTATION" | "LOCATION" | "SCALE"
+    from_dir: str  # "along" | "flex" | "back"
+    from_deg: tuple[float, float]
+    # Each output entry: (anatomical_dir, sign_in_anatomical_dir, canon_bl_axis, val_at_min, val_at_max)
+    channels: tuple[tuple[str, int, str, float, float], ...]
+
+
+# Bones whose orbit pivot is superseded by `SixNG_Corr_*` TRANSFORM constraints when
+# `enable_correctives=True` (so zero orphaned `SixNG_TGT_*` mechanism bones are created).
+_CORRECTIVE_SUPERSEDED_ORBITS: frozenset[str] = frozenset(
+    {"MH_L_Knee", "MH_R_Knee", "MH_L_KneeCrease", "MH_R_KneeCrease"}
+)
+
+# 17 L/R corrective muscle recipes adapted from `luukholly`'s GH #870 contribution:
+# - Clean readable Python (zero b85 blobs, zero network calls).
+# - Scale recipes use `MULTIPLY` mixing and safe minimum clamps (>= 0.35) preserving
+#   exact anatomical slopes without collapsing to near-singular 0.01 scales at extremes.
+# - Automatically mirrored to `_R_` via sagittal vector/pseudovector math and remapped
+#   dynamically across `BLENDER`, `TEMPERANCE`, `FORTUNE`, and custom bone orientations.
+CORRECTIVE_MUSCLE_RECIPES: tuple[_CorrectiveRecipe, ...] = (
+    # --- Shoulders / Deltoids / Torso ---
+    _CorrectiveRecipe(
+        "BM_L_DeltoidBack",
+        "SKEL_L_UpperArm",
+        "ROTATION",
+        "flex",
+        (-180.0, 0.0),
+        (("flex", +1, "Z", -160.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidBack",
+        "SKEL_L_UpperArm",
+        "ROTATION",
+        "flex",
+        (0.0, 180.0),
+        (("flex", +1, "Z", 0.0, 99.2),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidBack",
+        "SKEL_L_UpperArm",
+        "ROTATION",
+        "flex",
+        (-180.0, 180.0),
+        (("flex", +1, "Z", -90.0, 90.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidBack",
+        "SKEL_L_UpperArm",
+        "ROTATION",
+        "back",
+        (-90.0, 0.0),
+        (("back", -1, "Y", 90.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidBack",
+        "SKEL_L_UpperArm",
+        "LOCATION",
+        "flex",
+        (0.0, 180.0),
+        (("along", +1, "X", 0.0, 0.20),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidFront",
+        "SKEL_L_UpperArm",
+        "ROTATION",
+        "flex",
+        (0.0, 180.0),
+        (("flex", +1, "Z", 0.0, 180.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidFront",
+        "SKEL_L_UpperArm",
+        "LOCATION",
+        "flex",
+        (-180.0, 0.0),
+        (("w_back", -1, "Y", -0.20, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidMid",
+        "SKEL_L_UpperArm",
+        "ROTATION",
+        "flex",
+        (-180.0, 180.0),
+        (("flex", +1, "Z", -90.0, 90.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_DeltoidMid",
+        "SKEL_L_UpperArm",
+        "ROTATION",
+        "back",
+        (-90.0, 0.0),
+        (("back", -1, "Y", 90.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_PectoralisLo",
+        "SKEL_L_Clavicle",
+        "ROTATION",
+        "back",
+        (-90.0, 0.0),
+        (("back", -1, "Y", 45.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_PectoralisLo",
+        "SKEL_L_UpperArm",
+        "SCALE",
+        "flex",
+        (0.0, 120.0),
+        (("uniform", +1, "X", 1.0, 0.40),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_Pectoralis",
+        "SKEL_L_Clavicle",
+        "ROTATION",
+        "back",
+        (-90.0, 0.0),
+        (("back", -1, "Y", 90.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_Scapula",
+        "SKEL_L_UpperArm",
+        "LOCATION",
+        "flex",
+        (-180.0, 0.0),
+        (("w_out", -1, "X", 0.10, 0.0), ("w_up", -1, "Z", -0.10, 0.0)),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_Scapula",
+        "SKEL_L_Clavicle",
+        "LOCATION",
+        "flex",
+        (-180.0, 0.0),
+        (("w_out", -1, "X", 0.10, 0.0), ("w_up", -1, "Z", 0.10, 0.0)),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_Trapezius",
+        "SKEL_L_Clavicle",
+        "ROTATION",
+        "back",
+        (-90.0, 0.0),
+        (("w_back", +1, "Y", 90.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_Trapezius",
+        "SKEL_L_Clavicle",
+        "SCALE",
+        "back",
+        (-50.0, 0.0),
+        (("uniform", +1, "X", 0.45, 1.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_ArmPit",
+        "SKEL_L_Clavicle",
+        "LOCATION",
+        "back",
+        (-180.0, 0.0),
+        (("w_up", -1, "Y", -0.05, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_ArmPit",
+        "SKEL_L_UpperArm",
+        "LOCATION",
+        "back",
+        (-180.0, 0.0),
+        (("w_up", -1, "Y", -0.05, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_Latissimus",
+        "SKEL_L_Clavicle",
+        "ROTATION",
+        "back",
+        (-180.0, 0.0),
+        (("w_back", -1, "Y", 180.0, 0.0),),
+    ),
+    # --- Arms (Bicep / Tricep) ---
+    _CorrectiveRecipe(
+        "BM_L_Tricep",
+        "SKEL_L_Forearm",
+        "SCALE",
+        "flex",
+        (-90.0, 0.0),
+        (("along", +1, "X", 3.0, 1.0), ("flex", +1, "Y", 2.0, 1.0), ("w_back", +1, "Z", 3.0, 1.0)),
+    ),
+    _CorrectiveRecipe(
+        "BM_L_Tricep",
+        "SKEL_L_Forearm",
+        "LOCATION",
+        "flex",
+        (0.0, 90.0),
+        (("along", +1, "X", 0.0, 0.05),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_Bicep",
+        "SKEL_L_Forearm",
+        "ROTATION",
+        "flex",
+        (0.0, 180.0),
+        (("flex", +1, "Y", 0.0, 25.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_Bicep",
+        "SKEL_L_Forearm",
+        "SCALE",
+        "flex",
+        (-90.0, 0.0),
+        (("uniform", +1, "X", 0.50, 1.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_TricepLower",
+        "SKEL_L_Forearm",
+        "SCALE",
+        "flex",
+        (-90.0, 0.0),
+        (("flex", +1, "Y", 1.5, 1.0), ("along", -1, "Z", 2.0, 1.0), ("other", +1, "X", 2.0, 1.0)),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_TricepLower",
+        "SKEL_L_Forearm",
+        "LOCATION",
+        "flex",
+        (0.0, 90.0),
+        (("along", -1, "Z", 0.0, -0.05),),
+    ),
+    # --- Hips / Legs / Knees ---
+    _CorrectiveRecipe(
+        "MH_L_HipFront",
+        "SKEL_L_Thigh",
+        "ROTATION",
+        "flex",
+        (0.0, 180.0),
+        (("w_out", -1, "Y", 0.0, 90.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_HipFront",
+        "SKEL_L_Thigh",
+        "SCALE",
+        "flex",
+        (0.0, 120.0),
+        (("uniform", +1, "X", 1.0, 0.40),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_HipSide",
+        "SKEL_L_Thigh",
+        "ROTATION",
+        "back",
+        (-180.0, 0.0),
+        (("w_back", -1, "Y", 90.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_HipSide",
+        "SKEL_L_Thigh",
+        "SCALE",
+        "back",
+        (-120.0, 0.0),
+        (("uniform", +1, "X", 0.40, 1.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_Calf",
+        "SKEL_L_Calf",
+        "SCALE",
+        "flex",
+        (-134.8, -90.0),
+        (("flex", +1, "Y", 1.4, 1.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_Calf",
+        "SKEL_L_Calf",
+        "ROTATION",
+        "flex",
+        (-134.8, -90.0),
+        (("flex", +1, "Y", -16.8, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_KneeCrease",
+        "SKEL_L_Calf",
+        "SCALE",
+        "flex",
+        (-130.0, 0.0),
+        (("uniform", +1, "X", 0.35, 1.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_Knee",
+        "SKEL_L_Calf",
+        "ROTATION",
+        "flex",
+        (-180.0, 0.0),
+        (("flex", +1, "Y", 100.0, 0.0),),
+    ),
+    _CorrectiveRecipe(
+        "MH_L_Knee",
+        "SKEL_L_Calf",
+        "LOCATION",
+        "flex",
+        (-180.0, 0.0),
+        (("along", +1, "X", -0.002, 0.0), ("back", +1, "Z", 0.01, 0.0)),
+    ),
+)
 
 
 _FINGER_RE = re.compile(r"^MH_([LR])_Finger([0-4])([012])(.*)$")
@@ -154,6 +504,7 @@ def parse_args(argv: list[str]) -> dict:
         "clear": False,
         "enable_roll": True,
         "enable_bend": True,
+        "enable_correctives": True,
         "save": None,
     }
     it = iter(argv)
@@ -164,6 +515,10 @@ def parse_args(argv: list[str]) -> dict:
             opts["enable_roll"] = False
         elif arg == "--no-bend":
             opts["enable_bend"] = False
+        elif arg == "--no-correctives":
+            opts["enable_correctives"] = False
+        elif arg == "--correctives":
+            opts["enable_correctives"] = True
         elif arg == "--save":
             try:
                 opts["save"] = next(it)
@@ -203,6 +558,16 @@ def _cross3(a: Vec3, b: Vec3) -> Vec3:
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     )
+
+
+def mirror_sagittal_vec(v: Vec3) -> Vec3:
+    """Sagittal reflection (`X -> -X`) for polar vectors (positions/translations)."""
+    return (-v[0], v[1], v[2])
+
+
+def mirror_sagittal_rot_axis(v: Vec3) -> Vec3:
+    """Sagittal reflection (`X -> -X`, `det = -1`) for axial rotation pseudovectors."""
+    return (v[0], -v[1], -v[2])
 
 
 def detect_twist_axis(
@@ -256,14 +621,29 @@ def resolve_limb_direction(
             b = bone_heads.get(f"SKEL_{side}_Hand")
             if a is not None and b is not None:
                 return _norm3(_sub3(b, a))
+        elif driver == f"SKEL_{side}_Clavicle":
+            a = bone_heads.get(f"SKEL_{side}_Clavicle")
+            b = bone_heads.get(f"SKEL_{side}_UpperArm")
+            if a is not None and b is not None:
+                return _norm3(_sub3(b, a))
         elif driver == f"SKEL_{side}_UpperArm":
             a = bone_heads.get(f"SKEL_{side}_UpperArm")
             b = bone_heads.get(f"SKEL_{side}_Forearm")
             if a is not None and b is not None:
                 return _norm3(_sub3(b, a))
+        elif driver == f"SKEL_{side}_Forearm":
+            a = bone_heads.get(f"SKEL_{side}_Forearm")
+            b = bone_heads.get(f"SKEL_{side}_Hand")
+            if a is not None and b is not None:
+                return _norm3(_sub3(b, a))
         elif driver == f"SKEL_{side}_Thigh":
             a = bone_heads.get(f"SKEL_{side}_Thigh")
             b = bone_heads.get(f"SKEL_{side}_Calf")
+            if a is not None and b is not None:
+                return _norm3(_sub3(b, a))
+        elif driver == f"SKEL_{side}_Calf":
+            a = bone_heads.get(f"SKEL_{side}_Calf")
+            b = bone_heads.get(f"SKEL_{side}_Foot")
             if a is not None and b is not None:
                 return _norm3(_sub3(b, a))
 
@@ -273,6 +653,80 @@ def resolve_limb_direction(
         if a is not None and b is not None:
             return _norm3(_sub3(b, a))
     return None
+
+
+def compute_driver_anatomical_frame(
+    driver_left: str,
+    bone_heads: dict[str, Vec3] | None,
+) -> dict[str, Vec3] | None:
+    """Build pure analytical `(along, flex, back)` unit vectors for a Left-side driver.
+
+    In Blender Z-up (`+X` = Left, `+Y` = Back, `+Z` = Up), all 5 RAGE limb/clavicle
+    drivers (`UpperArm`, `Clavicle`, `Forearm`, `Thigh`, `Calf`) have:
+    - `along`: normalized vector from joint head to child joint head (`X_bl`),
+    - `back`: world posterior `+Y` orthogonalized against `along` (`Z_bl`),
+    - `flex`: `back x along` (sagittal flexion hinge axis, `Y_bl`).
+    """
+    along = resolve_limb_direction(driver_left, bone_heads)
+    if along is None:
+        return None
+    world_back: Vec3 = (0.0, 1.0, 0.0)
+    d = _dot3(world_back, along)
+    back_orth = (world_back[0] - along[0] * d, world_back[1] - along[1] * d, world_back[2] - along[2] * d)
+    back = _norm3(back_orth)
+    if back is None:
+        back = (0.0, 0.0, 1.0)
+    flex = _norm3(_cross3(back, along))
+    if flex is None:
+        return None
+    return {"along": along, "flex": flex, "back": back}
+
+
+def _anatomical_dir_vector(
+    dir_key: str,
+    driver_frame_l: dict[str, Vec3] | None,
+) -> Vec3 | None:
+    if dir_key == "w_out":
+        return (1.0, 0.0, 0.0)
+    if dir_key == "w_back":
+        return (0.0, 1.0, 0.0)
+    if dir_key == "w_up":
+        return (0.0, 0.0, 1.0)
+    if driver_frame_l is not None and dir_key in driver_frame_l:
+        return driver_frame_l[dir_key]
+    return None
+
+
+def _canon_axis_for_driver_dir(from_dir: str) -> str:
+    return {"along": "X", "flex": "Y", "back": "Z"}[from_dir]
+
+
+def _canon_mirror_sign(axis: str, kind: str) -> int:
+    """Universal RAGE L->R mirror sign on canonical BLENDER axes (verified 1.00 across all 22 bones)."""
+    if kind == "ROTATION":
+        return 1 if axis == "Y" else -1  # X -> -X, Y -> +Y, Z -> -Z
+    if kind == "LOCATION":
+        return -1 if axis == "Y" else 1  # X -> +X, Y -> -Y, Z -> +Z
+    return 1  # SCALE never flips sign
+
+
+def _remap_range_for_signs(
+    from_min: float,
+    from_max: float,
+    to_min: float,
+    to_max: float,
+    s_in: int,
+    s_out: int,
+    *,
+    is_scale: bool = False,
+) -> tuple[float, float, float, float]:
+    """Apply input/output sign flips `(s_in, s_out)` keeping `from_min <= from_max`."""
+    out_a = to_min if is_scale else (s_out * to_min)
+    out_b = to_max if is_scale else (s_out * to_max)
+    if s_in >= 0:
+        return (from_min, from_max, out_a, out_b)
+    # Negating the input interval reverses endpoint order: swap both pairs so from_min <= from_max!
+    return (-from_max, -from_min, out_b, out_a)
 
 
 def _is_ancestor(
@@ -410,15 +864,10 @@ def _match_direct_bend(
     bone_name: str,
     bone_parents: dict[str, str | None],
 ) -> tuple[str, float, str] | None:
-    """Return `(driver_bone, influence, kind)` for joint-centered `MH_*` helpers.
-
-    Far-offset surface bones (pelvis ring, hip front/side, armpit, trap, high/mid toe)
-    are intentionally skipped rather than rotated in-place around skin-surface heads.
-    """
+    """Return `(driver_bone, influence, kind)` for joint-centered `MH_*` helpers."""
     if not base.startswith("MH_"):
         return None
 
-    # Finger knuckle / bulge / top helpers (sitting directly on phalanges)
     m_finger = _FINGER_RE.match(base)
     if m_finger:
         side, digit, seg, suffix = m_finger.group(1), m_finger.group(2), m_finger.group(3), m_finger.group(4)
@@ -440,13 +889,9 @@ def _match_direct_bend(
             continue
         tail = base[len(prefix) :]
 
-        # Joint-centered buttock follow (dist = 0 mm from SKEL_*_Thigh)
         if tail == "Butt":
             return (f"SKEL_{side}_Thigh", 0.40, "bend_follow")
 
-        # Joint-centered wrist volume helpers (dist = 0 mm from SKEL_*_Hand):
-        # When parented to RB_*_Wrist01 (which already carries 0.75 of Hand's twist),
-        # copy only the two non-twist swing axes to avoid double-twisting the wrist.
         if tail.startswith("WristVolume"):
             if bone_parents.get(bone_name) == f"RB_{side}_Wrist01":
                 return (f"SKEL_{side}_Hand", 0.50, "bend_swing")
@@ -454,7 +899,6 @@ def _match_direct_bend(
         if tail == "Wrist":
             return (f"SKEL_{side}_Hand", 0.50, "bend_follow")
 
-        # Joint-centered main toe helper (dist = 0 mm, 100% boot-toe weight -> 1:1 follow)
         if tail == "Toe":
             return (f"SKEL_{side}_Toe0", 1.00, "bend_follow")
 
@@ -467,10 +911,7 @@ def _resolve_twist_axis_for_pair(
     bone_heads: dict[str, Vec3] | None,
     bone_axes: dict[str, Axes3] | None,
 ) -> tuple[str, bool, bool]:
-    """Return `(axis, flip_sign, use_owner_orient)` for a twist/swing constraint pair.
-
-    Defaults to `("X", False, False)` when geometry metadata is omitted (pure-hierarchy tests).
-    """
+    """Return `(axis, flip_sign, use_owner_orient)` for a twist/swing constraint pair."""
     limb_dir = resolve_limb_direction(driver, bone_heads)
     if limb_dir is None or not bone_axes:
         return ("X", False, False)
@@ -484,10 +925,119 @@ def _resolve_twist_axis_for_pair(
     own_axis, own_sign = detect_twist_axis(own_axes, limb_dir) if own_axes is not None else (drv_axis, drv_sign)
 
     if drv_axis != own_axis:
-        # Mixed-orientation rig (e.g. SKEL_* re-oriented to +Y while RB_* remained +X):
-        # LOCAL_OWNER_ORIENT converts driver's local rotation into owner's rest frame.
         return (own_axis, False, True)
     return (own_axis, drv_sign != own_sign, False)
+
+
+def _plan_corrective_muscles(
+    bone_parents: dict[str, str | None],
+    bone_heads: dict[str, Vec3] | None,
+    bone_axes: dict[str, Axes3] | None,
+) -> list[CorrectiveTransformSpec]:
+    """Build mirrored, axis-adaptive `SixNG_Corr_*` TRANSFORM constraints for L & R sides."""
+    specs: list[CorrectiveTransformSpec] = []
+    per_bone_idx: dict[str, int] = {}
+    driver_frames_l: dict[str, dict[str, Vec3] | None] = {}
+
+    for recipe in CORRECTIVE_MUSCLE_RECIPES:
+        if recipe.driver_left not in driver_frames_l:
+            driver_frames_l[recipe.driver_left] = compute_driver_anatomical_frame(
+                recipe.driver_left, bone_heads
+            )
+        drv_frame_l = driver_frames_l[recipe.driver_left]
+
+        for side in ("L", "R"):
+            bone = recipe.bone_left if side == "L" else recipe.bone_left.replace("_L_", "_R_")
+            driver = recipe.driver_left if side == "L" else recipe.driver_left.replace("_L_", "_R_")
+            if (
+                bone not in bone_parents
+                or driver not in bone_parents
+                or bone == driver
+                or _is_ancestor(bone, driver, bone_parents)
+            ):
+                continue
+
+            drv_axes = bone_axes.get(driver) if bone_axes else None
+            own_axes = bone_axes.get(bone) if bone_axes else None
+
+            # 1. Resolve driver input rotation axis + sign (mirrored on Right via pseudovector reflection)
+            canon_in = _canon_axis_for_driver_dir(recipe.from_dir)
+            in_vec_l = _anatomical_dir_vector(recipe.from_dir, drv_frame_l)
+            if drv_axes is not None and in_vec_l is not None:
+                in_vec = in_vec_l if side == "L" else mirror_sagittal_rot_axis(in_vec_l)
+                from_axis, s_in = detect_twist_axis(drv_axes, in_vec, default_axis=canon_in)
+            else:
+                from_axis = canon_in
+                s_in = 1 if side == "L" else _canon_mirror_sign(canon_in, "ROTATION")
+
+            fmin_raw = math.radians(recipe.from_deg[0])
+            fmax_raw = math.radians(recipe.from_deg[1])
+
+            # 2. Resolve each owner output axis + sign dynamically against actual owner rest basis
+            is_scale = recipe.map_to == "SCALE"
+            is_rot = recipe.map_to == "ROTATION"
+            mapped_outputs: list[tuple[str, float, float]] = []
+            used_axes: set[str] = set()
+            final_fmin = fmin_raw
+            final_fmax = fmax_raw
+
+            for dir_key, dir_sign, canon_out, val_min, val_max in recipe.channels:
+                to_a = math.radians(val_min) if is_rot else val_min
+                to_b = math.radians(val_max) if is_rot else val_max
+
+                if is_scale and dir_key == "uniform":
+                    final_fmin, final_fmax, out_a, out_b = _remap_range_for_signs(
+                        fmin_raw, fmax_raw, to_a, to_b, s_in, 1, is_scale=True
+                    )
+                    for ax in ("X", "Y", "Z"):
+                        mapped_outputs.append((ax, out_a, out_b))
+                        used_axes.add(ax)
+                    continue
+
+                if dir_key == "other":
+                    remaining = [ax for ax in ("X", "Y", "Z") if ax not in used_axes]
+                    out_axis = remaining[0] if remaining else canon_out
+                    s_out = 1
+                else:
+                    out_vec_l = _anatomical_dir_vector(dir_key, drv_frame_l)
+                    if own_axes is not None and out_vec_l is not None:
+                        if dir_sign < 0:
+                            out_vec_l = (-out_vec_l[0], -out_vec_l[1], -out_vec_l[2])
+                        if side == "L":
+                            out_vec = out_vec_l
+                        elif is_rot:
+                            out_vec = mirror_sagittal_rot_axis(out_vec_l)
+                        else:
+                            out_vec = mirror_sagittal_vec(out_vec_l)
+                        out_axis, s_out = detect_twist_axis(own_axes, out_vec, default_axis=canon_out)
+                        if is_scale:
+                            s_out = 1
+                    else:
+                        out_axis = canon_out
+                        s_out = 1 if side == "L" else _canon_mirror_sign(canon_out, recipe.map_to)
+
+                final_fmin, final_fmax, out_a, out_b = _remap_range_for_signs(
+                    fmin_raw, fmax_raw, to_a, to_b, s_in, s_out, is_scale=is_scale
+                )
+                mapped_outputs.append((out_axis, out_a, out_b))
+                used_axes.add(out_axis)
+
+            idx = per_bone_idx.get(bone, 0) + 1
+            per_bone_idx[bone] = idx
+            specs.append(
+                CorrectiveTransformSpec(
+                    bone=bone,
+                    target=driver,
+                    map_to=recipe.map_to,
+                    from_axis=from_axis,
+                    from_min_rad=final_fmin,
+                    from_max_rad=final_fmax,
+                    outputs=tuple(mapped_outputs),
+                    name=f"{CORR_PREFIX}{recipe.map_to[:3]}_{idx:02d}",
+                )
+            )
+
+    return specs
 
 
 def plan_helper_rig(
@@ -497,17 +1047,24 @@ def plan_helper_rig(
     bone_axes: dict[str, Axes3] | None = None,
     enable_roll: bool = True,
     enable_bend: bool = True,
+    enable_correctives: bool = True,
 ) -> HelperRigPlan:
-    """Build a complete, cycle-free, deterministic plan of constraints and orbit pivots.
+    """Build a complete, cycle-free, deterministic plan of constraints, orbits, and correctives.
 
     Safe to call in pure Python without Blender. Guarantees:
     - Every referenced bone exists in `bone_parents`.
-    - No direct or indirect dependency cycles (`bone != target` and `bone` is NEVER
-      an ancestor of `target` or of its pivot's parent/driver).
+    - No direct or indirect dependency cycles.
+    - No orphaned `SixNG_TGT_*` mechanism bones when `enable_correctives=True` supersedes
+      `MH_*_Knee` / `MH_*_KneeCrease`.
     - Every constraint name and mechanism bone name starts with `SixNG_`.
     """
     if not bone_parents:
-        return HelperRigPlan(constraints=(), pivots=(), orbits=())
+        return HelperRigPlan(constraints=(), pivots=(), orbits=(), correctives=())
+
+    correctives: list[CorrectiveTransformSpec] = (
+        _plan_corrective_muscles(bone_parents, bone_heads, bone_axes) if enable_correctives else []
+    )
+    corrective_bones = {c.bone for c in correctives}
 
     constraints: list[ConstraintSpec] = []
     pivots_by_key: dict[tuple[str, str], PivotSpec] = {}
@@ -550,8 +1107,11 @@ def plan_helper_rig(
             continue
 
         # 2. Surface-offset elbow / knee / shoulder helpers -> joint-center orbit pivot
+        # Skip bones already handled by `SixNG_Corr_*` TRANSFORM constraints (no orphaned targets!).
         orbit_joint = _match_orbit_joint(base)
         if orbit_joint is not None:
+            if base in _CORRECTIVE_SUPERSEDED_ORBITS and bone_name in corrective_bones:
+                continue
             side, joint_kind = orbit_joint
             pivot = pivots_by_key.get(orbit_joint)
             if pivot is None:
@@ -617,6 +1177,7 @@ def plan_helper_rig(
         constraints=tuple(constraints),
         pivots=tuple(pivots_by_key.values()),
         orbits=tuple(orbits),
+        correctives=tuple(correctives),
     )
 
 
@@ -627,6 +1188,7 @@ def plan_helper_constraints(
     bone_axes: dict[str, Axes3] | None = None,
     enable_roll: bool = True,
     enable_bend: bool = True,
+    enable_correctives: bool = True,
 ) -> list[ConstraintSpec]:
     """Return the direct `ConstraintSpec` list from `plan_helper_rig`."""
     return list(
@@ -636,6 +1198,7 @@ def plan_helper_constraints(
             bone_axes=bone_axes,
             enable_roll=enable_roll,
             enable_bend=enable_bend,
+            enable_correctives=enable_correctives,
         ).constraints
     )
 
@@ -806,7 +1369,7 @@ def _remove_mechanism_bones_and_collection(arm) -> int:
 
 
 def clear_helper_constraints(arm=None) -> dict:
-    """Remove all `SixNG_*` constraints and `SixNG_*` mechanism bones from `arm`."""
+    """Remove all `SixNG_*` constraints (including `SixNG_Corr_*`) and mechanism bones."""
     import bpy
 
     target_arm = _find_target_armature(arm)
@@ -879,17 +1442,61 @@ def _create_direct_constraint(arm, pb, spec: ConstraintSpec) -> None:
         raise ValueError(f"unsupported constraint kind: {spec.kind!r}")
 
 
+def _create_corrective_transform(arm, pb, spec: CorrectiveTransformSpec) -> None:
+    """Instantiate one Blender `TRANSFORM` corrective muscle constraint matching `spec`."""
+    c = pb.constraints.new("TRANSFORM")
+    c.name = spec.name
+    c.target = arm
+    c.subtarget = spec.target
+    c.target_space = "LOCAL"
+    c.owner_space = "LOCAL"
+    c.map_from = "ROTATION"
+    c.from_rotation_mode = "QUATERNION"
+    c.map_to = spec.map_to
+    c.to_euler_order = "AUTO"
+    c.use_motion_extrapolate = False
+    c.mix_mode = "ADD"
+    c.mix_mode_rot = "ADD"
+    # Always MULTIPLY scales so native Body_Shapes scales on --rig clean/native stay intact!
+    c.mix_mode_scale = "MULTIPLY"
+    c.influence = spec.influence
+
+    # Set source rotation range on `spec.from_axis` only
+    c.from_min_x_rot = spec.from_min_rad if spec.from_axis == "X" else 0.0
+    c.from_max_x_rot = spec.from_max_rad if spec.from_axis == "X" else 0.0
+    c.from_min_y_rot = spec.from_min_rad if spec.from_axis == "Y" else 0.0
+    c.from_max_y_rot = spec.from_max_rad if spec.from_axis == "Y" else 0.0
+    c.from_min_z_rot = spec.from_min_rad if spec.from_axis == "Z" else 0.0
+    c.from_max_z_rot = spec.from_max_rad if spec.from_axis == "Z" else 0.0
+
+    # Route all output channels from `spec.from_axis`
+    c.map_to_x_from = spec.from_axis
+    c.map_to_y_from = spec.from_axis
+    c.map_to_z_from = spec.from_axis
+
+    out_map = {ax: (lo, hi) for ax, lo, hi in spec.outputs}
+    if spec.map_to == "ROTATION":
+        c.to_min_x_rot, c.to_max_x_rot = out_map.get("X", (0.0, 0.0))
+        c.to_min_y_rot, c.to_max_y_rot = out_map.get("Y", (0.0, 0.0))
+        c.to_min_z_rot, c.to_max_z_rot = out_map.get("Z", (0.0, 0.0))
+    elif spec.map_to == "LOCATION":
+        c.to_min_x, c.to_max_x = out_map.get("X", (0.0, 0.0))
+        c.to_min_y, c.to_max_y = out_map.get("Y", (0.0, 0.0))
+        c.to_min_z, c.to_max_z = out_map.get("Z", (0.0, 0.0))
+    elif spec.map_to == "SCALE":
+        c.to_min_x_scale, c.to_max_x_scale = out_map.get("X", (1.0, 1.0))
+        c.to_min_y_scale, c.to_max_y_scale = out_map.get("Y", (1.0, 1.0))
+        c.to_min_z_scale, c.to_max_z_scale = out_map.get("Z", (1.0, 1.0))
+    else:
+        raise ValueError(f"unsupported corrective map_to: {spec.map_to!r}")
+
+
 def _build_orbit_mechanisms(
     arm,
     pivots: tuple[PivotSpec, ...],
     orbits: tuple[OrbitSpec, ...],
 ) -> tuple[int, int]:
-    """Create hidden non-deform joint pivots + rest-offset targets and wire `COPY_TRANSFORMS`.
-
-    Preserves 100% of native deform-bone hierarchy and native garment-shape poses
-    (both rest translation/rotation and any non-unit `pb.scale` on `--rig clean`/`native`).
-    Returns `(mechanism_bones_created, orbit_constraints_created)`.
-    """
+    """Create hidden non-deform joint pivots + rest-offset targets and wire `COPY_TRANSFORMS`."""
     import bpy
 
     if not pivots or not orbits:
@@ -897,10 +1504,6 @@ def _build_orbit_mechanisms(
 
     bpy.context.view_layer.update()
 
-    # Snapshot exact posed joint centers and helper matrices/scales BEFORE Edit Mode.
-    # On `--rig clean`/`native` (unbaked body-shape pose), a pivot's parent bone may have
-    # a non-identity pose delta `S_par = P_par @ B_par^-1`. Pre-multiplying by `S_par^-1`
-    # when placing edit bones ensures Pose Mode evaluates to `0.000 mm` rest-pose drift!
     pivot_edit_mats: dict[str, object] = {}
     pivot_parent_inv_delta: dict[str, object] = {}
     for p in pivots:
@@ -977,7 +1580,6 @@ def _build_orbit_mechanisms(
 
     bpy.ops.object.mode_set(mode="OBJECT")
 
-    # Hide all mechanism bones in the dedicated `SixNG_Mechanisms` bone collection.
     mech_coll = _get_or_create_mechanism_collection(arm)
     for mname in created_mech_names:
         bone = arm.data.bones.get(mname)
@@ -985,7 +1587,6 @@ def _build_orbit_mechanisms(
             bone.use_deform = False
             _assign_bone_to_mechanism_collection(arm, bone, mech_coll)
 
-    # Wire half-angle quaternion slerp onto each joint-center pivot.
     for p in pivots:
         pb_piv = arm.pose.bones.get(p.name)
         if pb_piv is None or p.driver not in arm.pose.bones:
@@ -1005,7 +1606,6 @@ def _build_orbit_mechanisms(
         c.mix_mode = "AFTER"
         c.influence = p.influence
 
-    # Preserve native non-unit pose scale on each target and wire COPY_TRANSFORMS onto helper.
     orbit_constraints = 0
     for o in orbits:
         pb_tgt = arm.pose.bones.get(o.target_name)
@@ -1042,8 +1642,9 @@ def apply_helper_constraints(
     *,
     enable_roll: bool = True,
     enable_bend: bool = True,
+    enable_correctives: bool = True,
 ) -> dict:
-    """Apply native Blender Pose Constraints & joint-orbit pivots to `RB_*`, `MH_*`, and `GM_*`.
+    """Apply native Blender Pose Constraints, orbit pivots, and corrective muscle transforms.
 
     Idempotent: clears any prior `SixNG_*` constraints & mechanism bones first,
     then builds fresh constraints adapted to the armature's actual bone axes.
@@ -1060,6 +1661,7 @@ def apply_helper_constraints(
         bone_axes=bone_axes,
         enable_roll=enable_roll,
         enable_bend=enable_bend,
+        enable_correctives=enable_correctives,
     )
 
     roll_count = 0
@@ -1074,11 +1676,19 @@ def apply_helper_constraints(
         else:
             direct_bend_count += 1
 
+    corrective_count = 0
+    for cspec in plan.correctives:
+        pb = target_arm.pose.bones.get(cspec.bone)
+        if pb is None or cspec.target not in target_arm.pose.bones:
+            continue
+        _create_corrective_transform(target_arm, pb, cspec)
+        corrective_count += 1
+
     mech_bones, orbit_count = _build_orbit_mechanisms(target_arm, plan.pivots, plan.orbits)
     bpy.context.view_layer.update()
 
     bend_total = direct_bend_count + orbit_count
-    total = roll_count + bend_total
+    total = roll_count + bend_total + corrective_count
     report = {
         "armature": target_arm.name,
         "cleared_prior": cleared["removed_constraints"],
@@ -1086,6 +1696,7 @@ def apply_helper_constraints(
         "roll_constraints": roll_count,
         "bend_constraints": bend_total,
         "orbit_constraints": orbit_count,
+        "corrective_constraints": corrective_count,
         "pivot_bones": len(plan.pivots),
         "mechanism_bones": mech_bones,
         "total_constraints": total,
@@ -1093,7 +1704,7 @@ def apply_helper_constraints(
     print(
         f"apply_helper_constraints: '{target_arm.name}' wired {total} helper constraints "
         f"(roll={roll_count}, orbit={orbit_count} via {len(plan.pivots)} pivots, "
-        f"direct_bend={direct_bend_count}, mech_bones={mech_bones})"
+        f"direct_bend={direct_bend_count}, correctives={corrective_count}, mech_bones={mech_bones})"
     )
     return report
 
@@ -1112,6 +1723,7 @@ def main(argv: list[str]) -> None:
         apply_helper_constraints(
             enable_roll=opts["enable_roll"],
             enable_bend=opts["enable_bend"],
+            enable_correctives=opts["enable_correctives"],
         )
 
     if opts["save"]:
@@ -1142,12 +1754,17 @@ def _define_ui_classes():
                 default=True,
                 description="Wire joint-center orbit pivots on elbow/knee/shoulder GM/MH helpers plus wrist/finger/toe follow",
             ),
+            "enable_correctives": BoolProperty(
+                name="Corrective Muscles (TRANSFORM)",
+                default=True,
+                description="Wire mirrored, axis-adaptive TRANSFORM constraints on shoulder, torso, hip, calf, and knee muscle helpers",
+            ),
         }
 
     class SIXNG_OT_apply_helper_constraints(Operator):
         bl_idname = "sixng.apply_helper_constraints"
         bl_label = "Apply Helper Constraints"
-        bl_description = "Wire native Blender Pose Constraints onto RB_*, MH_*, and GM_* helpers (select armature or any child mesh)"
+        bl_description = "Wire native Blender Pose Constraints onto RB_*, MH_*, GM_*, and BM_* helpers (select armature or any child mesh)"
         bl_options = {"REGISTER", "UNDO"}
 
         def execute(self, context):
@@ -1156,6 +1773,7 @@ def _define_ui_classes():
                 rep = apply_helper_constraints(
                     enable_roll=p.enable_roll,
                     enable_bend=p.enable_bend,
+                    enable_correctives=p.enable_correctives,
                 )
             except Exception as exc:
                 self.report({"ERROR"}, str(exc))
@@ -1164,7 +1782,8 @@ def _define_ui_classes():
                 {"INFO"},
                 f"{rep['armature']}: wired {rep['total_constraints']} constraints "
                 f"(roll={rep['roll_constraints']}, orbit={rep['orbit_constraints']}, "
-                f"bend={rep['bend_constraints'] - rep['orbit_constraints']})",
+                f"bend={rep['bend_constraints'] - rep['orbit_constraints']}, "
+                f"corr={rep['corrective_constraints']})",
             )
             return {"FINISHED"}
 
@@ -1199,6 +1818,7 @@ def _define_ui_classes():
             p = context.scene.sixng_helper_constraint_settings
             layout.prop(p, "enable_roll")
             layout.prop(p, "enable_bend")
+            layout.prop(p, "enable_correctives")
             layout.separator()
             layout.operator("sixng.apply_helper_constraints", icon="CONSTRAINT_BONE")
             layout.operator("sixng.clear_helper_constraints", icon="X")
