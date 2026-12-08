@@ -1531,6 +1531,10 @@ pub(crate) fn rank_entries_lods<'a>(a: &ArchiveInfo, copies: &[&'a Entry]) -> Ve
 /// (LOD 0), mid (LOD 1 + LOD 2), and low (LOD 3).
 pub fn part_lod_chain<'a>(a: &ArchiveInfo, ix: &'a ArchiveIndex, e: &'a Entry) -> Vec<(&'a Entry, usize)> {
     if crate::packparts::is_pack_key(e.off) {
+        if let Some(copies) = crate::packparts::loaded().and_then(|t| t.copies_of(e)) {
+            let refs: Vec<&Entry> = copies.iter().collect();
+            return rank_entries_lods(a, &refs);
+        }
         return rank_entries_lods(a, &[e]);
     }
     let Some(name) = e.name.as_deref() else {
@@ -2506,8 +2510,16 @@ pub fn export_outfit_lod_complete_with_baked_skins(
         // a content-pack part (the anatomical inserts, `packparts`) is read from its own archive
         let a = &*crate::packparts::archive_of(main, e);
         let chain: Vec<(&Entry, usize)> = match ix {
-            Some(ix) if !crate::packparts::is_pack_key(e.off) => part_lod_chain(a, ix, e),
-            _ => rank_entries_lods(a, &[e]),
+            Some(ix) => part_lod_chain(a, ix, e),
+            None if crate::packparts::is_pack_key(e.off) => {
+                if let Some(copies) = crate::packparts::loaded().and_then(|t| t.copies_of(e)) {
+                    let refs: Vec<&Entry> = copies.iter().collect();
+                    rank_entries_lods(a, &refs)
+                } else {
+                    rank_entries_lods(a, &[e])
+                }
+            }
+            None => rank_entries_lods(a, &[e]),
         };
         let avail = chain.len().max(1);
         max_available_lods = max_available_lods.max(avail);
