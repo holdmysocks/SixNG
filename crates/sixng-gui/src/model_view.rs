@@ -931,14 +931,15 @@ fn bake_skin_overlays(m: &mut glb::Model, layers: &[sixng_core::skinoverlay::Ove
         };
         let (w, h, srgb) = (m.images[ii].mips[0].0 as usize, m.images[ii].mips[0].1 as usize, m.images[ii].srgb);
         let mut px = std::mem::take(&mut m.images[ii].mips[0].2);
-        let norm_idx = ni.filter(|&n| base_uv == 0 && n != ii && m.images[n].bc.is_none() && !m.images[n].mips.is_empty());
+        let norm_idx = ni.filter(|&n| n != ii && m.images[n].bc.is_none() && !m.images[n].mips.is_empty());
         let mut norm_buf = norm_idx.map(|n| {
             let (nw, nh) = (m.images[n].mips[0].0 as usize, m.images[n].mips[0].1 as usize);
             let raw = std::mem::take(&mut m.images[n].mips[0].2);
             (n, nw, nh, raw.clone(), raw)
         });
+        let uv_norm = (base_uv != 0).then_some(uv[0].as_slice());
         let ntarget = norm_buf.as_mut().map(|(_, nw, nh, _, cur)| sixng_core::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
-        let painted = sixng_core::skinoverlay::bake_rgba(&mut px, ntarget, w, h, srgb, uv_base, &uv[1], idx, layers, base_chromo, game);
+        let painted = sixng_core::skinoverlay::bake_rgba_ex(&mut px, ntarget, w, h, srgb, uv_base, uv_norm, &uv[1], idx, layers, base_chromo, game);
         if painted > 0 {
             m.images[ii].key += &format!("#skinov{fp:08x}");
             done += painted;
@@ -15633,6 +15634,7 @@ fn export_load_shaped(
             .into_iter()
             .collect(),
     };
+    let _viewer_preview = export::enter_viewer_preview();
     let item = export::export_entry(a, e, &opts)?;
     let lods = lods_in(&dir);
     if lods.is_empty() {

@@ -625,24 +625,535 @@ impl SkinConsts {
     }
 }
 
+/// Parsed `ped_standard_skin*` / `ped_standard_head*` detail-atlas settings
+/// (`a6b9e97a` region table, `6022028b` strengths & UV tiling, `24ffd0a6` forced slice).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetailConfig {
+    pub slices: [u32; 16],
+    /// `[colour_strength, normal_strength]` from `6022028b.xy`.
+    pub strength: [f32; 2],
+    /// `[u_scale, v_scale]` from `6022028b.zw`.
+    pub uv_scale: [f32; 2],
+    pub forced_slice: f32,
+}
+
+impl DetailConfig {
+    pub fn of(shader_hash: &str, consts: &[crate::drawable::ShaderConst]) -> Option<Self> {
+        if !is_skin_shader(shader_hash) {
+            return None;
+        }
+        let c = |h: &str| consts.iter().find(|c| c.hash == h).and_then(|c| c.components()).map(|v| v.to_vec());
+        let t = c(DETAIL_TABLE_PARAM).filter(|v| v.len() >= 3)?;
+        let table = [t[0].to_bits(), t[1].to_bits(), t[2].to_bits()];
+        let scale = c(DETAIL_SCALE_PARAM).filter(|v| v.len() >= 4)?;
+        let force = c(DETAIL_FORCE_PARAM).and_then(|v| v.first().copied()).unwrap_or(-1.0);
+        Some(Self {
+            slices: detail_slices(table, force),
+            strength: [scale[0], scale[1]],
+            uv_scale: [scale[2], scale[3]],
+            forced_slice: force,
+        })
+    }
+
+    /// Deterministic 32-bit FNV-1a key of this config (for baked PNG filenames).
+    pub fn cache_key(&self) -> u32 {
+        let mut h = 0x811c_9dc5u32;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u32;
+                h = h.wrapping_mul(0x0100_0193);
+            }
+        };
+        mix(b"skindet1");
+        for s in self.slices {
+            mix(&s.to_le_bytes());
+        }
+        for f in self.strength.iter().chain(&self.uv_scale) {
+            mix(&f.to_bits().to_le_bytes());
+        }
+        h
+    }
+}
+
+/// One tile from `DETAIL_NORMAL_ATLAS` with a full wrapping 2-channel `RG` mip chain.
+#[derive(Debug, Clone)]
+pub struct DetailNormalTile {
+    mips: Vec<(u32, u32, Vec<[u8; 2]>)>,
+}
+
+impl DetailNormalTile {
+    pub fn from_rgba(w: u32, h: u32, rgba: &[u8]) -> Self {
+        let mut base = Vec::with_capacity((w as usize) * (h as usize));
+        for p in rgba.chunks_exact(4).take((w as usize) * (h as usize)) {
+            base.push([p[0], p[1]]);
+        }
+        let mut mips = vec![(w, h, base)];
+        loop {
+            let (pw, ph, prev) = mips.last().unwrap();
+            if *pw <= 1 && *ph <= 1 {
+                break;
+            }
+            let (nw, nh) = ((*pw / 2).max(1), (*ph / 2).max(1));
+            let mut next = Vec::with_capacity((nw as usize) * (nh as usize));
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = [2u32; 2];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (x * 2 + dx).min(*pw - 1);
+                        let sy = (y * 2 + dy).min(*ph - 1);
+                        let p = prev[(sy * *pw + sx) as usize];
+                        sum[0] += p[0] as u32;
+                        sum[1] += p[1] as u32;
+                    }
+                    next.push([(sum[0] / 4) as u8, (sum[1] / 4) as u8]);
+                }
+            }
+            mips.push((nw, nh, next));
+        }
+        Self { mips }
+    }
+
+    pub fn base_dim(&self) -> f32 {
+        self.mips.first().map_or(256.0, |(w, h, _)| (*w).max(*h) as f32)
+    }
+
+    fn sample_level(&self, l: usize, u: f32, v: f32) -> [f32; 2] {
+        let (w, h, px) = &self.mips[l];
+        let (wi, hi) = (*w as i64, *h as i64);
+        let x = u.rem_euclid(1.0) * (*w as f32) - 0.5;
+        let y = v.rem_euclid(1.0) * (*h as f32) - 0.5;
+        let (x0, y0) = (x.floor() as i64, y.floor() as i64);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |dx: i64, dy: i64| {
+            let p = px[((y0 + dy).rem_euclid(hi) * wi + (x0 + dx).rem_euclid(wi)) as usize];
+            [p[0] as f32, p[1] as f32]
+        };
+        let (c00, c10, c01, c11) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+        [0, 1].map(|ch| {
+            ((c00[ch] * (1.0 - fx) + c10[ch] * fx) * (1.0 - fy)
+                + (c01[ch] * (1.0 - fx) + c11[ch] * fx) * fy)
+                / 255.0
+        })
+    }
+
+    /// Trilinear wrapping sample at `(u, v)` and isotropic mip level `lod`.
+    pub fn sample(&self, u: f32, v: f32, lod: f32) -> [f32; 2] {
+        let max_l = (self.mips.len() - 1) as f32;
+        let lod = lod.clamp(0.0, max_l);
+        let l = lod.floor() as usize;
+        let a = self.sample_level(l, u, v);
+        if l + 1 >= self.mips.len() {
+            return a;
+        }
+        let b = self.sample_level(l + 1, u, v);
+        let t = lod - l as f32;
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    }
+}
+
+/// One tile from `DETAIL_CONTROL_ATLAS` with a full wrapping single-channel `R` mip chain.
+#[derive(Debug, Clone)]
+pub struct DetailControlTile {
+    mips: Vec<(u32, u32, Vec<u8>)>,
+}
+
+impl DetailControlTile {
+    pub fn from_rgba(w: u32, h: u32, rgba: &[u8]) -> Self {
+        let mut base = Vec::with_capacity((w as usize) * (h as usize));
+        for p in rgba.chunks_exact(4).take((w as usize) * (h as usize)) {
+            base.push(p[0]);
+        }
+        let mut mips = vec![(w, h, base)];
+        loop {
+            let (pw, ph, prev) = mips.last().unwrap();
+            if *pw <= 1 && *ph <= 1 {
+                break;
+            }
+            let (nw, nh) = ((*pw / 2).max(1), (*ph / 2).max(1));
+            let mut next = Vec::with_capacity((nw as usize) * (nh as usize));
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = 2u32;
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (x * 2 + dx).min(*pw - 1);
+                        let sy = (y * 2 + dy).min(*ph - 1);
+                        sum += prev[(sy * *pw + sx) as usize] as u32;
+                    }
+                    next.push((sum / 4) as u8);
+                }
+            }
+            mips.push((nw, nh, next));
+        }
+        Self { mips }
+    }
+
+    pub fn base_dim(&self) -> f32 {
+        self.mips.first().map_or(256.0, |(w, h, _)| (*w).max(*h) as f32)
+    }
+
+    fn sample_level(&self, l: usize, u: f32, v: f32) -> f32 {
+        let (w, h, px) = &self.mips[l];
+        let (wi, hi) = (*w as i64, *h as i64);
+        let x = u.rem_euclid(1.0) * (*w as f32) - 0.5;
+        let y = v.rem_euclid(1.0) * (*h as f32) - 0.5;
+        let (x0, y0) = (x.floor() as i64, y.floor() as i64);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |dx: i64, dy: i64| px[((y0 + dy).rem_euclid(hi) * wi + (x0 + dx).rem_euclid(wi)) as usize] as f32;
+        ((at(0, 0) * (1.0 - fx) + at(1, 0) * fx) * (1.0 - fy)
+            + (at(0, 1) * (1.0 - fx) + at(1, 1) * fx) * fy)
+            / 255.0
+    }
+
+    /// Trilinear wrapping sample at `(u, v)` and isotropic mip level `lod`.
+    pub fn sample(&self, u: f32, v: f32, lod: f32) -> f32 {
+        let max_l = (self.mips.len() - 1) as f32;
+        let lod = lod.clamp(0.0, max_l);
+        let l = lod.floor() as usize;
+        let a = self.sample_level(l, u, v);
+        if l + 1 >= self.mips.len() {
+            return a;
+        }
+        let b = self.sample_level(l + 1, u, v);
+        a + (b - a) * (lod - l as f32)
+    }
+}
+
+fn load_detail_normal_tiles(game_root: &Path, slices: &[u32; 16]) -> anyhow::Result<[std::sync::Arc<DetailNormalTile>; 16]> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<DetailNormalTile>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut missing: Vec<u32> = {
+        let g = cache.lock().unwrap();
+        slices.iter().copied().filter(|s| !g.contains_key(s)).collect()
+    };
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        let (store, tx) = crate::ttpf::global(game_root)
+            .get(DETAIL_NORMAL_ATLAS)
+            .ok_or_else(|| anyhow::anyhow!("skin detail atlas {DETAIL_NORMAL_ATLAS:016x} is in no store"))?;
+        let data = store.data(tx)?;
+        let max_sl = tx.slices().saturating_sub(1);
+        let mut decoded = Vec::with_capacity(missing.len());
+        for sl in missing {
+            let (rgba, tw, th) = crate::ttpf::decode_rgba_slice(tx, &data, 0, sl.min(max_sl))?;
+            decoded.push((sl, Arc::new(DetailNormalTile::from_rgba(tw, th, &rgba))));
+        }
+        let mut g = cache.lock().unwrap();
+        for (sl, tile) in decoded {
+            g.entry(sl).or_insert(tile);
+        }
+    }
+    let g = cache.lock().unwrap();
+    Ok(std::array::from_fn(|r| Arc::clone(&g[&slices[r]])))
+}
+
+fn load_detail_control_tiles(game_root: &Path, slices: &[u32; 16]) -> anyhow::Result<[std::sync::Arc<DetailControlTile>; 16]> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<DetailControlTile>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut missing: Vec<u32> = {
+        let g = cache.lock().unwrap();
+        slices.iter().copied().filter(|s| !g.contains_key(s)).collect()
+    };
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        let (store, tx) = crate::ttpf::global(game_root)
+            .get(DETAIL_CONTROL_ATLAS)
+            .ok_or_else(|| anyhow::anyhow!("skin detail atlas {DETAIL_CONTROL_ATLAS:016x} is in no store"))?;
+        let data = store.data(tx)?;
+        let max_sl = tx.slices().saturating_sub(1);
+        let mut decoded = Vec::with_capacity(missing.len());
+        for sl in missing {
+            let (rgba, tw, th) = crate::ttpf::decode_rgba_slice(tx, &data, 0, sl.min(max_sl))?;
+            decoded.push((sl, Arc::new(DetailControlTile::from_rgba(tw, th, &rgba))));
+        }
+        let mut g = cache.lock().unwrap();
+        for (sl, tile) in decoded {
+            g.entry(sl).or_insert(tile);
+        }
+    }
+    let g = cache.lock().unwrap();
+    Ok(std::array::from_fn(|r| Arc::clone(&g[&slices[r]])))
+}
+
+/// Sample `speculartex2` in-place at UV `(u, v)`: returns `(mask_r, r0, r1)` where
+/// `mask_r` is bilinear `R` (`0..1`) and `r0`/`r1` are the min/max high-nibble
+/// region indices (`0..=15`) across the 2×2 bilinear neighborhood of `G`,
+/// matching `shader.wgsl::skin_detail` (`textureGather(1, t_wear, ...)`).
+#[inline]
+fn sample_spec2_mask_and_regions(spec2: &[u8], w: u32, h: u32, u: f32, v: f32) -> (f32, usize, usize) {
+    let x = (u * w as f32 - 0.5).clamp(0.0, (w.saturating_sub(1)) as f32);
+    let y = (v * h as f32 - 0.5).clamp(0.0, (h.saturating_sub(1)) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let wi = w as usize;
+    let o00 = (y0 as usize * wi + x0 as usize) * 4;
+    let o10 = (y0 as usize * wi + x1 as usize) * 4;
+    let o01 = (y1 as usize * wi + x0 as usize) * 4;
+    let o11 = (y1 as usize * wi + x1 as usize) * 4;
+    let r00 = spec2[o00] as f32;
+    let r10 = spec2[o10] as f32;
+    let r01 = spec2[o01] as f32;
+    let r11 = spec2[o11] as f32;
+    let mask = ((r00 * (1.0 - fx) + r10 * fx) * (1.0 - fy) + (r01 * (1.0 - fx) + r11 * fx) * fy) / 255.0;
+    let g00 = spec2[o00 + 1];
+    let g10 = spec2[o10 + 1];
+    let g01 = spec2[o01 + 1];
+    let g11 = spec2[o11 + 1];
+    let gmin = g00.min(g10).min(g01.min(g11));
+    let gmax = g00.max(g10).max(g01.max(g11));
+    (mask, ((gmin >> 4) as usize).min(15), ((gmax >> 4) as usize).min(15))
+}
+
+#[inline]
+fn srgb_to_lin_f32(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Bake `DETAIL_NORMAL_ATLAS` micronormals into a UV0 tangent-space normal map
+/// (`base_nrm`, DirectX green), matching `shader.wgsl::skin_detail` 1:1:
+/// `tn.xy += strength.y * mask * (d_nrm.rg * 2 - 1); tn.z = sqrt(max(1 - tn.x^2 - tn.y^2, 0))`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_detail_normal_with(
+    base_nrm: &[u8],
+    nw: u32,
+    nh: u32,
+    spec2: &[u8],
+    s2w: u32,
+    s2h: u32,
+    cfg: &DetailConfig,
+    tiles: &[&DetailNormalTile; 16],
+    target_res: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if nw == 0 || nh == 0 || s2w == 0 || s2h == 0
+        || base_nrm.len() < (nw as usize) * (nh as usize) * 4
+        || spec2.len() < (s2w as usize) * (s2h as usize) * 4
+        || cfg.strength[1].abs() <= 1e-5
+    {
+        return None;
+    }
+    let (tw, th) = crate::export::bake_target_dims(nw, nh, target_res);
+    let _guard = crate::export::high_res_bake_guard(tw, th);
+    let mut out = if (tw, th) != (nw, nh) {
+        crate::export::resize_normal_rgba(base_nrm, nw, nh, tw, th)
+    } else {
+        base_nrm[..(nw as usize) * (nh as usize) * 4].to_vec()
+    };
+    let tile_dim = tiles[0].base_dim();
+    let lod = ((cfg.uv_scale[0].abs() / tw as f32).max(cfg.uv_scale[1].abs() / th as f32) * tile_dim)
+        .max(1e-6)
+        .log2()
+        .clamp(0.0, 8.0);
+    let strength_n = cfg.strength[1];
+    let (su, sv) = (cfg.uv_scale[0], cfg.uv_scale[1]);
+    let tw_usize = tw as usize;
+    out.par_chunks_exact_mut(tw_usize * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / th as f32;
+        let pv = v * sv;
+        for x in 0..tw_usize {
+            let u = (x as f32 + 0.5) / tw as f32;
+            let (mask, r0, r1) = sample_spec2_mask_and_regions(spec2, s2w, s2h, u, v);
+            let w = strength_n * mask;
+            if w.abs() <= 1e-5 {
+                continue;
+            }
+            let pu = u * su;
+            let mut nn = tiles[r0].sample(pu, pv, lod);
+            if r1 != r0 {
+                let n1 = tiles[r1].sample(pu, pv, lod);
+                nn = [0.5 * (nn[0] + n1[0]), 0.5 * (nn[1] + n1[1])];
+            }
+            let dx = (nn[0] * 2.0 - 1.0) * w;
+            let dy = (nn[1] * 2.0 - 1.0) * w;
+            let o = x * 4;
+            let mut nx = row[o] as f32 / 255.0 * 2.0 - 1.0 + dx;
+            let mut ny = row[o + 1] as f32 / 255.0 * 2.0 - 1.0 + dy;
+            let xy2 = nx * nx + ny * ny;
+            let nz = if xy2 >= 1.0 {
+                let inv = 1.0 / xy2.sqrt();
+                nx *= inv;
+                ny *= inv;
+                0.0
+            } else {
+                (1.0 - xy2).sqrt()
+            };
+            row[o] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            row[o + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            row[o + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    });
+    Some((tw, th, out))
+}
+
+/// Bake `DETAIL_CONTROL_ATLAS` micro-cavity contrast into a UV0 sRGB diffuse
+/// buffer (`base_rgb`), matching `shader.wgsl:2431` 1:1:
+/// `albedo_lin *= clamp(1.0 + strength.x * mask * (2c - 1), 0.0, 1.0)`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_detail_control_with(
+    base_rgb: &[u8],
+    bw: u32,
+    bh: u32,
+    spec2: &[u8],
+    s2w: u32,
+    s2h: u32,
+    cfg: &DetailConfig,
+    tiles: &[&DetailControlTile; 16],
+    target_res: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if bw == 0 || bh == 0 || s2w == 0 || s2h == 0
+        || base_rgb.len() < (bw as usize) * (bh as usize) * 4
+        || spec2.len() < (s2w as usize) * (s2h as usize) * 4
+        || cfg.strength[0].abs() <= 1e-5
+    {
+        return None;
+    }
+    let (tw, th) = crate::export::bake_target_dims(bw, bh, target_res);
+    let _guard = crate::export::high_res_bake_guard(tw, th);
+    let mut out = if (tw, th) != (bw, bh) {
+        crate::export::resize_rgba_bilinear(base_rgb, bw, bh, tw, th)
+    } else {
+        base_rgb[..(bw as usize) * (bh as usize) * 4].to_vec()
+    };
+    let tile_dim = tiles[0].base_dim();
+    let lod = ((cfg.uv_scale[0].abs() / tw as f32).max(cfg.uv_scale[1].abs() / th as f32) * tile_dim)
+        .max(1e-6)
+        .log2()
+        .clamp(0.0, 8.0);
+    let strength_c = cfg.strength[0];
+    let (su, sv) = (cfg.uv_scale[0], cfg.uv_scale[1]);
+    let tw_usize = tw as usize;
+    out.par_chunks_exact_mut(tw_usize * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / th as f32;
+        let pv = v * sv;
+        for x in 0..tw_usize {
+            let u = (x as f32 + 0.5) / tw as f32;
+            let (mask, r0, r1) = sample_spec2_mask_and_regions(spec2, s2w, s2h, u, v);
+            let w = strength_c * mask;
+            if w.abs() <= 1e-5 {
+                continue;
+            }
+            let pu = u * su;
+            let mut cc = tiles[r0].sample(pu, pv, lod);
+            if r1 != r0 {
+                cc = 0.5 * (cc + tiles[r1].sample(pu, pv, lod));
+            }
+            let factor = (1.0 + w * (cc * 2.0 - 1.0)).clamp(0.0, 1.0);
+            if (factor - 1.0).abs() <= 1e-5 {
+                continue;
+            }
+            let o = x * 4;
+            for ch in 0..3 {
+                let lin = srgb_to_lin_f32(row[o + ch] as f32 / 255.0) * factor;
+                row[o + ch] = srgb8(lin);
+            }
+        }
+    });
+    Some((tw, th, out))
+}
+
+/// Bake `DETAIL_NORMAL_ATLAS` into `normal_rel` (path relative to `out`),
+/// saving `<stem>_skindet_{key:08x}{res_tag}.png` beside it.
+pub fn write_baked_detail_normal_png(
+    game_root: &Path,
+    out: &Path,
+    normal_rel: &str,
+    spec2_rel: &str,
+    cfg: &DetailConfig,
+    bake_res: u32,
+    force: bool,
+) -> Option<String> {
+    if cfg.strength[1].abs() <= 1e-5 {
+        return None;
+    }
+    let stem = normal_rel.strip_suffix(".png")?;
+    let key = cfg.cache_key();
+    let res_tag = crate::export::bake_res_suffix(bake_res);
+    let rel = format!("{stem}_skindet_{key:08x}{res_tag}.png");
+    let dst = out.join(&rel);
+    if !dst.exists() || (force && crate::ttpf::first_write_this_run(&dst)) {
+        let tiles_arc = load_detail_normal_tiles(game_root, &cfg.slices).ok()?;
+        let tiles: [&DetailNormalTile; 16] = std::array::from_fn(|r| tiles_arc[r].as_ref());
+        let nimg = image::open(out.join(normal_rel)).ok()?.to_rgba8();
+        let s2img = image::open(out.join(spec2_rel)).ok()?.to_rgba8();
+        let (nw, nh) = nimg.dimensions();
+        let (s2w, s2h) = s2img.dimensions();
+        let (tw, th, px) = bake_detail_normal_with(
+            nimg.as_raw(),
+            nw,
+            nh,
+            s2img.as_raw(),
+            s2w,
+            s2h,
+            cfg,
+            &tiles,
+            bake_res,
+        )?;
+        crate::texture::save_png(&dst, &px, tw, th).ok()?;
+    }
+    Some(rel)
+}
+
+/// Bake `DETAIL_CONTROL_ATLAS` into `base_rel` (UV0 sRGB diffuse, path relative
+/// to `out`), saving `<stem>_skindet_{key:08x}{res_tag}.png` beside it.
+pub fn write_baked_detail_control_png(
+    game_root: &Path,
+    out: &Path,
+    base_rel: &str,
+    spec2_rel: &str,
+    cfg: &DetailConfig,
+    bake_res: u32,
+    force: bool,
+) -> Option<String> {
+    if cfg.strength[0].abs() <= 1e-5 {
+        return None;
+    }
+    let stem = base_rel.strip_suffix(".png")?;
+    let key = cfg.cache_key();
+    let res_tag = crate::export::bake_res_suffix(bake_res);
+    let rel = format!("{stem}_skindet_{key:08x}{res_tag}.png");
+    let dst = out.join(&rel);
+    if !dst.exists() || (force && crate::ttpf::first_write_this_run(&dst)) {
+        let tiles_arc = load_detail_control_tiles(game_root, &cfg.slices).ok()?;
+        let tiles: [&DetailControlTile; 16] = std::array::from_fn(|r| tiles_arc[r].as_ref());
+        let bimg = image::open(out.join(base_rel)).ok()?.to_rgba8();
+        let s2img = image::open(out.join(spec2_rel)).ok()?.to_rgba8();
+        let (bw, bh) = bimg.dimensions();
+        let (s2w, s2h) = s2img.dimensions();
+        let (tw, th, px) = bake_detail_control_with(
+            bimg.as_raw(),
+            bw,
+            bh,
+            s2img.as_raw(),
+            s2w,
+            s2h,
+            cfg,
+            &tiles,
+            bake_res,
+        )?;
+        crate::texture::save_png(&dst, &px, tw, th).ok()?;
+    }
+    Some(rel)
+}
+
 /// `extras.skin_spec.detail` of a skin material: its tiles, strengths and
 /// tiling, and the two sheets (written under `tdir`, paths through `rel`).
 /// None for other shaders or without a region table.
 pub fn detail_json(shader_hash: &str, consts: &[crate::drawable::ShaderConst], game_root: &Path, tdir: &Path, rel: &dyn Fn(&Path) -> String) -> Option<Value> {
-    if !is_skin_shader(shader_hash) {
-        return None;
-    }
-    let c = |h: &str| consts.iter().find(|c| c.hash == h).and_then(|c| c.components()).map(|v| v.to_vec());
-    let t = c(DETAIL_TABLE_PARAM).filter(|v| v.len() >= 3)?;
-    let table = [t[0].to_bits(), t[1].to_bits(), t[2].to_bits()];
-    let scale = c(DETAIL_SCALE_PARAM).filter(|v| v.len() >= 4)?;
-    let force = c(DETAIL_FORCE_PARAM).and_then(|v| v.first().copied()).unwrap_or(-1.0);
-    let slices = detail_slices(table, force);
+    let cfg = DetailConfig::of(shader_hash, consts)?;
+    let slices = cfg.slices;
     let mut j = serde_json::json!({
         "region_slices": slices,
-        "strength": [scale[0], scale[1]],
-        "uv_scale": [scale[2], scale[3]],
-        "forced_slice": force,
+        "strength": cfg.strength,
+        "uv_scale": cfg.uv_scale,
+        "forced_slice": cfg.forced_slice,
         "atlases": {"normal": format!("{DETAIL_NORMAL_ATLAS:016x}"), "control": format!("{DETAIL_CONTROL_ATLAS:016x}"), "store": "data/ttdb/graphics/ttdb_graphics.ttpf"},
         "layout": "4 x 4 sheets of 256 x 256 tiles, region r (speculartex2 G: the high nibble of the byte, u32(255 G + 0.5) >> 4) at column r % 4, row r / 4; the game reads them as a texture array, so keep filtering inside the tile (one mip level, the position held half a texel of it from the edge) or the tile edges pick up the neighbouring tile",
         "rule": "uv = UV0 * uv_scale; c = control sheet R, d = normal sheet RG * 2 - 1, mask = speculartex2 R; colour *= saturate(1 + strength.x * mask * (2c - 1)); tangent-space normal xy += strength.y * mask * d (before z is rebuilt). Where speculartex2 G straddles two regions the game samples both and averages.",
@@ -1163,6 +1674,71 @@ mod tests {
         t.by_albedo.insert(0xcb95_198f_8a74_cb70, 0x79a6_a00e_abdb_393e);
         assert_eq!(t.of_albedo(0xcb95_198f_8a74_cb70), Some(Spec { material: 0x79a6_a00e_abdb_393e, spec: 1, spec2: 2 }));
         assert_eq!(t.of_albedo(5), None);
+    }
+
+    #[test]
+    fn detail_normal_and_control_bake_match_shader_and_average_region_boundaries() {
+        // Region 0 normal tile tilts +X (+0.5 -> R=191, G=128); Region 1 tilts +Y (+0.5 -> R=128, G=191).
+        let flat_tile = DetailNormalTile::from_rgba(4, 4, &[128, 128, 255, 255].repeat(16));
+        let reg0_tile = DetailNormalTile::from_rgba(4, 4, &[191, 128, 255, 255].repeat(16));
+        let reg1_tile = DetailNormalTile::from_rgba(4, 4, &[128, 191, 255, 255].repeat(16));
+        let mut ntiles: [&DetailNormalTile; 16] = [&flat_tile; 16];
+        ntiles[0] = &reg0_tile;
+        ntiles[1] = &reg1_tile;
+
+        // 4x2 speculartex2: left half (x=0,1) region 0 (G=0x05), right half (x=2,3) region 1 (G=0x15),
+        // top row R=255 (mask=1), bottom row R=0 (mask=0).
+        let mut spec2 = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..4 {
+                let o = (y * 4 + x) * 4;
+                spec2[o] = if y == 0 { 255 } else { 0 };
+                spec2[o + 1] = if x < 2 { 0x05 } else { 0x15 };
+                spec2[o + 3] = 255;
+            }
+        }
+        let cfg = DetailConfig {
+            slices: std::array::from_fn(|r| 16 + r as u32),
+            strength: [0.8, 0.6],
+            uv_scale: [1.0, 1.0],
+            forced_slice: -1.0,
+        };
+        let base_nrm = [128u8, 128, 255, 255].repeat(4 * 2);
+        // Upscale 4x2 -> 8x4 via target_res=8 to verify boundary averaging between x=3 (reg 0) and x=4 (reg 1).
+        let (tw, th, baked_n) = bake_detail_normal_with(&base_nrm, 4, 2, &spec2, 4, 2, &cfg, &ntiles, 8).unwrap();
+        assert_eq!((tw, th), (8, 4));
+        // Pure region 0 at top-left (x=0, y=0): R tilted right (~128 + 0.6 * 0.5 * 127.5 ~= 166), G flat (~128)
+        let p0 = &baked_n[0..4];
+        assert!(p0[0] >= 160 && p0[0] <= 172, "reg0 R={}", p0[0]);
+        assert!((p0[1] as i32 - 128).abs() <= 2, "reg0 G={}", p0[1]);
+        assert!(p0[2] > 235 && p0[2] < 254, "rebuilt unit Z={}", p0[2]);
+        // Pure region 1 at top-right (x=7, y=0): R flat (~128), G tilted (~166)
+        let p1 = &baked_n[7 * 4..7 * 4 + 4];
+        assert!((p1[0] as i32 - 128).abs() <= 2, "reg1 R={}", p1[0]);
+        assert!(p1[1] >= 160 && p1[1] <= 172, "reg1 G={}", p1[1]);
+        // Boundary pixel at (x=3, y=0) straddles reg 0 & reg 1: 0.5 average tilts BOTH X and Y equally (~147)
+        let pb = &baked_n[3 * 4..3 * 4 + 4];
+        assert!(pb[0] >= 142 && pb[0] <= 152 && pb[1] >= 142 && pb[1] <= 152, "boundary RG=({}, {})", pb[0], pb[1]);
+        // Zero-mask bottom row (y=3): stays flat [128, 128, 255]
+        let pm0 = &baked_n[(3 * 8) * 4..(3 * 8) * 4 + 4];
+        assert_eq!(&pm0[0..3], &[128, 128, 255]);
+
+        // Control pass: reg 0 dark pore (R=0 -> 2c-1 = -1 -> factor = 1 - 0.8 = 0.2), reg 1 neutral (R=255 -> clamped to 1.0).
+        let c_neutral = DetailControlTile::from_rgba(4, 4, &[128, 128, 128, 255].repeat(16));
+        let c_dark = DetailControlTile::from_rgba(4, 4, &[0, 0, 0, 255].repeat(16));
+        let c_bright = DetailControlTile::from_rgba(4, 4, &[255, 255, 255, 255].repeat(16));
+        let mut ctiles: [&DetailControlTile; 16] = [&c_neutral; 16];
+        ctiles[0] = &c_dark;
+        ctiles[1] = &c_bright;
+        let base_rgb = [200u8, 160, 140, 255].repeat(4 * 2);
+        let (cw, ch, baked_c) = bake_detail_control_with(&base_rgb, 4, 2, &spec2, 4, 2, &cfg, &ctiles, 8).unwrap();
+        assert_eq!((cw, ch), (8, 4));
+        // Reg 0 (x=0, y=0): darkened significantly in linear space (~200 -> ~99 sRGB)
+        assert!(baked_c[0] < 120 && baked_c[0] > 80, "reg0 darkened R={}", baked_c[0]);
+        // Reg 1 (x=7, y=0): clamped to <= 1.0, never brightens above base 200
+        assert_eq!(baked_c[7 * 4], 200);
+        // Zero-mask bottom row (y=3): completely unchanged
+        assert_eq!(&baked_c[(3 * 8) * 4..(3 * 8) * 4 + 3], &[200, 160, 140]);
     }
 }
 

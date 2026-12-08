@@ -2587,7 +2587,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         } else {
                             rgba.into_raw()
                         };
-                        let mut norm_buf = if want_normal && base_uv_idx == 0 {
+                        let mut norm_buf = if want_normal {
                             m.normal_uri.as_deref().and_then(|nu| {
                                 let nimg = image::open(dir.join(nu)).ok()?.to_rgba8();
                                 let (snw, snh) = nimg.dimensions();
@@ -2606,9 +2606,10 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         for (pi, p) in matching {
                             let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
                             let Some(uv2) = p.uvs.get(2) else { continue };
+                            let uv_norm = (base_uv_idx != 0).then(|| p.uvs.first().map(Vec::as_slice)).flatten();
                             let bake_idx = unculled_indices.get(pi).map(Vec::as_slice).unwrap_or(&p.indices);
                             let ntarget = norm_buf.as_mut().map(|(_, nw, nh, _, cur)| crate::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
-                            painted += crate::skinoverlay::bake_rgba(&mut px, ntarget, w, h, true, uv_base, uv2, bake_idx, &zone_ovs, base_chromo, &game);
+                            painted += crate::skinoverlay::bake_rgba_ex(&mut px, ntarget, w, h, true, uv_base, uv_norm, uv2, bake_idx, &zone_ovs, base_chromo, &game);
                         }
                         if painted > 0 {
                             let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
