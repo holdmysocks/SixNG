@@ -3400,7 +3400,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         .copied()
         .or(cloth_fallback.preset);
     if let Some(preset) = part_preset.filter(|&p| p != 0 && o.png) {
-        let (baked, tiled_uv1) = bake_fabric(
+        let (baked, tiled_uv1, udim2_unfolded) = bake_fabric(
             a,
             &mut shader_tex,
             &info.shaders,
@@ -3421,6 +3421,13 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 if let Some(u1) = p.uvs.get_mut(1) {
                     for uv in u1.iter_mut() {
                         *uv = crate::fabric::transform_tile_uv(*uv, scale, rot);
+                    }
+                }
+            }
+            if let Some(&(_, base)) = p.material.and_then(|m| udim2_unfolded.iter().find(|&&(si, _)| si == m)) {
+                if let Some(u0) = p.uvs.first_mut() {
+                    for uv in u0.iter_mut() {
+                        uv[0] = crate::fabric::unfold_udim2_u(uv[0], base);
                     }
                 }
             }
@@ -3868,9 +3875,10 @@ fn bake_fabric(
     warnings: &mut Vec<String>,
     triangles: &dyn Fn(usize) -> Vec<crate::fabric::Tri>,
     stitch_tris: &dyn Fn(usize) -> Vec<crate::fabric::StitchTri>,
-) -> (Vec<usize>, Vec<(usize, f32, (f32, f32))>) {
+) -> (Vec<usize>, Vec<(usize, f32, (f32, f32))>, Vec<(usize, i32)>) {
     let mut done = Vec::new();
     let mut tiled_uv1 = Vec::new();
+    let mut udim2_unfolded = Vec::new();
     let bake_res = bake_res();
     let root = game_root(a);
     let Some(fab) = crate::fabric::fabric(&root, preset) else {
@@ -3879,7 +3887,7 @@ fn bake_fabric(
         } else {
             warnings.push(format!("fabric bake skipped for {part}: preset {preset:08x} not found in layered-material library"));
         }
-        return (done, tiled_uv1);
+        return (done, tiled_uv1, udim2_unfolded);
     };
     let stitch_atlas = (fab.stitches.blend > 0.0).then(|| crate::fabric::stitch_atlas(&root).ok()).flatten();
     let mut any_stitches = false;
@@ -4006,8 +4014,13 @@ fn bake_fabric(
         };
         let res_tag = bake_res_suffix(bake_res);
         let want_tile_nrm = fab.has_tile_normal() && !is_viewer_preview();
+        let udim2_base = crate::fabric::detect_udim2_u_base(&tris);
+        let udim_tag = match udim2_base {
+            Some(b) => format!("u{b}"),
+            None => String::new(),
+        };
         let key = crate::meta7a::joaat(&format!(
-            "v9:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}{res_tag}",
+            "v10:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}/{udim_tag}{res_tag}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
@@ -4071,7 +4084,7 @@ fn bake_fabric(
                 .then(|| st.normal.as_ref().and_then(|uri| image::open(dir.join(uri)).ok()).map(|im| im.to_rgba8()))
                 .flatten();
             let base_nrm_arg = base_nrm_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
-            let Some(mut b) = crate::fabric::bake_with_normal(
+            let Some(mut b) = crate::fabric::bake_with_normal_udim(
                 w,
                 h,
                 shade.as_raw(),
@@ -4085,6 +4098,7 @@ fn bake_fabric(
                 true,
                 want_tile_nrm,
                 bake_res,
+                udim2_base,
             ) else {
                 // `bake_ped_tint` deferred writing the fallback PNG when `fab` loaded;
                 // write it now so the GLB never references a missing file if no UV1 tris exist.
@@ -4119,6 +4133,17 @@ fn bake_fabric(
             drop(base_nrm_img);
             let mut nrm_to_save: Option<(u32, u32, Vec<u8>)> = b.nrm_px.take().map(|px| (b.w, b.h, px));
             if let Some(atlas) = stitch_atlas.filter(|_| !st_tris.is_empty()) {
+                let st_tris_mapped: Vec<crate::fabric::StitchTri> = if let Some(base) = udim2_base {
+                    st_tris
+                        .iter()
+                        .map(|t| crate::fabric::StitchTri {
+                            uv0: t.uv0.map(|q| [crate::fabric::unfold_udim2_u(q[0], base), q[1]]),
+                            uv2: t.uv2,
+                        })
+                        .collect()
+                } else {
+                    st_tris.clone()
+                };
                 let mut nrm_buf: (u32, u32, Vec<u8>) = nrm_to_save.take().unwrap_or_else(|| {
                     st.normal
                         .as_ref()
@@ -4127,7 +4152,15 @@ fn bake_fabric(
                             let rgba = im.to_rgba8();
                             let (nw, nh) = rgba.dimensions();
                             let raw = rgba.into_raw();
-                            if nw.max(nh) < b.w.max(b.h) {
+                            if udim2_base.is_some() {
+                                let tile_w = (b.w / 2).max(1);
+                                let (sw, sh, single) = if nw.max(nh) < tile_w.max(b.h) {
+                                    (tile_w, b.h, resize_normal_rgba(&raw, nw, nh, tile_w, b.h))
+                                } else {
+                                    (nw, nh, raw)
+                                };
+                                (sw * 2, sh, crate::fabric::tile_rgba_2x_wide(&single, sw, sh))
+                            } else if nw.max(nh) < b.w.max(b.h) {
                                 (b.w, b.h, resize_normal_rgba(&raw, nw, nh, b.w, b.h))
                             } else {
                                 (nw, nh, raw)
@@ -4148,7 +4181,7 @@ fn bake_fabric(
                     &mut b.px,
                     b.mr_px.as_deref_mut(),
                     Some((&mut nrm_buf.2, nrm_buf.0, nrm_buf.1)),
-                    &st_tris,
+                    &st_tris_mapped,
                     atlas,
                     &fab.stitches,
                 );
@@ -4180,6 +4213,31 @@ fn bake_fabric(
         if p_nrm.exists() {
             st.normal = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_nrm)));
             rec["normal_png"] = rel(&o.out, &p_nrm).into();
+        } else if udim2_base.is_some() {
+            // When UV0 is unfolded 2x wide (e.g. live viewer preview with no
+            // baked fabric normal or stitches), tile the raw bumptex 2x wide
+            // horizontally so normals stay aligned with remapped TEXCOORD_0.u.
+            if let Some(nrm_uri) = st.normal.clone() {
+                let nsrc = dir.join(&nrm_uri);
+                let nstem = nsrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let nout_name = format!("{nstem}_udim2.png");
+                let nout = nsrc.with_file_name(&nout_name);
+                if o.force || !nout.exists() {
+                    if let Ok(im) = image::open(&nsrc) {
+                        let rgba = im.to_rgba8();
+                        let (nw, nh) = rgba.dimensions();
+                        let wide = crate::fabric::tile_rgba_2x_wide(rgba.as_raw(), nw, nh);
+                        let _ = texture::save_png(&nout, &wide, nw * 2, nh);
+                    }
+                }
+                if nout.exists() {
+                    st.normal = Some(replace_uri_filename(&nrm_uri, &nout_name));
+                }
+            }
+        }
+        if let Some(base) = udim2_base {
+            udim2_unfolded.push((si, base));
+            rec["udim2_unfolded"] = true.into();
         }
         rec["png"] = rel(&o.out, &p).into();
         rec["per_vertex"] = false.into();
@@ -4198,7 +4256,7 @@ fn bake_fabric(
             );
         }
     }
-    (done, tiled_uv1)
+    (done, tiled_uv1, udim2_unfolded)
 }
 
 /// A shader's triangle corners for the bake's region caps, placed in UV
