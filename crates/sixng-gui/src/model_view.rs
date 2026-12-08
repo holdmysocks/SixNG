@@ -11860,8 +11860,7 @@ fn rig_character(
                 }
                 let (j1, w1) = ex.and_then(|e| e.for_vert(vi)).unwrap_or(([0; 4], [0; 4]));
                 let mut tot: u32 = 0;
-                let mut own: u32 = 0;
-                let mut on_face: u32 = 0;
+                let mut orphan_own: u32 = 0;
                 // Remap all 8 influences onto the shared skeleton, combining
                 // duplicate shared bones before keeping the top 4 for GPU skinning.
                 let mut merged: [(u16, u32); 8] = [(0, 0); 8];
@@ -11873,13 +11872,14 @@ fn rig_character(
                     let wu = w as u32;
                     tot += wu;
                     let ji = j as usize;
-                    if ji >= n {
-                        own += wu;
-                        if face(ji) {
-                            on_face += wu;
-                        }
-                    }
                     let sj = to_shared(ji);
+                    // Only genuinely root-orphaned part-own bones (whose parent
+                    // chain resolves to root `0` rather than an anatomical shared
+                    // bone) need nearest-skin fallback; properly parented helpers
+                    // (`PH_*`, `GM_*`, `SEC_*`, `EarRig_*`) keep `to_shared(ji)`.
+                    if ji >= n && sj == 0 && !face(ji) {
+                        orphan_own += wu;
+                    }
                     if let Some(slot) = merged[..mlen].iter_mut().find(|x| x.0 == sj) {
                         slot.1 += wu;
                     } else if mlen < merged.len() {
@@ -11893,7 +11893,7 @@ fn rig_character(
                     v.weights = [255, 0, 0, 0];
                     continue;
                 }
-                if own * 2 >= tot && on_face * 2 < own {
+                if orphan_own * 2 >= tot {
                     helper.push((mi, vi));
                 }
                 merged[..mlen].sort_by(|a, b| b.1.cmp(&a.1));
@@ -11915,53 +11915,57 @@ fn rig_character(
             me.skinned = true;
         }
     }
-    // Clothing on helper bones takes the bone weights of the nearest skin
-    // vertex (the helper bones are moved by game data that is not decoded,
-    // and the bone they hang from is often the torso, which would leave a
-    // sleeve behind when the arm moves).
-    const CELL: f32 = 0.03;
-    let key = |p: [f32; 3]| ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32);
-    let mut grid: HashMap<(i32, i32, i32), Vec<([f32; 3], [u16; 4], [u8; 4])>> = HashMap::new();
-    let in_skin = |mi: usize| skin.iter().any(|r| r.contains(&mi));
-    for mi in skin.iter().cloned().flatten() {
-        let Some(me) = m.meshes.get(mi).filter(|me| me.skinned) else { continue };
-        for v in &me.verts {
-            grid.entry(key(v.pos)).or_default().push((v.pos, v.joints, v.weights));
-        }
-    }
-    if !grid.is_empty() {
-        for (mi, vi) in helper {
-            if in_skin(mi) {
-                continue;
+    // Fallback strictly for vertices skinned to genuinely root-orphaned part
+    // helper bones (`to_shared(j) == 0`): copy weights from the nearest body
+    // skin vertex so they do not stay frozen at root. Properly parented garment
+    // and accessory helper bones (`PH_*`, `GM_*`, `SEC_*`, `EarRig_*`) already
+    // resolve via `to_shared(j)` and must NOT be clobbered by nearby unrelated
+    // body skin (e.g., eyewear temples near neck or pelvis/tail near thighs).
+    if !helper.is_empty() {
+        const CELL: f32 = 0.03;
+        let key = |p: [f32; 3]| ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32);
+        let mut grid: HashMap<(i32, i32, i32), Vec<([f32; 3], [u16; 4], [u8; 4])>> = HashMap::new();
+        let in_skin = |mi: usize| skin.iter().any(|r| r.contains(&mi));
+        for mi in skin.iter().cloned().flatten() {
+            let Some(me) = m.meshes.get(mi).filter(|me| me.skinned) else { continue };
+            for v in &me.verts {
+                grid.entry(key(v.pos)).or_default().push((v.pos, v.joints, v.weights));
             }
-            let Some(v) = m.meshes.get_mut(mi).and_then(|me| me.verts.get_mut(vi)) else { continue };
-            let k = key(v.pos);
-            let mut best: Option<(f32, [u16; 4], [u8; 4])> = None;
-            for r in 1..=5i32 {
-                for x in -r..=r {
-                    for y in -r..=r {
-                        for z in -r..=r {
-                            // only the new shell of cells
-                            if x.abs().max(y.abs()).max(z.abs()) != r && r > 1 {
-                                continue;
-                            }
-                            for (p, j, w) in grid.get(&(k.0 + x, k.1 + y, k.2 + z)).into_iter().flatten() {
-                                let d = (p[0] - v.pos[0]).powi(2) + (p[1] - v.pos[1]).powi(2) + (p[2] - v.pos[2]).powi(2);
-                                if best.is_none_or(|b| d < b.0) {
-                                    best = Some((d, *j, *w));
+        }
+        if !grid.is_empty() {
+            for (mi, vi) in helper {
+                if in_skin(mi) {
+                    continue;
+                }
+                let Some(v) = m.meshes.get_mut(mi).and_then(|me| me.verts.get_mut(vi)) else { continue };
+                let k = key(v.pos);
+                let mut best: Option<(f32, [u16; 4], [u8; 4])> = None;
+                for r in 1..=5i32 {
+                    for x in -r..=r {
+                        for y in -r..=r {
+                            for z in -r..=r {
+                                // only the new shell of cells
+                                if x.abs().max(y.abs()).max(z.abs()) != r && r > 1 {
+                                    continue;
+                                }
+                                for (p, j, w) in grid.get(&(k.0 + x, k.1 + y, k.2 + z)).into_iter().flatten() {
+                                    let d = (p[0] - v.pos[0]).powi(2) + (p[1] - v.pos[1]).powi(2) + (p[2] - v.pos[2]).powi(2);
+                                    if best.is_none_or(|b| d < b.0) {
+                                        best = Some((d, *j, *w));
+                                    }
                                 }
                             }
                         }
                     }
+                    // a hit within the shells searched so far is the nearest
+                    if best.is_some_and(|b| b.0.sqrt() <= (r - 1).max(1) as f32 * CELL) {
+                        break;
+                    }
                 }
-                // a hit within the shells searched so far is the nearest
-                if best.is_some_and(|b| b.0.sqrt() <= (r - 1).max(1) as f32 * CELL) {
-                    break;
+                if let Some((_, j, w)) = best {
+                    v.joints = j;
+                    v.weights = w;
                 }
-            }
-            if let Some((_, j, w)) = best {
-                v.joints = j;
-                v.weights = w;
             }
         }
     }
@@ -18042,6 +18046,77 @@ mod vehicle_lamp_tests {
         assert_eq!(out.joints[0], 10, "merged helper weight (95) must become top shared bone, got {:?}", out.joints);
         assert_eq!(out.weights.iter().map(|&w| w as u32).sum::<u32>(), 255);
         assert!(out.weights[0] > out.weights[1], "weights should be sorted descending: {:?}", out.weights);
+    }
+
+    #[test]
+    fn rig_character_preserves_parented_helpers_and_falls_back_only_for_root_orphans() {
+        let id = glam::Mat4::IDENTITY.to_cols_array();
+        let make_shared = || -> Vec<crate::glb::Joint> {
+            (0..400)
+                .map(|i| crate::glb::Joint {
+                    name: format!("SKEL_{i}"),
+                    parent: (i > 0).then_some(0),
+                    local: id,
+                    ibm: id,
+                })
+                .collect()
+        };
+        let make_mesh = |name: &str, verts: Vec<crate::glb::Vertex>| crate::glb::Mesh {
+            name: name.into(),
+            verts,
+            indices: vec![],
+            material: None,
+            skinned: true,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+
+        // Mesh 0: body skin (e.g., neck=20, thigh=30) sitting right next to accessory/garment vertices.
+        let body_verts = vec![
+            crate::glb::Vertex { pos: [0.0, 1.55, 0.0], nrm: [0.0, 0.0, 1.0], joints: [20, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+            crate::glb::Vertex { pos: [0.0, 0.85, 0.0], nrm: [0.0, 0.0, 1.0], joints: [30, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+        ];
+
+        // Part 1 (eyewear/garment): joint 400 parented to head (50), joint 401 parented to pelvis (1),
+        // and joint 402 genuinely root-orphaned (parent = root 0).
+        let mut pj = make_shared();
+        pj.push(crate::glb::Joint { name: "PH_EyewearSide".into(), parent: Some(50), local: id, ibm: id });
+        pj.push(crate::glb::Joint { name: "GM_Pelvis_CB".into(), parent: Some(1), local: id, ibm: id });
+        pj.push(crate::glb::Joint { name: "GM_Orphan_Root".into(), parent: Some(0), local: id, ibm: id });
+
+        let garment_verts = vec![
+            // Temple vertex 5 cm from neck skin (joint 20), skinned 100% to PH_EyewearSide -> head (50).
+            crate::glb::Vertex { pos: [0.0, 1.60, 0.0], nrm: [0.0, 0.0, 1.0], joints: [400, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+            // Pelvis/belt vertex 3 cm from thigh skin (joint 30), skinned 100% to GM_Pelvis_CB -> pelvis (1).
+            crate::glb::Vertex { pos: [0.0, 0.88, 0.0], nrm: [0.0, 0.0, 1.0], joints: [401, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+            // Root-orphaned helper vertex 3 cm from thigh skin (joint 30) -> must fall back to joint 30.
+            crate::glb::Vertex { pos: [0.0, 0.88, 0.0], nrm: [0.0, 0.0, 1.0], joints: [402, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+        ];
+
+        let mut m = crate::glb::Model {
+            path: std::path::PathBuf::new(),
+            meshes: vec![make_mesh("body_skin", body_verts), make_mesh("garment", garment_verts)],
+            materials: Vec::new(),
+            joints: Vec::new(),
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 5,
+            extras: serde_json::Value::Null,
+        };
+        let parts = vec![(0..1, make_shared(), None), (1..2, pj, None)];
+        let parts_skin2 = vec![Vec::new(), Vec::new()];
+        let skin_meshes = vec![0..1];
+
+        assert!(super::rig_character(&mut m, &parts, &parts_skin2, &skin_meshes));
+        let out = &m.meshes[1].verts;
+        assert_eq!(out[0].joints[0], 50, "parented eyewear helper must keep head ancestor (50), not neck skin (20)");
+        assert_eq!(out[1].joints[0], 1, "parented pelvis/tail helper must keep pelvis ancestor (1), not thigh skin (30)");
+        assert_eq!(out[2].joints[0], 30, "root-orphaned helper (sj == 0) must still fall back to nearest skin bone (30)");
     }
 
     #[test]
