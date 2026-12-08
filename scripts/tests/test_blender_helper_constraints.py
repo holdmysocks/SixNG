@@ -130,19 +130,22 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         self.assertFalse(opts["clear"])
         self.assertTrue(opts["enable_roll"])
         self.assertTrue(opts["enable_bend"])
+        self.assertFalse(opts["enable_gm_orbits"])
         self.assertTrue(opts["enable_correctives"])
         self.assertIsNone(opts["save"])
 
-        opts2 = bhc.parse_args(["char.glb", "--no-roll", "--no-correctives", "--save", "out.blend"])
+        opts2 = bhc.parse_args(["char.glb", "--no-roll", "--no-correctives", "--gm-orbits", "--save", "out.blend"])
         self.assertEqual(opts2["model"], "char.glb")
         self.assertFalse(opts2["enable_roll"])
         self.assertTrue(opts2["enable_bend"])
+        self.assertTrue(opts2["enable_gm_orbits"])
         self.assertFalse(opts2["enable_correctives"])
         self.assertEqual(opts2["save"], "out.blend")
 
-        opts3 = bhc.parse_args(["--clear", "--no-bend", "--correctives"])
+        opts3 = bhc.parse_args(["--clear", "--no-bend", "--correctives", "--gm-orbits", "--no-gm-orbits"])
         self.assertTrue(opts3["clear"])
         self.assertFalse(opts3["enable_bend"])
+        self.assertFalse(opts3["enable_gm_orbits"])
         self.assertTrue(opts3["enable_correctives"])
 
         for bad in (["--unknown"], ["--save"], ["a.glb", "b.glb"]):
@@ -206,6 +209,7 @@ class TestBlenderHelperConstraints(unittest.TestCase):
 
         for rb in ("RB_L_Wrist01", "RB_L_Wrist02", "RB_L_Wrist03", "RB_L_Shoulder01", "RB_L_Thigh01"):
             self.assertEqual(by_bone[rb].axis, "Y")
+            self.assertEqual(by_bone[rb].driver_axis, "Y")
             self.assertFalse(by_bone[rb].use_owner_orient)
         self.assertEqual(by_bone["MH_L_WristVolumeTop"].kind, "bend_swing")
         self.assertEqual(by_bone["MH_L_WristVolumeTop"].axis, "Y")
@@ -216,7 +220,19 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         plan_mixed = bhc.plan_helper_rig(hier, bone_heads=heads, bone_axes=mixed_axes)
         c_mixed = {c.bone: c for c in plan_mixed.constraints}["RB_L_Wrist01"]
         self.assertEqual(c_mixed.axis, "X")
+        self.assertEqual(c_mixed.driver_axis, "Y")
         self.assertTrue(c_mixed.use_owner_orient)
+        self.assertFalse(c_mixed.invert)
+
+        # Mixed + flipped: SKEL_L_Hand +Y vs RB_L_Wrist01 -X -> flips sign
+        mixed_flip = dict(bone_axes)
+        mixed_flip["RB_L_Wrist01"] = ((-1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0))
+        plan_mflip = bhc.plan_helper_rig(hier, bone_heads=heads, bone_axes=mixed_flip)
+        c_mflip = {c.bone: c for c in plan_mflip.constraints}["RB_L_Wrist01"]
+        self.assertEqual(c_mflip.axis, "X")
+        self.assertEqual(c_mflip.driver_axis, "Y")
+        self.assertTrue(c_mflip.use_owner_orient)
+        self.assertTrue(c_mflip.invert)
 
         # Flipped RB_L_Wrist02 (-Y vs Hand +Y) flips invert sign
         flipped_axes = dict(bone_axes)
@@ -264,8 +280,34 @@ class TestBlenderHelperConstraints(unittest.TestCase):
 
     def test_orbit_pivots_and_direct_bend_filters(self):
         hier = _sample_ped_hierarchy()
-        # With correctives disabled, MH_*_Knee and MH_*_KneeCrease fall back cleanly to orbit pivots
-        plan = bhc.plan_helper_rig(hier, enable_roll=False, enable_bend=True, enable_correctives=False)
+        # Default (enable_gm_orbits=False): GM_* garment helpers stay rigidly parented (crisp SixNG bends)
+        plan_default = bhc.plan_helper_rig(hier, enable_roll=False, enable_bend=True, enable_correctives=False)
+        self.assertEqual(plan_default.correctives, ())
+        orbits_default = {o.bone: o for o in plan_default.orbits}
+        for gm_bone in ("GM_U01_L_Elbow_CF", "GM_U01_L_Elbow_O", "GM_U01_L_Elbow_CB.3", "GM_L01_L_Knee_CF", "GM_U01_L_Delt_O"):
+            self.assertNotIn(gm_bone, orbits_default)
+        # MH_* body orbits still active by default
+        for mh_bone in ("MH_L_ElbowUpper", "MH_L_KneeRear", "MH_L_HumerusHead"):
+            self.assertIn(mh_bone, orbits_default)
+
+        # No unused pivots created when a joint only has GM_* helpers and enable_gm_orbits=False
+        gm_only_hier = {
+            "SKEL_ROOT": None,
+            "SKEL_L_UpperArm": "SKEL_ROOT",
+            "SKEL_L_Forearm": "SKEL_L_UpperArm",
+            "GM_U01_L_Elbow_CF": "SKEL_L_Forearm",
+        }
+        plan_gm_off = bhc.plan_helper_rig(gm_only_hier, enable_roll=False, enable_bend=True, enable_gm_orbits=False)
+        self.assertEqual(plan_gm_off.pivots, ())
+        self.assertEqual(plan_gm_off.orbits, ())
+        plan_gm_on = bhc.plan_helper_rig(gm_only_hier, enable_roll=False, enable_bend=True, enable_gm_orbits=True)
+        self.assertEqual(len(plan_gm_on.pivots), 1)
+        self.assertEqual(len(plan_gm_on.orbits), 1)
+
+        # Opt-in enable_gm_orbits=True with correctives disabled: both MH_* and GM_* elbow/knee/delt orbit pivots active
+        plan = bhc.plan_helper_rig(
+            hier, enable_roll=False, enable_bend=True, enable_gm_orbits=True, enable_correctives=False
+        )
         self.assertEqual(plan.correctives, ())
 
         pivots = {p.name: p for p in plan.pivots}
@@ -354,9 +396,11 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         # MH_*_Knee and MH_*_KneeCrease are superseded by SixNG_Corr_* -> zero orphaned orbit targets!
         for superseded in ("MH_L_Knee", "MH_L_KneeCrease", "MH_R_Knee"):
             self.assertNotIn(superseded, orbits)
-        # GM_L01_L_Knee_CF and MH_L_KneeRear remain on SixNG_PIVOT_L_Knee
-        self.assertIn("GM_L01_L_Knee_CF", orbits)
+        # MH_L_KneeRear remains on SixNG_PIVOT_L_Knee, while GM_L01_L_Knee_CF is skipped by default
         self.assertIn("MH_L_KneeRear", orbits)
+        self.assertNotIn("GM_L01_L_Knee_CF", orbits)
+        # Right knee pivot is NOT created when no active orbits remain on it
+        self.assertNotIn("SixNG_PIVOT_R_Knee", {p.name for p in plan.pivots})
 
         # Verify exact L/R mirror symmetry on canonical fallback:
         # MH_L_HipSide abduction is Z in [-180, 0] -> MH_R_HipSide MUST mirror to Z in [0, +180]!
