@@ -1,10 +1,10 @@
 """Wire native Blender Pose Constraints onto SixNG helper bones (`RB_*`, `MH_*`, `GM_*`, `BM_*`).
 
     blender --background --python scripts/blender_helper_constraints.py -- \\
-        [model.glb] [--clear] [--no-roll] [--no-bend] [--no-correctives] [--save out.blend]
+        [model.glb] [--clear] [--no-roll] [--no-bend] [--no-correctives] [--gm-orbits] [--save out.blend]
 
-Works on SixNG character armatures exported with `--rig helpers`, `--rig clean`,
-or `--rig native` (and armatures simplified in-scene by
+Works on SixNG character armatures exported with `--rig native` (full rig),
+`--rig clean`, or `--rig helpers` (and armatures simplified in-scene by
 `scripts/blender_simplify_armature.py`), across BOTH unmodified glTF-imported
 bones (`BLENDER` bone direction, `+X` along limb) AND re-oriented armatures
 (`TEMPERANCE` / `FORTUNE` / manual `+Y`-along-bone orientations).
@@ -17,23 +17,27 @@ Why this script exists:
 - This script wires pure native Blender Pose Constraints (zero Python drivers,
   zero auto-run security popups, zero deform-bone reparenting, zero dependency
   cycles) so limb twist, joint bends, and shoulder/hip/knee muscles deform
-  smoothly out of the box:
+  smoothly out of the box while preserving SixNG's crisp joint silhouettes:
   1. **`RB_*` roll chains** (`RB_{L,R}_Wrist01..03`, `RB_{L,R}_Shoulder01..03`,
      `RB_{L,R}_Thigh01..03`, `RB_{L,R}_ThighRoll`, `RB_{L,R}_Hip`, `RB_Neck_1`):
-     dynamically detects each limb's actual longitudinal twist axis (`X`, `Y`,
-     or `Z`) from rest-pose bone vectors + matching gimbal-safe Euler order
-     (`XZY` for `X`, `YXZ` for `Y`, `ZYX` for `Z`), so wrist/shoulder/thigh
-     roll isolates pure twist with zero bend bleed on unmodified AND
-     re-oriented rigs.
-  2. **Surface-offset joint-volume helpers** (`GM_*` & `MH_*` elbow, knee, and
-     deltoid/shoulder helpers sitting 40-80 mm off the joint pivot):
+     uses Blender's native quaternion **`TRANSFORM` (`SWING_TWIST_X` /
+     `SWING_TWIST_Y` / `SWING_TWIST_Z`)** with dynamically detected longitudinal
+     twist axes, isolating pure limb twist with zero Euler swing-to-twist bleed
+     during arm raises and thigh lifts across unmodified (`BLENDER`) and
+     re-oriented (`TEMPERANCE` / `FORTUNE`) armatures.
+  2. **Surface-offset body helpers** (`MH_*` elbow, knee-rear, and humerus-head
+     helpers sitting off the joint pivot, plus optional `GM_*` garment-surface
+     helpers when `--gm-orbits` is enabled):
      driven by hidden non-deform mechanism pivots (`use_deform = False`,
      prefixed `SixNG_`, placed in a hidden `SixNG_Mechanisms` bone collection)
      centered at each joint pivot doing exact quaternion half-angle slerp
      (`LOCAL_OWNER_ORIENT -> LOCAL`), plus rest-offset target children copied
-     onto each helper via `COPY_TRANSFORMS (REPLACE, WORLD -> WORLD)`. Surface
-     helpers orbit smoothly around the actual joint center instead of rotating
-     in-place around their skin-surface heads, eliminating pinching/tearing.
+     onto each helper via `COPY_TRANSFORMS (REPLACE, WORLD -> WORLD)`.
+     By default, `GM_*` garment-surface bones stay rigidly parented to their
+     native limb bone so clothing retains SixNG's crisp elbow, knee, and
+     shoulder silhouettes without double-smoothing already-blended garment
+     weights; enable `--gm-orbits` (or `Garment Surface Orbits (GM_*)` in the
+     N-panel) to opt into 50% garment orbits.
   3. **Joint-centered `MH_*` helpers** (wrist volume swing on non-twist axes,
      buttock follow, finger knuckles, and 1:1 `MH_*_Toe` follow on `SKEL_*_Toe0`):
      direct quaternion `COPY_ROTATION` without extra mechanism bones.
@@ -61,6 +65,9 @@ Options:
                       from the target armature instead of applying them.
     --no-roll         Skip `RB_*` roll-bone twist constraints.
     --no-bend         Skip `MH_*` / `GM_*` joint-bend and orbit constraints.
+    --gm-orbits       Enable optional 50% joint-center orbits on `GM_*` garment
+                      helpers (off by default to preserve crisp SixNG joint bends).
+    --no-gm-orbits    Keep `GM_*` garment helpers rigidly parented (default).
     --no-correctives  Skip `SixNG_Corr_*` corrective muscle `TRANSFORM` constraints.
     --correctives     Enable `SixNG_Corr_*` corrective muscle constraints (default).
     --save <path>     Save the resulting Blender scene as a `.blend` file.
@@ -94,17 +101,23 @@ Axes3 = tuple[Vec3, Vec3, Vec3]
 
 @dataclass(frozen=True)
 class ConstraintSpec:
-    """Pure-Python description of one direct native Blender `COPY_ROTATION` constraint."""
+    """Pure-Python description of one direct native Blender helper constraint.
+
+    `roll_twist` uses a native `TRANSFORM` constraint with quaternion
+    `from_rotation_mode = 'SWING_TWIST_{X,Y,Z}'` (zero Euler swing-to-twist bleed);
+    `bend_follow` and `bend_swing` use `COPY_ROTATION`.
+    """
 
     bone: str
     target: str
     kind: str  # "roll_twist" | "bend_follow" | "bend_swing"
     influence: float
     invert: bool = False
-    axis: str = "X"  # longitudinal twist axis ("X" | "Y" | "Z")
+    axis: str = "X"  # owner longitudinal twist axis ("X" | "Y" | "Z")
     use_owner_orient: bool = False
     category: str = "bend"  # "roll" | "bend"
     name: str = ""
+    driver_axis: str = ""  # driver longitudinal twist axis (defaults to `axis`)
 
 
 @dataclass(frozen=True)
@@ -504,6 +517,7 @@ def parse_args(argv: list[str]) -> dict:
         "clear": False,
         "enable_roll": True,
         "enable_bend": True,
+        "enable_gm_orbits": False,
         "enable_correctives": True,
         "save": None,
     }
@@ -515,6 +529,10 @@ def parse_args(argv: list[str]) -> dict:
             opts["enable_roll"] = False
         elif arg == "--no-bend":
             opts["enable_bend"] = False
+        elif arg == "--gm-orbits":
+            opts["enable_gm_orbits"] = True
+        elif arg == "--no-gm-orbits":
+            opts["enable_gm_orbits"] = False
         elif arg == "--no-correctives":
             opts["enable_correctives"] = False
         elif arg == "--correctives":
@@ -788,12 +806,14 @@ def _match_rb_roll_spec(base: str) -> tuple[str, float, bool] | None:
     return None
 
 
-def _match_orbit_joint(base: str) -> tuple[str, str] | None:
+def _match_orbit_joint(base: str, *, include_gm: bool = False) -> tuple[str, str] | None:
     """Return `(side, joint_kind)` (`'Elbow'|'Knee'|'Shoulder'`) for surface-offset helpers."""
     if base.startswith("GM_CULL_"):
         return None
 
     if base.startswith("GM_"):
+        if not include_gm:
+            return None
         m_side = _GM_SIDE_RE.match(base)
         if not m_side:
             return None
@@ -910,23 +930,21 @@ def _resolve_twist_axis_for_pair(
     driver: str,
     bone_heads: dict[str, Vec3] | None,
     bone_axes: dict[str, Axes3] | None,
-) -> tuple[str, bool, bool]:
-    """Return `(axis, flip_sign, use_owner_orient)` for a twist/swing constraint pair."""
+) -> tuple[str, str, bool, bool]:
+    """Return `(owner_axis, driver_axis, flip_sign, use_owner_orient)` for a twist/swing pair."""
     limb_dir = resolve_limb_direction(driver, bone_heads)
     if limb_dir is None or not bone_axes:
-        return ("X", False, False)
+        return ("X", "X", False, False)
 
     drv_axes = bone_axes.get(driver)
     own_axes = bone_axes.get(owner)
     if drv_axes is None and own_axes is None:
-        return ("X", False, False)
+        return ("X", "X", False, False)
 
     drv_axis, drv_sign = detect_twist_axis(drv_axes, limb_dir) if drv_axes is not None else ("X", 1)
     own_axis, own_sign = detect_twist_axis(own_axes, limb_dir) if own_axes is not None else (drv_axis, drv_sign)
 
-    if drv_axis != own_axis:
-        return (own_axis, False, True)
-    return (own_axis, drv_sign != own_sign, False)
+    return (own_axis, drv_axis, drv_sign != own_sign, drv_axis != own_axis)
 
 
 def _plan_corrective_muscles(
@@ -1047,6 +1065,7 @@ def plan_helper_rig(
     bone_axes: dict[str, Axes3] | None = None,
     enable_roll: bool = True,
     enable_bend: bool = True,
+    enable_gm_orbits: bool = False,
     enable_correctives: bool = True,
 ) -> HelperRigPlan:
     """Build a complete, cycle-free, deterministic plan of constraints, orbits, and correctives.
@@ -1054,8 +1073,10 @@ def plan_helper_rig(
     Safe to call in pure Python without Blender. Guarantees:
     - Every referenced bone exists in `bone_parents`.
     - No direct or indirect dependency cycles.
+    - `GM_*` garment-surface orbits are opt-in (`enable_gm_orbits=False` by default) so
+      garment helpers stay rigidly parented and preserve SixNG's crisp elbow/knee/shoulder bends.
     - No orphaned `SixNG_TGT_*` mechanism bones when `enable_correctives=True` supersedes
-      `MH_*_Knee` / `MH_*_KneeCrease`.
+      `MH_*_Knee` / `MH_*_KneeCrease`, and no unused `SixNG_PIVOT_*` bones.
     - Every constraint name and mechanism bone name starts with `SixNG_`.
     """
     if not bone_parents:
@@ -1075,7 +1096,7 @@ def plan_helper_rig(
             continue
         base = strip_duplicate_suffix(bone_name)
 
-        # 1. RB_* roll bones (dynamic longitudinal twist axis)
+        # 1. RB_* roll bones (quaternion SWING_TWIST_* TRANSFORM on dynamic longitudinal axis)
         if enable_roll and base.startswith("RB_"):
             rb_match = _match_rb_roll_spec(base)
             if rb_match is not None:
@@ -1085,7 +1106,7 @@ def plan_helper_rig(
                     and driver != bone_name
                     and not _is_ancestor(bone_name, driver, bone_parents)
                 ):
-                    axis, flip_sign, use_owner_orient = _resolve_twist_axis_for_pair(
+                    axis, drv_axis, flip_sign, use_owner_orient = _resolve_twist_axis_for_pair(
                         bone_name, driver, bone_heads, bone_axes
                     )
                     constraints.append(
@@ -1099,6 +1120,7 @@ def plan_helper_rig(
                             use_owner_orient=use_owner_orient,
                             category="roll",
                             name=f"{CONSTRAINT_PREFIX}Roll_Twist",
+                            driver_axis=drv_axis,
                         )
                     )
             continue
@@ -1107,8 +1129,9 @@ def plan_helper_rig(
             continue
 
         # 2. Surface-offset elbow / knee / shoulder helpers -> joint-center orbit pivot
-        # Skip bones already handled by `SixNG_Corr_*` TRANSFORM constraints (no orphaned targets!).
-        orbit_joint = _match_orbit_joint(base)
+        # Skip GM_* garment helpers unless opt-in `enable_gm_orbits=True`, and skip bones
+        # already handled by `SixNG_Corr_*` TRANSFORM constraints (zero orphaned targets!).
+        orbit_joint = _match_orbit_joint(base, include_gm=enable_gm_orbits)
         if orbit_joint is not None:
             if base in _CORRECTIVE_SUPERSEDED_ORBITS and bone_name in corrective_bones:
                 continue
@@ -1150,12 +1173,13 @@ def plan_helper_rig(
                 continue
 
             if kind == "bend_swing":
-                axis, _flip, use_owner_orient = _resolve_twist_axis_for_pair(
+                axis, drv_axis, _flip, use_owner_orient = _resolve_twist_axis_for_pair(
                     bone_name, driver, bone_heads, bone_axes
                 )
                 cname = f"{CONSTRAINT_PREFIX}Bend_Swing"
             else:
                 axis = "X"
+                drv_axis = "X"
                 use_owner_orient = True
                 cname = f"{CONSTRAINT_PREFIX}Bend_Follow"
 
@@ -1170,6 +1194,7 @@ def plan_helper_rig(
                     use_owner_orient=use_owner_orient,
                     category="bend",
                     name=cname,
+                    driver_axis=drv_axis,
                 )
             )
 
@@ -1188,6 +1213,7 @@ def plan_helper_constraints(
     bone_axes: dict[str, Axes3] | None = None,
     enable_roll: bool = True,
     enable_bend: bool = True,
+    enable_gm_orbits: bool = False,
     enable_correctives: bool = True,
 ) -> list[ConstraintSpec]:
     """Return the direct `ConstraintSpec` list from `plan_helper_rig`."""
@@ -1198,6 +1224,7 @@ def plan_helper_constraints(
             bone_axes=bone_axes,
             enable_roll=enable_roll,
             enable_bend=enable_bend,
+            enable_gm_orbits=enable_gm_orbits,
             enable_correctives=enable_correctives,
         ).constraints
     )
@@ -1399,25 +1426,54 @@ def clear_helper_constraints(arm=None) -> dict:
 
 
 def _create_direct_constraint(arm, pb, spec: ConstraintSpec) -> None:
-    """Instantiate one direct Blender `COPY_ROTATION` constraint matching `spec`."""
+    """Instantiate one direct native Blender helper constraint matching `spec`.
+
+    `roll_twist` uses a `TRANSFORM` constraint with quaternion `SWING_TWIST_{X,Y,Z}`
+    decomposition so pure arm raises and thigh lifts never induce spurious Euler twist
+    bleed. `bend_follow` and `bend_swing` use `COPY_ROTATION`.
+    """
+    if spec.kind == "roll_twist":
+        drv_axis = spec.driver_axis or spec.axis
+        own_axis = spec.axis
+        c = pb.constraints.new("TRANSFORM")
+        c.name = spec.name or f"{CONSTRAINT_PREFIX}Roll_Twist"
+        c.target = arm
+        c.subtarget = spec.target
+        c.target_space = "LOCAL"
+        c.owner_space = "LOCAL"
+        c.map_from = "ROTATION"
+        c.from_rotation_mode = f"SWING_TWIST_{drv_axis}"
+        c.map_to = "ROTATION"
+        c.to_euler_order = twist_euler_order(own_axis)
+        c.mix_mode_rot = "AFTER"
+        c.use_motion_extrapolate = False
+        c.influence = 1.0
+
+        c.from_min_x_rot = -math.pi if drv_axis == "X" else 0.0
+        c.from_max_x_rot = math.pi if drv_axis == "X" else 0.0
+        c.from_min_y_rot = -math.pi if drv_axis == "Y" else 0.0
+        c.from_max_y_rot = math.pi if drv_axis == "Y" else 0.0
+        c.from_min_z_rot = -math.pi if drv_axis == "Z" else 0.0
+        c.from_max_z_rot = math.pi if drv_axis == "Z" else 0.0
+
+        c.map_to_x_from = drv_axis
+        c.map_to_y_from = drv_axis
+        c.map_to_z_from = drv_axis
+
+        max_out = math.pi * spec.influence
+        to_lo, to_hi = (max_out, -max_out) if spec.invert else (-max_out, max_out)
+        c.to_min_x_rot, c.to_max_x_rot = (to_lo, to_hi) if own_axis == "X" else (0.0, 0.0)
+        c.to_min_y_rot, c.to_max_y_rot = (to_lo, to_hi) if own_axis == "Y" else (0.0, 0.0)
+        c.to_min_z_rot, c.to_max_z_rot = (to_lo, to_hi) if own_axis == "Z" else (0.0, 0.0)
+        return
+
     c = pb.constraints.new("COPY_ROTATION")
     c.name = spec.name or f"{CONSTRAINT_PREFIX}Helper"
     c.target = arm
     c.subtarget = spec.target
     c.influence = spec.influence
 
-    if spec.kind == "roll_twist":
-        c.use_x = spec.axis == "X"
-        c.use_y = spec.axis == "Y"
-        c.use_z = spec.axis == "Z"
-        c.invert_x = spec.invert if spec.axis == "X" else False
-        c.invert_y = spec.invert if spec.axis == "Y" else False
-        c.invert_z = spec.invert if spec.axis == "Z" else False
-        c.euler_order = twist_euler_order(spec.axis)
-        c.target_space = "LOCAL_OWNER_ORIENT" if spec.use_owner_orient else "LOCAL"
-        c.owner_space = "LOCAL"
-        c.mix_mode = "AFTER"
-    elif spec.kind == "bend_follow":
+    if spec.kind == "bend_follow":
         c.use_x = True
         c.use_y = True
         c.use_z = True
@@ -1642,6 +1698,7 @@ def apply_helper_constraints(
     *,
     enable_roll: bool = True,
     enable_bend: bool = True,
+    enable_gm_orbits: bool = False,
     enable_correctives: bool = True,
 ) -> dict:
     """Apply native Blender Pose Constraints, orbit pivots, and corrective muscle transforms.
@@ -1661,6 +1718,7 @@ def apply_helper_constraints(
         bone_axes=bone_axes,
         enable_roll=enable_roll,
         enable_bend=enable_bend,
+        enable_gm_orbits=enable_gm_orbits,
         enable_correctives=enable_correctives,
     )
 
@@ -1723,6 +1781,7 @@ def main(argv: list[str]) -> None:
         apply_helper_constraints(
             enable_roll=opts["enable_roll"],
             enable_bend=opts["enable_bend"],
+            enable_gm_orbits=opts["enable_gm_orbits"],
             enable_correctives=opts["enable_correctives"],
         )
 
@@ -1747,12 +1806,17 @@ def _define_ui_classes():
             "enable_roll": BoolProperty(
                 name="Roll Bones (RB_*)",
                 default=True,
-                description="Wire auto-axis fractional twist constraints on RB_* wrist, shoulder, and thigh roll chains",
+                description="Wire quaternion SWING_TWIST fractional roll constraints on RB_* wrist, shoulder, and thigh chains",
             ),
             "enable_bend": BoolProperty(
-                name="Joint Helpers (MH_* / GM_*)",
+                name="Joint Helpers (MH_*)",
                 default=True,
-                description="Wire joint-center orbit pivots on elbow/knee/shoulder GM/MH helpers plus wrist/finger/toe follow",
+                description="Wire joint-center orbit pivots on MH_* body helpers plus wrist, finger, butt, and toe follow",
+            ),
+            "enable_gm_orbits": BoolProperty(
+                name="Garment Surface Orbits (GM_*)",
+                default=False,
+                description="Optional 50% joint-center orbits on GM_* clothing helpers (off by default to preserve crisp SixNG elbow/knee/shoulder silhouettes)",
             ),
             "enable_correctives": BoolProperty(
                 name="Corrective Muscles (TRANSFORM)",
@@ -1773,6 +1837,7 @@ def _define_ui_classes():
                 rep = apply_helper_constraints(
                     enable_roll=p.enable_roll,
                     enable_bend=p.enable_bend,
+                    enable_gm_orbits=p.enable_gm_orbits,
                     enable_correctives=p.enable_correctives,
                 )
             except Exception as exc:
@@ -1818,6 +1883,9 @@ def _define_ui_classes():
             p = context.scene.sixng_helper_constraint_settings
             layout.prop(p, "enable_roll")
             layout.prop(p, "enable_bend")
+            row = layout.row()
+            row.enabled = p.enable_bend
+            row.prop(p, "enable_gm_orbits")
             layout.prop(p, "enable_correctives")
             layout.separator()
             layout.operator("sixng.apply_helper_constraints", icon="CONSTRAINT_BONE")
