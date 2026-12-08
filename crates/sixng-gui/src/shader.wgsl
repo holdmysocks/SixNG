@@ -3110,7 +3110,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // environment table at (N.V, roughness), r (F90 - F0) + g F0 with F90 = 1, times the multi-scatter
     // gain 1 + (1 / g - 1) F0. (A rough-Fresnel estimate stood here before; on rough surfaces seen edge-on,
     // such as skin under the jaw, it gave about two and a half times the table's value: a pale rim.)
-    let et = env_tab(ndv, rough);
+    let et = env_tab(ndv, rough_spec);
     let fr_v = (et.x * (1.0 - f0) + et.y * f0) * (1.0 + (1.0 / max(et.y, 0.001) - 1.0) * f0);
     let r = reflect(-v, n);
     var r_env = reflect(-v, n_env);
@@ -3122,7 +3122,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         // vertical metallic skyscraper cladding reflects neighboring horizon/sky, not void
         r_env = normalize(vec3(r_env.x, max(r_env.y, -0.12), r_env.z));
     }
-    let env = environment(r_env, rough) * F.misc.w;
+    let env = environment(r_env, rough_spec) * F.misc.w;
     // a strand's ribbon faces the camera, so its derivatives are screen pixel steps; the game temporally
     // accumulates and spatially denoises its hair shadow buffer before this read (kernels not read): here the
     // 13 taps reach three times as far on strands (12 pixels), which with the many-frame accumulation of the
@@ -3158,7 +3158,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // screen-space march on rough surfaces >= 0.5 when RT is off).
     var env_s = env;
     if (cls != 12u) {
-        env_s = model_rt_env(i.clip, i.world, n, gn, r, env, albedo, amb_d, rough);
+        env_s = model_rt_env(i.clip, i.world, n, gn, r, env, albedo, amb_d, rough_spec);
     }
     // the game applies its horizon occlusion to the specular ambient only (never to diffuse ambient, never to hair)
     var col = direct * sh * ao_direct + kd * albedo * amb_d * ao + env_s * fr_v * ao_s + emissive;

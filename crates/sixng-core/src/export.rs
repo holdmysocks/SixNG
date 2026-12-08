@@ -4020,7 +4020,7 @@ fn bake_fabric(
             None => String::new(),
         };
         let key = crate::meta7a::joaat(&format!(
-            "v10:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}/{udim_tag}{res_tag}",
+            "v11:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}/{udim_tag}{res_tag}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
