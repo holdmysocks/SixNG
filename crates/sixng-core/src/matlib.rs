@@ -169,6 +169,9 @@ pub const TILE_METALLIC: u32 = 0x6c75_b6b2;
 pub const SPECULAR_FRESNEL: u32 = 0x27b9_b2fa;
 /// Clothing tile microfiber sheen intensity (`tilesheen`, default `0.0`).
 pub const TILE_SHEEN: u32 = 0x71c7_9bb7;
+/// Clothing detail normal blend amount (`detailnormalblendamount`, default `1.0`):
+/// scales `tilenormalmap` tangent perturbation blended onto garment `bumptex`.
+pub const DETAIL_NORMAL_BLEND: u32 = 0x545a_21f2;
 /// Clothing tile flag words (`tileflags` and `tilepresetflags`, default `0`);
 /// bit `0x10000` selects `tilematerialmap.B` instead of scalar `tilemetallic`.
 pub const TILE_FLAGS: u32 = 0x521a_cac3;
@@ -303,6 +306,10 @@ pub struct Layer {
     pub translation: [Option<f32>; 2],
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
 /// The tiling surface of one sub-material.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Tile {
@@ -315,6 +322,9 @@ pub struct Tile {
     /// sub-material, else the base material's, else the tile's own.
     pub scale: Option<f32>,
     pub rotation: Option<f32>,
+    /// `detailnormalblendamount` (`545a21f2`, default `1.0`): tangent normal blend weight for `tilenormalmap`.
+    #[serde(default = "default_one")]
+    pub detail_normal_blend: f32,
 }
 
 /// Preset-level `speculartex` (`c6f46e79`) and `speculartex2` (`739e3d0d`)
@@ -379,6 +389,8 @@ pub struct SubSurface {
     pub specular_fresnel: f32,
     /// `tilesheen` (`71c79bb7`, default 0.0): tile microfiber sheen intensity.
     pub tile_sheen: f32,
+    /// `detailnormalblendamount` (`545a21f2`, default 1.0): `tilenormalmap` blend weight.
+    pub detail_normal_blend: f32,
 }
 
 impl Default for SubSurface {
@@ -390,6 +402,7 @@ impl Default for SubSurface {
             roughness_blend: 1.0,
             specular_fresnel: 0.0,
             tile_sheen: 0.0,
+            detail_normal_blend: 1.0,
         }
     }
 }
@@ -599,7 +612,14 @@ impl Library {
             let own = p.floats.iter().find(|x| x.0 == j(n) && x.2 as usize == sub);
             own.or_else(|| base?.floats.iter().find(|x| x.0 == j(n))).or_else(|| t.floats.iter().find(|x| x.0 == j(n))).map(|x| x.3).or_else(|| self.defaults.float(j(n)))
         };
-        Some(Tile { tile: format!("{id:08x}"), material_map: tex("tilematerialmap"), normal_map: tex("tilenormalmap"), scale: num("tilescale"), rotation: num("tilerotation") })
+        Some(Tile {
+            tile: format!("{id:08x}"),
+            material_map: tex("tilematerialmap"),
+            normal_map: tex("tilenormalmap"),
+            scale: num("tilescale"),
+            rotation: num("tilerotation"),
+            detail_normal_blend: num("detailnormalblendamount").unwrap_or(1.0).clamp(0.0, 2.0),
+        })
     }
 
     /// Preset-level `speculartex` (`c6f46e79`) wear/detail parameters (at wear = 0).
@@ -693,6 +713,7 @@ impl Library {
             roughness_blend: pick_f(ROUGHNESS_MAP_BLEND, 1.0).clamp(0.0, 1.0),
             specular_fresnel: pick_f(SPECULAR_FRESNEL, 0.0).clamp(-1.0, 1.0),
             tile_sheen: pick_f(TILE_SHEEN, 0.0).clamp(0.0, 1.0),
+            detail_normal_blend: pick_f(DETAIL_NORMAL_BLEND, 1.0).clamp(0.0, 2.0),
         }
     }
 

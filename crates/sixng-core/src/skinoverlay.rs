@@ -60,7 +60,7 @@ const VERSION: u32 = 2;
 /// Bake algorithm version mixed into [`fingerprint`] so changes to compositing
 /// math refresh baked `*_skinov_<fp>.png` caches without rebuilding
 /// `<work>/index/skin_overlays.json` when the JSON schema is unchanged.
-const BAKE_VERSION: u32 = 5;
+const BAKE_VERSION: u32 = 6;
 
 fn one_f32() -> f32 {
     1.0
@@ -762,58 +762,40 @@ pub struct NormalTarget<'a> {
     pub h: usize,
 }
 
-/// Bake skin-overlay layers into a part's UV0 diffuse RGBA8 buffer (and
-/// optionally its UV0 tangent-space normal RGBA8 buffer) using `TEXCOORD_2`
-/// (`uv2`) and caller-provided textures + optional 3D `SkinAlbedoLut`.
-/// Returns the number of layers that painted at least one texel.
-#[allow(clippy::too_many_arguments)]
-pub fn bake_rgba_with(
-    px: &mut [u8],
-    mut normal_out: Option<NormalTarget<'_>>,
+/// Rasterize `uv_dst` triangles into a `(w, h)` target grid to build a
+/// `(uv2, foot)` map + BFS gutter dilation (16px at `<=2K`, scaling up to 32px
+/// at `4K`/`8K`). Prioritizes distinct-UV triangles over un-split waistline-cull
+/// strips (`uv_dst ≈ uv2`) so normal arm/torso triangles always win.
+fn rasterize_uv2_map(
     w: usize,
     h: usize,
-    srgb: bool,
-    uv0: &[[f32; 2]],
+    uv_dst: &[[f32; 2]],
     uv2: &[[f32; 2]],
     indices: &[u32],
-    layers: &[OverlayLayer],
-    base_chromo: [f32; 3],
-    lut: Option<&SkinAlbedoLut>,
-    mut load: impl FnMut(u64) -> Option<Tex>,
-) -> usize {
-    if layers.is_empty() || w == 0 || h == 0 || px.len() < w * h * 4 || uv0.is_empty() || uv2.len() != uv0.len() {
-        return 0;
+) -> Option<(Vec<Option<[f32; 2]>>, Vec<f32>)> {
+    if w == 0 || h == 0 || uv_dst.is_empty() || uv2.len() != uv_dst.len() {
+        return None;
     }
-    let _high_res_guard = crate::export::high_res_bake_guard(w as u32, h as u32);
-
-    // Rasterize UV0 triangles once to build a `(uv2, foot)` map per UV0 texel
-    // + BFS gutter dilation into uncovered seam margins (same strategy as
-    // fabric/hairtone; `foot` = UV2 distance covered by one output texel for
-    // hardware-matching trilinear mip selection).
-    // On `Space::BodyUpper` (UV1 base vs UV2 overlay), un-split waistline-cull
-    // strips share `uv_base ≈ uv2` and overlap the forearms in UV1; when the
-    // mesh maps distinct UV spaces (`uv0 != uv2`), rasterize un-split triangles
-    // first so normal forearm/torso triangles always win.
     let mut uv2_map: Vec<Option<[f32; 2]>> = vec![None; w * h];
     let mut foot_map: Vec<f32> = vec![0.0; w * h];
-    let mut uv0_occupied = vec![false; w * h];
+    let mut occupied = vec![false; w * h];
     let mut from_unsplit = vec![false; w * h];
     let has_distinct_uv = indices.chunks_exact(3).any(|tri| {
         let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        v.iter().all(|&i| i < uv0.len())
-            && v.iter().any(|&i| (uv2[i][0] - uv0[i][0]).abs() > 0.05 || (uv2[i][1] - uv0[i][1]).abs() > 0.05)
+        v.iter().all(|&i| i < uv_dst.len())
+            && v.iter().any(|&i| (uv2[i][0] - uv_dst[i][0]).abs() > 0.05 || (uv2[i][1] - uv_dst[i][1]).abs() > 0.05)
     });
     let is_unsplit = |v: [usize; 3]| -> bool {
         has_distinct_uv
-            && v.iter().all(|&i| (uv2[i][0] - uv0[i][0]).abs() < 0.025 && (uv2[i][1] - uv0[i][1]).abs() < 0.025)
+            && v.iter().all(|&i| (uv2[i][0] - uv_dst[i][0]).abs() < 0.025 && (uv2[i][1] - uv_dst[i][1]).abs() < 0.025)
     };
     for want_unsplit in [true, false] {
         for tri in indices.chunks_exact(3) {
             let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-            if v.iter().any(|&i| i >= uv0.len()) || is_unsplit(v) != want_unsplit {
+            if v.iter().any(|&i| i >= uv_dst.len()) || is_unsplit(v) != want_unsplit {
                 continue;
             }
-            let a = v.map(|i| [uv0[i][0] * w as f32, uv0[i][1] * h as f32]);
+            let a = v.map(|i| [uv_dst[i][0] * w as f32, uv_dst[i][1] * h as f32]);
             let b = v.map(|i| uv2[i]);
             let area = (a[1][0] - a[0][0]) * (a[2][1] - a[0][1]) - (a[2][0] - a[0][0]) * (a[1][1] - a[0][1]);
             if area.abs() < 1e-6 || !area.is_finite() {
@@ -840,7 +822,7 @@ pub fn bake_rgba_with(
                         continue;
                     }
                     let o = py * w + pxx;
-                    uv0_occupied[o] = true;
+                    occupied[o] = true;
                     if uv2_map[o].is_none() || (!want_unsplit && from_unsplit[o]) || bw.iter().all(|&x| x >= 0.0) {
                         uv2_map[o] = Some([
                             bw[0] * b[0][0] + bw[1] * b[1][0] + bw[2] * b[2][0],
@@ -854,10 +836,7 @@ pub fn bake_rgba_with(
         }
     }
 
-    // Dilate uv2_map & foot_map up to 16 pixels (32 at 4K/8K) into uncovered
-    // UV seam gutters so narrow inter-island margins and lower mip levels
-    // never bleed un-overlaid skin across UV borders.
-    let mut filled = uv0_occupied;
+    let mut filled = occupied;
     let mut any_covered = false;
     let mut frontier: Vec<usize> = Vec::new();
     for y in 0..h {
@@ -878,7 +857,7 @@ pub fn bake_rgba_with(
         }
     }
     if !any_covered {
-        return 0;
+        return None;
     }
     let gutter_iters = (16 * (w.max(h) / 2048).max(1)).min(32);
     for _ in 0..gutter_iters {
@@ -904,6 +883,38 @@ pub fn bake_rgba_with(
             break;
         }
     }
+    Some((uv2_map, foot_map))
+}
+
+/// Bake skin-overlay layers into a part's diffuse RGBA8 buffer (`uv0` space,
+/// which may be `UV1` on tattooed upper bodies) and optionally its tangent-space
+/// normal RGBA8 buffer (in `uv_norm` space — `UV0` — when `uv_norm` is `Some`,
+/// else sharing `uv0` space) using `TEXCOORD_2` (`uv2`) and caller-provided
+/// textures + optional 3D `SkinAlbedoLut`. Returns the number of layers that
+/// painted at least one texel.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_rgba_ex_with(
+    px: &mut [u8],
+    mut normal_out: Option<NormalTarget<'_>>,
+    w: usize,
+    h: usize,
+    srgb: bool,
+    uv0: &[[f32; 2]],
+    uv_norm: Option<&[[f32; 2]]>,
+    uv2: &[[f32; 2]],
+    indices: &[u32],
+    layers: &[OverlayLayer],
+    base_chromo: [f32; 3],
+    lut: Option<&SkinAlbedoLut>,
+    mut load: impl FnMut(u64) -> Option<Tex>,
+) -> usize {
+    if layers.is_empty() || w == 0 || h == 0 || px.len() < w * h * 4 || uv0.is_empty() || uv2.len() != uv0.len() {
+        return 0;
+    }
+    let _high_res_guard = crate::export::high_res_bake_guard(w as u32, h as u32);
+    let Some((uv2_map, foot_map)) = rasterize_uv2_map(w, h, uv0, uv2, indices) else {
+        return 0;
+    };
 
     // Load each unique texture once and build its mip chain for trilinear sampling.
     let mut tex_cache: HashMap<u64, Option<MipTex>> = HashMap::new();
@@ -1167,6 +1178,10 @@ pub fn bake_rgba_with(
     }
 
     // 3. Optional tiled tangent normal compositing (Modes 1, 2, 5, 6, 8).
+    // When `uv_norm` is provided (e.g. `base_uv == 1` on tattooed upper body
+    // where diffuse is in UV1 while `normalTexture` remains in UV0), rasterize
+    // an independent `UV0 -> UV2` map at `(nt.w, nt.h)` so overlay normals land
+    // at exact UV0 coordinates.
     if let Some(nt) = normal_out.as_mut() {
         if nt.w > 0 && nt.h > 0 && nt.px.len() >= nt.w * nt.h * 4 {
             let norm_layers: Vec<&OverlayLayer> = layers
@@ -1174,14 +1189,20 @@ pub fn bake_rgba_with(
                 .filter(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4 && l.opacity > 0.0)
                 .collect();
             if !norm_layers.is_empty() {
-                let nrm_foot_scale = (w as f32 / nt.w as f32).max(h as f32 / nt.h as f32);
+                let own_map = uv_norm.and_then(|uvn| rasterize_uv2_map(nt.w, nt.h, uvn, uv2, indices));
+                let (map_w, map_h, n_uv2_map, n_foot_map, nrm_foot_scale) = if let Some((ref um, ref fm)) = own_map {
+                    (nt.w, nt.h, um.as_slice(), fm.as_slice(), 1.0f32)
+                } else {
+                    (w, h, uv2_map.as_slice(), foot_map.as_slice(), (w as f32 / nt.w as f32).max(h as f32 / nt.h as f32))
+                };
+                let mut any_norm_hit = false;
                 for ny in 0..nt.h {
-                    let sy = (ny * h / nt.h).min(h - 1);
+                    let sy = (ny * map_h / nt.h).min(map_h - 1);
                     for nx in 0..nt.w {
-                        let sx = (nx * w / nt.w).min(w - 1);
-                        let si = sy * w + sx;
-                        let Some(u2) = uv2_map[si] else { continue };
-                        let foot = foot_map[si] * nrm_foot_scale;
+                        let sx = (nx * map_w / nt.w).min(map_w - 1);
+                        let si = sy * map_w + sx;
+                        let Some(u2) = n_uv2_map[si] else { continue };
+                        let foot = n_foot_map[si] * nrm_foot_scale;
                         let mut dx = 0.0f32;
                         let mut dy = 0.0f32;
                         for l in &norm_layers {
@@ -1226,14 +1247,67 @@ pub fn bake_rgba_with(
                             nt.px[o] = ((nxv / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                             nt.px[o + 1] = ((nyv / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                             nt.px[o + 2] = ((nzv / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            any_norm_hit = true;
                         }
                     }
+                }
+                if any_norm_hit && painted_layers == 0 {
+                    painted_layers = 1;
                 }
             }
         }
     }
 
     painted_layers
+}
+
+/// Bake skin-overlay layers into a part's UV0 diffuse RGBA8 buffer (and
+/// optionally its UV0 tangent-space normal RGBA8 buffer) using `TEXCOORD_2`
+/// (`uv2`) and caller-provided textures + optional 3D `SkinAlbedoLut`.
+/// Returns the number of layers that painted at least one texel.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_rgba_with(
+    px: &mut [u8],
+    normal_out: Option<NormalTarget<'_>>,
+    w: usize,
+    h: usize,
+    srgb: bool,
+    uv0: &[[f32; 2]],
+    uv2: &[[f32; 2]],
+    indices: &[u32],
+    layers: &[OverlayLayer],
+    base_chromo: [f32; 3],
+    lut: Option<&SkinAlbedoLut>,
+    load: impl FnMut(u64) -> Option<Tex>,
+) -> usize {
+    bake_rgba_ex_with(px, normal_out, w, h, srgb, uv0, None, uv2, indices, layers, base_chromo, lut, load)
+}
+
+/// Bake skin-overlay layers into a diffuse RGBA8 buffer (`uv0`, which may be
+/// `UV1` when `base_uv == 1`) and optional tangent-space normal buffer (in
+/// `uv_norm` = `UV0` when `Some`, else `uv0`) using the retail `.ttpf` stores
+/// and `skinalbedolut` under `game`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_rgba_ex(
+    px: &mut [u8],
+    normal_out: Option<NormalTarget<'_>>,
+    w: usize,
+    h: usize,
+    srgb: bool,
+    uv0: &[[f32; 2]],
+    uv_norm: Option<&[[f32; 2]]>,
+    uv2: &[[f32; 2]],
+    indices: &[u32],
+    layers: &[OverlayLayer],
+    base_chromo: [f32; 3],
+    game: &Path,
+) -> usize {
+    let lut = skin_albedo_lut(game).ok();
+    bake_rgba_ex_with(px, normal_out, w, h, srgb, uv0, uv_norm, uv2, indices, layers, base_chromo, lut, |hash| {
+        let (store, t) = crate::ttpf::global(game).get(hash)?;
+        let (data, tw, th) = crate::ttpf::decode_rgba(t, &store.data(t).ok()?, 0).ok()?;
+        (tw > 0 && th > 0).then_some(Tex { w: tw as usize, h: th as usize, px: data })
+    })
 }
 
 /// Bake skin-overlay layers into a UV0 diffuse RGBA8 buffer (and optional
@@ -1253,12 +1327,7 @@ pub fn bake_rgba(
     base_chromo: [f32; 3],
     game: &Path,
 ) -> usize {
-    let lut = skin_albedo_lut(game).ok();
-    bake_rgba_with(px, normal_out, w, h, srgb, uv0, uv2, indices, layers, base_chromo, lut, |hash| {
-        let (store, t) = crate::ttpf::global(game).get(hash)?;
-        let (data, tw, th) = crate::ttpf::decode_rgba(t, &store.data(t).ok()?, 0).ok()?;
-        (tw > 0 && th > 0).then_some(Tex { w: tw as usize, h: th as usize, px: data })
-    })
+    bake_rgba_ex(px, normal_out, w, h, srgb, uv0, None, uv2, indices, layers, base_chromo, game)
 }
 
 /// Resolve all enabled [`OverlayLayer`]s for a list of `(preset_hex, opacity)`
@@ -1958,5 +2027,70 @@ mod tests {
         // Inside the overlapping forearm/waist triangle (x = 22, y = 2): must use forearm's UV2 (mask = 255, tinted).
         let o = (2 * w + 22) * 4;
         assert!(px[o] < 120, "forearm UV2 must win over later un-split waist tri, got {:?}", &px[o..o + 4]);
+    }
+
+    #[test]
+    fn bake_rgba_ex_bakes_uv0_normals_when_diffuse_uses_uv1() {
+        // Diffuse uses UV1 (right half [0.5..1.0, 0..1]), while normal map uses UV0 (left half [0..0.5, 0..1]).
+        // Both map to full UV2 [0..1, 0..1] where mask=255 and normal tilts +X (R=192, G=128).
+        let (w, h) = (16, 16);
+        let uv1 = [[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]];
+        let uv0 = [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]];
+        let uv2 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mask_px = [255u8; 4 * 4 * 4].to_vec();
+        let nrm_tile = [192u8, 128, 255, 255].repeat(4 * 4);
+        let layer = OverlayLayer {
+            mode: 6,
+            slot: 10,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 0,
+            normal: 2,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 1.0,
+            use_gradient: false,
+            tint: 0xff20_4060,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.1,
+            bright_range: 0.55,
+            use_threshold: false,
+        };
+        let mut diff = [200u8, 170, 150, 255].repeat(w * h);
+        let mut nrm = [128u8, 128, 255, 255].repeat(w * h);
+        let load = |hash: u64| match hash {
+            1 => Some(Tex { w: 4, h: 4, px: mask_px.clone() }),
+            2 => Some(Tex { w: 4, h: 4, px: nrm_tile.clone() }),
+            _ => None,
+        };
+        let painted = bake_rgba_ex_with(
+            &mut diff,
+            Some(NormalTarget { px: &mut nrm, w, h }),
+            w,
+            h,
+            true,
+            &uv1,
+            Some(&uv0),
+            &uv2,
+            &idx,
+            &[layer],
+            DEFAULT_CHROMOPHORE,
+            None,
+            load,
+        );
+        assert!(painted >= 1);
+        // Normal map received +X tilt on the UV0 left half (x=4, y=8).
+        let n_left = (8 * w + 4) * 4;
+        assert!(nrm[n_left] >= 170, "UV0 left half should receive overlay +X normal, got {:?}", &nrm[n_left..n_left + 4]);
     }
 }

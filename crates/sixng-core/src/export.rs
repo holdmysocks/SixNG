@@ -231,6 +231,7 @@ static HIGH_RES_BAKE_LOCK: Mutex<()> = Mutex::new(());
 thread_local! {
     static BAKE_RES_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static IN_HIGH_RES_BAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VIEWER_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Normalize a requested bake resolution (`0` = `Auto`, otherwise clamped to
@@ -300,6 +301,31 @@ impl Drop for BakeResGuard {
 pub fn enter_bake_res(res: u32) -> BakeResGuard {
     let prev = BAKE_RES_OVERRIDE.with(|c| c.replace(Some(normalize_bake_res(res))));
     BakeResGuard { prev }
+}
+
+/// Scoped RAII guard marking the current thread as extracting a live 3D viewer
+/// preview (so GPU shaders keep per-pixel `skin_detail` + live toggle instead
+/// of CPU-baking skin/cloth detail maps into the preview textures).
+pub struct ViewerPreviewGuard {
+    prev: bool,
+}
+
+impl Drop for ViewerPreviewGuard {
+    fn drop(&mut self) {
+        VIEWER_PREVIEW.with(|c| c.set(self.prev));
+    }
+}
+
+/// Mark the current thread as extracting a live viewer preview until the
+/// returned guard drops (zero struct changes to [`ExportOptions`]).
+pub fn enter_viewer_preview() -> ViewerPreviewGuard {
+    let prev = VIEWER_PREVIEW.with(|c| c.replace(true));
+    ViewerPreviewGuard { prev }
+}
+
+/// True when the current thread is inside [`enter_viewer_preview`].
+pub fn is_viewer_preview() -> bool {
+    VIEWER_PREVIEW.with(|c| c.get())
 }
 
 /// Re-entrant process-wide serialization guard for `>= 4K` procedural bakes.
@@ -3405,6 +3431,69 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             }
         }
     }
+    // Skin detail micronormals (`DETAIL_NORMAL_ATLAS`) and micro-cavity contrast
+    // (`DETAIL_CONTROL_ATLAS`) for CLI / GUI exports (skipped during live 3D
+    // viewer previews so the GPU shader keeps per-pixel `skin_detail` + toggle).
+    // Runs in UV0 BEFORE `bake_decorations` so tattooed upper-body parts
+    // (`base_uv == 1`) inherit micro-cavity contrast when UV0 -> UV1 resamples,
+    // and decal/overlay normals composite cleanly on top of baked micronormals.
+    let mut skin_detail_baked: Vec<(bool, bool)> = vec![(false, false); info.shaders.len()];
+    if o.png && !is_viewer_preview() {
+        let root = game_root(a);
+        let cur_bake_res = bake_res();
+        let up = dir.strip_prefix(&o.out).map_or(0, |p| p.components().count());
+        let prefix = "../".repeat(up);
+        for (si, (s, st)) in info.shaders.iter().zip(shader_tex.iter_mut()).enumerate() {
+            if is_hidden(s, st) {
+                continue;
+            }
+            let Some(cfg) = crate::skinspec::DetailConfig::of(&s.name_hash, &s.constants) else {
+                continue;
+            };
+            let Some(spec2_rel) = st.entries.iter().find_map(|e| {
+                if e["param_hash"] != crate::skinspec::SLOT_SPEC2 {
+                    return None;
+                }
+                if e["width"].as_u64().is_some_and(|w| w <= 8) && e["height"].as_u64().is_some_and(|h| h <= 8) {
+                    return None;
+                }
+                e["png"].as_str().map(str::to_string)
+            }) else {
+                continue;
+            };
+            // Run normal pass and control pass sequentially so >=4K working buffers never overlap.
+            if let Some(nrm_uri) = st.normal.clone() {
+                let nrm_rel = nrm_uri.strip_prefix(&prefix).unwrap_or(&nrm_uri);
+                if let Some(baked_nrm) = crate::skinspec::write_baked_detail_normal_png(
+                    &root,
+                    &o.out,
+                    nrm_rel,
+                    &spec2_rel,
+                    &cfg,
+                    cur_bake_res,
+                    o.force,
+                ) {
+                    st.normal = Some(format!("{prefix}{baked_nrm}"));
+                    skin_detail_baked[si].0 = true;
+                }
+            }
+            if let Some(base_uri) = st.base.clone() {
+                let base_rel = base_uri.strip_prefix(&prefix).unwrap_or(&base_uri);
+                if let Some(baked_base) = crate::skinspec::write_baked_detail_control_png(
+                    &root,
+                    &o.out,
+                    base_rel,
+                    &spec2_rel,
+                    &cfg,
+                    cur_bake_res,
+                    o.force,
+                ) {
+                    st.base = Some(format!("{prefix}{baked_base}"));
+                    skin_detail_baked[si].1 = true;
+                }
+            }
+        }
+    }
     // decorations, once the meshes and garment fabric are decoded: skin
     // tattoos/makeup bake into the head/body diffuse (upper body in UV1);
     // garment prints (shirt logos, patches) bake on top of the garment's
@@ -3597,12 +3686,20 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     }).collect();
     // Skin, head, eye, and tear-meniscus: decoded spec maps as glTF PBR channels.
     let mut mats = mats;
-    for (m, (s, st)) in mats.iter_mut().zip(info.shaders.iter().zip(shader_tex.iter())) {
+    for (si, (m, (s, st))) in mats.iter_mut().zip(info.shaders.iter().zip(shader_tex.iter())).enumerate() {
         if !is_hidden(s, st) {
             if crate::skinspec::is_skin_shader(&s.name_hash) {
                 let k = crate::skinspec::SkinConsts::of(&s.constants);
                 let tdir = o.out.join("textures").join("ttpf");
-                let detail = if o.png { crate::skinspec::detail_json(&s.name_hash, &s.constants, &game_root(a), &tdir, &|p| rel(&o.out, p)) } else { None };
+                let mut detail = if o.png { crate::skinspec::detail_json(&s.name_hash, &s.constants, &game_root(a), &tdir, &|p| rel(&o.out, p)) } else { None };
+                if let Some(d) = detail.as_mut() {
+                    let (baked_n, baked_c) = skin_detail_baked.get(si).copied().unwrap_or((false, false));
+                    if baked_n || baked_c {
+                        d["baked_normal"] = baked_n.into();
+                        d["baked_control"] = baked_c.into();
+                        d["baked"] = (baked_n && baked_c).into();
+                    }
+                }
                 let occ = (o.png && k.occlusion.is_some_and(|x| x > 0.0))
                     .then(|| st.entries.iter().find(|t| t["param_hash"] == crate::skinspec::SLOT_SPEC).and_then(|t| t["png"].as_str()))
                     .flatten()
@@ -3908,15 +4005,17 @@ fn bake_fabric(
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
         let res_tag = bake_res_suffix(bake_res);
+        let want_tile_nrm = fab.has_tile_normal() && !is_viewer_preview();
         let key = crate::meta7a::joaat(&format!(
-            "v8:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}{res_tag}",
+            "v9:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}{res_tag}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
             glass,
             cutout,
             hard_alpha,
-            has_stitches
+            has_stitches,
+            want_tile_nrm
         ));
         let p = tdir.join(format!("fabric_{preset:08x}_{key:08x}.png"));
         let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
@@ -3965,9 +4064,28 @@ fn bake_fabric(
             }
         }
         let mut main_sub: Option<usize> = None;
-        if o.force || !p.exists() || !p_mr.exists() {
+        let need_nrm = want_tile_nrm && !p_nrm.exists();
+        if o.force || !p.exists() || !p_mr.exists() || need_nrm {
             let (w, h) = shade.dimensions();
-            let Some(mut b) = crate::fabric::bake(w, h, shade.as_raw(), spec_arg, spec2_arg, &tris, &fab, &ids, false, true) else {
+            let base_nrm_img = want_tile_nrm
+                .then(|| st.normal.as_ref().and_then(|uri| image::open(dir.join(uri)).ok()).map(|im| im.to_rgba8()))
+                .flatten();
+            let base_nrm_arg = base_nrm_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+            let Some(mut b) = crate::fabric::bake_with_normal(
+                w,
+                h,
+                shade.as_raw(),
+                spec_arg,
+                spec2_arg,
+                base_nrm_arg,
+                &tris,
+                &fab,
+                &ids,
+                false,
+                true,
+                want_tile_nrm,
+                bake_res,
+            ) else {
                 // `bake_ped_tint` deferred writing the fallback PNG when `fab` loaded;
                 // write it now so the GLB never references a missing file if no UV1 tris exist.
                 let keep_alpha = rec["alpha_preserved"].as_bool().unwrap_or(false);
@@ -3998,28 +4116,32 @@ fn bake_fabric(
                 }
                 continue;
             };
+            drop(base_nrm_img);
+            let mut nrm_to_save: Option<(u32, u32, Vec<u8>)> = b.nrm_px.take().map(|px| (b.w, b.h, px));
             if let Some(atlas) = stitch_atlas.filter(|_| !st_tris.is_empty()) {
-                let mut nrm_buf: (u32, u32, Vec<u8>) = st
-                    .normal
-                    .as_ref()
-                    .and_then(|uri| image::open(dir.join(uri)).ok())
-                    .map(|im| {
-                        let rgba = im.to_rgba8();
-                        let (nw, nh) = rgba.dimensions();
-                        let raw = rgba.into_raw();
-                        if nw.max(nh) < b.w.max(b.h) {
-                            (b.w, b.h, resize_normal_rgba(&raw, nw, nh, b.w, b.h))
-                        } else {
-                            (nw, nh, raw)
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        let mut px = vec![0u8; (b.w as usize) * (b.h as usize) * 4];
-                        for chunk in px.chunks_exact_mut(4) {
-                            chunk.copy_from_slice(&[128, 128, 255, 255]);
-                        }
-                        (b.w, b.h, px)
-                    });
+                let mut nrm_buf: (u32, u32, Vec<u8>) = nrm_to_save.take().unwrap_or_else(|| {
+                    st.normal
+                        .as_ref()
+                        .and_then(|uri| image::open(dir.join(uri)).ok())
+                        .map(|im| {
+                            let rgba = im.to_rgba8();
+                            let (nw, nh) = rgba.dimensions();
+                            let raw = rgba.into_raw();
+                            if nw.max(nh) < b.w.max(b.h) {
+                                (b.w, b.h, resize_normal_rgba(&raw, nw, nh, b.w, b.h))
+                            } else {
+                                (nw, nh, raw)
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            let mut px = vec![0u8; (b.w as usize) * (b.h as usize) * 4];
+                            for chunk in px.chunks_exact_mut(4) {
+                                chunk.copy_from_slice(&[128, 128, 255, 255]);
+                            }
+                            (b.w, b.h, px)
+                        })
+                });
+                let had_tile_nrm = want_tile_nrm && fab.has_tile_normal();
                 let painted = crate::fabric::bake_stitches(
                     b.w,
                     b.h,
@@ -4030,9 +4152,12 @@ fn bake_fabric(
                     atlas,
                     &fab.stitches,
                 );
-                if painted > 0 {
-                    let _ = texture::save_png(&p_nrm, &nrm_buf.2, nrm_buf.0, nrm_buf.1);
+                if painted > 0 || had_tile_nrm {
+                    nrm_to_save = Some(nrm_buf);
                 }
+            }
+            if let Some((nw, nh, ref npx)) = nrm_to_save {
+                let _ = texture::save_png(&p_nrm, npx, nw, nh);
             }
             if texture::save_png(&p, &b.px, b.w, b.h).is_err() {
                 continue;
@@ -4059,7 +4184,7 @@ fn bake_fabric(
         rec["png"] = rel(&o.out, &p).into();
         rec["per_vertex"] = false.into();
         rec["preset"] = format!("{preset:08x}").into();
-        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light), and seam stitches (ped_stitches_d/ma/n on TEXCOORD_2 via stitchesblendamount + stitchtint[0..2]); metallicRoughnessTexture (G = roughness, B = metallic) = tilematerialmap.R * tileroughnessmultiplier (and tilemetallic, or tilematerialmap.B when tileflags/tilepresetflags bit 0x10000 is set), speculartex2.G pivoted Overlay, tint-mask roughness/metallic layers, and stitch metallic/roughness; normal = garment bumptex RNM-blended with ped_stitches_n on stitched seams; the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, the tile normal map, dirt and sheen".into();
+        rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light), and seam stitches (ped_stitches_d/ma/n on TEXCOORD_2 via stitchesblendamount + stitchtint[0..2]); metallicRoughnessTexture (G = roughness, B = metallic) = tilematerialmap.R * tileroughnessmultiplier (and tilemetallic, or tilematerialmap.B when tileflags/tilepresetflags bit 0x10000 is set), speculartex2.G pivoted Overlay, tint-mask roughness/metallic layers, and stitch metallic/roughness; normal = garment bumptex RNM-blended with mip-filtered tilenormalmap (detailnormalblendamount) and ped_stitches_n on stitched seams; the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, dirt and sheen".into();
         done.push(si);
     }
     if !done.is_empty() {
@@ -4736,6 +4861,28 @@ pub(crate) fn should_apply_part_skin(drawable_name: &str, shader_hash: &str, has
     drawable_name.to_ascii_lowercase().contains("_eyes") && crate::skinspec::is_eye_shader(shader_hash)
 }
 
+/// Resolve the best stored normal hash from a `part_skins` `(albedo, normal)` list:
+/// prefer an entry matching `alb`, then fall back to the first stored non-zero
+/// parent-state normal in `list` (when a child state overrides `Albedo` with `Normal = 0`).
+pub(crate) fn resolve_part_skin_normal(alb: u64, list: &[(u64, u64)], has_tex: impl Fn(u64) -> bool) -> u64 {
+    list.iter()
+        .find(|s| s.0 == alb && s.1 != 0 && has_tex(s.1))
+        .or_else(|| list.iter().find(|s| s.1 != 0 && has_tex(s.1)))
+        .map_or(0, |s| s.1)
+}
+
+/// True when a `ped_standard_head*` shader that already binds a stored
+/// `diffusetex` still lacks a stored `bumptex`, `speculartex`, or `speculartex2`.
+pub(crate) fn head_needs_spec_or_normal_fill(s: &crate::drawable::Shader, has_tex: impl Fn(&crate::drawable::TexRef) -> bool) -> bool {
+    if !crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str()) {
+        return false;
+    }
+    let has_slot = |slot: &str| s.textures.iter().any(|t| t.param_hash == slot && has_tex(t));
+    !has_slot("1e77bf4c")
+        || !has_slot(crate::skinspec::SLOT_SPEC)
+        || !has_slot(crate::skinspec::SLOT_SPEC2)
+}
+
 /// Ped heads bind no textures: add the face (albedo and normal map) chosen
 /// by `headskin` to their texture-less shaders, with the choice record for
 /// model.json. None when not a head.
@@ -4912,15 +5059,27 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             return None;
         }
         let can_apply_skin = |s: &crate::drawable::Shader| should_apply_part_skin(name, &s.name_hash, has_albedo(s));
-        if let (Some(&(alb, nrm)), true) = (list.iter().find(|s| set.get(s.0).is_some()), shaders.iter().any(can_apply_skin)) {
-            // Body items list their colour texture twice, the first time
-            // without a normal map: take the normal from the entry that has one.
-            let nrm = list.iter().find(|s| s.0 == alb && s.1 != 0 && set.get(s.1).is_some()).map_or(nrm, |s| s.1);
+        let needs_head_fill = |s: &crate::drawable::Shader| head_needs_spec_or_normal_fill(s, stored);
+        if let (Some(&(alb, _)), true) = (
+            list.iter().find(|s| set.get(s.0).is_some()),
+            shaders.iter().any(|s| can_apply_skin(s) || needs_head_fill(s)),
+        ) {
+            // Body/head child states may override `Albedo` with `Normal = 0`,
+            // inheriting their normal from a parent entry in `list` (or `headskin`).
+            let mut nrm = resolve_part_skin_normal(alb, list, |h| set.get(h).is_some());
+            if nrm == 0 && crate::headskin::is_head(name) {
+                nrm = crate::headskin::get(&game_root(a))
+                    .ok()
+                    .and_then(|t| t.choose(name, o.head_skin, |h| set.get(h).is_some()))
+                    .map(|c| c.skin.normal)
+                    .filter(|&h| h != 0 && set.get(h).is_some())
+                    .unwrap_or(0);
+            }
             // the spec maps of the item's material asset (`skinspec`), for
             // the slots the shader has whose bound texture is in no store
             let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
-            let put_spec = |s: &mut crate::drawable::Shader| {
-                let Some(sp) = spec else { return };
+            let put_spec = |s: &mut crate::drawable::Shader, sp_opt: Option<crate::skinspec::Spec>| {
+                let Some(sp) = sp_opt else { return };
                 let head_sh = crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str());
                 for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
                     let can_inject = if head_sh {
@@ -4948,7 +5107,37 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                             s.textures.push(tex("1e77bf4c", nrm));
                         }
                         s.textures.extend(extras(alb, nrm).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
-                        put_spec(&mut s);
+                        put_spec(&mut s, spec);
+                    } else if needs_head_fill(&s) {
+                        // Head drawables that already bind `diffusetex` directly may still omit
+                        // still need missing `bumptex`, `speculartex`, `speculartex2`, and face extras.
+                        let bound_alb = s
+                            .textures
+                            .iter()
+                            .find(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && stored(t))
+                            .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+                            .unwrap_or(alb);
+                        let bound_nrm = s
+                            .textures
+                            .iter()
+                            .find(|t| t.param_hash == "1e77bf4c" && stored(t))
+                            .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+                            .unwrap_or(nrm);
+                        if nrm != 0 && set.get(nrm).is_some() && !s.textures.iter().any(|t| t.param_hash == "1e77bf4c" && stored(t)) {
+                            s.textures.retain(|t| t.param_hash != "1e77bf4c");
+                            s.textures.push(tex("1e77bf4c", nrm));
+                        }
+                        let head_spec = crate::skinspec::get(&game_root(a))
+                            .ok()
+                            .and_then(|t| t.of_albedo(bound_alb))
+                            .or(spec);
+                        put_spec(&mut s, head_spec);
+                        for (k, h) in extras(bound_alb, bound_nrm) {
+                            let kh = format!("{k:08x}");
+                            if !s.textures.iter().any(|t| t.param_hash == kh) {
+                                s.textures.push(tex(&kh, h));
+                            }
+                        }
                     }
                     s
                 })
@@ -5097,8 +5286,69 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         }
         return None;
     }
-    if !crate::headskin::is_head(name) || shaders.iter().any(has_albedo) {
+    if !crate::headskin::is_head(name) {
         return None;
+    }
+    if shaders.iter().any(has_albedo) {
+        // Standalone head drawables that already bind `diffusetex` directly still
+        // need missing `bumptex`, `speculartex`, `speculartex2`, and face extras.
+        if !shaders.iter().any(|s| head_needs_spec_or_normal_fill(s, stored)) {
+            return None;
+        }
+        let fallback_nrm = crate::headskin::get(&game_root(a))
+            .ok()
+            .and_then(|t| t.choose(name, o.head_skin, |h| set.get(h).is_some()))
+            .map(|c| c.skin.normal)
+            .filter(|&h| h != 0 && set.get(h).is_some())
+            .unwrap_or(0);
+        let mut filled_alb = 0u64;
+        let mut filled_nrm = 0u64;
+        let sh = shaders
+            .iter()
+            .map(|s| {
+                let mut s = s.clone();
+                if head_needs_spec_or_normal_fill(&s, stored) {
+                    let bound_alb = s
+                        .textures
+                        .iter()
+                        .find(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && stored(t))
+                        .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+                        .unwrap_or(0);
+                    let mut bound_nrm = s
+                        .textures
+                        .iter()
+                        .find(|t| t.param_hash == "1e77bf4c" && stored(t))
+                        .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+                        .unwrap_or(0);
+                    if bound_nrm == 0 && fallback_nrm != 0 {
+                        s.textures.retain(|t| t.param_hash != "1e77bf4c");
+                        s.textures.push(tex("1e77bf4c", fallback_nrm));
+                        bound_nrm = fallback_nrm;
+                    }
+                    if bound_alb != 0 {
+                        if let Some(sp) = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(bound_alb)) {
+                            for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
+                                if h != 0 && set.get(h).is_some() && !s.textures.iter().any(|t| t.param_hash == slot && stored(t)) {
+                                    s.textures.retain(|t| t.param_hash != slot);
+                                    s.textures.push(tex(slot, h));
+                                }
+                            }
+                        }
+                        for (k, h) in extras(bound_alb, bound_nrm) {
+                            let kh = format!("{k:08x}");
+                            if !s.textures.iter().any(|t| t.param_hash == kh) {
+                                s.textures.push(tex(&kh, h));
+                            }
+                        }
+                    }
+                    filled_alb = bound_alb;
+                    filled_nrm = bound_nrm;
+                }
+                s
+            })
+            .collect();
+        let rec = serde_json::json!({"source": "bound head (spec/normal fill)", "group": "", "index": 0, "count": 1, "albedo": format!("{filled_alb:016x}"), "normal": format!("{filled_nrm:016x}"), "extra_textures": extras_json(filled_alb, filled_nrm)});
+        return Some((sh, rec));
     }
     let t = match crate::headskin::get(&game_root(a)) {
         Ok(t) => t,
@@ -8418,5 +8668,50 @@ mod dictionary_tests {
         assert_eq!(deco_bake_cache_key(0, &names, 0), legacy);
         let keys: std::collections::HashSet<u64> = BAKE_RES_PRESETS.iter().map(|&r| deco_bake_cache_key(0, &names, r)).collect();
         assert_eq!(keys.len(), BAKE_RES_PRESETS.len());
+    }
+
+    #[test]
+    fn part_skin_normal_falls_back_to_parent_and_bound_head_triggers_spec2_fill() {
+        // Child state overrides albedo (0x1111) with normal = 0; parent state supplies stored normal 0x2222.
+        let list = [(0x1111u64, 0u64), (0x9999u64, 0x2222u64)];
+        assert_eq!(resolve_part_skin_normal(0x1111, &list, |h| h == 0x2222), 0x2222);
+        // Exact child match wins over parent when both are stored.
+        let list_exact = [(0x1111u64, 0x3333u64), (0x9999u64, 0x2222u64)];
+        assert_eq!(resolve_part_skin_normal(0x1111, &list_exact, |h| matches!(h, 0x2222 | 0x3333)), 0x3333);
+        // Unstored child normal falls back to stored parent normal.
+        assert_eq!(resolve_part_skin_normal(0x1111, &list_exact, |h| h == 0x2222), 0x2222);
+
+        // Head shader binding diffusetex + bumptex + speculartex but missing speculartex2 must trigger fill.
+        let mk_tex = |ph: &str, h: &str| crate::drawable::TexRef { param: 0, param_hash: ph.into(), hash64: h.into(), hash32: String::new() };
+        let head_missing_spec2 = crate::drawable::Shader {
+            index: 0,
+            record_off: 0,
+            name_hash: "379efcef".into(),
+            flags: vec![0; 8],
+            param_hashes: vec![],
+            textures: vec![
+                mk_tex("c8e8c282", "0000000000000001"),
+                mk_tex("1e77bf4c", "0000000000000002"),
+                mk_tex("c6f46e79", "0000000000000003"),
+            ],
+            constants: vec![],
+        };
+        assert!(head_needs_spec_or_normal_fill(&head_missing_spec2, |_| true));
+        // Once speculartex2 is also stored, fill is no longer needed.
+        let mut head_complete = head_missing_spec2.clone();
+        head_complete.textures.push(mk_tex("739e3d0d", "0000000000000004"));
+        assert!(!head_needs_spec_or_normal_fill(&head_complete, |_| true));
+        // Non-head shaders never trigger head fill.
+        let mut body_shader = head_missing_spec2;
+        body_shader.name_hash = "210fbc6a".into();
+        assert!(!head_needs_spec_or_normal_fill(&body_shader, |_| true));
+
+        // Scoped viewer preview guard restores cleanly on drop.
+        assert!(!is_viewer_preview());
+        {
+            let _g = enter_viewer_preview();
+            assert!(is_viewer_preview());
+        }
+        assert!(!is_viewer_preview());
     }
 }

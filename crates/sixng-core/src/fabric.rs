@@ -11,8 +11,7 @@
 //! (each texel takes the tile at the mip level of its footprint, which
 //! gives the right mean colour where the weave is finer than a texel).
 //!
-//! Not applied: layer flags other than invert, the tile normal map, stitches,
-//! dirt and sheen.
+//! Not applied: layer flags other than invert, dirt and sheen.
 
 use crate::matlib::{self, Library};
 use std::collections::HashMap;
@@ -218,6 +217,81 @@ impl RgbaTex {
     }
 }
 
+/// Two-channel `RG` tiling tangent-space normal map with a wrapping mip chain
+/// (for `tilenormalmap`). Averaging 2×2 `RG` blocks naturally attenuates
+/// sub-pixel micro-weave toward `(128, 128)` (`(0, 0)` flat) when minified
+/// below Nyquist, while preserving sharp weave relief at high bake resolutions.
+pub struct NormalTex {
+    mips: Vec<(u32, u32, Vec<[u8; 2]>)>,
+}
+
+impl NormalTex {
+    fn from_rgba(w: u32, h: u32, px: &[u8]) -> NormalTex {
+        let mut base = Vec::with_capacity((w as usize) * (h as usize));
+        for p in px.chunks_exact(4).take((w as usize) * (h as usize)) {
+            base.push([p[0], p[1]]);
+        }
+        let mut mips = vec![(w, h, base)];
+        loop {
+            let (pw, ph, prev) = mips.last().unwrap();
+            if *pw <= 1 && *ph <= 1 {
+                break;
+            }
+            let (nw, nh) = ((*pw / 2).max(1), (*ph / 2).max(1));
+            let mut next = Vec::with_capacity((nw as usize) * (nh as usize));
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = [2u32; 2];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (x * 2 + dx).min(*pw - 1);
+                        let sy = (y * 2 + dy).min(*ph - 1);
+                        let p = prev[(sy * *pw + sx) as usize];
+                        sum[0] += p[0] as u32;
+                        sum[1] += p[1] as u32;
+                    }
+                    next.push([(sum[0] / 4) as u8, (sum[1] / 4) as u8]);
+                }
+            }
+            mips.push((nw, nh, next));
+        }
+        NormalTex { mips }
+    }
+
+    fn level(&self, l: usize, u: f32, v: f32) -> [f32; 2] {
+        let (w, h, px) = &self.mips[l];
+        let (wi, hi) = (*w as i64, *h as i64);
+        let x = u.rem_euclid(1.0) * (*w as f32) - 0.5;
+        let y = v.rem_euclid(1.0) * (*h as f32) - 0.5;
+        let (x0, y0) = (x.floor() as i64, y.floor() as i64);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |dx: i64, dy: i64| {
+            let p = px[((y0 + dy).rem_euclid(hi) * wi + (x0 + dx).rem_euclid(wi)) as usize];
+            [p[0] as f32, p[1] as f32]
+        };
+        let (c00, c10, c01, c11) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+        [0, 1].map(|ch| {
+            let v01 = ((c00[ch] * (1.0 - fx) + c10[ch] * fx) * (1.0 - fy)
+                + (c01[ch] * (1.0 - fx) + c11[ch] * fx) * fy)
+                / 255.0;
+            v01 * 2.0 - 1.0
+        })
+    }
+
+    /// Trilinear wrapping sample returning signed tangent XY in `[-1, 1]`.
+    fn sample(&self, u: f32, v: f32, foot: f32) -> [f32; 2] {
+        let base_dim = self.mips[0].0.max(self.mips[0].1) as f32;
+        let lod = (foot * base_dim).max(1.0).log2().min((self.mips.len() - 1) as f32);
+        let l = lod.floor() as usize;
+        let a = self.level(l, u, v);
+        if l + 1 >= self.mips.len() {
+            return a;
+        }
+        let b = self.level(l + 1, u, v);
+        let f = lod - l as f32;
+        [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+    }
+}
+
 struct PatternLayer {
     map: Arc<RgbaTex>,
     opacity: f32,
@@ -262,6 +336,8 @@ struct Sub {
     /// `tilematerialmap.B` (channel 2): tiling metallic map when bit `0x10000`
     /// of `tileflags | tilepresetflags` is set.
     tile_metal: Option<Arc<Tex>>,
+    /// `tilenormalmap`: 2-channel `RG` wrapping tangent-space detail normal map.
+    tile_normal: Option<Arc<NormalTex>>,
     /// The tile's material map alpha: how much of the glass shader's opacity
     /// the texel has (`ped_standard_muv_alpha` multiplies it by the
     /// speculartex alpha).
@@ -288,6 +364,8 @@ struct Sub {
     specular_fresnel: f32,
     /// `tilesheen` (`71c79bb7`): tile microfiber sheen intensity.
     tile_sheen: f32,
+    /// `detailnormalblendamount` (`545a21f2`, default `1.0`): `tilenormalmap` RNM blend weight.
+    detail_normal_blend: f32,
 }
 
 /// What a garment preset says about its eight sub-materials.
@@ -359,6 +437,24 @@ fn texture_rgba(game: &Path, hash: &str) -> Option<Arc<RgbaTex>> {
         let (rgba, w, hh) = crate::ttpf::decode_rgba(t, &data, 0).ok()?;
         let srgb = matches!(t.dxgi_format, 29 | 72 | 75 | 78 | 91 | 99);
         Some(Arc::new(RgbaTex::new(w, hh, rgba, srgb)))
+    })();
+    cache.lock().unwrap().insert(h, t.clone());
+    t
+}
+
+/// Two-channel `RG` store normal texture (`tilenormalmap`) with mip chain.
+fn texture_normal(game: &Path, hash: &str) -> Option<Arc<NormalTex>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Option<Arc<NormalTex>>>>> = OnceLock::new();
+    let h = u64::from_str_radix(hash, 16).ok().filter(|&h| h != 0)?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(t) = cache.lock().unwrap().get(&h) {
+        return t.clone();
+    }
+    let t = (|| {
+        let (store, t) = crate::ttpf::global(game).get(h)?;
+        let data = store.data(t).ok()?;
+        let (rgba, w, hh) = crate::ttpf::decode_rgba(t, &data, 0).ok()?;
+        (w > 0 && hh > 0).then(|| Arc::new(NormalTex::from_rgba(w, hh, &rgba)))
     })();
     cache.lock().unwrap().insert(h, t.clone());
     t
@@ -442,6 +538,7 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 tile: tile.as_ref().and_then(|t| texture(game, &t.material_map, 1)),
                 tile_rough: tile.as_ref().and_then(|t| texture(game, &t.material_map, 0)),
                 tile_metal: if ss.use_metal_map { tile.as_ref().and_then(|t| texture(game, &t.material_map, 2)) } else { None },
+                tile_normal: tile.as_ref().and_then(|t| texture_normal(game, &t.normal_map)),
                 cover: tile.as_ref().and_then(|t| texture(game, &t.material_map, 3)),
                 scale,
                 rot: sc(tile.as_ref().and_then(|t| t.rotation)),
@@ -456,6 +553,7 @@ pub fn fabric(game: &Path, preset: u32) -> Option<Arc<Fabric>> {
                 rough_blend: ss.roughness_blend,
                 specular_fresnel: ss.specular_fresnel,
                 tile_sheen: ss.tile_sheen,
+                detail_normal_blend: ss.detail_normal_blend,
             });
         }
         subs.iter().any(|s| s.stops.is_some()).then(|| {
@@ -533,6 +631,14 @@ impl Fabric {
     /// Tile microfiber sheen intensity (`tilesheen`) of sub-material `s`.
     pub fn tile_sheen(&self, s: usize) -> f32 {
         self.sub_or_first(s).map_or(0.0, |sub| sub.tile_sheen)
+    }
+
+    /// True when any active sub-material carries a `tilenormalmap` with non-zero
+    /// `detailnormalblendamount`.
+    pub fn has_tile_normal(&self) -> bool {
+        self.subs
+            .iter()
+            .any(|s| s.stops.is_some() && s.tile_normal.is_some() && s.detail_normal_blend > 1e-4)
     }
 
     fn sub_or_first(&self, s: usize) -> Option<&Sub> {
@@ -753,6 +859,9 @@ pub struct Baked {
     /// Optional glTF 2.0 `metallicRoughnessTexture` (RGBA8 linear: R = 255,
     /// G = roughness, B = metallic, A = 255), baked when `bake_mr` is true.
     pub mr_px: Option<Vec<u8>>,
+    /// Optional tangent-space normal map (RGBA8 DirectX green) with
+    /// `tilenormalmap` RNM-composited onto garment `bumptex` at `(w, h)`.
+    pub nrm_px: Option<Vec<u8>>,
     /// With `detail`: the sub-material whose weave is left to the shader.
     pub main: Option<usize>,
 }
@@ -1151,12 +1260,39 @@ pub fn bake_at_res(
     bake_mr: bool,
     target_res: u32,
 ) -> Option<Baked> {
+    bake_with_normal(sw, sh, shade, spec, spec2, None, tris, fab, ids, detail, bake_mr, false, target_res)
+}
+
+/// Like [`bake_at_res`], optionally also compositing each sub-material's
+/// mip-filtered `tilenormalmap` (rotated into UV0 tangent space and weighted by
+/// `detailnormalblendamount`) onto `base_normal` (garment `bumptex`, upscaled
+/// via `resize_normal_rgba` when smaller, or flat `[128, 128, 255, 255]` when
+/// `None`) via Reoriented Normal Mapping (`peddeco::blend_normal_rnm`).
+#[allow(clippy::too_many_arguments)]
+pub fn bake_with_normal(
+    sw: u32,
+    sh: u32,
+    shade: &[u8],
+    spec: Option<(u32, u32, &[u8])>,
+    spec2: Option<(u32, u32, &[u8])>,
+    base_normal: Option<(u32, u32, &[u8])>,
+    tris: &[Tri],
+    fab: &Fabric,
+    ids: &dyn Fn(u32, u32) -> Option<Vec<u8>>,
+    detail: bool,
+    bake_mr: bool,
+    bake_normal: bool,
+    target_res: u32,
+) -> Option<Baked> {
     const FLAG_OWN: u8 = 1 << 0;
     const FLAG_CLEAR: u8 = 1 << 1;
     const FLAG_CUT: u8 = 1 << 2;
+    const FLAG_UV1_FLIP: u8 = 1 << 3;
 
     let spec = spec.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
     let spec2 = spec2.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
+    let base_normal = base_normal.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
+    let want_nrm = bake_normal && fab.has_tile_normal();
     let (bw, bh) = match spec {
         Some((w, h, _)) => (w, h),
         None => {
@@ -1180,8 +1316,11 @@ pub fn bake_at_res(
     let mut uv = vec![[0f32; 2]; n];
     let mut foot = vec![0f32; n];
     let mut sub = vec![255u8; n];
-    // packed per-texel flags: bit 0 = own (`per_vertex`), bit 1 = clear (alpha), bit 2 = cut (cutout)
+    // packed per-texel flags: bit 0 = own (`per_vertex`), bit 1 = clear (alpha),
+    // bit 2 = cut (cutout), bit 3 = mirrored UV1->UV0 Jacobian (`det < 0`)
     let mut flags = vec![0u8; n];
+    // compact 1 byte/px quantized UV1->UV0 tangent rotation angle (`0..255` -> `0..2pi`)
+    let mut rot_byte = if want_nrm { vec![0u8; n] } else { Vec::new() };
     let any_hard = tris.iter().any(|t| t.cutout && t.hard_alpha > 0.0);
     let mut hard = if any_hard { vec![0f32; n] } else { Vec::new() };
     let multi_tri = tris.len() > 16;
@@ -1203,9 +1342,6 @@ pub fn bake_at_res(
             continue;
         }
         let s = t.sub & 7;
-        let tflag = (u8::from(t.per_vertex) * FLAG_OWN)
-            | (u8::from(t.glass) * FLAG_CLEAR)
-            | (u8::from(t.cutout) * FLAG_CUT);
         // how far the tiling UV moves per texel, along x and along y
         let d = |k: usize| {
             let (a, b) = (t.uv1[1][k] - t.uv1[0][k], t.uv1[2][k] - t.uv1[0][k]);
@@ -1213,6 +1349,18 @@ pub fn bake_at_res(
         };
         let (du, dv) = (d(0), d(1));
         let f = (du[0] * du[0] + dv[0] * dv[0]).sqrt().max((du[1] * du[1] + dv[1] * dv[1]).sqrt());
+        let uv1_det = du[0] * dv[1] - du[1] * dv[0];
+        let uv1_flip = want_nrm && uv1_det < 0.0;
+        let tri_rot_byte = if want_nrm {
+            let phi = du[1].atan2(du[0]).rem_euclid(std::f32::consts::TAU);
+            ((phi / std::f32::consts::TAU) * 256.0).round() as u32 as u8
+        } else {
+            0
+        };
+        let tflag = (u8::from(t.per_vertex) * FLAG_OWN)
+            | (u8::from(t.glass) * FLAG_CLEAR)
+            | (u8::from(t.cutout) * FLAG_CUT)
+            | (u8::from(uv1_flip) * FLAG_UV1_FLIP);
         let (x0, x1) = (p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor() as i64, p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil() as i64);
         let (y0, y1) = (p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor() as i64, p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil() as i64);
         if (x1 - x0) > 4 * w as i64 || (y1 - y0) > 4 * h as i64 {
@@ -1233,6 +1381,9 @@ pub fn bake_at_res(
                 foot[k] = f;
                 sub[k] = s;
                 flags[k] = tflag;
+                if want_nrm {
+                    rot_byte[k] = tri_rot_byte;
+                }
                 if any_hard {
                     hard[k] = t.hard_alpha;
                 }
@@ -1277,6 +1428,9 @@ pub fn bake_at_res(
                     foot[j] = foot[k];
                     sub[j] = sub[k];
                     flags[j] = flags[k];
+                    if want_nrm {
+                        rot_byte[j] = rot_byte[k];
+                    }
                     if any_hard {
                         hard[j] = hard[k];
                     }
@@ -1386,7 +1540,76 @@ pub fn bake_at_res(
         });
         mr
     });
-    Some(Baked { w, h, px, mr_px, main })
+    let nrm_px = want_nrm.then(|| {
+        let mut nrm = match base_normal {
+            Some((bnw, bnh, bnpx)) => {
+                if (bnw, bnh) != (w, h) {
+                    crate::export::resize_normal_rgba(bnpx, bnw, bnh, w, h)
+                } else {
+                    bnpx[..(n * 4)].to_vec()
+                }
+            }
+            None => {
+                let mut flat = vec![0u8; n * 4];
+                for chunk in flat.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&[128, 128, 255, 255]);
+                }
+                flat
+            }
+        };
+        let rot_lut: [(f32, f32); 256] = std::array::from_fn(|i| {
+            let a = (i as f32 / 256.0) * std::f32::consts::TAU;
+            a.sin_cos()
+        });
+        nrm.par_chunks_exact_mut(4 * w as usize).enumerate().for_each(|(y, row)| {
+            for x in 0..w as usize {
+                let k = y * w as usize + x;
+                if sub[k] == 255 {
+                    continue;
+                }
+                let s = sub_at(k);
+                let Some(sr) = fab.sub_or_first(s) else { continue };
+                let Some(ntex) = sr.tile_normal.as_deref() else { continue };
+                let blend = sr.detail_normal_blend;
+                if blend <= 1e-4 {
+                    continue;
+                }
+                let (sn, cs) = sr.rot;
+                let u1 = uv[k][0] * sr.scale;
+                let v1 = uv[k][1] * sr.scale;
+                let tu = u1 * cs - v1 * sn;
+                let tv = u1 * sn + v1 * cs;
+                let [tn_x, tn_y] = ntex.sample(tu, tv, foot[k] * sr.scale.abs());
+                if tn_x.abs() <= 1e-4 && tn_y.abs() <= 1e-4 {
+                    continue;
+                }
+                // Transform tile tangent normal from tile space -> UV1 -> UV0 via J^T.
+                let sgn = if sr.scale < 0.0 { -1.0 } else { 1.0 };
+                let nx1 = (cs * tn_x + sn * tn_y) * sgn;
+                let ny1 = (-sn * tn_x + cs * tn_y) * sgn;
+                let (s_uv, c_uv) = rot_lut[rot_byte[k] as usize];
+                let (mut nx0, mut ny0) = if (flags[k] & FLAG_UV1_FLIP) != 0 {
+                    (c_uv * nx1 + s_uv * ny1, s_uv * nx1 - c_uv * ny1)
+                } else {
+                    (c_uv * nx1 - s_uv * ny1, s_uv * nx1 + c_uv * ny1)
+                };
+                let w_rnm = if blend > 1.0 {
+                    nx0 *= blend;
+                    ny0 *= blend;
+                    1.0
+                } else {
+                    blend
+                };
+                let o = x * 4;
+                let out = crate::peddeco::blend_normal_rnm([row[o], row[o + 1], row[o + 2]], nx0, ny0, 1.0, w_rnm, false);
+                row[o] = out[0];
+                row[o + 1] = out[1];
+                row[o + 2] = out[2];
+            }
+        });
+        nrm
+    });
+    Some(Baked { w, h, px, mr_px, nrm_px, main })
 }
 
 /// Decoded shared `ped_standard_muv` seam-stitch atlas (`2048 × 128` RGBA8)
@@ -2444,5 +2667,71 @@ mod tests {
         let rot90 = (1.0f32, 0.0f32);
         let t = transform_tile_uv([0.5, 0.25], 10.0, rot90);
         assert!((t[0] - -2.5).abs() < 1e-5 && (t[1] - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bake_with_normal_rotates_tilenormalmap_and_attenuates_high_frequency_weave() {
+        // 4x4 tilenormalmap tilted purely +X (R=192 -> +0.506, G=128 -> ~0).
+        let nrm_tile = Arc::new(NormalTex::from_rgba(4, 4, &[192, 128, 255, 255].repeat(16)));
+        // Checkerboard high-frequency +X/-X weave tile that averages to flat (128, 128) at coarse mips.
+        let mut checker_px = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let r = if (x + y) % 2 == 0 { 224 } else { 32 };
+                checker_px.extend_from_slice(&[r, 128, 255, 255]);
+            }
+        }
+        let checker_tile = Arc::new(NormalTex::from_rgba(4, 4, &checker_px));
+
+        let mk_fab = |nt: Arc<NormalTex>, scale: f32, rot: (f32, f32), blend: f32| Fabric {
+            subs: vec![Sub {
+                stops: Some([[0.2; 3], [0.5; 3], [0.8; 3]]),
+                alpha: 1.0,
+                tile_normal: Some(nt),
+                scale,
+                rot,
+                detail_normal_blend: blend,
+                ..Default::default()
+            }],
+            albedo_var: 0.0,
+            curv_pivot_lin: 0.214,
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        let shade = [128u8, 128, 128, 255].repeat(8 * 8);
+        let flat_nrm = [128u8, 128, 255, 255].repeat(8 * 8);
+
+        // Case 1: identity UV1 == UV0, 90-deg CCW tile rotation (sin=1, cos=0).
+        // +u_tile points along -y in UV0, so +X tile normal rotates to -Y (G < 128, R ~= 128).
+        let tris_id = vec![
+            Tri { uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], uv1: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], sub: 0, mixed_sub: false, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 },
+            Tri { uv0: [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv1: [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], sub: 0, mixed_sub: false, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 },
+        ];
+        let fab_rot = mk_fab(Arc::clone(&nrm_tile), 1.0, (1.0, 0.0), 1.0);
+        let b1 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_id, &fab_rot, &|_, _| None, false, false, true, 8).unwrap();
+        let n1 = b1.nrm_px.as_ref().expect("should bake tile normal");
+        let mid = (4 * 8 + 4) * 4;
+        assert!((n1[mid] as i32 - 128).abs() <= 4, "90-deg rotated R should stay ~128, got {}", n1[mid]);
+        assert!(n1[mid + 1] < 90, "90-deg rotated +X tile normal should tilt -Y (G < 90), got {}", n1[mid + 1]);
+
+        // Case 2: mirrored UV1 (u1 = 1 - u0, v1 = v0), rot=0 -> +X tile normal flips to -X (R < 90).
+        let tris_mir = vec![
+            Tri { uv0: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], uv1: [[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]], sub: 0, mixed_sub: false, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 },
+            Tri { uv0: [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv1: [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], sub: 0, mixed_sub: false, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 },
+        ];
+        let fab_id = mk_fab(Arc::clone(&nrm_tile), 1.0, (0.0, 1.0), 1.0);
+        let b2 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_mir, &fab_id, &|_, _| None, false, false, true, 8).unwrap();
+        let n2 = b2.nrm_px.as_ref().unwrap();
+        assert!(n2[mid] < 90, "mirrored UV1 +X tile normal should flip to -X (R < 90), got {}", n2[mid]);
+        assert!((n2[mid + 1] as i32 - 128).abs() <= 4, "mirrored UV1 G should stay ~128, got {}", n2[mid + 1]);
+
+        // Case 3: high-frequency checkerboard weave at scale=16 on 8x8 canvas (foot*scale*4 = 8 -> coarse mip)
+        // smoothly attenuates to flat ~128 instead of aliasing into +/-96 sparkles.
+        let fab_hf = mk_fab(checker_tile, 16.0, (0.0, 1.0), 1.0);
+        let b3 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_id, &fab_hf, &|_, _| None, false, false, true, 8).unwrap();
+        let n3 = b3.nrm_px.as_ref().unwrap();
+        let max_dev = n3.chunks_exact(4).map(|p| (p[0] as i32 - 128).abs()).max().unwrap();
+        assert!(max_dev <= 4, "high-frequency weave should mip-attenuate near 128, max_dev={max_dev}");
     }
 }

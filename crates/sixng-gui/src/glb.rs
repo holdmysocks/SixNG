@@ -1819,19 +1819,38 @@ fn load_materials_and_images(
         let skin_detail = (skin && skin_spec.is_some()).then(|| {
             let d = &ex["skin_spec"]["detail"];
             let f2 = |v: &serde_json::Value, z: f32| [v[0].as_f64().map_or(z, |x| x as f32), v[1].as_f64().map_or(z, |x| x as f32)];
-            let spec2 = tex_list
-                .iter()
-                .find(|t| t["param_hash"] == "739e3d0d" && t["png"].is_string() && tiny_png(t).is_none())
-                .and_then(|t| t["png"].as_str())
-                .and_then(|p| add_img(out_root.join(p), false, false, &mut images));
-            let normal = d["normal_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, true, &mut images));
-            let control = d["control_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, false, &mut images));
+            let baked_all = d["baked"].as_bool().unwrap_or(false);
+            let baked_normal = baked_all || d["baked_normal"].as_bool().unwrap_or(false);
+            let baked_control = baked_all || d["baked_control"].as_bool().unwrap_or(false);
+            let both_baked = baked_normal && baked_control;
+            let spec2 = (!both_baked)
+                .then(|| {
+                    tex_list
+                        .iter()
+                        .find(|t| t["param_hash"] == "739e3d0d" && t["png"].is_string() && tiny_png(t).is_none())
+                        .and_then(|t| t["png"].as_str())
+                        .and_then(|p| add_img(out_root.join(p), false, false, &mut images))
+                })
+                .flatten();
+            let normal = (!both_baked)
+                .then(|| d["normal_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, true, &mut images)))
+                .flatten();
+            let control = (!both_baked)
+                .then(|| d["control_sheet"].as_str().and_then(|p| add_img(out_root.join(p), false, false, &mut images)))
+                .flatten();
+            let mut strength = f2(&d["strength"], 0.0);
+            if baked_control {
+                strength[0] = 0.0;
+            }
+            if baked_normal {
+                strength[1] = 0.0;
+            }
             SkinDetail {
                 spec2,
                 normal,
                 control,
                 uv_scale: f2(&d["uv_scale"], 1.0),
-                strength: f2(&d["strength"], 0.0),
+                strength,
                 occlusion: ex["skin_spec"]["occlusion"]["strength"].as_f64().unwrap_or(0.0) as f32,
                 translucency: ex["skin_spec"]["translucency"]["png"].is_string().then(|| ex["skin_spec"]["translucency"]["bias"].as_f64().unwrap_or(0.0) as f32),
             }
@@ -3565,6 +3584,102 @@ mod slot_status_tests {
 
         // Mat 2: unbaked `ped_standard_muv` raw `c6f46e79` stays unverified
         assert!(!m.materials[2].verified_rg_pbr);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_suppresses_live_skin_detail_when_baked_while_keeping_occ_and_sss() {
+        let dir = std::env::temp_dir().join(format!("sixng_glb_skindet_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let px = [128u8, 128, 255, 255].repeat(16 * 16);
+        for name in ["spec.png", "spec2.png", "n_sheet.png", "c_sheet.png", "sss.png"] {
+            sixng_core::texture::save_png(&dir.join(name), &px, 16, 16).unwrap();
+        }
+        let mk_skin_mat = |name: &str, detail_extra: serde_json::Value| {
+            let mut detail = serde_json::json!({
+                "normal_sheet": "n_sheet.png",
+                "control_sheet": "c_sheet.png",
+                "uv_scale": [24.0, 24.0],
+                "strength": [0.6, 0.8]
+            });
+            if let Some(obj) = detail_extra.as_object() {
+                for (k, v) in obj {
+                    detail[k] = v.clone();
+                }
+            }
+            sixng_core::gltf::Material {
+                name: name.into(),
+                base_color_uri: None,
+                normal_uri: None,
+                gltf: serde_json::json!({}),
+                extras: serde_json::json!({
+                    "shader_name": "ped_standard_head",
+                    "shader_name_hash": "379efcef",
+                    "textures": [
+                        {"param_hash": "c6f46e79", "png": "spec.png", "width": 16, "height": 16, "status": "ok"},
+                        {"param_hash": "739e3d0d", "png": "spec2.png", "width": 16, "height": 16, "status": "ok"}
+                    ],
+                    "skin_spec": {
+                        "fresnel": -0.3,
+                        "occlusion": {"strength": 0.5},
+                        "translucency": {"png": "sss.png", "bias": 0.1},
+                        "detail": detail
+                    }
+                }),
+            }
+        };
+        let make_prim = |name: &str, mat: usize| sixng_core::gltf::TriPrim {
+            name: name.into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+            tangents: None,
+            uvs: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: Some(mat),
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let mats = vec![
+            mk_skin_mat("unbaked", serde_json::json!({})),
+            mk_skin_mat("both_baked", serde_json::json!({"baked_normal": true, "baked_control": true, "baked": true})),
+            mk_skin_mat("normal_only", serde_json::json!({"baked_normal": true, "baked_control": false})),
+        ];
+        let groups = vec![sixng_core::gltf::NodeGroup {
+            name: "g".into(),
+            prims: vec![make_prim("p0", 0), make_prim("p1", 1), make_prim("p2", 2)],
+        }];
+        let bytes = sixng_core::gltf::mesh_glb_with("skindet_test", &groups, &mats, &[], serde_json::json!({}), &Default::default());
+        let glb_path = dir.join("model.glb");
+        std::fs::write(&glb_path, &bytes).unwrap();
+        let m = load(&glb_path, &dir).unwrap();
+
+        // Mat 0 (unbaked): binds live sheets + full strengths
+        let d0 = m.materials[0].skin_detail.expect("unbaked skin_detail");
+        assert!(d0.spec2.is_some() && d0.normal.is_some() && d0.control.is_some());
+        assert_eq!(d0.strength, [0.6, 0.8]);
+        assert_eq!(d0.occlusion, 0.5);
+        assert_eq!(d0.translucency, Some(0.1));
+
+        // Mat 1 (both baked): drops sheets (clearing GPU skin_det_on bit 0x40) while keeping occ & SSS
+        let d1 = m.materials[1].skin_detail.expect("baked skin_detail preserves occ/sss");
+        assert!(d1.spec2.is_none() && d1.normal.is_none() && d1.control.is_none());
+        assert_eq!(d1.strength, [0.0, 0.0]);
+        assert_eq!(d1.occlusion, 0.5);
+        assert_eq!(d1.translucency, Some(0.1));
+
+        // Mat 2 (normal-only baked): zeroes normal strength while keeping live control strength
+        let d2 = m.materials[2].skin_detail.expect("normal-only skin_detail");
+        assert!(d2.normal.is_some() && d2.control.is_some());
+        assert_eq!(d2.strength, [0.6, 0.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
