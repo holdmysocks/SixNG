@@ -1363,6 +1363,7 @@ fn link_textures(
             let mut st = ShaderTextures::default();
             let mut srgb_fallback: Option<Option<String>> = None; // first sRGB slot only
             let mut srgb_alpha = None;
+            let mut lyr0_srgb: Option<(String, Option<[u8; 2]>)> = None; // sRGB lyr0diffusetex (346394ea)
             let mut normal_fallback = None;
             for t in &s.textures {
                 let h0 = u64::from_str_radix(&t.hash64, 16).unwrap_or(0);
@@ -1593,9 +1594,14 @@ fn link_textures(
                                     st.base_alpha = stt.alpha_range;
                                 }
                                 "normal" if st.normal.is_none() => st.normal = Some(u),
-                                "colour (sRGB)" if first_srgb => {
-                                    srgb_fallback = Some(Some(u));
-                                    srgb_alpha = stt.alpha_range;
+                                "colour (sRGB)" => {
+                                    if t.param_hash == LAYER_DETAIL[0] && lyr0_srgb.is_none() && tx.width >= 32 && tx.height >= 32 {
+                                        lyr0_srgb = Some((u.clone(), stt.alpha_range));
+                                    }
+                                    if first_srgb {
+                                        srgb_fallback = Some(Some(u));
+                                        srgb_alpha = stt.alpha_range;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1660,9 +1666,22 @@ fn link_textures(
             // (done once every material is read, below: the same texture
             // may sit in the layer slot of another material only)
             if st.base.is_none() {
-                st.base = srgb_fallback.flatten();
-                if st.base.is_some() {
-                    st.base_alpha = srgb_alpha;
+                if let Some((u, alpha)) = lyr0_srgb {
+                    st.base = Some(u);
+                    st.base_alpha = alpha;
+                    // Respect `lyr0uvset` (`3f4b6d62`, 1-based) when layer 0 is laid out in UV1/UV2.
+                    if let Some(uv) = s.constants.iter().find(|c| c.hash == "3f4b6d62").and_then(|c| c.components()).and_then(|v| v.first().copied()) {
+                        if (uv - 2.0).abs() < 0.5 {
+                            st.base_uv = 1;
+                        } else if (uv - 3.0).abs() < 0.5 {
+                            st.base_uv = 2;
+                        }
+                    }
+                } else {
+                    st.base = srgb_fallback.flatten();
+                    if st.base.is_some() {
+                        st.base_alpha = srgb_alpha;
+                    }
                 }
             }
             // An LED strip lights where its colour map's alpha says, not

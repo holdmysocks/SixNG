@@ -2123,15 +2123,24 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     }
 
     var base = M.base;
+    // Two-layer world shaders (`is_ml2`) carry per-layer UV set selectors in `M.glass[3].xy`.
+    let ml2_uv0 = pick_uv3(M.glass[3].x, i.uv0, i.uv1, i.uv23.xy);
+    let ml2_dx0 = pick_uv3(M.glass[3].x, uv0_dx, uv1_dx, uv2_dx);
+    let ml2_dy0 = pick_uv3(M.glass[3].x, uv0_dy, uv1_dy, uv2_dy);
     // clothing with a fabric detail tile: the base texture's alpha marks the
     // texels of the sub-material the tile belongs to
     var weave_w = 0.0;
     if (!is_ml4 && (has & 1u) != 0u) {
         // an upper body with its decorations is laid out in its second UV
         // set (both arms apart; UV0 is mirrored); bit 6 picks the fourth
-        let base_uv = select(select(uv_surf, i.uv23.zw, (has & 64u) != 0u), i.uv1, (has & 128u) != 0u);
-        let base_dx = select(select(uv0_dx, uv3_dx, (has & 64u) != 0u), uv1_dx, (has & 128u) != 0u);
-        let base_dy = select(select(uv0_dy, uv3_dy, (has & 64u) != 0u), uv1_dy, (has & 128u) != 0u);
+        var base_uv = select(select(uv_surf, i.uv23.zw, (has & 64u) != 0u), i.uv1, (has & 128u) != 0u);
+        var base_dx = select(select(uv0_dx, uv3_dx, (has & 64u) != 0u), uv1_dx, (has & 128u) != 0u);
+        var base_dy = select(select(uv0_dy, uv3_dy, (has & 64u) != 0u), uv1_dy, (has & 128u) != 0u);
+        if (is_ml2) {
+            base_uv = ml2_uv0;
+            base_dx = ml2_dx0;
+            base_dy = ml2_dy0;
+        }
         var bt = textureSampleGrad(t_base, samp, base_uv, base_dx, base_dy);
         // tint mask (animal coats): only the green channel (shading) is a picture
         if ((M.flags.w & 512u) != 0u) { bt = vec4(vec3(bt.g), 1.0); }
@@ -2242,8 +2251,11 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     // the low and the high of its surface
     var mat_blend = vec2(0.5);
     var sss_t = 0.0;
+    let pk_uv = select(uv_surf, ml2_uv0, is_ml2);
+    let pk_dx = select(uv0_dx, ml2_dx0, is_ml2);
+    let pk_dy = select(uv0_dy, ml2_dy0, is_ml2);
     if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 8192u) != 0u) {
-        let mm = textureSampleGrad(t_pk, samp, uv_surf, uv0_dx, uv0_dy);
+        let mm = textureSampleGrad(t_pk, samp, pk_uv, pk_dx, pk_dy);
         if ((M.flags.w & 1024u) != 0u) {
             // vehicle / weapon parts material map (`lyr0materialatex`): RG blends per-part
             // metallic/roughness bounds, B is occlusion on direct and ambient light
@@ -2259,7 +2271,7 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
     } else if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 4u) != 0u) {
         // verified RG metallic/roughness map (`standard` `speculartex`, 2-layer `lyr0materialatex`):
         // R = metallic, G = roughness; B/A are unread by the game's world shaders
-        let p = textureSampleGrad(t_pk, samp, uv_surf, uv0_dx, uv0_dy);
+        let p = textureSampleGrad(t_pk, samp, pk_uv, pk_dx, pk_dy);
         metal = p.r;
         rough = clamp(p.g, 0.04, 1.0);
     } else if (!is_ml4 && (has & 4u) != 0u && (M.flags.w & 32u) != 0u) {
@@ -2285,11 +2297,15 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         rough = clamp(rough, 0.04, 1.0);
     }
     var albedo = base.rgb;
-    // Two-layer world shaders (`standard_2lyr`, `prop_2lyr_batch`, tile.w == 3):
-    // blends layer 0 (UV0) and layer 1 (UV1) by _COLOR1.r + controltexturetex,
-    // normal blend by max(0, w - _COLOR1.g), then dirtdiffusetex overlay by alpha * _COLOR0.a.
+    // Two-layer world shaders (`standard_2lyr*`, `prop_2lyr_batch`, tile.w == 3):
+    // blends layer 0 (UV from `M.glass[3].x`) and layer 1 (UV from `M.glass[3].y`)
+    // by _COLOR1.r + controltexturetex, normal blend by max(0, w - _COLOR1.g),
+    // then dirtdiffusetex overlay by alpha * _COLOR0.a.
     if (is_ml2) {
         let pm = u32(M.glass[2].w + 0.5);
+        let ml2_uv1 = pick_uv3(M.glass[3].y, i.uv0, i.uv1, i.uv23.xy);
+        let ml2_dx1 = pick_uv3(M.glass[3].y, uv0_dx, uv1_dx, uv2_dx);
+        let ml2_dy1 = pick_uv3(M.glass[3].y, uv0_dy, uv1_dy, uv2_dy);
         var h = 0.0;
         if ((pm & 8u) != 0u) {
             let m_uv = select(i.uv0, i.uv1, M.glass[2].y >= 0.5);
@@ -2304,21 +2320,22 @@ fn mesh_colour(i: VOut, ff: bool) -> vec4<f32> {
         let s_w = clamp(t_w / max(0.01, t_w + k_w * (1.0 - t_w)), 0.0, 1.0);
         var w = clamp(s_w * M.glass[0].y + M.glass[0].z, 0.0, 1.0);
         if ((pm & 1u) != 0u) {
-            let l1 = textureSampleGrad(t_em, samp, i.uv1, uv1_dx, uv1_dy);
+            let l1 = textureSampleGrad(t_em, samp, ml2_uv1, ml2_dx1, ml2_dy1);
             if (M.glass[0].w > 0.5) { w = w * l1.a; }
             albedo = mix(albedo, l1.rgb * M.base.rgb, w);
+            base.a = mix(base.a, l1.a * M.base.a, w);
         }
         if ((pm & 4u) != 0u) {
-            let ma1 = textureSampleGrad(t_wear, samp, i.uv1, uv1_dx, uv1_dy);
+            let ma1 = textureSampleGrad(t_wear, samp, ml2_uv1, ml2_dx1, ml2_dy1);
             metal = mix(metal, ma1.r, w);
             rough = clamp(mix(rough, ma1.g, w), 0.04, 1.0);
         }
         if (tl > 0.1) {
             var tn0 = vec3(0.0, 0.0, 1.0);
-            if ((has & 2u) != 0u) { tn0 = unpack_nrm_xy(textureSampleGrad(t_nrm, samp, i.uv0, uv0_dx, uv0_dy).rg); }
+            if ((has & 2u) != 0u) { tn0 = unpack_nrm_xy(textureSampleGrad(t_nrm, samp, ml2_uv0, ml2_dx0, ml2_dy0).rg); }
             var tn = tn0;
             if ((pm & 2u) != 0u) {
-                let tn1 = unpack_nrm_xy(textureSampleGrad(t_tile, samp, i.uv1, uv1_dx, uv1_dy).rg);
+                let tn1 = unpack_nrm_xy(textureSampleGrad(t_tile, samp, ml2_uv1, ml2_dx1, ml2_dy1).rg);
                 tn = normalize(mix(tn0, tn1, max(0.0, w - col1.g)));
             }
             if ((has & 2u) != 0u || (pm & 2u) != 0u) {
