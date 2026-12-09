@@ -1417,7 +1417,7 @@ fn parse_four_layer_params(
 /// - `[0]`: `[blendsoftness (def 1), blendintensity (def 1), blendoffset (def 0), layer2_alpha (0/1)]`
 /// - `[1]`: `mask_weights` (`[r, g, b, a]` from `59eb15c5`, zeros when no control mask)
 /// - `[2]`: `[mask_invert (0/1), mask_uv (0=UV0, 1=UV1), dirt_uv (def 2), present_mask_f32]`
-/// - `[3]`: `[0, 0, 0, 0]`
+/// - `[3]`: `[lyr0_uv (0=UV0, 1=UV1, 2=UV2, def 0), lyr1_uv (0=UV0, 1=UV1, 2=UV2, def 1), 0, 0]`
 fn parse_two_layer_params(
     ex: &Value,
     sibling_params: Option<&serde_json::Map<String, Value>>,
@@ -1465,11 +1465,19 @@ fn parse_two_layer_params(
         Some(v) if (v - 1.0).abs() < 0.5 => 0.0,
         _ => 1.0,
     };
+    let layer_uv = |keys: &[&str], default: f32| match get(keys).and_then(json_f32) {
+        Some(v) if (v - 1.0).abs() < 0.5 => 0.0,
+        Some(v) if (v - 2.0).abs() < 0.5 => 1.0,
+        Some(v) if (v - 3.0).abs() < 0.5 => 2.0,
+        _ => default,
+    };
+    let lyr0_uv = layer_uv(&["lyr0uvset", "3f4b6d62"], 0.0);
+    let lyr1_uv = layer_uv(&["lyr1uvset", "7346b832"], 1.0);
     [
         [softness, intensity, offset, layer2_alpha],
         mask_weights,
         [mask_invert, mask_uv, 2.0, present_mask as f32],
-        [0.0; 4],
+        [lyr0_uv, lyr1_uv, 0.0, 0.0],
     ]
 }
 
@@ -1943,7 +1951,10 @@ fn load_materials_and_images(
         let mut multilayer = None;
         if !opts.base_only && !skin && !parts && emissive.is_none() && (is_four_layer || is_two_layer) {
             let need_sibling = (is_four_layer && ex["multilayer"]["params"].is_null())
-                || (is_two_layer && ex["multilayer"]["blend"]["params"].is_null());
+                || (is_two_layer
+                    && (ex["multilayer"]["blend"]["params"].is_null()
+                        || (ex["multilayer"]["blend"]["params"]["lyr0uvset"].is_null()
+                            && ex["multilayer"]["blend"]["params"]["3f4b6d62"].is_null())));
             let sib_params = if need_sibling {
                 let sj = sibling_json.get_or_insert_with(|| {
                     std::fs::read(dir.join("model.json"))
@@ -2003,11 +2014,14 @@ fn load_materials_and_images(
                     });
                 }
             } else if is_two_layer {
-                if base.is_none() {
-                    base = load_slot(None, "346394ea", true, false, &mut images);
+                // Always prefer lyr0diffusetex (`346394ea`) and lyr0normaltex (`84c69350`)
+                // for layer 0: older cached GLBs and shaders where lyr1diffusetex (`7d4f12e2`)
+                // precedes lyr0diffusetex in the texture list bind lyr1 as glTF baseColorTexture.
+                if let Some(l0) = load_slot(None, "346394ea", true, false, &mut images) {
+                    base = Some(l0);
                 }
-                if normal.is_none() {
-                    normal = load_slot(None, "84c69350", false, true, &mut images);
+                if let Some(l0_nrm) = load_slot(None, "84c69350", false, true, &mut images) {
+                    normal = Some(l0_nrm);
                 }
                 let l1_diff = load_slot(None, "7d4f12e2", true, false, &mut images);
                 let l1_nrm = load_slot(None, "58b6e707", false, true, &mut images);
@@ -3333,7 +3347,16 @@ mod slot_status_tests {
         assert_eq!(p2[0], [0.5, 1.5, -0.1, 1.0]);
         assert_eq!(p2[1], [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(p2[2], [1.0, 0.0, 2.0, 31.0]);
-        assert_eq!(p2[3], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(p2[3], [0.0, 1.0, 0.0, 0.0]);
+
+        // Road-marking decals (`standard_2lyr_retroreflection_decal_blend`) swap layer UV sets:
+        // `lyr0uvset = 2.0` (UV1), `lyr1uvset = 1.0` (UV0).
+        let sib2 = serde_json::json!({
+            "lyr0uvset": 2.0,
+            "lyr1uvset": 1.0
+        });
+        let p2_swap = parse_two_layer_params(&ex2, sib2.as_object(), true, 0x1F);
+        assert_eq!(p2_swap[3], [1.0, 0.0, 0.0, 0.0]);
 
         // Unskinned mesh carries `_COLOR1.rgba` in `Vertex::weights`.
         let prim = sixng_core::gltf::TriPrim {
