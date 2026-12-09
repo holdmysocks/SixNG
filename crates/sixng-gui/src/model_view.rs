@@ -2745,7 +2745,7 @@ type HairBuildResult = Result<(Vec<(glb::Model, Option<LiveHairPiece>, u64, usiz
 
 /// Strand hair / fur shown with the model: grooms picked from the packs
 /// catalog (no groom-to-ped link is stored), drawn as crossed ribbons.
-/// Export quality preset for character hair/fur (`sixng outfit --hair`).
+/// Export quality preset for character hair/fur (`sixng outfit --hair` / standalone `--hair`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum HairExportPreset {
     /// Full-detail `LINE_STRIP` curves (default for Blender Hair Curves / Cycles).
@@ -2754,14 +2754,22 @@ pub enum HairExportPreset {
     /// Low-poly skinned triangle ribbons (`--hair-ribbons --hair-density 0.25
     /// --hair-max 12000 --hair-points 4 --hair-no-guides`) ready for game mods.
     GameRibbons,
-    /// User-customized density, strand cap, points/strand, and ribbon settings.
+    /// 3D crossed-card hair strands (`--hair-mesh crossed --hair-density 0.20
+    /// --hair-max 10000 --hair-points 4 --hair-no-guides`) visible from all angles.
+    CrossedCards,
+    /// Closed 3D triangular-prism polygon hair tubes (`--hair-mesh tubes
+    /// --hair-density 0.15 --hair-max 8000 --hair-points 4 --hair-no-guides`).
+    PolyTubes,
+    /// User-customized mesh topology, width/radius, density, strand cap, points/strand, and guides.
     Custom,
 }
 
 impl HairExportPreset {
-    pub const ALL: [HairExportPreset; 3] = [
+    pub const ALL: [HairExportPreset; 5] = [
         HairExportPreset::FullCurves,
         HairExportPreset::GameRibbons,
+        HairExportPreset::CrossedCards,
+        HairExportPreset::PolyTubes,
         HairExportPreset::Custom,
     ];
 
@@ -2769,6 +2777,8 @@ impl HairExportPreset {
         match self {
             HairExportPreset::FullCurves => "Full curves",
             HairExportPreset::GameRibbons => "Game-ready ribbons",
+            HairExportPreset::CrossedCards => "Crossed cards (3D)",
+            HairExportPreset::PolyTubes => "3D polygon tubes",
             HairExportPreset::Custom => "Custom",
         }
     }
@@ -2777,7 +2787,9 @@ impl HairExportPreset {
         match self {
             HairExportPreset::FullCurves => "Default full-density LINE_STRIP curves for Blender Hair Curves (`scripts/blender_hair_curves.py`) and UE5 Alembic.",
             HairExportPreset::GameRibbons => "Optimized low-poly skinned triangle ribbons (`--hair-ribbons --hair-density 0.25 --hair-max 12000 --hair-points 4 --hair-no-guides`) with auto density-aware width, baked COLOR_0, and skeleton skin weights — ready for game mods.",
-            HairExportPreset::Custom => "Customize ribbons/curves mode, ribbon half-width (0 = auto), density, max strands per piece, points per strand, and guide strands.",
+            HairExportPreset::CrossedCards => "Skinned orthogonal X-section hair cards (`--hair-mesh crossed --hair-density 0.20 --hair-max 10000 --hair-points 4 --hair-no-guides`) — stays full and visible at grazing camera angles in any 3D tool.",
+            HairExportPreset::PolyTubes => "Closed tapered 3D polygon hair tubes (`--hair-mesh tubes --hair-density 0.15 --hair-max 8000 --hair-points 4 --hair-no-guides`) with smooth outward normals, apex tips, baked COLOR_0, and skeleton skin weights.",
+            HairExportPreset::Custom => "Customize mesh topology (curves / ribbons / crossed / 3D tubes), width/radius (0 = auto), density, max strands per piece, points per strand, and guide strands.",
         }
     }
 }
@@ -2809,11 +2821,13 @@ pub struct Hair {
     pub export_full: bool,
     /// Also write UE5 / MetaHuman Groom v1.5 Alembic (`.abc`) beside each `.glb`.
     pub export_abc: bool,
-    /// Character `--hair` export preset (`FullCurves` / `GameRibbons` / `Custom`).
+    /// Character `--hair` export preset (`FullCurves` / `GameRibbons` / `CrossedCards` / `PolyTubes` / `Custom`).
     pub export_preset: HairExportPreset,
-    /// Character `--hair`: export skinned triangle ribbons (`--hair-ribbons`).
+    /// Character `--hair`: export skinned polygon mesh (`--hair-ribbons` / `--hair-mesh`).
     pub export_ribbons: bool,
-    /// Character `--hair-ribbons`: explicit half-width in mm (`0.0` = automatic).
+    /// Polygon cross-section topology when `export_ribbons` is true (`Ribbons`, `Crossed`, `Tubes(3..=8)`).
+    pub export_mesh_style: sixng_core::hairexport::HairMeshStyle,
+    /// Character `--hair-ribbons`: explicit half-width / tube radius in mm (`0.0` = automatic).
     pub export_ribbon_width_mm: f32,
     /// Character `--hair-max`: max strands per piece (`0` = no cap).
     pub export_max_strands: usize,
@@ -2908,6 +2922,7 @@ impl Default for Hair {
             export_abc: true,
             export_preset: HairExportPreset::FullCurves,
             export_ribbons: false,
+            export_mesh_style: sixng_core::hairexport::HairMeshStyle::Ribbons,
             export_ribbon_width_mm: 0.0,
             export_max_strands: 0,
             export_points: 0,
@@ -2967,6 +2982,7 @@ impl Hair {
         match preset {
             HairExportPreset::FullCurves => {
                 self.export_ribbons = false;
+                self.export_mesh_style = sixng_core::hairexport::HairMeshStyle::Ribbons;
                 self.export_ribbon_width_mm = 0.0;
                 self.export_max_strands = 0;
                 self.export_points = 0;
@@ -2974,13 +2990,50 @@ impl Hair {
             }
             HairExportPreset::GameRibbons => {
                 self.export_ribbons = true;
+                self.export_mesh_style = sixng_core::hairexport::HairMeshStyle::Ribbons;
                 self.export_ribbon_width_mm = 0.0;
                 self.density = 0.25;
                 self.export_max_strands = 12_000;
                 self.export_points = 4;
                 self.export_no_guides = true;
             }
+            HairExportPreset::CrossedCards => {
+                self.export_ribbons = true;
+                self.export_mesh_style = sixng_core::hairexport::HairMeshStyle::Crossed;
+                self.export_ribbon_width_mm = 0.0;
+                self.density = 0.20;
+                self.export_max_strands = 10_000;
+                self.export_points = 4;
+                self.export_no_guides = true;
+            }
+            HairExportPreset::PolyTubes => {
+                self.export_ribbons = true;
+                self.export_mesh_style = sixng_core::hairexport::HairMeshStyle::Tubes(3);
+                self.export_ribbon_width_mm = 0.0;
+                self.density = 0.15;
+                self.export_max_strands = 8_000;
+                self.export_points = 4;
+                self.export_no_guides = true;
+            }
             HairExportPreset::Custom => {}
+        }
+    }
+
+    /// Append `--hair-mesh` / `--hair-ribbons` CLI flags for the current polygon mesh mode.
+    fn push_export_mesh_args(&self, args: &mut Vec<String>) {
+        if !self.export_ribbons {
+            return;
+        }
+        if self.export_mesh_style == sixng_core::hairexport::HairMeshStyle::Ribbons {
+            args.push("--hair-ribbons".into());
+            if self.export_ribbon_width_mm > 0.0 {
+                args.push(format!("{:.2}", self.export_ribbon_width_mm));
+            }
+        } else {
+            args.extend(["--hair-mesh".into(), self.export_mesh_style.as_str().into()]);
+            if self.export_ribbon_width_mm > 0.0 {
+                args.extend(["--hair-ribbons".into(), format!("{:.2}", self.export_ribbon_width_mm)]);
+            }
         }
     }
 
@@ -4447,22 +4500,59 @@ impl ModelView {
                     }
                 });
                 if self.hair.export_preset != HairExportPreset::FullCurves {
+                    use sixng_core::hairexport::HairMeshStyle;
                     let mut edited = false;
+                    let mesh_choices: [(Option<HairMeshStyle>, &str); 6] = [
+                        (None, "Curves (lines)"),
+                        (Some(HairMeshStyle::Ribbons), "Ribbons (cards)"),
+                        (Some(HairMeshStyle::Crossed), "Crossed cards"),
+                        (Some(HairMeshStyle::Tubes(3)), "Tubes (3-side)"),
+                        (Some(HairMeshStyle::Tubes(4)), "Tubes (4-side)"),
+                        (Some(HairMeshStyle::Tubes(6)), "Tubes (6-side)"),
+                    ];
+                    let cur_mesh = self.hair.export_ribbons.then_some(self.hair.export_mesh_style);
+                    let cur_mesh_lbl = mesh_choices
+                        .iter()
+                        .find(|(m, _)| *m == cur_mesh)
+                        .map(|(_, l)| *l)
+                        .unwrap_or("Tubes (3D)");
                     ui.horizontal_wrapped(|ui| {
-                        edited |= ui
-                            .checkbox(&mut self.hair.export_ribbons, "ribbons (game mesh)")
-                            .on_hover_text("Export skinned triangle ribbons (`--hair-ribbons`) with baked COLOR_0 and skeleton skin weights instead of LINE_STRIP curves.")
-                            .changed();
+                        let mut next_mesh = cur_mesh;
+                        egui::ComboBox::from_id_salt("hair_export_mesh_style")
+                            .selected_text(cur_mesh_lbl)
+                            .width(112.0)
+                            .show_ui(ui, |ui| {
+                                for (opt, lbl) in mesh_choices {
+                                    ui.selectable_value(&mut next_mesh, opt, lbl);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Hair `.hair.glb` geometry (`Curves`, `Ribbons`, `Crossed` X-cards, or closed 3D `Tubes`).");
+                        if next_mesh != cur_mesh {
+                            match next_mesh {
+                                None => self.hair.export_ribbons = false,
+                                Some(st) => {
+                                    self.hair.export_ribbons = true;
+                                    self.hair.export_mesh_style = st;
+                                }
+                            }
+                            edited = true;
+                        }
                         if self.hair.export_ribbons {
+                            let w_prefix = if matches!(self.hair.export_mesh_style, HairMeshStyle::Tubes(_)) {
+                                "radius "
+                            } else {
+                                "width "
+                            };
                             edited |= ui
                                 .add(
                                     egui::DragValue::new(&mut self.hair.export_ribbon_width_mm)
                                         .range(0.0..=10.0)
                                         .speed(0.05)
                                         .suffix(" mm")
-                                        .prefix("width "),
+                                        .prefix(w_prefix),
                                 )
-                                .on_hover_text("Ribbon half-width in mm (`0` = automatic density-aware width scaling).")
+                                .on_hover_text("Ribbon half-width / tube radius in mm (`0` = automatic density-aware width scaling).")
                                 .changed();
                         }
                         edited |= ui
@@ -4472,7 +4562,7 @@ impl ModelView {
                                     .speed(250.0)
                                     .prefix("max "),
                             )
-                            .on_hover_text("Maximum strands per piece (`--hair-max`; `0` = no cap).")
+                            .on_hover_text("Maximum strands per piece (`--hair-max`; `0` = automatic triangle budget guard).")
                             .changed();
                         edited |= ui
                             .add(
@@ -5117,12 +5207,7 @@ impl ModelView {
                 if !slots.is_empty() {
                     args.push("--hair".into());
                     args.extend(["--hair-slots".into(), slots.join(",")]);
-                    if self.hair.export_ribbons {
-                        args.push("--hair-ribbons".into());
-                        if self.hair.export_ribbon_width_mm > 0.0 {
-                            args.push(format!("{:.2}", self.hair.export_ribbon_width_mm));
-                        }
-                    }
+                    self.hair.push_export_mesh_args(&mut args);
                     if (self.hair.density - 1.0).abs() > 1e-3 {
                         args.extend(["--hair-density".into(), format!("{:.3}", self.hair.density.clamp(0.05, 1.0))]);
                     }
@@ -5525,12 +5610,7 @@ impl ModelView {
                 if self.export_hair_abc {
                     extra.push("--hair-abc".into());
                 }
-                if self.hair.export_ribbons {
-                    extra.push("--hair-ribbons".into());
-                    if self.hair.export_ribbon_width_mm > 0.0 {
-                        extra.push(format!("{:.2}", self.hair.export_ribbon_width_mm));
-                    }
-                }
+                self.hair.push_export_mesh_args(&mut extra);
                 if (self.hair.density - 1.0).abs() > 1e-3 {
                     extra.extend(["--hair-density".into(), format!("{:.3}", self.hair.density.clamp(0.05, 1.0))]);
                 }
@@ -17223,6 +17303,32 @@ mod tests {
         mv.hair.export_ribbon_width_mm = 1.75;
         let (_, a_cust) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
         assert_eq!(val(&a_cust, "--hair-ribbons"), Some("1.75"));
+
+        // CrossedCards preset forwards `--hair-mesh crossed` + budget flags (without redundant `--hair-ribbons`)
+        mv.hair.apply_export_preset(super::HairExportPreset::CrossedCards);
+        let (_, a_cross) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(val(&a_cross, "--hair-mesh"), Some("crossed"));
+        assert!(!a_cross.iter().any(|x| x == "--hair-ribbons"));
+        assert_eq!(val(&a_cross, "--hair-density"), Some("0.200"));
+        assert_eq!(val(&a_cross, "--hair-max"), Some("10000"));
+        assert_eq!(val(&a_cross, "--hair-points"), Some("4"));
+        assert!(a_cross.iter().any(|x| x == "--hair-no-guides"));
+
+        // PolyTubes preset forwards `--hair-mesh tubes` + budget flags
+        mv.hair.apply_export_preset(super::HairExportPreset::PolyTubes);
+        let (_, a_tubes) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(val(&a_tubes, "--hair-mesh"), Some("tubes"));
+        assert_eq!(val(&a_tubes, "--hair-density"), Some("0.150"));
+        assert_eq!(val(&a_tubes, "--hair-max"), Some("8000"));
+        assert_eq!(val(&a_tubes, "--hair-points"), Some("4"));
+
+        // Custom 6-sided tubes with explicit radius emits both `--hair-mesh tubes6` and `--hair-ribbons <MM>`
+        mv.hair.export_preset = super::HairExportPreset::Custom;
+        mv.hair.export_mesh_style = sixng_core::hairexport::HairMeshStyle::Tubes(6);
+        mv.hair.export_ribbon_width_mm = 0.9;
+        let (_, a_t6) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(val(&a_t6, "--hair-mesh"), Some("tubes6"));
+        assert_eq!(val(&a_t6, "--hair-ribbons"), Some("0.90"));
     }
 
     #[test]
@@ -19782,6 +19888,12 @@ mod vehicle_lamp_tests {
         assert!(args.iter().any(|a| a == "--hair-no-guides"), "args={args:?}");
         assert!(args.windows(2).any(|w| w == ["--rig", "helpers"]), "args={args:?}");
         assert!(args.windows(2).any(|w| w == ["--variant", "1"]), "args={args:?}");
+
+        // Standalone clothing fur also forwards `--hair-mesh tubes` when PolyTubes preset is active
+        mv.hair.apply_export_preset(super::HairExportPreset::PolyTubes);
+        let (_, args_tubes) = mv.current_export("/out_dir", false).expect("standalone tubes export args");
+        assert!(args_tubes.windows(2).any(|w| w == ["--hair-mesh", "tubes"]), "args={args_tubes:?}");
+        assert!(args_tubes.windows(2).any(|w| w == ["--hair-max", "8000"]), "args={args_tubes:?}");
 
         // Hiding hair suppresses --hair* flags on export.
         mv.hair.show = false;

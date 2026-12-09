@@ -783,12 +783,120 @@ pub fn piece_with_skin_and_mat_map(
     piece_with_skin_mat_map_and_deform(g, name, o, colour, skin, params, colliders, hat, mat_map, None, extras)
 }
 
-/// Options for exporting a groom as a game-ready skinned triangle ribbon
-/// (hair-card) mesh instead of `LINE_STRIP` curves (`--hair-ribbons`).
+/// Default per-piece triangle budget when exporting polygon hair/fur meshes
+/// without an explicit `--hair-max` cap (prevents multi-GB GLBs / OOM on dense
+/// grooms while keeping auto-widened strands visually full).
+pub const DEFAULT_MAX_MESH_TRIS: usize = 1_500_000;
+
+/// Polygon cross-section topology for `--hair-ribbons` / `--hair-mesh` `.hair.glb`
+/// exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HairMeshStyle {
+    /// Single flat double-sided triangle strip per strand (2 verts/pt, 2 tris/seg).
+    #[default]
+    Ribbons,
+    /// Two orthogonal double-sided cards per strand in an X cross-section
+    /// (4 verts/pt, 4 tris/seg — stays visible at grazing camera angles).
+    Crossed,
+    /// Closed tapered 3D N-sided polygon tube converging to an apex tip
+    /// (`(k - 1) * sides + 1` verts/strand, `(2 * (k - 2) + 1) * sides` tris/strand,
+    /// smooth radial outward normals, single-sided outward winding).
+    /// Side count is clamped to `3..=8` (default `3` = triangular prism).
+    Tubes(u8),
+}
+
+impl HairMeshStyle {
+    /// Parse a CLI `--hair-mesh` value: `ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let t = s.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "ribbons" | "ribbon" | "cards" | "card" | "flat" => Ok(Self::Ribbons),
+            "crossed" | "cross" | "x" => Ok(Self::Crossed),
+            "tubes" | "tube" | "cylinders" | "cylinder" | "3d" => Ok(Self::Tubes(3)),
+            _ => {
+                if let Some(rest) = t.strip_prefix("tubes").or_else(|| t.strip_prefix("tube")) {
+                    let rest = rest.trim_start_matches(['-', '_']);
+                    if let Ok(n) = rest.parse::<u8>() {
+                        if (3..=8).contains(&n) {
+                            return Ok(Self::Tubes(n));
+                        }
+                    }
+                }
+                Err(format!(
+                    "unknown --hair-mesh `{s}` (expected `ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`)"
+                ))
+            }
+        }
+    }
+
+    /// Canonical CLI name (`ribbons`, `crossed`, `tubes`, `tubes4`..`tubes8`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ribbons => "ribbons",
+            Self::Crossed => "crossed",
+            Self::Tubes(n) => match n.clamp(3, 8) {
+                3 => "tubes",
+                4 => "tubes4",
+                5 => "tubes5",
+                6 => "tubes6",
+                7 => "tubes7",
+                _ => "tubes8",
+            },
+        }
+    }
+
+    /// Cross-section side count (`1` for ribbons, `2` for crossed cards, `3..=8` for tubes).
+    pub fn sides(self) -> u8 {
+        match self {
+            Self::Ribbons => 1,
+            Self::Crossed => 2,
+            Self::Tubes(n) => n.clamp(3, 8),
+        }
+    }
+
+    /// Whether the glTF material should be double-sided (`true` for ribbons/crossed, `false` for closed tubes).
+    pub fn double_sided(self) -> bool {
+        !matches!(self, Self::Tubes(_))
+    }
+
+    /// Exact number of emitted vertices per strand with `kk` control points.
+    pub fn verts_per_strand(self, kk: usize) -> usize {
+        if kk < 2 {
+            return 0;
+        }
+        match self {
+            Self::Ribbons => kk * 2,
+            Self::Crossed => kk * 4,
+            Self::Tubes(n) => (kk - 1) * (n.clamp(3, 8) as usize) + 1,
+        }
+    }
+
+    /// Exact number of emitted triangles per strand with `kk` control points.
+    pub fn tris_per_strand(self, kk: usize) -> usize {
+        if kk < 2 {
+            return 0;
+        }
+        match self {
+            Self::Ribbons => (kk - 1) * 2,
+            Self::Crossed => (kk - 1) * 4,
+            Self::Tubes(n) => (2 * (kk - 2) + 1) * (n.clamp(3, 8) as usize),
+        }
+    }
+}
+
+/// Options for exporting a groom as a game-ready skinned polygon mesh
+/// (ribbons, crossed cards, or 3D tubes) instead of `LINE_STRIP` curves
+/// (`--hair-ribbons` / `--hair-mesh`).
 pub struct RibbonOptions<'a> {
-    /// Explicit ribbon half-width in metres (`None` or `<= 0.0` = automatic
-    /// density-aware width scaled from the groom's strand width).
+    /// Explicit ribbon half-width / tube radius in metres (`None` or `<= 0.0` =
+    /// automatic density-aware width scaled from the groom's strand width).
     pub half_width_m: Option<f32>,
+    /// Polygon cross-section topology (`Ribbons`, `Crossed`, or `Tubes(3..=8)`).
+    pub style: HairMeshStyle,
+    /// Optional per-piece triangle budget override (`0` = use
+    /// [`DEFAULT_MAX_MESH_TRIS`] when `Options::max_strands == 0`, or honour
+    /// `Options::max_strands` directly under the hard `u32` vertex-index ceiling).
+    pub max_triangles: usize,
     /// Target skeleton (`glb_skeleton`) for A4/A5 `JOINTS_0`/`WEIGHTS_0`
     /// skinning (empty = unskinned triangle mesh).
     pub skeleton: &'a [crate::gltf::Joint],
@@ -877,7 +985,33 @@ pub fn piece_with_ribbons(
     } else {
         g
     };
-    let sh = share(g, o);
+    let mut sh = share(g, o);
+    let mut budget_capped = false;
+    if let Some(ro) = ribbon {
+        let target_k = if o.points >= 2 { o.points } else { k };
+        let tps = ro.style.tris_per_strand(target_k).max(1);
+        let vps = ro.style.verts_per_strand(target_k).max(1);
+        let stored = g.stored_strands();
+        if stored > 0 {
+            let max_by_u32 = ((u32::MAX as usize / 2) / vps).max(1);
+            let tri_budget = if ro.max_triangles > 0 {
+                Some(ro.max_triangles)
+            } else if o.max_strands == 0 {
+                Some(DEFAULT_MAX_MESH_TRIS)
+            } else {
+                None
+            };
+            let max_allowed = match tri_budget {
+                Some(tb) => ((tb / tps).max(1)).min(max_by_u32),
+                None => max_by_u32,
+            };
+            let cap_share = (max_allowed as f32 / stored as f32).clamp(0.0, 1.0);
+            if cap_share < sh {
+                sh = cap_share;
+                budget_capped = true;
+            }
+        }
+    }
     let mut coat = g.coat_with_mat_map(sh, colliders, mat_map);
     if let Some(h) = hat {
         pressed += h.press_strands(&mut coat.points, k, 0.003);
@@ -895,7 +1029,7 @@ pub fn piece_with_ribbons(
         if let Some(ro) = ribbon {
             let mut rp = build_ribbon_prim(g, &sp, Some(&coat), sh, ro);
             if let Some(sk) = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty()) {
-                deform_ribbon_prim_by_skin(&mut rp, g, Some(&coat), sp.k, sk);
+                deform_ribbon_prim_by_skin(&mut rp, g, Some(&coat), sp.k, ro.style, sk);
             }
             ribbon_prim = Some(rp);
         }
@@ -909,7 +1043,7 @@ pub fn piece_with_ribbons(
         if let Some(ro) = ribbon {
             let mut rp = build_ribbon_prim(g, &sp, None, 1.0, ro);
             if let Some(sk) = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty()) {
-                deform_ribbon_prim_by_skin(&mut rp, g, None, sp.k, sk);
+                deform_ribbon_prim_by_skin(&mut rp, g, None, sp.k, ro.style, sk);
             }
             ribbon_prim = Some(rp);
         }
@@ -932,6 +1066,14 @@ pub fn piece_with_ribbons(
     if let Some(rp) = &ribbon_prim {
         summary["ribbon_vertices"] = json!(rp.positions.len());
         summary["ribbon_triangles"] = json!(rp.indices.len() / 3);
+        if let Some(ro) = ribbon {
+            summary["mesh_style"] = json!(ro.style.as_str());
+            summary["mesh_sides"] = json!(ro.style.sides());
+            if budget_capped {
+                summary["budget_capped"] = json!(true);
+                summary["effective_share"] = json!(sh);
+            }
+        }
     }
     (out, ribbon_prim, summary)
 }
@@ -1081,27 +1223,48 @@ pub fn transform_ribbon_prim_yup(p: &mut crate::gltf::TriPrim, mat_yup: &[f32; 1
     transform_ribbon_prim_rage(p, &m_rage.to_cols_array());
 }
 
-/// Write a game-ready double-sided skinned triangle-ribbon hair/fur GLB using
-/// `gltf::mesh_glb` (zero changes to `glb::Material`).
+/// Write a game-ready skinned polygon hair/fur GLB using `gltf::mesh_glb`
+/// (zero changes to `glb::Material`). Defaults to [`HairMeshStyle::Ribbons`].
 pub fn ribbons_glb(
     name: &str,
     prims: Vec<crate::gltf::TriPrim>,
     skeleton: &[crate::gltf::Joint],
     extras: Value,
 ) -> Vec<u8> {
+    ribbons_glb_with_style(name, prims, skeleton, HairMeshStyle::Ribbons, extras)
+}
+
+/// Write a game-ready skinned polygon hair/fur GLB for a specific
+/// [`HairMeshStyle`] (`Ribbons`, `Crossed`, or `Tubes(sides)`), configuring
+/// `doubleSided` and `extras.hair_mesh_style` / `extras.hair_mesh_sides`.
+pub fn ribbons_glb_with_style(
+    name: &str,
+    prims: Vec<crate::gltf::TriPrim>,
+    skeleton: &[crate::gltf::Joint],
+    style: HairMeshStyle,
+    mut extras: Value,
+) -> Vec<u8> {
+    if let Some(obj) = extras.as_object_mut() {
+        obj.insert("hair_mesh_style".into(), json!(style.as_str()));
+        obj.insert("hair_mesh_sides".into(), json!(style.sides()));
+    }
     let mat = crate::gltf::Material {
-        name: "hair_ribbons".into(),
+        name: format!("hair_{}", style.as_str()),
         base_color_uri: None,
         normal_uri: None,
         gltf: json!({
-            "doubleSided": true,
+            "doubleSided": style.double_sided(),
             "pbrMetallicRoughness": {
                 "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
                 "metallicFactor": 0.0,
                 "roughnessFactor": 0.55
             }
         }),
-        extras: json!({"note": "game-ready skinned hair/fur ribbons; linear COLOR_0 vertex colours"}),
+        extras: json!({
+            "note": "game-ready skinned hair/fur polygon mesh; linear COLOR_0 vertex colours",
+            "hair_mesh_style": style.as_str(),
+            "hair_mesh_sides": style.sides(),
+        }),
     };
     let groups: Vec<crate::gltf::NodeGroup> = prims
         .into_iter()
@@ -1279,8 +1442,11 @@ fn build_ribbon_prim(
         ([ji, 0, 0, 0], [255, 0, 0, 0])
     };
 
-    let vcount = n * kk * 2;
-    let icount = n * (kk - 1) * 6;
+    let style = ro.style;
+    let vps = style.verts_per_strand(kk);
+    let tps = style.tris_per_strand(kk);
+    let vcount = n * vps;
+    let icount = n * tps * 3;
     let mut positions = Vec::with_capacity(vcount);
     let mut normals = Vec::with_capacity(vcount);
     let mut uvs = Vec::with_capacity(vcount);
@@ -1288,6 +1454,17 @@ fn build_ribbon_prim(
     let mut joints = if has_skel { Vec::with_capacity(vcount) } else { Vec::new() };
     let mut weights = if has_skel { Vec::with_capacity(vcount) } else { Vec::new() };
     let mut indices = Vec::with_capacity(icount);
+
+    // Precompute unit circle offsets for 3D tube cross-sections.
+    let tube_sides = match style {
+        HairMeshStyle::Tubes(s) => s.clamp(3, 8) as usize,
+        _ => 0,
+    };
+    let mut ring_cs = [(0.0f32, 0.0f32); 8];
+    for (i, cs) in ring_cs.iter_mut().take(tube_sides).enumerate() {
+        let ang = std::f32::consts::TAU * (i as f32) / (tube_sides as f32);
+        *cs = (ang.cos(), ang.sin());
+    }
 
     for s in 0..n {
         let base_pt = s * kk;
@@ -1345,6 +1522,8 @@ fn build_ribbon_prim(
             } else {
                 Vec3::Z
             };
+            // Right-handed basis `(side, b2, dir)` where `side × b2 = dir`.
+            let b2 = -nrm;
 
             let taper = 1.0 - 0.72 * t;
             let hw = match explicit_hw {
@@ -1368,28 +1547,121 @@ fn build_ribbon_prim(
                 [255, 255, 255, 255]
             };
 
-            positions.push((p - side * hw).to_array());
-            positions.push((p + side * hw).to_array());
-            normals.push(nrm.to_array());
-            normals.push(nrm.to_array());
-            uvs.push([0.0, t]);
-            uvs.push([1.0, t]);
-            tint.push(rgba);
-            tint.push(rgba);
-            if has_skel {
-                joints.push(j4);
-                joints.push(j4);
-                weights.push(w4);
-                weights.push(w4);
+            match style {
+                HairMeshStyle::Ribbons => {
+                    positions.push((p - side * hw).to_array());
+                    positions.push((p + side * hw).to_array());
+                    normals.push(nrm.to_array());
+                    normals.push(nrm.to_array());
+                    uvs.push([0.0, t]);
+                    uvs.push([1.0, t]);
+                    tint.push(rgba);
+                    tint.push(rgba);
+                    if has_skel {
+                        joints.push(j4);
+                        joints.push(j4);
+                        weights.push(w4);
+                        weights.push(w4);
+                    }
+                }
+                HairMeshStyle::Crossed => {
+                    // Card A (along `side`, normal `nrm`) + orthogonal Card B (along `b2`, normal `side`).
+                    positions.push((p - side * hw).to_array());
+                    positions.push((p + side * hw).to_array());
+                    positions.push((p - b2 * hw).to_array());
+                    positions.push((p + b2 * hw).to_array());
+                    normals.push(nrm.to_array());
+                    normals.push(nrm.to_array());
+                    normals.push(side.to_array());
+                    normals.push(side.to_array());
+                    uvs.push([0.0, t]);
+                    uvs.push([1.0, t]);
+                    uvs.push([0.0, t]);
+                    uvs.push([1.0, t]);
+                    for _ in 0..4 {
+                        tint.push(rgba);
+                    }
+                    if has_skel {
+                        for _ in 0..4 {
+                            joints.push(j4);
+                            weights.push(w4);
+                        }
+                    }
+                }
+                HairMeshStyle::Tubes(_) => {
+                    if j + 1 == kk {
+                        // Converged apex tip closes the 3D strand tube cleanly.
+                        positions.push(p.to_array());
+                        normals.push(dir.to_array());
+                        uvs.push([0.5, 1.0]);
+                        tint.push(rgba);
+                        if has_skel {
+                            joints.push(j4);
+                            weights.push(w4);
+                        }
+                    } else {
+                        for (i, &(ca, sa)) in ring_cs.iter().take(tube_sides).enumerate() {
+                            let rad = side * ca + b2 * sa;
+                            positions.push((p + rad * hw).to_array());
+                            normals.push(rad.to_array());
+                            uvs.push([i as f32 / tube_sides as f32, t]);
+                            tint.push(rgba);
+                            if has_skel {
+                                joints.push(j4);
+                                weights.push(w4);
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        for j in 0..(kk - 1) as u32 {
-            let a = base_v + j * 2;
-            let b = a + 1;
-            let c = a + 2;
-            let d = a + 3;
-            indices.extend_from_slice(&[a, b, c, b, d, c]);
+        match style {
+            HairMeshStyle::Ribbons => {
+                for j in 0..(kk - 1) as u32 {
+                    let a = base_v + j * 2;
+                    let b = a + 1;
+                    let c = a + 2;
+                    let d = a + 3;
+                    indices.extend_from_slice(&[a, b, c, b, d, c]);
+                }
+            }
+            HairMeshStyle::Crossed => {
+                for j in 0..(kk - 1) as u32 {
+                    let a0 = base_v + j * 4;
+                    let b0 = a0 + 1;
+                    let c0 = a0 + 4;
+                    let d0 = a0 + 5;
+                    indices.extend_from_slice(&[a0, b0, c0, b0, d0, c0]);
+                    let a1 = a0 + 2;
+                    let b1 = a0 + 3;
+                    let c1 = a0 + 6;
+                    let d1 = a0 + 7;
+                    indices.extend_from_slice(&[a1, b1, c1, b1, d1, c1]);
+                }
+            }
+            HairMeshStyle::Tubes(_) => {
+                let ts = tube_sides as u32;
+                for j in 0..(kk - 2) as u32 {
+                    let r0 = base_v + j * ts;
+                    let r1 = r0 + ts;
+                    for i in 0..ts {
+                        let inext = (i + 1) % ts;
+                        let a = r0 + i;
+                        let b = r0 + inext;
+                        let c = r1 + i;
+                        let d = r1 + inext;
+                        indices.extend_from_slice(&[a, b, c, b, d, c]);
+                    }
+                }
+                // Apex fan from last ring (`kk - 2`) to converged tip vertex.
+                let rlast = base_v + ((kk - 2) as u32) * ts;
+                let tip = rlast + ts;
+                for i in 0..ts {
+                    let inext = (i + 1) % ts;
+                    indices.extend_from_slice(&[rlast + i, rlast + inext, tip]);
+                }
+            }
         }
     }
 
@@ -1418,12 +1690,16 @@ fn deform_ribbon_prim_by_skin(
     g: &Groom,
     coat: Option<&Coat>,
     kk: usize,
+    style: HairMeshStyle,
     skin_by_hash_rage: &std::collections::HashMap<u32, glam::Mat4>,
 ) {
     if kk < 2 || skin_by_hash_rage.is_empty() {
         return;
     }
-    let vps = kk * 2;
+    let vps = style.verts_per_strand(kk);
+    if vps == 0 {
+        return;
+    }
     let n = rp.positions.len() / vps;
     for s in 0..n {
         let m = if let Some(c) = coat {
@@ -4158,6 +4434,8 @@ mod tests {
         let fb = vec!["SKEL_Head".to_string()];
         let ro_native = RibbonOptions {
             half_width_m: Some(0.002),
+            style: HairMeshStyle::Ribbons,
+            max_triangles: 0,
             skeleton: &rt_skel,
             fallback_bones: &fb,
             skeleton_has_pose: true,
@@ -4188,6 +4466,243 @@ mod tests {
         // Serializes cleanly to a valid GLB with TRIANGLES + JOINTS_0 + COLOR_0
         let out_glb = ribbons_glb("out_ribbons", vec![rp], &rt_skel, json!({}));
         assert!(out_glb.starts_with(b"glTF"));
+    }
+
+    #[test]
+    fn hair_mesh_styles_crossed_and_tubes_build_outward_skinned_geometry_and_deform_cleanly() {
+        use glam::{Mat4, Vec3};
+        assert_eq!(HairMeshStyle::parse("ribbons").unwrap(), HairMeshStyle::Ribbons);
+        assert_eq!(HairMeshStyle::parse("crossed").unwrap(), HairMeshStyle::Crossed);
+        assert_eq!(HairMeshStyle::parse("tubes").unwrap(), HairMeshStyle::Tubes(3));
+        assert_eq!(HairMeshStyle::parse("tubes6").unwrap(), HairMeshStyle::Tubes(6));
+        assert_eq!(HairMeshStyle::parse("tube-8").unwrap(), HairMeshStyle::Tubes(8));
+        assert!(HairMeshStyle::parse("tubes2").is_err());
+        assert!(HairMeshStyle::parse("tubes9").is_err());
+        assert!(HairMeshStyle::parse("bogus").is_err());
+
+        let bh_head = crate::meta7a::joaat("SKEL_Head");
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let g = Groom {
+            strands: 2,
+            points_per_strand: 4,
+            points: vec![
+                [0.05, 0.0, 1.60], [0.05, 0.0, 1.63], [0.05, 0.0, 1.66], [0.05, 0.0, 1.69],
+                [-0.05, 0.0, 1.60], [-0.05, 0.0, 1.63], [-0.05, 0.0, 1.66], [-0.05, 0.0, 1.69],
+            ],
+            w: vec![0.1; 8],
+            roots: Vec::new(),
+            lengths: vec![0.09; 2],
+            root_uv: vec![[0.2, 0.3], [0.8, 0.3]],
+            bones: vec![bh_head],
+            skin_bones: vec![[0; 8]; 2],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]; 2],
+            root_box: [[-0.05, 0.0, 1.60], [0.05, 0.0, 1.60]],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.002,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        let opts = Options { density: 1.0, max_strands: 0, points: 4, guides: false, settle: false };
+        let fb = vec!["SKEL_Head".to_string()];
+        let mut post_skin = std::collections::HashMap::new();
+        post_skin.insert(bh_head, Mat4::from_translation(Vec3::new(0.0, 0.0, 0.25)));
+
+        // Crossed cards: 2 strands * (4 pts * 4 verts) = 32 verts; 2 * (3 segs * 4 tris) = 24 tris (72 indices)
+        let ro_cross = RibbonOptions {
+            half_width_m: Some(0.003),
+            style: HairMeshStyle::Crossed,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+        let (_, rp_cross, sum_cross) = piece_with_ribbons(
+            &g, "test_cross", &opts, None, None, None, None, None, None, Some(&post_skin), Some(&ro_cross), json!({}),
+        );
+        let rp_cross = rp_cross.expect("crossed prim built");
+        assert_eq!(rp_cross.positions.len(), 32);
+        assert_eq!(rp_cross.indices.len(), 72);
+        assert_eq!(sum_cross["mesh_style"], "crossed");
+        assert_eq!(sum_cross["mesh_sides"], 2);
+        // Post-skinning (skeleton_has_pose = false) must shift EVERY vertex of both strands by +0.25 Z (not just kk*2!)
+        for (vi, p) in rp_cross.positions.iter().enumerate() {
+            assert!(p[2] >= 1.84, "vertex {vi} not post-skinned: z={}", p[2]);
+        }
+        let cross_glb = ribbons_glb_with_style("cross", vec![rp_cross], &skel, HairMeshStyle::Crossed, json!({}));
+        let (doc_c, _) = glb_parts(&cross_glb).expect("valid crossed glb");
+        assert_eq!(doc_c["materials"][0]["doubleSided"], true);
+        assert_eq!(doc_c["scenes"][0]["extras"]["hair_mesh_style"], "crossed");
+
+        // 3D Tubes (3-sided and 6-sided): check vert/tri counts, apex closure, outward CCW winding, and post-skinning
+        for sides in [3u8, 6u8] {
+            let style = HairMeshStyle::Tubes(sides);
+            let ro_tube = RibbonOptions {
+                half_width_m: Some(0.003),
+                style,
+                max_triangles: 0,
+                skeleton: &skel,
+                fallback_bones: &fb,
+                skeleton_has_pose: false,
+            };
+            let (_, rp_tube, sum_tube) = piece_with_ribbons(
+                &g, "test_tube", &opts, None, None, None, None, None, None, Some(&post_skin), Some(&ro_tube), json!({}),
+            );
+            let rp_tube = rp_tube.expect("tube prim built");
+            let vps = style.verts_per_strand(4);
+            let tps = style.tris_per_strand(4);
+            assert_eq!(rp_tube.positions.len(), 2 * vps);
+            assert_eq!(rp_tube.indices.len(), 2 * tps * 3);
+            assert_eq!(sum_tube["mesh_sides"], sides);
+            // Every vertex of every strand shifted by +0.25 Z via non-ribbon `vps` stride
+            for (vi, p) in rp_tube.positions.iter().enumerate() {
+                assert!(p[2] >= 1.84, "sides={sides} vertex {vi} missed by post-skinning: z={}", p[2]);
+            }
+            // Apex tip of strand 0 sits cleanly at the shifted strand tip (0.05, 0.0, 1.69 + 0.25 = 1.94)
+            let tip = Vec3::from_array(rp_tube.positions[vps - 1]);
+            assert!((tip - Vec3::new(0.05, 0.0, 1.94)).length() < 1e-4, "tip={tip:?}");
+            // Outward CCW winding check: every triangle face normal must agree with its vertex normals
+            let nrms = rp_tube.normals.as_ref().unwrap();
+            for tri in rp_tube.indices.chunks_exact(3) {
+                let a = Vec3::from_array(rp_tube.positions[tri[0] as usize]);
+                let b = Vec3::from_array(rp_tube.positions[tri[1] as usize]);
+                let c = Vec3::from_array(rp_tube.positions[tri[2] as usize]);
+                let fnrm = (b - a).cross(c - a);
+                assert!(fnrm.length_squared() > 1e-12, "degenerate tube tri");
+                let avg_vn = (Vec3::from_array(nrms[tri[0] as usize])
+                    + Vec3::from_array(nrms[tri[1] as usize])
+                    + Vec3::from_array(nrms[tri[2] as usize]))
+                .normalize();
+                assert!(
+                    fnrm.normalize().dot(avg_vn) > 0.2,
+                    "sides={sides} inward-facing tube tri: fnrm={:?} avg_vn={:?}",
+                    fnrm.normalize(),
+                    avg_vn
+                );
+            }
+            let tube_glb = ribbons_glb_with_style("tube", vec![rp_tube], &skel, style, json!({}));
+            let (doc_t, _) = glb_parts(&tube_glb).expect("valid tube glb");
+            assert_eq!(doc_t["materials"][0]["doubleSided"], false);
+            assert_eq!(doc_t["scenes"][0]["extras"]["hair_mesh_sides"], sides);
+        }
+    }
+
+    #[test]
+    fn hair_mesh_geometry_budget_guard_caps_dense_groom_and_widens_strands() {
+        // Synthetic grown groom with 1 root triangle storing 4,000 child strands
+        let g = Groom {
+            strands: 3,
+            points_per_strand: 4,
+            points: vec![
+                [0.00, 0.00, 0.00], [0.00, 0.00, 0.03], [0.00, 0.00, 0.06], [0.00, 0.00, 0.09],
+                [0.05, 0.00, 0.00], [0.05, 0.00, 0.03], [0.05, 0.00, 0.06], [0.05, 0.00, 0.09],
+                [0.00, 0.05, 0.00], [0.00, 0.05, 0.03], [0.00, 0.05, 0.06], [0.00, 0.05, 0.09],
+            ],
+            w: vec![0.1; 12],
+            roots: vec![[0, 1, 2]; 20],
+            lengths: vec![0.09; 3],
+            root_uv: vec![[0.1, 0.1], [0.2, 0.1], [0.1, 0.2]],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.0, 0.0, 0.0], [0.05, 0.05, 0.0]],
+            group_box: None,
+            tri_counts: vec![[200, 0, 0, 0]; 20],
+            width: 0.0008,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 42,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        let opts = Options { density: 1.0, max_strands: 0, points: 4, guides: false, settle: false };
+        // Tubes(3) with 4 pts = 15 tris/strand -> 4,000 strands would be 60,000 tris; cap at 6,000 tris (~400 strands).
+        let ro_cap = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Tubes(3),
+            max_triangles: 6_000,
+            skeleton: &[],
+            fallback_bones: &[],
+            skeleton_has_pose: false,
+        };
+        let (_, rp_cap, sum_cap) = piece_with_ribbons(
+            &g, "dense_capped", &opts, None, None, None, None, None, None, None, Some(&ro_cap), json!({}),
+        );
+        let rp_cap = rp_cap.expect("capped tube prim");
+        let tris_cap = rp_cap.indices.len() / 3;
+        assert!(tris_cap <= 6_000 + 60, "expected <= ~6000 tris, got {tris_cap}");
+        assert_eq!(sum_cap["budget_capped"], true);
+        assert!(sum_cap["effective_share"].as_f64().unwrap() <= 0.11);
+
+        // Compare against uncapped auto-width: capped strands must widen via density_boost to preserve visual volume
+        let ro_full = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Tubes(3),
+            max_triangles: 200_000,
+            skeleton: &[],
+            fallback_bones: &[],
+            skeleton_has_pose: false,
+        };
+        let (_, rp_full, sum_full) = piece_with_ribbons(
+            &g, "dense_full", &opts, None, None, None, None, None, None, None, Some(&ro_full), json!({}),
+        );
+        let rp_full = rp_full.expect("full tube prim");
+        assert!(sum_full.get("budget_capped").is_none());
+        let ring_radius = |rp: &crate::gltf::TriPrim| {
+            let p0 = glam::Vec3::from_array(rp.positions[0]);
+            let p1 = glam::Vec3::from_array(rp.positions[1]);
+            let p2 = glam::Vec3::from_array(rp.positions[2]);
+            let ctr = (p0 + p1 + p2) / 3.0;
+            (p0 - ctr).length()
+        };
+        assert!(
+            ring_radius(&rp_cap) > ring_radius(&rp_full) * 1.5,
+            "capped tube radius ({}) should widen vs full ({})",
+            ring_radius(&rp_cap),
+            ring_radius(&rp_full)
+        );
     }
 
     #[test]
