@@ -126,6 +126,9 @@ pub struct GarmentSurface {
     /// `GM_*` garment-surface bones, `BM_*` body-shape bones, and `Wrap` even
     /// when a fur groom's own bone palette lacks the garment's `GM_*` bones).
     pub surface_deform: Option<Arc<sixng_core::hairexport::SurfaceDeform>>,
+    /// Index range of this garment's meshes inside the merged character `glb::Model`
+    /// (used by `FurRig` to scope fallback root skinning strictly to this garment).
+    pub mesh_range: Option<std::ops::Range<usize>>,
 }
 
 impl GarmentSurface {
@@ -206,6 +209,7 @@ impl GarmentSurface {
             rigid_xform_rage: None,
             wrap_deltas_rage: Vec::new(),
             surface_deform: None,
+            mesh_range: None,
         }
     }
 
@@ -448,6 +452,10 @@ pub struct FurRig {
     joints: Vec<(String, Option<usize>, [f32; 16], [f32; 16])>,
     joint_by_hash: HashMap<u32, u16>,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
+    /// Per-garment spatial grids (lowercased garment/mesh name -> cell -> vertex indices
+    /// in `verts`), so clothing-with-fur fallback skinning stays strictly on its own garment
+    /// mesh instead of grabbing adjacent body or accessory vertices across limb gaps.
+    garment_grids: HashMap<String, HashMap<(i32, i32, i32), Vec<u32>>>,
 }
 
 impl FurRig {
@@ -457,9 +465,46 @@ impl FurRig {
         ((p[0] / Self::CELL).floor() as i32, (p[1] / Self::CELL).floor() as i32, (p[2] / Self::CELL).floor() as i32)
     }
 
+    /// Exact root centre of one strand's ribbon vertices (`coat_glb_ramped` `k*2`
+    /// or guide `ribbons` `k*4`, where `vs[0]` and `vs[1]` straddle the root point).
+    fn strand_root(vs: &[glb::Vertex]) -> [f32; 3] {
+        if vs.len() >= 2 {
+            [
+                0.5 * (vs[0].pos[0] + vs[1].pos[0]),
+                0.5 * (vs[0].pos[1] + vs[1].pos[1]),
+                0.5 * (vs[0].pos[2] + vs[1].pos[2]),
+            ]
+        } else if let Some(v) = vs.first() {
+            v.pos
+        } else {
+            [0.0; 3]
+        }
+    }
+
     /// From a loaded model; None when it has no skinned mesh.
     pub fn of(m: &glb::Model) -> Option<FurRig> {
-        let verts: Vec<([f32; 3], [u16; 4], [u8; 4])> = m.meshes.iter().filter(|me| me.skinned).flat_map(|me| me.verts.iter().filter(|v| v.weights.iter().any(|w| *w > 0)).map(|v| (v.pos, v.joints, v.weights))).collect();
+        Self::of_with_garments(m, &HashMap::new())
+    }
+
+    /// Like [`FurRig::of`], also building per-garment spatial grids from
+    /// `garment_skins` mesh ranges (and non-generic mesh names) so clothing-with-fur
+    /// grooms whose bones are garment-local (`GM_*`) bind strictly to their own
+    /// skinned garment mesh.
+    pub fn of_with_garments(m: &glb::Model, garment_skins: &HashMap<String, GarmentSurface>) -> Option<FurRig> {
+        let mut verts: Vec<([f32; 3], [u16; 4], [u8; 4])> = Vec::new();
+        let mut mesh_vert_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(m.meshes.len());
+        for me in &m.meshes {
+            let v0 = verts.len();
+            if me.skinned {
+                verts.extend(
+                    me.verts
+                        .iter()
+                        .filter(|v| v.weights.iter().any(|w| *w > 0))
+                        .map(|v| (v.pos, v.joints, v.weights)),
+                );
+            }
+            mesh_vert_ranges.push(v0..verts.len());
+        }
         if verts.is_empty() || m.joints.is_empty() {
             return None;
         }
@@ -467,17 +512,50 @@ impl FurRig {
         for (i, v) in verts.iter().enumerate() {
             grid.entry(Self::key(v.0)).or_default().push(i as u32);
         }
+        let mut garment_grids: HashMap<String, HashMap<(i32, i32, i32), Vec<u32>>> = HashMap::new();
+        for (gname, gs) in garment_skins {
+            let Some(mrange) = &gs.mesh_range else { continue };
+            let mut ggrid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+            for mi in mrange.clone() {
+                let Some(vrange) = mesh_vert_ranges.get(mi) else { continue };
+                for vi in vrange.clone() {
+                    ggrid.entry(Self::key(verts[vi].0)).or_default().push(vi as u32);
+                }
+            }
+            if !ggrid.is_empty() {
+                garment_grids.insert(gname.to_ascii_lowercase(), ggrid);
+            }
+        }
+        for (mi, me) in m.meshes.iter().enumerate() {
+            let name = me.name.to_ascii_lowercase();
+            if name.is_empty() || name.starts_with("model") || garment_grids.contains_key(&name) {
+                continue;
+            }
+            let vrange = &mesh_vert_ranges[mi];
+            if vrange.is_empty() {
+                continue;
+            }
+            let entry = garment_grids.entry(name).or_default();
+            for vi in vrange.clone() {
+                entry.entry(Self::key(verts[vi].0)).or_default().push(vi as u32);
+            }
+        }
         let mut joint_by_hash: HashMap<u32, u16> = HashMap::new();
         for (i, j) in m.joints.iter().enumerate() {
             if let Ok(idx) = u16::try_from(i) {
                 joint_by_hash.entry(sixng_core::meta7a::joaat(&j.name)).or_insert(idx);
             }
         }
-        Some(FurRig { verts, joints: m.joints.iter().map(|j| (j.name.clone(), j.parent, j.local, j.ibm)).collect(), joint_by_hash, grid })
+        Some(FurRig {
+            verts,
+            joints: m.joints.iter().map(|j| (j.name.clone(), j.parent, j.local, j.ibm)).collect(),
+            joint_by_hash,
+            grid,
+            garment_grids,
+        })
     }
 
-    /// Joints and weights of the skin vertex nearest to `p` (within about 15 cm).
-    fn nearest(&self, p: [f32; 3]) -> Option<([u16; 4], [u8; 4])> {
+    fn nearest_in_grid(&self, grid: &HashMap<(i32, i32, i32), Vec<u32>>, p: [f32; 3]) -> Option<([u16; 4], [u8; 4])> {
         let k = Self::key(p);
         let mut best: Option<(f32, u32)> = None;
         for r in 1..=5i32 {
@@ -488,7 +566,7 @@ impl FurRig {
                         if x.abs().max(y.abs()).max(z.abs()) != r && r > 1 {
                             continue;
                         }
-                        for &i in self.grid.get(&(k.0 + x, k.1 + y, k.2 + z)).into_iter().flatten() {
+                        for &i in grid.get(&(k.0 + x, k.1 + y, k.2 + z)).into_iter().flatten() {
                             let q = self.verts[i as usize].0;
                             let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
                             if best.is_none_or(|b| d < b.0) {
@@ -506,17 +584,50 @@ impl FurRig {
         best.map(|b| (self.verts[b.1 as usize].1, self.verts[b.1 as usize].2))
     }
 
-    /// Bind a groom's display mesh to the skin: joints and weights per
-    /// vertex, and the animal's joint list on the model.
+    /// Joints and weights of the skin vertex nearest to `p` (within about 15 cm).
+    fn nearest(&self, p: [f32; 3]) -> Option<([u16; 4], [u8; 4])> {
+        self.nearest_in_grid(&self.grid, p)
+    }
+
+    /// Like [`FurRig::nearest`], preferring skinned vertices from `garment`
+    /// (lowercased drawable name) when available so garment fur inherits weights
+    /// strictly from its own garment mesh.
+    fn nearest_for(&self, p: [f32; 3], garment: Option<&str>) -> Option<([u16; 4], [u8; 4])> {
+        if let Some(g) = garment {
+            if let Some(ggrid) = self.garment_grids.get(g) {
+                if let Some(hit) = self.nearest_in_grid(ggrid, p) {
+                    return Some(hit);
+                }
+            }
+        }
+        self.nearest(p)
+    }
+
+    /// Bind a groom's display mesh to the skin: joints and weights per strand
+    /// (or per vertex if no strand stride is given), and the skeleton's joints.
     pub fn bind(&self, gm: &mut glb::Model) {
+        self.bind_for(gm, None, None);
+    }
+
+    fn bind_for(&self, gm: &mut glb::Model, garment: Option<&str>, verts_per_strand: Option<usize>) {
         for me in &mut gm.meshes {
-            for v in &mut me.verts {
-                if let Some((j, w)) = self.nearest(v.pos) {
-                    v.joints = j;
-                    v.weights = w;
-                } else {
-                    v.joints = [0; 4];
-                    v.weights = [255, 0, 0, 0];
+            if let Some(per) = verts_per_strand.filter(|&p| p > 0 && me.verts.len() % p == 0) {
+                for vs in me.verts.chunks_exact_mut(per) {
+                    let (j, w) = self.nearest_for(Self::strand_root(vs), garment).unwrap_or(([0; 4], [255, 0, 0, 0]));
+                    for v in vs {
+                        v.joints = j;
+                        v.weights = w;
+                    }
+                }
+            } else {
+                for v in &mut me.verts {
+                    if let Some((j, w)) = self.nearest_for(v.pos, garment) {
+                        v.joints = j;
+                        v.weights = w;
+                    } else {
+                        v.joints = [0; 4];
+                        v.weights = [255, 0, 0, 0];
+                    }
                 }
             }
             me.skinned = true;
@@ -526,10 +637,32 @@ impl FurRig {
 
     /// Bind a groom's display mesh using its stored A4/A5 root skinning
     /// mapped through `g.bones` to this skeleton's joints; strands without
-    /// mapped weights fall back to the nearest skin vertex.
+    /// mapped weights fall back to the nearest skin vertex at the strand's root.
     pub fn bind_groom(&self, gm: &mut glb::Model, g: &sixng_core::groom::Groom, coat: Option<&sixng_core::groom::Coat>) {
+        self.bind_groom_for(gm, g, coat, None);
+    }
+
+    /// Like [`FurRig::bind_groom`], scoping any fallback nearest-root lookup
+    /// to `garment` (lowercased drawable name) so garment-local (`GM_*`) fur
+    /// binds strictly to its own garment mesh without cross-limb tip stretching.
+    pub fn bind_groom_for(
+        &self,
+        gm: &mut glb::Model,
+        g: &sixng_core::groom::Groom,
+        coat: Option<&sixng_core::groom::Coat>,
+        garment: Option<&str>,
+    ) {
+        let verts_per_strand = match coat {
+            Some(c) if gm.meshes.len() == 1 && c.k > 0 && gm.meshes[0].verts.len() == c.guides.len() * c.k * 2 => {
+                Some(c.k * 2)
+            }
+            None if gm.meshes.len() == 1 && g.points_per_strand > 0 && gm.meshes[0].verts.len() == g.strands * g.points_per_strand * 4 => {
+                Some(g.points_per_strand * 4)
+            }
+            _ => None,
+        };
         if g.skin_bones.len() != g.strands || g.skin_weights.len() != g.strands || gm.meshes.len() != 1 {
-            self.bind(gm);
+            self.bind_for(gm, garment, verts_per_strand);
             return;
         }
         let me = &mut gm.meshes[0];
@@ -539,19 +672,16 @@ impl FurRig {
                 let per = c.k * 2;
                 for (s, &(gd, wt)) in c.guides.iter().enumerate() {
                     let vs = &mut me.verts[s * per..(s + 1) * per];
-                    if let Some((j, w)) = g.strand_skin(gd, wt, &self.joint_by_hash) {
-                        for v in vs {
-                            v.joints = j;
-                            v.weights = w;
-                        }
+                    let (j, w) = if let Some(jw) = g.strand_skin(gd, wt, &self.joint_by_hash) {
                         exact += 1;
+                        jw
                     } else {
-                        for v in vs {
-                            let (j, w) = self.nearest(v.pos).unwrap_or(([0; 4], [255, 0, 0, 0]));
-                            v.joints = j;
-                            v.weights = w;
-                        }
                         fallback += 1;
+                        self.nearest_for(Self::strand_root(vs), garment).unwrap_or(([0; 4], [255, 0, 0, 0]))
+                    };
+                    for v in vs {
+                        v.joints = j;
+                        v.weights = w;
                     }
                 }
                 true
@@ -560,19 +690,16 @@ impl FurRig {
                 let per = g.points_per_strand * 4;
                 for s in 0..g.strands {
                     let vs = &mut me.verts[s * per..(s + 1) * per];
-                    if let Some((j, w)) = g.guide_skin(s, &self.joint_by_hash) {
-                        for v in vs {
-                            v.joints = j;
-                            v.weights = w;
-                        }
+                    let (j, w) = if let Some(jw) = g.guide_skin(s, &self.joint_by_hash) {
                         exact += 1;
+                        jw
                     } else {
-                        for v in vs {
-                            let (j, w) = self.nearest(v.pos).unwrap_or(([0; 4], [255, 0, 0, 0]));
-                            v.joints = j;
-                            v.weights = w;
-                        }
                         fallback += 1;
+                        self.nearest_for(Self::strand_root(vs), garment).unwrap_or(([0; 4], [255, 0, 0, 0]))
+                    };
+                    for v in vs {
+                        v.joints = j;
+                        v.weights = w;
                     }
                 }
                 true
@@ -580,11 +707,11 @@ impl FurRig {
             _ => false,
         };
         if !handled {
-            self.bind(gm);
+            self.bind_for(gm, garment, verts_per_strand);
             return;
         }
         if std::env::var_os("SIXNG_DEBUG_RIG").is_some() {
-            eprintln!("[rig] groom skin: {exact} exact A4/A5 strands, {fallback} nearest-skin fallback");
+            eprintln!("[rig] groom skin: {exact} exact A4/A5 strands, {fallback} nearest-root fallback (garment={garment:?})");
         }
         me.skinned = true;
         gm.joints = self.joints.iter().map(|j| glb::Joint { name: j.0.clone(), parent: j.1, local: j.2, ibm: j.3 }).collect();
@@ -1593,6 +1720,9 @@ pub struct ModelView {
     pub export_hair_abc: bool,
     /// Set when the user clicks Export in the Model Viewer toolbar; drained into `App.jobs`.
     pub export_request: Option<(String, Vec<String>)>,
+    /// Cached pretty-printed `model.json` preview for the currently loaded model
+    /// (`(loaded_source, formatted_json)`), populated lazily when `"model.json"` is expanded.
+    model_json_cache: std::cell::RefCell<Option<(String, String)>>,
     pub size: [u32; 2],
     last_shot: Option<String>,
     /// Frames summed for an averaged screenshot (count, linear sums).
@@ -1947,6 +2077,7 @@ pub(crate) fn ped_users_links_ui(
         .max_height(max_height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for u in &peds[..shown] {
                 let label = ped_user_label(u);
                 let tip = if u.named {
@@ -2801,6 +2932,7 @@ impl ModelView {
             export_cloth: false,
             export_hair_abc: false,
             export_request: None,
+            model_json_cache: std::cell::RefCell::new(None),
             size: [0, 0],
             last_shot: None,
             shot_acc: (0, Vec::new()),
@@ -3468,9 +3600,10 @@ impl ModelView {
                         }
                         gm.meshes[0].strand_lod = Some(l);
                     }
-                    let use_full_rig = is_animal_model || groom_garment.contains_key(&off);
+                    let garment_name = groom_garment.get(&off).map(String::as_str);
+                    let use_full_rig = is_animal_model || garment_name.is_some();
                     if let Some(r) = rig.as_ref().filter(|_| use_full_rig) {
-                        r.bind_groom(&mut gm, &g, built_coat.as_ref());
+                        r.bind_groom_for(&mut gm, &g, built_coat.as_ref(), garment_name);
                     }
                     let is_skinned_rig = !gm.joints.is_empty();
                     let live_piece = if let (Some(coat), true) = (built_coat.as_ref(), g.sim.is_some()) {
@@ -3482,7 +3615,7 @@ impl ModelView {
                                         if let Some((j, wb)) = g.guide_skin(s, &r.joint_by_hash) {
                                             let sum = wb.iter().map(|&x| x as f32).sum::<f32>().max(1.0);
                                             (j, wb.map(|x| x as f32 / sum))
-                                        } else if let Some((j, wb)) = r.nearest(sixng_core::hairsim::rage_to_yup(rest_pts[s * k])) {
+                                        } else if let Some((j, wb)) = r.nearest_for(sixng_core::hairsim::rage_to_yup(rest_pts[s * k]), garment_name) {
                                             let sum = wb.iter().map(|&x| x as f32).sum::<f32>().max(1.0);
                                             (j, wb.map(|x| x as f32 / sum))
                                         } else {
@@ -5419,7 +5552,11 @@ impl ModelView {
         egui::Grid::new("look_grid").num_columns(2).show(ui, |ui| {
             ui.label("Outfit");
             let text = |k: usize| format!("{}: {}", k + 1, look.labels.get(k).map(String::as_str).unwrap_or("?"));
-            egui::ComboBox::from_id_salt("look_outfit").selected_text(text(look.current)).width(240.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("look_outfit")
+                .selected_text(text(look.current))
+                .width((ui.available_width() - 60.0).clamp(120.0, 260.0))
+                .truncate()
+                .show_ui(ui, |ui| {
                 for k in 0..look.labels.len() {
                     let label = if k == 0 { format!("{}  (default)", text(k)) } else { text(k) };
                     if ui.selectable_label(k == look.current, label).clicked() && k != look.current {
@@ -5804,6 +5941,7 @@ impl ModelView {
                     egui::ComboBox::from_id_salt(("part", *g))
                         .selected_text(text)
                         .width(240.0)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             let mut set = |keep: Option<u64>| {
                                 sel.retain(|x| !opts.iter().any(|o| o.off == *x));
@@ -5867,6 +6005,7 @@ impl ModelView {
                 egui::ComboBox::from_id_salt("weapon_build_preset")
                     .selected_text(active.map(build_label).unwrap_or_else(|| "custom".into()))
                     .width(240.0)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for b in builds {
                             let on = active.is_some_and(|a| a["preset"] == b["preset"]);
@@ -5906,7 +6045,11 @@ impl ModelView {
                         Some(p) => f["options"].as_array().into_iter().flatten().find(|o| o["preset"] == p.as_str()).map(name_of).unwrap_or_else(|| p.clone()),
                         None => "default".to_string(),
                     };
-                    egui::ComboBox::from_id_salt(("finish", slot.as_str())).selected_text(text).width(240.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("finish", slot.as_str()))
+                        .selected_text(text)
+                        .width(240.0)
+                        .truncate()
+                        .show_ui(ui, |ui| {
                         if ui.selectable_label(cur.is_none(), "default").clicked() && cur.is_some() {
                             cur = None;
                             finish_changed = true;
@@ -6127,7 +6270,10 @@ impl ModelView {
                     body_shape_hash(&l.look.as_ref().and_then(|lk| lk.body_used).unwrap_or(NEUTRAL_BODY))
                 };
                 let has_garment_fur = l.look.as_ref().is_some_and(|lk| lk.hair.iter().any(|h| h.garment_fur));
-                self.hair.rig = ((l.look.is_none() && l.fur.is_some()) || has_garment_fur).then(|| FurRig::of(&l.model)).flatten().map(Arc::new);
+                self.hair.rig = ((l.look.is_none() && l.fur.is_some()) || has_garment_fur)
+                    .then(|| FurRig::of_with_garments(&l.model, &l.garment_skins))
+                    .flatten()
+                    .map(Arc::new);
                 self.hair.bounds = l.hair_bounds.clone();
                 self.hair.head_joint = l.model.joints.iter().position(|j| j.name == "SKEL_Head").and_then(|i| u16::try_from(i).ok()).unwrap_or(0);
                 if l.look.is_none() && l.fur.is_some() {
@@ -6230,6 +6376,7 @@ impl ModelView {
                     }
                 }
                 self.loaded = Some(l);
+                *self.model_json_cache.borrow_mut() = None;
                 self.frames_since_load = 0;
                 // the new meshes carry the colours of their files
                 self.part_look_done = None;
@@ -6240,6 +6387,7 @@ impl ModelView {
                 // do not keep showing the previous model under the new name
                 self.gpu = None;
                 self.loaded = None;
+                *self.model_json_cache.borrow_mut() = None;
                 self.status = format!("error: {e}");
             }
         }
@@ -6360,6 +6508,7 @@ impl ModelView {
             egui::ComboBox::from_label(format!("config ({})", v.configs.len()))
                 .selected_text(self.veh_cfg.map(label).unwrap_or_else(|| "custom".into()))
                 .width(220.0)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for i in 0..v.configs.len() {
                         ui.horizontal(|ui| {
@@ -8194,6 +8343,7 @@ impl ModelView {
         }
         ui.separator();
 
+        let panel_max = side_panel_max_width(ui.available_width());
         if self.show_picker {
             // the game's display names for the list, once the vehicle data is read
             if !self.picker.has_friendly() {
@@ -8212,8 +8362,11 @@ impl ModelView {
             egui::Panel::left("model_picker")
                 .resizable(true)
                 .default_size(300.0)
-                .size_range(220.0..=560.0)
+                .size_range(200.0..=panel_max)
                 .show(ui, |ui| {
+                    let w = ui.available_width();
+                    ui.set_min_width(w);
+                    ui.set_max_width(w);
                     want = self.picker.ui(ui, ws, idx, current.as_deref());
                 });
             if let Some(id) = want {
@@ -8223,8 +8376,18 @@ impl ModelView {
         egui::Panel::right("model_side")
             .resizable(true)
             .default_size(330.0)
+            .size_range(200.0..=panel_max)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.side_ui(ui, rs));
+                let w = ui.available_width();
+                ui.set_min_width(w);
+                ui.set_max_width(w);
+                egui::ScrollArea::both()
+                    .id_salt("model_side_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(w);
+                        self.side_ui(ui, rs);
+                    });
             });
 
         // viewport
@@ -9791,14 +9954,14 @@ impl ModelView {
             });
         }
         ui.collapsing("model.json", |ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(serde_json::to_string_pretty(&l.info).unwrap_or_default())
-                        .monospace()
-                        .small(),
-                )
-                .extend(),
-            );
+            let mut cache = self.model_json_cache.borrow_mut();
+            let need_rebuild = cache.as_ref().is_none_or(|(k, _)| k != &l.source);
+            if need_rebuild {
+                *cache = Some((l.source.clone(), format_model_json_preview(&l.info)));
+            }
+            if let Some((_, pretty)) = cache.as_ref() {
+                model_json_viewer_ui(ui, pretty);
+            }
         });
     }
 }
@@ -9954,7 +10117,7 @@ pub(crate) fn standalone_variant_stepper_ui(
         None => format!("Default ({n} outfit variation{})", if n == 1 { "" } else { "s" }),
         Some(i) => format!("#{}/{n} · {}", i + 1, vset.variants[i].label),
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Variation");
         if ui
             .small_button("<")
@@ -9964,9 +10127,11 @@ pub(crate) fn standalone_variant_stepper_ui(
             let prev = if cur_slot == 0 { total_slots - 1 } else { cur_slot - 1 };
             changed = Some(prev.checked_sub(1));
         }
+        let combo_w = (ui.available_width() - 56.0).clamp(110.0, 220.0);
         egui::ComboBox::from_id_salt(("mv_standalone_variant", drawable_name))
-            .width(205.0)
-            .selected_text(selected_text)
+            .width(combo_w)
+            .truncate()
+            .selected_text(&selected_text)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(current.is_none(), "Default (standalone drawable)").clicked() && current.is_some() {
                     changed = Some(None);
@@ -9977,7 +10142,9 @@ pub(crate) fn standalone_variant_stepper_ui(
                         changed = Some(Some(i));
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text(&selected_text);
         if ui
             .small_button(">")
             .on_hover_text("Next ped/outfit variation")
@@ -9997,14 +10164,56 @@ pub(crate) fn standalone_variant_stepper_ui(
     });
     if let Some(i) = current {
         let v = &vset.variants[i];
-        ui.weak(format!("Active: {}", v.summary));
+        ui.add(egui::Label::new(egui::RichText::new(format!("Active: {}", v.summary)).weak()).wrap());
     } else if vset.total_resources > vset.scanned_resources {
-        ui.weak(format!(
-            "Showing {n} unique variations from top {} of {} wardrobes.",
-            vset.scanned_resources, vset.total_resources
-        ));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Showing {n} unique variations from top {} of {} wardrobes.",
+                    vset.scanned_resources, vset.total_resources
+                ))
+                .weak(),
+            )
+            .wrap(),
+        );
     }
     changed
+}
+
+/// Maximum width for either resizable Model Viewer side panel (`model_picker`
+/// or `model_side`) so long content or user drags can never starve the 3D viewport.
+pub(crate) fn side_panel_max_width(avail_w: f32) -> f32 {
+    (avail_w * 0.45).clamp(240.0, 560.0)
+}
+
+/// Format `model.json` once for the collapsible preview, capping ultra-large
+/// metadata payloads so egui layout stays responsive.
+pub(crate) fn format_model_json_preview(info: &serde_json::Value) -> String {
+    const MAX_BYTES: usize = 256 * 1024;
+    let mut s = serde_json::to_string_pretty(info).unwrap_or_default();
+    if s.len() > MAX_BYTES {
+        let mut end = MAX_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str("\n… (truncated; open model.json on disk for full output)");
+    }
+    s
+}
+
+/// Bounded 2D scrollable container for `model.json` inside `model_side` so
+/// long single-line JSON entries scroll horizontally without blowing up the panel.
+pub(crate) fn model_json_viewer_ui(ui: &mut egui::Ui, pretty_json: &str) {
+    egui::ScrollArea::both()
+        .id_salt("mv_model_json_scroll")
+        .max_height(320.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(pretty_json).monospace().small()).extend(),
+            );
+        });
 }
 
 pub(crate) fn load_query(
@@ -10394,6 +10603,8 @@ fn load_parts(
                 if e.name.as_deref().is_some_and(|n| n.contains("_body_") || n.contains("_head_")) {
                     colours.extend(skin_colours(&m, &mut mask));
                 }
+                // (an animal root's placeholder meshes are cleared before the first merge)
+                let mesh0 = if fresh { 0 } else { model.as_ref().map_or(0, |into| into.meshes.len()) };
                 if f.is_some_and(|f| f.has_fur) {
                     if let Some(n) = e.name.as_deref() {
                         let mut gs = GarmentSurface::from_model(&m);
@@ -10401,6 +10612,7 @@ fn load_parts(
                         gs.rigid_xform_rage = part_rigid_rage;
                         gs.wrap_deltas_rage = part_wrap_deltas_rage;
                         gs.surface_deform = part_surface_deform.or_else(|| pre.as_deref().and_then(|p| build_surface_deform(p, &m)));
+                        gs.mesh_range = Some(mesh0..mesh0 + m.meshes.len());
                         garment_skins.insert(n.to_ascii_lowercase(), gs);
                     }
                 }
@@ -10408,8 +10620,6 @@ fn load_parts(
                 if f.is_some_and(|f| f.body) {
                     body_mats.push(mat0..mat0 + m.materials.len());
                 }
-                // (an animal root's placeholder meshes are cleared before the first merge)
-                let mesh0 = if fresh { 0 } else { model.as_ref().map_or(0, |into| into.meshes.len()) };
                 if f.is_some_and(|f| f.body) {
                     skin_meshes.push(mesh0..mesh0 + m.meshes.len());
                 }
@@ -17206,6 +17416,256 @@ mod tests {
     }
 
     #[test]
+    fn fur_rig_fallback_binds_entire_strand_to_root_across_limb_gap() {
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mk_mesh = |verts: Vec<glb::Vertex>, skinned: bool| glb::Mesh {
+            name: String::new(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let mk_model = |meshes: Vec<glb::Mesh>, joints: Vec<glb::Joint>| glb::Model {
+            path: PathBuf::new(),
+            meshes,
+            materials: Vec::new(),
+            joints,
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        // Two limbs separated by a 4 cm gap (like inner thighs / armpit / fingers).
+        let mut limb_a = glb::Vertex::default();
+        limb_a.pos = [0.0, 0.0, 0.0];
+        limb_a.joints = [1, 0, 0, 0];
+        limb_a.weights = [255, 0, 0, 0];
+        let mut limb_b = glb::Vertex::default();
+        limb_b.pos = [0.04, 0.0, 0.0];
+        limb_b.joints = [2, 0, 0, 0];
+        limb_b.weights = [255, 0, 0, 0];
+        let skin_m = mk_model(
+            vec![mk_mesh(vec![limb_a, limb_b], true)],
+            vec![
+                glb::Joint { name: "SKEL_ROOT".into(), parent: None, local: id, ibm: id },
+                glb::Joint { name: "SKEL_L_Thigh".into(), parent: Some(0), local: id, ibm: id },
+                glb::Joint { name: "SKEL_R_Thigh".into(), parent: Some(0), local: id, ibm: id },
+            ],
+        );
+        let rig = FurRig::of(&skin_m).unwrap();
+
+        // Groom whose A4/A5 bones are garment-local hashes absent from the base skeleton,
+        // forcing nearest-skin fallback.
+        let mut g = sixng_core::groom::Groom {
+            tint_weight: 1.0,
+            strands: 1,
+            points_per_strand: 4,
+            points: vec![[0.005, 0.0, 0.0], [0.018, 0.0, 0.0], [0.028, 0.0, 0.0], [0.038, 0.0, 0.0]],
+            w: vec![0.0; 4],
+            roots: vec![],
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![0xdead_beef],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0]],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 0,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 0,
+            guide_tri: vec![],
+            twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        let coat = sixng_core::groom::Coat {
+            k: 4,
+            points: g.points.clone(),
+            guides: vec![([0, 0, 0], [1.0, 0.0, 0.0])],
+            normals: vec![[0.0, 0.0, 1.0]],
+            variants: vec![0],
+            clumps: vec![0],
+            stored: 1,
+        };
+        // Coat ribbon: 4 points * 2 verts/point = 8 verts; root at x=0.005 (near limb_a),
+        // mid/tip cross to x=0.028..0.038 (much closer to limb_b).
+        let xs = [0.005f32, 0.018, 0.028, 0.038];
+        let coat_verts: Vec<glb::Vertex> = xs
+            .iter()
+            .flat_map(|&x| {
+                let mut v0 = glb::Vertex::default();
+                v0.pos = [x, -0.001, 0.0];
+                let mut v1 = glb::Vertex::default();
+                v1.pos = [x, 0.001, 0.0];
+                [v0, v1]
+            })
+            .collect();
+        let mut gm = mk_model(vec![mk_mesh(coat_verts.clone(), false)], Vec::new());
+        rig.bind_groom(&mut gm, &g, Some(&coat));
+        assert!(gm.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+
+        // Guide ribbon layout (4 points * 4 verts/point = 16 verts) also binds uniformly to root.
+        let guide_verts: Vec<glb::Vertex> = xs
+            .iter()
+            .flat_map(|&x| {
+                let mut v = glb::Vertex::default();
+                v.pos = [x, 0.0, 0.0];
+                [v; 4]
+            })
+            .collect();
+        let mut gm_guides = mk_model(vec![mk_mesh(guide_verts, false)], Vec::new());
+        rig.bind_groom(&mut gm_guides, &g, None);
+        assert!(gm_guides.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+
+        // Even with no A4/A5 skin data at all, coat fallback still binds uniformly to root.
+        g.skin_bones.clear();
+        g.skin_weights.clear();
+        let mut gm_no_a4 = mk_model(vec![mk_mesh(coat_verts, false)], Vec::new());
+        rig.bind_groom(&mut gm_no_a4, &g, Some(&coat));
+        assert!(gm_no_a4.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+    }
+
+    #[test]
+    fn fur_rig_garment_scoped_lookup_ignores_closer_foreign_mesh() {
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mk_mesh = |name: &str, verts: Vec<glb::Vertex>, skinned: bool| glb::Mesh {
+            name: name.into(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let mk_model = |meshes: Vec<glb::Mesh>, joints: Vec<glb::Joint>| glb::Model {
+            path: PathBuf::new(),
+            meshes,
+            materials: Vec::new(),
+            joints,
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        // Mesh 0 (foreign body/accessory) sits 1 mm from root with joint 2;
+        // Mesh 1 (the fur's own garment) sits 15 mm from root with joint 1.
+        let mut foreign_v = glb::Vertex::default();
+        foreign_v.pos = [0.001, 0.0, 0.0];
+        foreign_v.joints = [2, 0, 0, 0];
+        foreign_v.weights = [255, 0, 0, 0];
+        let mut garment_v = glb::Vertex::default();
+        garment_v.pos = [0.015, 0.0, 0.0];
+        garment_v.joints = [1, 0, 0, 0];
+        garment_v.weights = [255, 0, 0, 0];
+        let m = mk_model(
+            vec![
+                mk_mesh("model0", vec![foreign_v], true),
+                mk_mesh("model0", vec![garment_v], true),
+            ],
+            vec![
+                glb::Joint { name: "SKEL_ROOT".into(), parent: None, local: id, ibm: id },
+                glb::Joint { name: "SKEL_Pelvis".into(), parent: Some(0), local: id, ibm: id },
+                glb::Joint { name: "SKEL_L_Thigh".into(), parent: Some(0), local: id, ibm: id },
+            ],
+        );
+        let gs = GarmentSurface {
+            samples: Vec::new(),
+            uv_surfaces: Vec::new(),
+            skin_by_hash_rage: HashMap::new(),
+            rigid_xform_rage: None,
+            wrap_deltas_rage: Vec::new(),
+            surface_deform: None,
+            mesh_range: Some(1..2),
+        };
+        let garments = HashMap::from([("suit_fur_test".to_string(), gs)]);
+        let rig = FurRig::of_with_garments(&m, &garments).unwrap();
+
+        let g = sixng_core::groom::Groom {
+            tint_weight: 1.0,
+            strands: 1,
+            points_per_strand: 2,
+            points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.02]],
+            w: vec![0.0; 2],
+            roots: vec![],
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![0xdead_beef],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0]],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 0,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 0,
+            guide_tri: vec![],
+            twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        let coat = sixng_core::groom::Coat {
+            k: 2,
+            points: g.points.clone(),
+            guides: vec![([0, 0, 0], [1.0, 0.0, 0.0])],
+            normals: vec![[0.0, 0.0, 1.0]],
+            variants: vec![0],
+            clumps: vec![0],
+            stored: 1,
+        };
+        let mut gm = mk_model(vec![mk_mesh("", vec![glb::Vertex::default(); 4], false)], Vec::new());
+        rig.bind_groom_for(&mut gm, &g, Some(&coat), Some("suit_fur_test"));
+        assert!(gm.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+
+        // Unscoped lookup falls back to global nearest vertex (joint 2).
+        let mut gm_global = mk_model(vec![mk_mesh("", vec![glb::Vertex::default(); 4], false)], Vec::new());
+        rig.bind_groom_for(&mut gm_global, &g, Some(&coat), None);
+        assert!(gm_global.meshes[0].verts.iter().all(|v| v.joints == [2, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+    }
+
+    #[test]
     fn rig_by_name_appends_extra_facial_bones_and_rebinds_vertices() {
         let id = Mat4::IDENTITY.to_cols_array();
         let mut head_v = glb::Vertex::default();
@@ -17311,6 +17771,7 @@ mod tests {
             rigid_xform_rage: None,
             wrap_deltas_rage: Vec::new(),
             surface_deform: None,
+            mesh_range: None,
         };
         let mut g = sixng_core::groom::Groom {
             strands: 2,
@@ -18334,5 +18795,223 @@ mod vehicle_lamp_tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn side_panels_preserve_resized_widths_and_bound_model_json_and_long_variations() {
+        use eframe::egui;
+
+        assert_eq!(super::side_panel_max_width(1280.0), 560.0);
+        assert_eq!(super::side_panel_max_width(800.0), 360.0);
+        assert_eq!(super::side_panel_max_width(400.0), 240.0);
+
+        let huge_val = serde_json::json!({ "blob": "a".repeat(300 * 1024) });
+        let capped = super::format_model_json_preview(&huge_val);
+        assert!(capped.ends_with("truncated; open model.json on disk for full output)"));
+        assert!(capped.len() < 270 * 1024);
+
+        let long_json = super::format_model_json_preview(&serde_json::json!({
+            "looks": ["f".repeat(4096)],
+            "name": "very_long_model_entry_name_for_layout_stress_test"
+        }));
+        let long_label = format!("{} (outfits 1, 2, 3, 4) +99 peds", "character_long_name_".repeat(12));
+        let long_summary = format!("skin {} · preset {} · deco {}", "aaaa".repeat(16), "bbbb".repeat(16), "cccc".repeat(16));
+        let vset = sixng_core::pedlook::DrawableVariantSet {
+            variants: vec![sixng_core::pedlook::DrawableVariant {
+                part: sixng_core::pedlook::LookPart {
+                    slot: "top".into(),
+                    drawable: "shirt_test_full".into(),
+                    item: "1".into(),
+                    strands: false,
+                    guid: None,
+                    tint: None,
+                    colour: None,
+                    colour_tag: None,
+                    hair_preset: None,
+                    hair_colour_set: None,
+                    material_map_preset: None,
+                    layer_set: None,
+                    preset_colours: vec![],
+                    preset: None,
+                    tex_remap: vec![],
+                    skins: vec![],
+                    decorations: vec![],
+                    skin_tone: None,
+                    skin_overlays: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    found_by: "test",
+                    category: None,
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    hair_state: None,
+                    skin_from: None,
+                    state_guids: vec![],
+                },
+                users: vec![],
+                summary: long_summary,
+                label: long_label,
+            }],
+            scanned_resources: 1,
+            total_resources: 1,
+        };
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut search = String::new();
+        let mut f1 = false;
+        let mut f2 = false;
+        let mut f3 = false;
+
+        let run_frame = |ctx: &egui::Context,
+                         search: &mut String,
+                         f1: &mut bool,
+                         f2: &mut bool,
+                         f3: &mut bool|
+         -> (f32, f32, f32) {
+            let mut left_w = 0.0;
+            let mut right_w = 0.0;
+            let mut vp_w = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let panel_max = super::side_panel_max_width(ui.available_width());
+                    let lr = egui::Panel::left("test_model_picker")
+                        .resizable(true)
+                        .default_size(300.0)
+                        .size_range(200.0..=panel_max)
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.set_min_width(w);
+                            ui.set_max_width(w);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let _ = ui.small_button("✖");
+                                    let sw = ui.available_width().max(60.0);
+                                    let sh = ui.spacing().interact_size.y;
+                                    let _ = ui.add_sized(
+                                        [sw, sh],
+                                        egui::TextEdit::singleline(search).hint_text("search names / ids"),
+                                    );
+                                });
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(f1, "★ favourites only");
+                                ui.checkbox(f2, "raw names");
+                                ui.checkbox(f3, "hide LOD copies");
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt("test_picker_list")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let _ = ui.add(egui::Button::new("☆").small().frame(false));
+                                        let _ = ui.add(
+                                            egui::Button::selectable(
+                                                false,
+                                                "very_long_model_name_".repeat(10),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                });
+                        });
+                    left_w = lr.response.rect.width();
+
+                    let rr = egui::Panel::right("test_model_side")
+                        .resizable(true)
+                        .default_size(330.0)
+                        .size_range(200.0..=panel_max)
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.set_min_width(w);
+                            ui.set_max_width(w);
+                            egui::ScrollArea::both()
+                                .id_salt("test_model_side_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_max_width(w);
+                                    let _ = super::standalone_variant_stepper_ui(
+                                        ui,
+                                        "shirt_test_full",
+                                        &vset,
+                                        Some(0),
+                                    );
+                                    super::model_json_viewer_ui(ui, &long_json);
+                                });
+                        });
+                    right_w = rr.response.rect.width();
+                    vp_w = ui.available_width();
+                });
+            });
+            out.textures_delta.clear();
+            (left_w, right_w, vp_w)
+        };
+
+        // 1. Initial layout: both panels stay rock-steady across 10 frames; 4096-char model.json & long variation do NOT collapse viewport.
+        for frame in 0..10 {
+            let last = run_frame(&ctx, &mut search, &mut f1, &mut f2, &mut f3);
+            assert!(
+                (last.0 - 300.0).abs() <= 0.5,
+                "left drifted on default frame {frame}: {}",
+                last.0
+            );
+            assert!(
+                (last.1 - 330.0).abs() <= 0.5,
+                "right drifted on default frame {frame}: {}",
+                last.1
+            );
+            assert!(last.2 > 550.0, "viewport squeezed on frame {frame}: {}", last.2);
+        }
+
+        // 2. Simulating wider dragged panel widths: must persist cleanly across 10 frames (no creep or snap-back).
+        let set_panel_width = |ctx: &egui::Context, id_str: &str, left_side: bool, width: f32| {
+            let id = egui::Id::new(id_str);
+            let rect = if left_side {
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))
+            } else {
+                egui::Rect::from_min_size(egui::pos2(1280.0 - width, 0.0), egui::vec2(width, 800.0))
+            };
+            ctx.data_mut(|d| {
+                d.insert_persisted(id, egui::containers::panel::PanelState { outer_rect: rect });
+            });
+        };
+        set_panel_width(&ctx, "test_model_picker", true, 420.0);
+        set_panel_width(&ctx, "test_model_side", false, 450.0);
+        for frame in 0..10 {
+            let last = run_frame(&ctx, &mut search, &mut f1, &mut f2, &mut f3);
+            assert!(
+                (last.0 - 420.0).abs() <= 0.5,
+                "left panel crept/snapped from 420 on frame {frame}: {}",
+                last.0
+            );
+            assert!(
+                (last.1 - 450.0).abs() <= 0.5,
+                "right panel snapped from 450 on frame {frame}: {}",
+                last.1
+            );
+            assert!(last.2 > 350.0, "viewport too narrow after resize on frame {frame}: {}", last.2);
+        }
+
+        // 3. Simulating narrower dragged panel widths even with long variation & 4096-char model.json open.
+        set_panel_width(&ctx, "test_model_picker", true, 230.0);
+        set_panel_width(&ctx, "test_model_side", false, 240.0);
+        for frame in 0..10 {
+            let last = run_frame(&ctx, &mut search, &mut f1, &mut f2, &mut f3);
+            assert!(
+                (last.0 - 230.0).abs() <= 0.5,
+                "left panel resisted narrowing to 230 on frame {frame}: {}",
+                last.0
+            );
+            assert!(
+                (last.1 - 240.0).abs() <= 0.5,
+                "right panel resisted narrowing to 240 on frame {frame}: {}",
+                last.1
+            );
+        }
     }
 }
