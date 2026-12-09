@@ -1897,10 +1897,11 @@ pub struct ModelView {
     /// the user customizes paint or parts (`veh_cfg = None`) so exports still
     /// build on top of that base configuration.
     veh_last_cfg: usize,
-    /// Pending preset `86cdf3df` stickers queued by `apply_config`, applied in
-    /// `sync_livery` once the vehicle (and any requested config parts) finish
-    /// loading, unless the user has a saved or manually edited livery.
-    pending_preset_stickers: Option<(String, Vec<crate::vehicle_db::PresetSticker>)>,
+    /// Pending preset `44cc9d8c` wraps and `86cdf3df` stickers queued by
+    /// `apply_config`, applied in `sync_livery` once the vehicle (and any
+    /// requested config parts) finish loading, unless the user has a saved or
+    /// manually edited livery.
+    pending_preset_stickers: Option<(String, Vec<sixng_core::vehstickers::WrapSpec>, Vec<crate::vehicle_db::PresetSticker>)>,
     /// Snapshot of stickers last auto-applied from a configuration preset so
     /// switching configs cleanly swaps them without clobbering user edits.
     preset_stickers_applied: Vec<crate::livery::Sticker>,
@@ -7159,7 +7160,7 @@ impl ModelView {
             .clone()
             .or_else(|| c.name.clone())
             .unwrap_or_else(|| format!("config {}", i + 1));
-        self.pending_preset_stickers = Some((title, c.stickers.clone()));
+        self.pending_preset_stickers = Some((title, c.wraps.clone(), c.stickers.clone()));
         self.apply_scale(v);
     }
 
@@ -7731,7 +7732,7 @@ impl ModelView {
         let skin = if self.livery.ed.open { self.joint_mats().1 } else { Vec::new() };
         let export = self.vehicle_export_choice();
         let Some(l) = &self.loaded else { return false };
-        let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, export, skin: &skin };
+        let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, export, skin: &skin, wraps: &[] };
         self.livery.pointer(ui, resp, rect, &self.cam, &l.model, &env)
     }
 
@@ -7755,11 +7756,11 @@ impl ModelView {
         };
         self.livery.sync(rs, ren, g, &l.model, &key, &parts, &mut wheels, Path::new(&self.game), Path::new(&self.work), &cache);
         if !self.loading && self.parts_request.is_none() && self.livery.ed.auto_brand.is_none() {
-            if let Some((title, preset)) = self.pending_preset_stickers.take() {
+            if let Some((title, wraps, preset)) = self.pending_preset_stickers.take() {
                 let untouched = self.livery.saved.stickers.is_empty()
                     && (self.livery.livery.stickers.is_empty() || self.livery.livery.stickers == self.preset_stickers_applied);
                 if untouched {
-                    self.livery.apply_preset_stickers(&title, &preset);
+                    self.livery.apply_preset_livery(Path::new(&self.game), &cache, &title, &wraps, &preset);
                     self.preset_stickers_applied = self.livery.livery.stickers.clone();
                     self.livery.sync(rs, ren, g, &l.model, &key, &parts, &mut wheels, Path::new(&self.game), Path::new(&self.work), &cache);
                 }
@@ -8811,7 +8812,15 @@ impl ModelView {
         if self.is_vehicle() {
             let cache = self.cache_dir();
             let export = self.vehicle_export_choice();
-            let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, export, skin: &[] };
+            let vwraps: Vec<sixng_core::vehstickers::WrapSpec> = self
+                .vehicles
+                .loaded()
+                .and_then(|db| {
+                    let key = self.loaded.as_ref().map(|l| crate::vehicle_db::model_key(&l.source))?;
+                    crate::vehicle_db::find(&db, &key).map(|v| v.wraps.clone())
+                })
+                .unwrap_or_default();
+            let env = crate::livery_ui::Env { game: &self.game, work: &self.work, cache: &cache, config: self.veh_cfg, export, skin: &[], wraps: &vwraps };
             self.livery.panel(&ctx, rect, &env);
         }
         self.sync_livery(rs);

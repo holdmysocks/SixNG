@@ -47,6 +47,8 @@ struct Veh {
     part_keys: HashMap<String, Vec<String>>,
     #[serde(default)]
     wheel_fits: HashMap<String, Vec<WheelFit>>,
+    #[serde(default)]
+    wraps: Vec<sixng_core::vehstickers::WrapSpec>,
 }
 
 /// Whether a wheel fitment record applies to an axle (0 front, 1 rear).
@@ -230,6 +232,8 @@ struct Cfg {
     #[serde(default)]
     stickers: Vec<PresetSticker>,
     #[serde(default)]
+    wraps: Vec<sixng_core::vehstickers::WrapSpec>,
+    #[serde(default)]
     light_patterns: Vec<String>,
     #[serde(default)]
     rim_ratio: Option<f32>,
@@ -273,6 +277,8 @@ pub struct Config {
     pub display_name: Option<String>,
     /// Resolved `86cdf3df` stickers carried by this configuration's parts.
     pub stickers: Vec<PresetSticker>,
+    /// Resolved `44cc9d8c` full-body wraps carried by this configuration's parts.
+    pub wraps: Vec<sixng_core::vehstickers::WrapSpec>,
     pub colour: Option<[f32; 3]>,
     pub rim: Option<String>,
     pub tyre: Option<String>,
@@ -323,6 +329,9 @@ impl Config {
             self.rim.as_deref().unwrap_or("no rim"),
             self.tyre.as_deref().unwrap_or("no tyre")
         ));
+        if !self.wraps.is_empty() {
+            lines.push(format!("Full-body wraps: {}", self.wraps.len()));
+        }
         if !self.stickers.is_empty() {
             lines.push(format!("Preset stickers: {}", self.stickers.len()));
         }
@@ -364,6 +373,8 @@ pub struct Vehicle {
     pub part_keys: HashMap<u32, Vec<u32>>,
     /// Part name -> what it changes on the wheels while fitted.
     pub wheel_fits: HashMap<u32, Vec<WheelFit>>,
+    /// Full-body wraps (`44cc9d8c` -> `b07176ab`/`d62c0436`) available on this vehicle.
+    pub wraps: Vec<sixng_core::vehstickers::WrapSpec>,
 }
 
 /// A stock alternative of a part (None = the chassis part, always fitted):
@@ -533,6 +544,7 @@ fn load(game: &str, work: &str, path: &Path) -> anyhow::Result<HashMap<String, V
                 name: c.name,
                 display_name: c.display_name,
                 stickers: c.stickers,
+                wraps: c.wraps,
                 rim_ratio: c.rim_ratio,
                 parts_key: c.parts_key,
                 light_patterns: c.light_patterns,
@@ -616,6 +628,7 @@ fn load(game: &str, work: &str, path: &Path) -> anyhow::Result<HashMap<String, V
                 },
                 wheel_fits: v.wheel_fits.iter().map(|(p, f)| (u32::from_str_radix(p, 16).unwrap_or(0), f.clone())).collect(),
                 part_keys: v.part_keys.iter().map(|(p, k)| { let h = |s: &str| u32::from_str_radix(s, 16).unwrap_or(0); (h(p), k.iter().map(|k| h(k)).collect()) }).collect(),
+                wraps: v.wraps,
             },
         );
     }
@@ -662,6 +675,7 @@ mod tests {
             name: None,
             display_name: None,
             stickers: Vec::new(),
+            wraps: Vec::new(),
             colour: None,
             rim: Some("rim_street_001".into()),
             tyre: Some("tyre_car_001".into()),

@@ -63,6 +63,28 @@ const ENTRY_SINGLE_STICKER: u32 = 0xb407_fdaa;
 const ENTRY_STICKER_PACK: u32 = 0x9887_498b;
 /// Placement probability (`a9eff306`, e.g. `0.25`) for `stickerPack` entries.
 const ENTRY_PROBABILITY: u32 = 0xa9ef_f306;
+/// Full-body vehicle wrap / livery modifier (`44cc9d8c`): references a
+/// per-vehicle (`b07176ab`) or shared (`d62c0436`) wrap data record via
+/// `data` (`5eb5e655`), plus `preset` (`b13f2c2f`), `layout` (`2f19c989`),
+/// and `layer` (`b5317599`).
+const WRAP_ENTRY: u32 = 0x44cc_9d8c;
+const WRAP_DATA: u32 = 0x5eb5_e655;
+const WRAP_DATA_VEH: u32 = 0xb071_76ab;
+const WRAP_DATA_SHARED: u32 = 0xd62c_0436;
+/// Layer 0 mask / tiled pattern texture (64-bit id; R 0..128 = opacity, B>>4 = slot 0..15).
+const WRAP_MASK0: u32 = 0x4363_c5d0;
+/// Layer 1 body mask texture (64-bit id; R 128..255 = opacity, B>>4 = slot 16..31).
+const WRAP_MASK1: u32 = 0x8aa8_268c;
+/// Layer 0 & Layer 1 mask tiling floats on `b07176ab`/`d62c0436`.
+const WRAP_MASK0_TILING: u32 = 0x8e53_dd5e;
+const WRAP_MASK1_TILING: u32 = 0x523d_6730;
+/// Base/transparent slot bitmask on `b07176ab`/`d62c0436`.
+const WRAP_BASE_MASK: u32 = 0x3b97_f9da;
+/// Library colour record (`f1379639`) and tint record (`ef71c095`) for resolving
+/// `825d57ab.albedoPalette` hashes to linear-stored ABGR colours.
+const COLOUR_REC: u32 = 0xf137_9639;
+const TINT_REC: u32 = 0xef71_c095;
+const COLOUR_FIELD: u32 = 0x5bdc_13e3;
 const STICKER: u32 = 0xed9c_f5df;
 const STICKER_TEXTURE: u32 = 0x3950_a760;
 /// Material / roughness-metallic-AO texture (64-bit id in the vehicle texture
@@ -164,7 +186,8 @@ fn name_of(h: u32) -> Option<String> {
 }
 
 /// One resource's records: variations, part modifier lists, sticker
-/// entries, sticker records and sticker packs, by name.
+/// entries, sticker records, sticker packs, full-body wrap entries/data,
+/// and colour palette records, by name.
 #[derive(Default)]
 struct Records {
     variations: Vec<Value>,
@@ -172,17 +195,37 @@ struct Records {
     entries: HashMap<u32, Value>,
     stickers: HashMap<u32, Value>,
     sticker_packs: HashMap<u32, Vec<u32>>,
+    wrap_entries: HashMap<u32, Value>,
+    wrap_data: HashMap<u32, Value>,
+    colours: HashMap<u32, u32>,
 }
 
 fn records(m: &Meta) -> Records {
     let dump = |h: u32, depth: u32| m.objects(h).into_iter().filter_map(|o| m.object(h, o, depth)).collect::<Vec<_>>();
-    let by_name = |h: u32| dump(h, 0).into_iter().map(|v| (u(named(&v, "name")), v)).collect::<HashMap<u32, Value>>();
+    let by_name = |h: u32, depth: u32| dump(h, depth).into_iter().map(|v| (u(named(&v, "name")), v)).collect::<HashMap<u32, Value>>();
+    let mut wrap_data = by_name(WRAP_DATA_VEH, 2);
+    for (k, v) in by_name(WRAP_DATA_SHARED, 2) {
+        wrap_data.entry(k).or_insert(v);
+    }
+    let mut colours = HashMap::new();
+    for h in [COLOUR_REC, TINT_REC] {
+        for v in dump(h, 0) {
+            let k = u(named(&v, "name"));
+            let c = u(get(&v, COLOUR_FIELD));
+            if k != 0 && (c & 0x00ff_ffff) != 0 {
+                colours.entry(k).or_insert(c);
+            }
+        }
+    }
     Records {
         variations: dump(VARIATION, 3),
         parts: dump(PART, 0).iter().map(|p| (u(named(p, "name")), list(get(p, PART_LIST)))).filter(|(_, l)| !l.is_empty()).collect(),
-        entries: by_name(ENTRY),
-        stickers: by_name(STICKER),
+        entries: by_name(ENTRY, 0),
+        stickers: by_name(STICKER, 0),
         sticker_packs: dump(STICKER_PACK_REC, 0).iter().map(|p| (u(named(p, "name")), list(get(p, STICKER_PACK_ITEMS)))).filter(|(k, l)| *k != 0 && !l.is_empty()).collect(),
+        wrap_entries: by_name(WRAP_ENTRY, 0),
+        wrap_data,
+        colours,
     }
 }
 
@@ -197,7 +240,16 @@ fn metas(ws: &crate::export::Workspace, archive: &str) -> Result<Vec<Records>> {
             let r = Resource::load_sys(&a.path, e).ok()?;
             let m = Meta::parse(&r)?;
             let has = |h: u32| m.structs.contains_key(&h);
-            (has(VARIATION) || has(ENTRY) || has(STICKER) || has(STICKER_PACK_REC)).then(|| records(&m))
+            (has(VARIATION)
+                || has(ENTRY)
+                || has(STICKER)
+                || has(STICKER_PACK_REC)
+                || has(WRAP_ENTRY)
+                || has(WRAP_DATA_VEH)
+                || has(WRAP_DATA_SHARED)
+                || has(COLOUR_REC)
+                || has(TINT_REC))
+            .then(|| records(&m))
         })
         .collect())
 }
@@ -500,15 +552,345 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
     Ok(collect_liveries(&library, &packs, &groups, models))
 }
 
-/// Resolve direct `86cdf3df` sticker placements per mod part hash (`0caef606.name`)
-/// from a set of decoded `data.rpf` / `packs.rpf` records and `data.rpf` layout
-/// groups. Only concrete placements (non-zero texture id, non-empty layout zones,
-/// and a valid UV transform) are returned so vehicle configurations (`51019114`)
-/// can auto-apply their preset stickers directly.
-fn collect_part_stickers(library: &[Records], packs: &[Records], groups: &HashMap<u32, HashMap<u32, Value>>) -> HashMap<u32, Vec<Value>> {
+/// Convert a linear-stored ABGR vehicle colour (`f1379639.colour`, red in low
+/// byte) to an sRGB `[r, g, b]` triple.
+fn linear_abgr_to_srgb(stored: u32) -> [u8; 3] {
+    let conv = |b: u32| -> u8 {
+        let l = (b & 0xff) as f32 / 255.0;
+        let v = if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (v * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [conv(stored), conv(stored >> 8), conv(stored >> 16)]
+}
+
+/// Decoded full-body vehicle wrap (`44cc9d8c` -> `b07176ab`/`d62c0436`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WrapSpec {
+    pub wrap: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub layer: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffuse: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask0: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask1: Option<String>,
+    /// `[diffuse_tiling, mask0_tiling, mask1_tiling]`.
+    #[serde(default = "default_wrap_tiling")]
+    pub tiling: [f32; 3],
+    #[serde(default)]
+    pub enable_diffuse: u32,
+    #[serde(default)]
+    pub enable_control: u32,
+    #[serde(default)]
+    pub base_mask: u32,
+    /// Resolved sRGB RGB colours indexed by palette slot (`0..32`, `[r, g, b]`).
+    #[serde(default)]
+    pub palette: Vec<[u8; 3]>,
+    #[serde(default)]
+    pub zones: Vec<u8>,
+    #[serde(default = "default_wrap_uv_set")]
+    pub uv_set: u8,
+    #[serde(default = "default_wrap_uv")]
+    pub uv: [f32; 6],
+}
+
+fn default_wrap_tiling() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_wrap_uv_set() -> u8 {
+    1
+}
+fn default_wrap_uv() -> [f32; 6] {
+    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+}
+
+fn wrap_layer_u8(e: &Value) -> u8 {
+    let Some(v) = get(e, STICKER_LAYER) else { return 0 };
+    v.as_u64()
+        .or_else(|| v.get("tag").and_then(|t| t.as_u64()))
+        .unwrap_or(0)
+        .min(3) as u8
+}
+
+fn resolve_wrap_entry(
+    e: &Value,
+    all_wrap_data: &HashMap<u32, &Value>,
+    all_colours: &HashMap<u32, u32>,
+    groups: &HashMap<u32, HashMap<u32, Value>>,
+) -> Option<WrapSpec> {
+    let wrap_h = u(named(e, "name"));
+    let data_h = u(get(e, WRAP_DATA).or_else(|| named(e, "data")));
+    if data_h == 0 {
+        return None;
+    }
+    let wd = all_wrap_data.get(&data_h).copied()?;
+    let tex_opt = |v: Option<&Value>| -> Option<String> {
+        v.and_then(|x| x.as_str())
+            .filter(|t| parse_texture_id(t).is_some_and(|id| id != 0))
+            .map(str::to_string)
+    };
+    let diffuse = tex_opt(cased(wd, "diffuseTexture"));
+    let mask0 = tex_opt(get(wd, WRAP_MASK0));
+    let mask1 = tex_opt(get(wd, WRAP_MASK1));
+    if diffuse.is_none() && mask0.is_none() && mask1.is_none() {
+        return None;
+    }
+    let f_or = |v: Option<&Value>, def: f32| -> f32 {
+        let x = v.and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(def);
+        if x.is_finite() && x > 0.0 { x } else { def }
+    };
+    let tiling = [
+        f_or(cased(wd, "diffuseTiling"), 1.0),
+        f_or(get(wd, WRAP_MASK0_TILING), 1.0),
+        f_or(get(wd, WRAP_MASK1_TILING), 1.0),
+    ];
+    let enable_diffuse = u(cased(wd, "enableDiffuse"));
+    let enable_control = u(cased(wd, "enableControl"));
+    let base_mask = u(get(wd, WRAP_BASE_MASK));
+    // Resolve `liveryMaterials` (`825d57ab`) albedoPalette entries to sRGB [r,g,b].
+    // `b07176ab` stores a flat 32-slot array (`[0..32]`), while `d62c0436` stores
+    // sparse entries tagged by `index` (`0..31`, `255` = default slot 0).
+    let mut palette = vec![[200u8, 200, 200]; 32];
+    let mut max_slot = 0usize;
+    if let Some(mats) = cased(wd, "liveryMaterials").and_then(|x| x.as_array()) {
+        let dense = mats.len() == 32 && mats.iter().all(|m| u(named(m, "index")) == 0);
+        for (i, m) in mats.iter().enumerate() {
+            let slot = if dense {
+                i
+            } else {
+                let idx = u(named(m, "index")) as usize;
+                if idx == 255 { 0 } else if idx < 32 { idx } else { continue }
+            };
+            let ah = u(cased(m, "albedoPalette"));
+            if let Some(&col) = all_colours.get(&ah) {
+                palette[slot] = linear_abgr_to_srgb(col);
+                max_slot = max_slot.max(slot + 1);
+            }
+        }
+    }
+    palette.truncate(max_slot.max(1));
+
+    let group_h = u(get(e, ENTRY_PRESET));
+    let layout_h = u(named(e, "layout"));
+    let layout_val = groups
+        .get(&group_h)
+        .and_then(|g| g.get(&layout_h).or_else(|| g.values().next()));
+    let (zones, uv_set, uv) = if let Some(l) = layout_val {
+        let zs: Vec<u8> = list(get(l, LAYOUT_ZONES)).into_iter().filter_map(|z| u8::try_from(z).ok()).collect();
+        let uv_set = (u(get(l, LAYOUT_UV)).clamp(1, 4) - 1) as u8;
+        let f = |h: u32| get(l, h).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        let deg = cased(l, "Rotation").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        let m = game_uv([f(LAYOUT_POS[0]), f(LAYOUT_POS[1])], [f(LAYOUT_SIZE[0]), f(LAYOUT_SIZE[1])], deg, 1.0, 0.0, [0.5, 0.5]);
+        let zones = if zs.is_empty() { (0u8..=62).collect() } else { zs };
+        (zones, uv_set, m)
+    } else {
+        // Default full-body wrap mapping: UV set 1 (body wrap layout) across
+        // non-glass body zones (0..=62, excluding 63 = rest of model & 93..=108 glass).
+        ((0u8..=62).collect(), 1, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    };
+    Some(WrapSpec {
+        wrap: hex(wrap_h),
+        data: hex(data_h),
+        name: name_of(wrap_h).or_else(|| name_of(data_h)),
+        layer: wrap_layer_u8(e),
+        diffuse,
+        mask0,
+        mask1,
+        tiling,
+        enable_diffuse,
+        enable_control,
+        base_mask,
+        palette,
+        zones,
+        uv_set,
+        uv,
+    })
+}
+
+/// Deterministic 64-bit cache key for a composited wrap PNG.
+pub fn wrap_cache_key(spec: &WrapSpec) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(b"wrap_v1");
+    for s in [&spec.diffuse, &spec.mask0, &spec.mask1] {
+        mix(s.as_deref().unwrap_or("").as_bytes());
+        mix(&[0xff]);
+    }
+    for t in spec.tiling {
+        mix(&t.to_bits().to_le_bytes());
+    }
+    mix(&spec.enable_diffuse.to_le_bytes());
+    mix(&spec.enable_control.to_le_bytes());
+    mix(&spec.base_mask.to_le_bytes());
+    for c in &spec.palette {
+        mix(c);
+    }
+    h
+}
+
+/// Composite a `WrapSpec` (`diffuseTexture` + optional `4363c5d0` Layer-0 and
+/// `8aa8268c` Layer-1 palette masks) in pure Rust into an RGBA image.
+pub fn composite_wrap_rgba(
+    spec: &WrapSpec,
+    diffuse: Option<&image::RgbaImage>,
+    mask0: Option<&image::RgbaImage>,
+    mask1: Option<&image::RgbaImage>,
+) -> Option<image::RgbaImage> {
+    // Ignore 4x4 / <=8x8 dummy placeholder masks.
+    let m0 = mask0.filter(|im| im.width() > 8 && im.height() > 8);
+    let m1 = mask1.filter(|im| im.width() > 8 && im.height() > 8);
+    let diff = diffuse.filter(|im| im.width() > 8 && im.height() > 8);
+
+    // Fast path: full-color diffuse wrap without an active mask texture.
+    if let (Some(d), None, None) = (diff, m0, m1) {
+        let mut out = d.clone();
+        for p in out.pixels_mut() {
+            p[3] = 255;
+        }
+        return Some(out);
+    }
+
+    let (w, h) = diff
+        .map(|im| (im.width(), im.height()))
+        .or_else(|| m1.map(|im| (im.width(), im.height())))
+        .or_else(|| m0.map(|im| (im.width(), im.height())))?;
+    let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
+    let sample_tiled = |im: &image::RgbaImage, x: u32, y: u32, tile: f32| -> [u8; 4] {
+        let u = ((x as f32 + 0.5) / w as f32 * tile).rem_euclid(1.0);
+        let v = ((y as f32 + 0.5) / h as f32 * tile).rem_euclid(1.0);
+        let sx = ((u * im.width() as f32) as u32).min(im.width() - 1);
+        let sy = ((v * im.height() as f32) as u32).min(im.height() - 1);
+        im.get_pixel(sx, sy).0
+    };
+    let pal_rgb = |slot: usize| -> [u8; 3] {
+        spec.palette
+            .get(slot)
+            .copied()
+            .or_else(|| spec.palette.first().copied())
+            .unwrap_or([200, 200, 200])
+    };
+    let alpha_over = |dst: &mut [u8; 4], rgb: [u8; 3], a: f32| {
+        let a = a.clamp(0.0, 1.0);
+        if a <= 1e-4 {
+            return;
+        }
+        let da = dst[3] as f32 / 255.0;
+        let out_a = a + da * (1.0 - a);
+        if out_a <= 1e-4 {
+            return;
+        }
+        for k in 0..3 {
+            let c = (rgb[k] as f32 * a + dst[k] as f32 * da * (1.0 - a)) / out_a;
+            dst[k] = c.round().clamp(0.0, 255.0) as u8;
+        }
+        dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    };
+
+    let (t_diff, t0, t1) = (spec.tiling[0], spec.tiling[1], spec.tiling[2]);
+    for y in 0..h {
+        for x in 0..w {
+            let mut px = [0u8; 4];
+            if let Some(im0) = m0 {
+                let p0 = sample_tiled(im0, x, y, t0);
+                let slot = (p0[2] >> 4) as usize;
+                let a0 = (p0[0] as f32 / 128.0).clamp(0.0, 1.0);
+                if a0 > 0.01 {
+                    let use_diff = diff.is_some() && (spec.enable_diffuse & (1u32 << slot)) != 0;
+                    let rgb = if use_diff {
+                        let dp = sample_tiled(diff.unwrap(), x, y, t_diff);
+                        [dp[0], dp[1], dp[2]]
+                    } else {
+                        pal_rgb(slot)
+                    };
+                    alpha_over(&mut px, rgb, a0);
+                }
+            }
+            if let Some(im1) = m1 {
+                let p1 = sample_tiled(im1, x, y, t1);
+                let slot = 16 + (p1[2] >> 4) as usize;
+                let a1 = ((p1[0] as f32 - 128.0) / 127.0).clamp(0.0, 1.0);
+                let use_diff = diff.is_some() && (spec.enable_diffuse & (1u32 << slot)) != 0;
+                if a1 > 0.01 {
+                    let rgb = if use_diff {
+                        let dp = sample_tiled(diff.unwrap(), x, y, t_diff);
+                        [dp[0], dp[1], dp[2]]
+                    } else {
+                        pal_rgb(slot)
+                    };
+                    alpha_over(&mut px, rgb, a1);
+                } else if use_diff {
+                    // Secondary trim/outline region where R <= 128 on a diffuse+mask1 wrap:
+                    // keep the slot's palette tint if non-base and enabled, else let base paint show.
+                    let is_base = (spec.base_mask & (1u32 << slot)) != 0;
+                    if !is_base && (spec.enable_control & (1u32 << slot)) != 0 {
+                        alpha_over(&mut px, pal_rgb(slot), 1.0);
+                    }
+                }
+            }
+            out.put_pixel(x, y, image::Rgba(px));
+        }
+    }
+    Some(out)
+}
+
+/// Decode and composite a full-body vehicle wrap (`WrapSpec`) to a cached PNG
+/// `<dir>/wrap_<hash>.png`, returning the PNG path and dimensions `[w, h]`.
+pub fn wrap_png(game: &std::path::Path, spec: &WrapSpec, dir: &std::path::Path) -> Result<(std::path::PathBuf, [u32; 2])> {
+    std::fs::create_dir_all(dir)?;
+    let key = wrap_cache_key(spec);
+    let out_path = dir.join(format!("wrap_{key:016x}.png"));
+    if out_path.is_file() {
+        if let Ok((w, h)) = image::image_dimensions(&out_path) {
+            return Ok((out_path, [w, h]));
+        }
+    }
+    let raw_dir = dir.join("raw");
+    let load_tex = |opt: Option<&str>| -> Option<image::RgbaImage> {
+        let id = parse_texture_id(opt?)?;
+        if id == 0 {
+            return None;
+        }
+        let (p, _) = sticker_png(game, id, &raw_dir).ok()?;
+        image::open(&p).ok().map(|im| im.to_rgba8())
+    };
+    let diff = load_tex(spec.diffuse.as_deref());
+    let m0 = load_tex(spec.mask0.as_deref());
+    let m1 = load_tex(spec.mask1.as_deref());
+    let img = composite_wrap_rgba(spec, diff.as_ref(), m0.as_ref(), m1.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("wrap {} has no decodable texture in vehicle stores", spec.wrap))?;
+    let (w, h) = (img.width(), img.height());
+    let tmp = dir.join(format!(".wrap_{key:016x}_{}.png", std::process::id()));
+    img.save(&tmp)?;
+    let _ = std::fs::rename(&tmp, &out_path).or_else(|_| {
+        std::fs::copy(&tmp, &out_path)?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok::<(), std::io::Error>(())
+    });
+    Ok((out_path, [w, h]))
+}
+
+/// Resolve direct `86cdf3df` stickers AND `44cc9d8c` full-body wraps per mod
+/// part hash (`0caef606.name`) across `data.rpf` and `packs.rpf` in one pass.
+fn collect_part_liveries(
+    library: &[Records],
+    packs: &[Records],
+    groups: &HashMap<u32, HashMap<u32, Value>>,
+) -> (HashMap<u32, Vec<Value>>, HashMap<u32, Vec<Value>>) {
     let mut all_parts: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut all_entries: HashMap<u32, &Value> = HashMap::new();
     let mut all_stickers: HashMap<u32, &Value> = HashMap::new();
+    let mut all_wrap_entries: HashMap<u32, &Value> = HashMap::new();
+    let mut all_wrap_data: HashMap<u32, &Value> = HashMap::new();
+    let mut all_colours: HashMap<u32, u32> = HashMap::new();
     for r in library.iter().chain(packs.iter()) {
         for (part, mods) in &r.parts {
             let dst = all_parts.entry(*part).or_default();
@@ -520,13 +902,32 @@ fn collect_part_stickers(library: &[Records], packs: &[Records], groups: &HashMa
         }
         all_entries.extend(r.entries.iter().map(|(k, v)| (*k, v)));
         all_stickers.extend(r.stickers.iter().map(|(k, v)| (*k, v)));
+        all_wrap_entries.extend(r.wrap_entries.iter().map(|(k, v)| (*k, v)));
+        all_wrap_data.extend(r.wrap_data.iter().map(|(k, v)| (*k, v)));
+        for (&k, &c) in &r.colours {
+            all_colours.entry(k).or_insert(c);
+        }
     }
     let f = |v: Option<&Value>, h: u32| v.and_then(|v| get(v, h)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-    let mut out: HashMap<u32, Vec<Value>> = HashMap::new();
+    let mut out_stickers: HashMap<u32, Vec<Value>> = HashMap::new();
+    let mut out_wraps: HashMap<u32, Vec<Value>> = HashMap::new();
     for (part, mods) in all_parts {
         let mut placed: Vec<Value> = Vec::new();
+        let mut wraps: Vec<Value> = Vec::new();
         let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
+        let mut seen_wraps: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for m in mods {
+            if let Some(we) = all_wrap_entries.get(&m).copied() {
+                let data_h = u(get(we, WRAP_DATA).or_else(|| named(we, "data")));
+                if data_h != 0 && seen_wraps.insert(data_h) {
+                    if let Some(spec) = resolve_wrap_entry(we, &all_wrap_data, &all_colours, groups) {
+                        if let Ok(val) = serde_json::to_value(&spec) {
+                            wraps.push(val);
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(e) = all_entries.get(&m).copied() else { continue };
             let (sticker, group, layout) = (u(named(e, "sticker")), u(get(e, ENTRY_PRESET)), u(named(e, "layout")));
             if sticker == 0 || group == 0 || layout == 0 || !seen.insert((sticker, group, layout)) {
@@ -570,19 +971,32 @@ fn collect_part_stickers(library: &[Records], packs: &[Records], groups: &HashMa
         }
         if !placed.is_empty() {
             placed.sort_by_key(|v| v["layer"].as_u64().unwrap_or(1));
-            out.insert(part, placed);
+            out_stickers.insert(part, placed);
+        }
+        if !wraps.is_empty() {
+            wraps.sort_by_key(|v| v["layer"].as_u64().unwrap_or(0));
+            out_wraps.insert(part, wraps);
         }
     }
-    out
+    (out_stickers, out_wraps)
 }
 
-/// Build the per-part resolved `86cdf3df` sticker table across `data.rpf` and `packs.rpf`.
-pub fn part_stickers_table(game_root: &std::path::Path, work: &std::path::Path) -> Result<HashMap<u32, Vec<Value>>> {
+/// Build the per-part resolved `86cdf3df` sticker and `44cc9d8c` wrap tables
+/// across `data.rpf` and `packs.rpf` in a single scan.
+pub fn part_livery_tables(
+    game_root: &std::path::Path,
+    work: &std::path::Path,
+) -> Result<(HashMap<u32, Vec<Value>>, HashMap<u32, Vec<Value>>)> {
     let ws = crate::export::Workspace::new(game_root, work);
     let library = metas(&ws, "data")?;
     let packs = metas(&ws, "packs")?;
     let groups = layouts(&ws)?;
-    Ok(collect_part_stickers(&library, &packs, &groups))
+    Ok(collect_part_liveries(&library, &packs, &groups))
+}
+
+/// Build the per-part resolved `86cdf3df` sticker table across `data.rpf` and `packs.rpf`.
+pub fn part_stickers_table(game_root: &std::path::Path, work: &std::path::Path) -> Result<HashMap<u32, Vec<Value>>> {
+    Ok(part_livery_tables(game_root, work)?.0)
 }
 
 /// Write `<out>/vehicles/liveries.json`: per vehicle its brands, each with
@@ -812,7 +1226,7 @@ mod tests {
             fnm(super::LAYOUT_UV): 3u32,
         });
         let groups = HashMap::from([(grp, HashMap::from([(lay, layout_val)]))]);
-        let table = super::collect_part_stickers(&[], &[pack], &groups);
+        let table = super::collect_part_liveries(&[], &[pack], &groups).0;
         let list = &table[&part];
         assert_eq!(list.len(), 2);
         // Underlay (layer 0) sorted before top (layer 2).
@@ -822,5 +1236,79 @@ mod tests {
         assert_eq!(list[0]["uv_set"], 2);
         assert_eq!(list[1]["texture"], "1111222233334444");
         assert_eq!(list[1]["layer"], 2);
+    }
+
+    #[test]
+    fn collect_part_wraps_decodes_44cc9d8c_b07176ab_and_composites_palettes() {
+        use serde_json::json;
+        use std::collections::HashMap;
+        let fnm = crate::meta7a::field_name;
+        let part = 0x2222_3333u32;
+        let wrap_h = 0x4444_5555u32;
+        let data_h = 0x6666_7777u32;
+        let col0_h = 0x8888_0001u32;
+        let col1_h = 0x8888_0002u32;
+
+        let mut lib = super::Records::default();
+        // ABGR stored linear colours: col0 = pure red, col1 = pure blue
+        lib.colours.insert(col0_h, 0xff00_00ff);
+        lib.colours.insert(col1_h, 0xffff_0000);
+
+        let mut pack = super::Records::default();
+        pack.parts.insert(part, vec![wrap_h]);
+        pack.wrap_entries.insert(
+            wrap_h,
+            json!({
+                fnm(crate::meta7a::joaat("name")): wrap_h,
+                fnm(super::WRAP_DATA): data_h,
+                fnm(super::ENTRY_PRESET): 0u32,
+                fnm(crate::meta7a::joaat("layout")): 0u32,
+                fnm(super::STICKER_LAYER): 0u32,
+            }),
+        );
+        pack.wrap_data.insert(
+            data_h,
+            json!({
+                fnm(crate::meta7a::joaat("name")): data_h,
+                "diffuseTexture": "0000000000000000",
+                fnm(super::WRAP_MASK0): "1111222233334444",
+                fnm(super::WRAP_MASK1): "0000000000000000",
+                "diffuseTiling": 1.0,
+                fnm(super::WRAP_MASK0_TILING): 1.0,
+                fnm(super::WRAP_MASK1_TILING): 1.0,
+                "enableDiffuse": 0u32,
+                "enableControl": 3u32,
+                "liveryMaterials": [
+                    {"index": 0u32, "albedoPalette": col0_h},
+                    {"index": 1u32, "albedoPalette": col1_h},
+                ],
+            }),
+        );
+
+        let (_, wraps) = super::collect_part_liveries(&[lib], &[pack], &HashMap::new());
+        let list = &wraps[&part];
+        assert_eq!(list.len(), 1);
+        let spec: super::WrapSpec = serde_json::from_value(list[0].clone()).unwrap();
+        assert_eq!(spec.mask0.as_deref(), Some("1111222233334444"));
+        assert_eq!(spec.palette[0], [255, 0, 0]);
+        assert_eq!(spec.palette[1], [0, 0, 255]);
+
+        // Composite a 16x16 mask0 where top-left is R=0 (transparent), top-right is R=128 B=8 (slot 0 red),
+        // bottom-left is R=128 B=24 (slot 1 blue).
+        let mut mask0 = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 8, 255]));
+        mask0.put_pixel(10, 2, image::Rgba([128, 0, 8, 255]));
+        mask0.put_pixel(2, 10, image::Rgba([128, 0, 24, 255]));
+        let comp = super::composite_wrap_rgba(&spec, None, Some(&mask0), None).unwrap();
+        assert_eq!(comp.get_pixel(2, 2).0, [0, 0, 0, 0]);
+        assert_eq!(comp.get_pixel(10, 2).0, [255, 0, 0, 255]);
+        assert_eq!(comp.get_pixel(2, 10).0, [0, 0, 255, 255]);
+
+        // Direct diffuse-only fast path preserves RGB and sets full alpha.
+        let mut diff_spec = spec.clone();
+        diff_spec.diffuse = Some("9999aaaabbbbcccc".into());
+        diff_spec.mask0 = None;
+        let diff = image::RgbaImage::from_pixel(16, 16, image::Rgba([42, 99, 180, 255]));
+        let comp_d = super::composite_wrap_rgba(&diff_spec, Some(&diff), None, None).unwrap();
+        assert_eq!(comp_d.get_pixel(4, 4).0, [42, 99, 180, 255]);
     }
 }

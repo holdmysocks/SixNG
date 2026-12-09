@@ -34,7 +34,7 @@ const OWNER: u32 = 0xfb1f_80ff;
 /// `handlingId` (case-sensitive joaat).
 const HANDLING_ID: u32 = 0xec41_bd9c;
 /// Layout version of vehicles.json; the model viewer rebuilds older files.
-pub const FORMAT: u32 = 21;
+pub const FORMAT: u32 = 22;
 /// Standout / named custom vehicle preset record (`3aa9295b`): maps
 /// `76e54c66` (matching `51019114.73b59518`) to its localized `vehicleName`
 /// text-table label hash (`9ca0fea6`).
@@ -515,14 +515,15 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
     let fits = crate::names::work_dir().and_then(|w| crate::vehcolour::tables(&crate::export::game_root(a), &w).ok());
     // light patterns (sirens, strobes), reached through configuration parts
     let lights = crate::names::work_dir().and_then(|w| crate::vehlights::build(&crate::export::game_root(a), &w).ok());
-    // resolved 86cdf3df stickers per part, for auto-applying preset stickers
-    let part_stickers = crate::names::work_dir()
-        .and_then(|w| crate::vehstickers::part_stickers_table(&crate::export::game_root(a), &w).ok())
+    // resolved 86cdf3df stickers and 44cc9d8c full-body wraps per part
+    let (part_stickers, part_wraps) = crate::names::work_dir()
+        .and_then(|w| crate::vehstickers::part_livery_tables(&crate::export::game_root(a), &w).ok())
         .unwrap_or_default();
     let mut parts_of: HashMap<u32, std::collections::BTreeSet<u32>> = HashMap::new();
+    let mut var_parts_of: HashMap<u32, std::collections::BTreeSet<u32>> = HashMap::new();
     let mut models: BTreeMap<u32, Value> = BTreeMap::new();
     let mut sources = Vec::new();
-    let (mut n_cfg, mut n_pal, mut n_rim, mut n_named_cfg, mut n_sticker_cfg) = (0, 0, 0, 0, 0);
+    let (mut n_cfg, mut n_pal, mut n_rim, mut n_named_cfg, mut n_sticker_cfg, mut n_wrap_cfg) = (0, 0, 0, 0, 0, 0);
     let mut standout_names: HashMap<u32, u32> = HashMap::new();
     let mut cfg_display_keys: HashMap<u32, Vec<u32>> = HashMap::new();
     // Per-vehicle pack resources repeat rows of the merged table: keep each
@@ -597,6 +598,8 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
             let patterns: Vec<String> = lights.as_ref().map(|l| l.linked(&parts).iter().map(|n| format!("{n:08x}")).collect()).unwrap_or_default();
             let mut cfg_stickers: Vec<Value> = Vec::new();
             let mut seen_st: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut cfg_wraps: Vec<Value> = Vec::new();
+            let mut seen_wr: std::collections::HashSet<String> = std::collections::HashSet::new();
             for p in &parts {
                 if let Some(stks) = part_stickers.get(p) {
                     for s in stks {
@@ -605,10 +608,22 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
                         }
                     }
                 }
+                if let Some(wrs) = part_wraps.get(p) {
+                    for w in wrs {
+                        let key = w["data"].as_str().unwrap_or("").to_string();
+                        if !key.is_empty() && seen_wr.insert(key) {
+                            cfg_wraps.push(w.clone());
+                        }
+                    }
+                }
             }
             if !cfg_stickers.is_empty() {
                 cfg_stickers.sort_by_key(|v| v["layer"].as_u64().unwrap_or(1));
                 n_sticker_cfg += 1;
+            }
+            if !cfg_wraps.is_empty() {
+                cfg_wraps.sort_by_key(|v| v["layer"].as_u64().unwrap_or(0));
+                n_wrap_cfg += 1;
             }
             let mut cfg_obj = json!({
                 "light_patterns": patterns,
@@ -625,6 +640,9 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
             }
             if !cfg_stickers.is_empty() {
                 cfg_obj["stickers"] = json!(cfg_stickers);
+            }
+            if !cfg_wraps.is_empty() {
+                cfg_obj["wraps"] = json!(cfg_wraps);
             }
             cfg_display_keys.entry(h).or_default().push(display_key);
             e["configurations"].as_array_mut().unwrap().push(cfg_obj);
@@ -644,6 +662,9 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
                                     is.iter()
                                         .map(|i| {
                                             let p = get(i, ITEM_PART).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                                            if p != 0 {
+                                                var_parts_of.entry(h).or_default().insert(p);
+                                            }
                                             json!({"part": name(p).map(Value::String).unwrap_or(json!(format!("{p:08x}"))), "weight": get(i, ITEM_WEIGHT)})
                                         })
                                         .collect()
@@ -906,7 +927,45 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
                 }
             }
         }
+        // Build the vehicle-level full-body wrap catalog (from configurations'
+        // wraps, labelled by preset display_name when known, plus any wraps on
+        // the vehicle's variation part_groups).
+        let mut veh_wraps: Vec<Value> = Vec::new();
+        let mut seen_w: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for cfg in m["configurations"].as_array().into_iter().flatten() {
+            let label = cfg["display_name"]
+                .as_str()
+                .or(cfg["name"].as_str())
+                .map(str::to_string);
+            for w in cfg["wraps"].as_array().into_iter().flatten() {
+                let key = w["data"].as_str().unwrap_or("").to_string();
+                if key.is_empty() || !seen_w.insert(key) {
+                    continue;
+                }
+                let mut w = w.clone();
+                if w["name"].is_null() {
+                    if let Some(l) = &label {
+                        w["name"] = json!(l);
+                    }
+                }
+                veh_wraps.push(w);
+            }
+        }
+        for p in var_parts_of.get(h).into_iter().flatten() {
+            if let Some(wrs) = part_wraps.get(p) {
+                for w in wrs {
+                    let key = w["data"].as_str().unwrap_or("").to_string();
+                    if !key.is_empty() && seen_w.insert(key) {
+                        veh_wraps.push(w.clone());
+                    }
+                }
+            }
+        }
+        if !veh_wraps.is_empty() {
+            m["wraps"] = json!(veh_wraps);
+        }
     }
+    let n_veh_wraps: usize = models.values().filter_map(|m| m["wraps"].as_array().map(|a| a.len())).sum();
     // Steering lock, stock suspension raise, and aircraft landing-gear door
     // angles from the handling records (PSO files in data.rpf), joined by handlingId.
     let handlings = crate::names::work_dir()
@@ -958,7 +1017,7 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
         "sources": sources,
         "vehicles": list,
     }))?)?;
-    Ok(json!({"models": list.len(), "named": named, "with_model_info": with_info, "configurations": n_cfg, "configurations_with_rim": n_rim, "named_presets": n_named_cfg, "display_named_presets": n_display_cfg, "presets_with_stickers": n_sticker_cfg, "palettes": n_pal, "display_names": n_named, "shared_parts": n_shared, "wheel_fits": n_fits, "switches": n_switches, "light_patterns": n_lights, "steering_locks": n_lock, "merged_by_handling": merged, "named_by_chassis": named_by_chassis, "file": path}))
+    Ok(json!({"models": list.len(), "named": named, "with_model_info": with_info, "configurations": n_cfg, "configurations_with_rim": n_rim, "named_presets": n_named_cfg, "display_named_presets": n_display_cfg, "presets_with_stickers": n_sticker_cfg, "presets_with_wraps": n_wrap_cfg, "vehicle_wraps": n_veh_wraps, "palettes": n_pal, "display_names": n_named, "shared_parts": n_shared, "wheel_fits": n_fits, "switches": n_switches, "light_patterns": n_lights, "steering_locks": n_lock, "merged_by_handling": merged, "named_by_chassis": named_by_chassis, "file": path}))
 }
 
 #[cfg(test)]
