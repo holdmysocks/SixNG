@@ -112,13 +112,17 @@ fn decode_bc1(comp: &[u8], blocks: usize) -> Option<Vec<u8>> {
 
 /// The descriptor's mip field (d0 bits 28-31) undercounts on many textures:
 /// e.g. every tile-mode-1/2 texture with field 0 and a second location in
-/// `loc` holds 3 mips, not 1 (41.5 K textures). Mips are stored smallest
-/// first with mip 0 last, so a wrong count puts mip 0 at the wrong offset
-/// (a scrambled band of the smaller mips at the top). The store packs each
-/// texture's chain right up to the next texture, so where the field's size
-/// does not reach the next texture and exactly one mip count does, that
-/// count is used. 2D textures and arrays (tile modes 0-3); checked as mip
-/// n+1 = mip n downsampled.
+/// `loc` holds 3 mips, not 1 (41.5 K textures), and some tile-mode-0/2/3
+/// textures omit their mip-tail mips (e.g. a 1024x1024 BC7 `SW_64KB_D` road
+/// decal with field 2 = 3 mips whose store span is `0x160000`, holding the
+/// 64 KiB mip tail plus mips 2..0). Mips are stored smallest first with mip 0
+/// last, so a wrong count puts mip 0 at the wrong offset (a scrambled band of
+/// the smaller mips at the top, shifting the rest of mip 0 horizontally). The
+/// store packs each texture's chain right up to the next texture, so where the
+/// field's size does not reach the next texture and every matching mip count
+/// places mip 0 at the same offset (all extra tail mips share the same single
+/// mip-tail block), the largest matching count is used. 2D textures and arrays
+/// (tile modes 0-3); checked as mip n+1 = mip n downsampled.
 fn fix_mip_counts(textures: &mut [TtpfTex], end: Option<u64>) {
     let mut order: Vec<usize> = (0..textures.len()).collect();
     order.sort_by_key(|&i| textures[i].virt);
@@ -136,11 +140,14 @@ fn fix_mip_counts(textures: &mut [TtpfTex], end: Option<u64>) {
         let (Some(sw), false) = (t.swizzle(), fmt == crate::texture::Fmt::Unknown) else { continue };
         let bd = fmt.block_dim();
         let full = 32 - t.width.max(t.height).leading_zeros();
-        let fits: Vec<u32> = (1..=full)
-            .filter(|&m| crate::gfx10::Layout::new(sw, t.width.div_ceil(bd), t.height.div_ceil(bd), m, fmt.bytes_per_elem()).is_some_and(|l| l.with_slices(t.slices()).total == gap))
+        let fits: Vec<(u32, u64)> = (1..=full)
+            .filter_map(|m| {
+                let l = crate::gfx10::Layout::new(sw, t.width.div_ceil(bd), t.height.div_ceil(bd), m, fmt.bytes_per_elem())?.with_slices(t.slices());
+                (l.total == gap).then(|| (m, l.mips[0].offset))
+            })
             .collect();
-        if let ([m], false) = (&fits[..], at_end) {
-            let m = *m;
+        if !at_end && !fits.is_empty() && fits.iter().all(|&(_, o)| o == fits[0].1) {
+            let m = fits.last().unwrap().0;
             let t = &mut textures[i];
             t.mips_fixed = Some(m);
             t.size = gap;
@@ -1036,6 +1043,28 @@ mod tests {
         assert_eq!((v[0].mips(), v[0].size), (3, 688128));
         // the last texture has no neighbour and keeps the descriptor count
         assert_eq!(v[1].mips_fixed, None);
+    }
+
+    #[test]
+    fn mip_count_from_store_spacing_with_mip_tail() {
+        // 1024x1024 BC7_UNORM_SRGB (fmt 99), tile mode 0 (SW_64KB_D), mip field 2
+        // (descriptor says 3 mips -> 0x150000, mip0 at 0x50000), while the store span
+        // is 0x160000 (64 KiB mip tail + mips 2..0 -> m = 4..=11 all fit with mip0 at 0x60000).
+        let (d0, d1) = desc(1024, 1024, 2, 99, 1, 2, 0);
+        // 1024x256 BC7_UNORM_SRGB, tile mode 2 (SW_4KB_S), mip field 4 (5 mips -> 0x57000),
+        // store span 0x58000 (4 KiB mip tail + mips 4..0 -> m = 6..=11 all fit with mip0 at 0x18000).
+        let (d0b, d1b) = desc(1024, 256, 4, 99, 1, 2, 2);
+        let mut v = vec![
+            tex(d0, d1, 0x1000),
+            tex(d0b, d1b, 0x1000 + 0x16_0000),
+            tex(d0b, d1b, 0x1000 + 0x16_0000 + 0x5_8000),
+        ];
+        assert_eq!((v[0].mips(), v[0].layout().unwrap().mips[0].offset), (3, 0x5_0000));
+        assert_eq!((v[1].mips(), v[1].layout().unwrap().mips[0].offset), (5, 0x1_7000));
+        fix_mip_counts(&mut v, None);
+        assert_eq!((v[0].mips(), v[0].size, v[0].layout().unwrap().mips[0].offset), (11, 0x16_0000, 0x6_0000));
+        assert_eq!((v[1].mips(), v[1].size, v[1].layout().unwrap().mips[0].offset), (11, 0x5_8000, 0x1_8000));
+        assert_eq!(v[2].mips_fixed, None);
     }
 
     #[test]
