@@ -201,6 +201,11 @@ struct OutArgs {
     /// mesh (optional half-width in mm; `0` = automatic density-aware width).
     #[arg(long, num_args = 0..=1, default_missing_value = "0")]
     hair_ribbons: Option<f32>,
+    /// With `--hair` (or alone): polygon cross-section style for skinned `.hair.glb`
+    /// meshes (`ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`). Combine with
+    /// `--hair-ribbons <MM>` to set an explicit half-width / tube radius in mm.
+    #[arg(long, value_parser = sixng_core::hairexport::HairMeshStyle::parse, value_name = "STYLE")]
+    hair_mesh: Option<sixng_core::hairexport::HairMeshStyle>,
     /// With `--hair` / `--hair-abc`: share of stored strands to write (0 to 1).
     #[arg(long, default_value_t = 1.0)]
     hair_density: f32,
@@ -1835,6 +1840,12 @@ enum Cmd {
         /// in mm (omit or `0` for automatic density-aware width scaling).
         #[arg(long, num_args = 0..=1, default_missing_value = "0.0", value_name = "MM")]
         hair_ribbons: Option<f32>,
+        /// With --hair (or alone): polygon cross-section style for skinned
+        /// `.hair.glb` meshes (`ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`).
+        /// Combine with `--hair-ribbons <MM>` to set an explicit half-width / tube
+        /// radius in mm.
+        #[arg(long, value_parser = sixng_core::hairexport::HairMeshStyle::parse, value_name = "STYLE")]
+        hair_mesh: Option<sixng_core::hairexport::HairMeshStyle>,
         /// With --hair / --hair-abc: share of the stored strands to write, 0 to 1.
         #[arg(long, default_value_t = 1.0)]
         hair_density: f32,
@@ -2617,7 +2628,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res } => {
             export::set_bake_res(*bake_res);
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
@@ -2873,7 +2884,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
@@ -3160,8 +3171,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 )?;
                 results.push(r);
             }
+            let hair_mesh_req: Option<(sixng_core::hairexport::HairMeshStyle, f32)> = match (*hair_mesh, *hair_ribbons) {
+                (Some(style), Some(mm)) => Some((style, mm)),
+                (Some(style), None) => Some((style, 0.0)),
+                (None, Some(mm)) => Some((sixng_core::hairexport::HairMeshStyle::Ribbons, mm)),
+                (None, None) => None,
+            };
             let mut hair_report = serde_json::Value::Null;
-            if (*hair || *hair_abc || hair_ribbons.is_some()) && !*anim_only {
+            if (*hair || *hair_abc || hair_mesh_req.is_some()) && !*anim_only {
                 // the strand pieces of the outfit (human hair or animal fur), then any extra styles
                 let slots: Vec<String> = if hair_slots.iter().any(|s| s == "all") { Vec::new() } else { hair_slots.clone() };
                 let ped = if animal { Err(String::new()) } else { sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix) };
@@ -3215,7 +3232,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     let (mut prims, mut ribbon_prims, mut rows) = (Vec::new(), Vec::new(), Vec::new());
                     // the head as written, to find which of its UV sets the root UVs are in
                     let model = std::fs::read(&first_glb).ok();
-                    let ribbon_skeleton = if hair_ribbons.is_some() {
+                    let ribbon_skeleton = if hair_mesh_req.is_some() {
                         model.as_deref().map(sixng_core::hairexport::glb_skeleton).unwrap_or_default()
                     } else {
                         Vec::new()
@@ -3447,8 +3464,10 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             } else {
                                 bones.clone()
                             };
-                            let ribbon_opts = hair_ribbons.map(|mm| sixng_core::hairexport::RibbonOptions {
+                            let ribbon_opts = hair_mesh_req.map(|(style, mm)| sixng_core::hairexport::RibbonOptions {
                                 half_width_m: (mm > 0.0).then_some(mm * 0.001),
+                                style,
+                                max_triangles: 0,
                                 skeleton: &ribbon_skeleton,
                                 fallback_bones: &ribbon_fallback,
                                 skeleton_has_pose: ribbon_skel_has_pose,
@@ -3502,17 +3521,18 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         }
                     }
                     let mut rep = json!({"pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
-                    if let Some(mm) = *hair_ribbons {
+                    if let Some((style, mm)) = hair_mesh_req {
                         let file = glb.with_extension("hair.glb");
                         let total_verts: usize = ribbon_prims.iter().map(|p| p.positions.len()).sum();
                         let total_tris: usize = ribbon_prims.iter().map(|p| p.indices.len() / 3).sum();
-                        let bytes = sixng_core::hairexport::ribbons_glb(
+                        let bytes = sixng_core::hairexport::ribbons_glb_with_style(
                             &format!("{prefix}_hair"),
                             ribbon_prims,
                             &ribbon_skeleton,
+                            style,
                             json!({
                                 "character": prefix,
-                                "format": "ribbons",
+                                "format": style.as_str(),
                                 "ribbon_width_mm": mm,
                                 "skinned": !ribbon_skeleton.is_empty(),
                                 "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"
@@ -3522,7 +3542,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         sixng_core::atomic::write(&file, bytes)?;
                         rep["file"] = json!(file);
                         rep["bytes"] = json!(size);
-                        rep["format"] = json!("ribbons");
+                        rep["format"] = json!(style.as_str());
+                        rep["mesh_style"] = json!(style.as_str());
+                        rep["mesh_sides"] = json!(style.sides());
                         rep["ribbon_width_mm"] = json!(mm);
                         rep["vertices"] = json!(total_verts);
                         rep["triangles"] = json!(total_tris);
@@ -5101,7 +5123,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left, livery_active) = match livery {
                 Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
@@ -5278,6 +5300,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 abc_origin: "none".into(),
                 abc_offset: None,
                 hair_ribbons: None,
+                hair_mesh: None,
                 hair_density: 1.0,
                 hair_max: 0,
                 hair_points: 0,
@@ -6594,7 +6617,13 @@ fn export_standalone_hair(
     applied_guids: &std::collections::HashMap<String, String>,
     oa: &OutArgs,
 ) -> Result<Vec<serde_json::Value>> {
-    let want_any = oa.hair || oa.hair_abc || oa.hair_ribbons.is_some();
+    let hair_mesh_req: Option<(sixng_core::hairexport::HairMeshStyle, f32)> = match (oa.hair_mesh, oa.hair_ribbons) {
+        (Some(style), Some(mm)) => Some((style, mm)),
+        (Some(style), None) => Some((style, 0.0)),
+        (None, Some(mm)) => Some((sixng_core::hairexport::HairMeshStyle::Ribbons, mm)),
+        (None, None) => None,
+    };
+    let want_any = oa.hair || oa.hair_abc || hair_mesh_req.is_some();
     if !want_any || sel.is_empty() {
         return Ok(Vec::new());
     }
@@ -6674,7 +6703,7 @@ fn export_standalone_hair(
         let surface_deform = baked_rig
             .then(|| sixng_core::hairexport::SurfaceDeform::from_drawable_and_glb(a, e, &glb_bytes, ""))
             .flatten();
-        let ribbon_skeleton = if oa.hair_ribbons.is_some() {
+        let ribbon_skeleton = if hair_mesh_req.is_some() {
             sixng_core::hairexport::glb_skeleton(&glb_bytes)
         } else {
             Vec::new()
@@ -6728,8 +6757,10 @@ fn export_standalone_hair(
             if body_shape_deformed {
                 ex["body_shape_deformed"] = json!(true);
             }
-            let ribbon_opts = oa.hair_ribbons.map(|mm| sixng_core::hairexport::RibbonOptions {
+            let ribbon_opts = hair_mesh_req.map(|(style, mm)| sixng_core::hairexport::RibbonOptions {
                 half_width_m: (mm > 0.0).then_some(mm * 0.001),
+                style,
+                max_triangles: 0,
                 skeleton: &ribbon_skeleton,
                 fallback_bones: &bones,
                 skeleton_has_pose: ribbon_skel_has_pose,
@@ -6765,17 +6796,18 @@ fn export_standalone_hair(
             "drawable": dname,
             "pieces": rows,
         });
-        if let Some(mm) = oa.hair_ribbons {
+        if let Some((style, mm)) = hair_mesh_req {
             let file = glb_path.with_extension("hair.glb");
             let total_verts: usize = ribbon_prims.iter().map(|p| p.positions.len()).sum();
             let total_tris: usize = ribbon_prims.iter().map(|p| p.indices.len() / 3).sum();
-            let bytes = sixng_core::hairexport::ribbons_glb(
+            let bytes = sixng_core::hairexport::ribbons_glb_with_style(
                 &format!("{dname}_hair"),
                 ribbon_prims,
                 &ribbon_skeleton,
+                style,
                 json!({
                     "drawable": dname,
-                    "format": "ribbons",
+                    "format": style.as_str(),
                     "ribbon_width_mm": mm,
                     "skinned": !ribbon_skeleton.is_empty(),
                     "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"
@@ -6785,7 +6817,9 @@ fn export_standalone_hair(
             sixng_core::atomic::write(&file, bytes)?;
             rep["file"] = json!(file);
             rep["bytes"] = json!(size);
-            rep["format"] = json!("ribbons");
+            rep["format"] = json!(style.as_str());
+            rep["mesh_style"] = json!(style.as_str());
+            rep["mesh_sides"] = json!(style.sides());
             rep["ribbon_width_mm"] = json!(mm);
             rep["vertices"] = json!(total_verts);
             rep["triangles"] = json!(total_tris);
@@ -7075,8 +7109,42 @@ mod tests {
                 assert_eq!(out.hair_points, 5);
                 assert!(out.hair_no_guides);
                 assert_eq!(out.variant, Some(1));
+                assert_eq!(out.hair_mesh, None);
             }
             _ => panic!("unexpected command variant"),
         }
+    }
+
+    #[test]
+    fn cli_parses_hair_mesh_flag_for_outfit_and_extract() {
+        use sixng_core::hairexport::HairMeshStyle;
+        for (val, exp) in [
+            ("ribbons", HairMeshStyle::Ribbons),
+            ("crossed", HairMeshStyle::Crossed),
+            ("tubes", HairMeshStyle::Tubes(3)),
+            ("tubes4", HairMeshStyle::Tubes(4)),
+            ("tubes6", HairMeshStyle::Tubes(6)),
+        ] {
+            let cli_ext = Cli::try_parse_from([
+                "sixng", "extract", "packs", "-o", "out", "--hair-mesh", val,
+            ])
+            .unwrap_or_else(|e| panic!("extract --hair-mesh {val} failed: {e}"));
+            match cli_ext.cmd.expect("cmd") {
+                Cmd::Extract { out, .. } => assert_eq!(out.hair_mesh, Some(exp)),
+                _ => panic!("unexpected command variant"),
+            }
+            let cli_out = Cli::try_parse_from([
+                "sixng", "outfit", "sample_ped", "-o", "out.glb", "--hair-mesh", val, "--hair-ribbons", "0.8",
+            ])
+            .unwrap_or_else(|e| panic!("outfit --hair-mesh {val} failed: {e}"));
+            match cli_out.cmd.expect("cmd") {
+                Cmd::Outfit { hair_mesh, hair_ribbons, .. } => {
+                    assert_eq!(hair_mesh, Some(exp));
+                    assert_eq!(hair_ribbons, Some(0.8));
+                }
+                _ => panic!("unexpected command variant"),
+            }
+        }
+        assert!(Cli::try_parse_from(["sixng", "extract", "packs", "-o", "out", "--hair-mesh", "invalid"]).is_err());
     }
 }
