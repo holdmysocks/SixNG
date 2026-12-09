@@ -948,54 +948,13 @@ pub fn decode_mesh(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> Mesh {
             for k in 0..3 { p[axis_order[k]] = d[k]; }
         }
     }
-    // Orient each triangle so its geometric normal agrees with the stored
-    // vertex normals (the stored winding is not consistent with them).
-    let mut flipped = 0;
-    if let Some(n) = &normals {
-        for t in indices.chunks_exact_mut(3) {
-            let (a, b, c) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
-            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let f = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
-            let s: f32 = (0..3).map(|k| f[k] * (n[t[0] as usize][k] + n[t[1] as usize][k] + n[t[2] as usize][k])).sum();
-            if s < 0.0 {
-                t.swap(1, 2);
-                flipped += 1;
-            }
-        }
-    }
-    // Rebuild the normals of vertices whose stored word has no usable normal
-    // (bit 31 clear, see `octa_decode_checked`) from the oriented faces
-    // around them, welding vertices at the same position so UV seams stay
-    // smooth.
-    let mut rebuilt_normals = 0;
-    if let (Some(n), false) = (normals.as_mut(), invalid.is_empty()) {
-        let key = |p: [f32; 3]| [(p[0] * 1e4).round() as i64, (p[1] * 1e4).round() as i64, (p[2] * 1e4).round() as i64];
-        let mut acc: std::collections::HashMap<[i64; 3], [f32; 3]> = std::collections::HashMap::new();
-        for t in indices.chunks_exact(3) {
-            let (a, b, c) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
-            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let f = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
-            for &i in t {
-                if invalid.contains(&(i as usize)) {
-                    let e = acc.entry(key(positions[i as usize])).or_insert([0.0; 3]);
-                    for k in 0..3 {
-                        e[k] += f[k];
-                    }
-                }
-            }
-        }
-        for &i in &invalid {
-            if let Some(g) = acc.get(&key(positions[i])) {
-                let l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-                if l > 0.0 {
-                    n[i] = [g[0] / l, g[1] / l, g[2] / l];
-                    rebuilt_normals += 1;
-                }
-            }
-        }
-    }
+    // Orient triangles consistently (valid vertex normals first, then manifold
+    // position-edge BFS for all-invalid clusters) and rebuild invalid normals
+    // across UV/meshlet seams from all oriented neighbor faces.
+    let (flipped, rebuilt_normals) = match normals.as_mut() {
+        Some(n) => orient_and_rebuild_normals(&positions, n, &mut indices, &invalid),
+        None => (0, 0),
+    };
     let tangents = stream(11).filter(|s| s.1 == 0x27).and_then(|s| blob.get(s.0..s.0 + 4 * v)).map(|b| {
         b.chunks_exact(4)
             .enumerate()
@@ -1004,6 +963,187 @@ pub fn decode_mesh(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> Mesh {
     });
     let joint_format = stream(8).map(|s| s.1);
     Mesh { positions, normals, uvs, colors, colors1, regions, indices, flipped, dropped, axis_order, joints, weights, joints1, weights1, joint_format, tangents, rebuilt_normals }
+}
+
+/// Orient triangle winding consistently against valid stored vertex normals,
+/// propagating consistent half-edge winding via strictly manifold (`deg == 2`)
+/// quantized-position-edge BFS into all-`invalid` triangle clusters, then
+/// rebuild `invalid` vertex normals by summing area-weighted face normals
+/// across ALL oriented triangles sharing each quantized position (`O(N)`).
+fn orient_and_rebuild_normals(
+    positions: &[[f32; 3]],
+    normals: &mut [[f32; 3]],
+    indices: &mut [u32],
+    invalid: &[usize],
+) -> (usize, usize) {
+    let v = positions.len();
+    let nt = indices.len() / 3;
+    if v == 0 || nt == 0 {
+        return (0, 0);
+    }
+
+    let mut is_invalid = vec![false; v];
+    for &i in invalid {
+        if i < v {
+            is_invalid[i] = true;
+        }
+    }
+
+    // Quantize positions to 0.01 mm (10 um) so coincident meshlet-split & UV-seam
+    // vertices connect without colliding tight anatomical features (eyelids/lips).
+    let key = |p: [f32; 3]| [(p[0] * 1e5).round() as i64, (p[1] * 1e5).round() as i64, (p[2] * 1e5).round() as i64];
+    let mut pos_map: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::with_capacity(v);
+    let mut pos_id: Vec<u32> = Vec::with_capacity(v);
+    for &p in positions {
+        let next = pos_map.len() as u32;
+        let id = *pos_map.entry(key(p)).or_insert(next);
+        pos_id.push(id);
+    }
+    let num_pos = pos_map.len();
+
+    let face_normal = |t: &[u32]| -> [f32; 3] {
+        let (a, b, c) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+    };
+
+    // Pass 1: Build strictly manifold (`deg == 2`) quantized-position edge
+    // adjacency and orient each connected manifold component consistently via
+    // BFS, then flip the whole component if its area-weighted valid-normal vote
+    // is negative. Voting per connected component preserves 100% consistent
+    // retail RAGE winding on manifold shells (such as ped heads) instead of
+    // punching inside-out holes where a grazing artist-authored normal disagrees
+    // with a single face, while still flipping inverted shells and all-invalid
+    // triangle clusters consistently.
+    #[derive(Clone, Copy)]
+    enum EdgeTris {
+        One(u32),
+        Two(u32, u32),
+        NonManifold,
+    }
+    let mut edges: std::collections::HashMap<(u32, u32), EdgeTris> = std::collections::HashMap::with_capacity(nt * 2);
+    for ti in 0..nt {
+        let t = &indices[3 * ti..3 * ti + 3];
+        let p = [pos_id[t[0] as usize], pos_id[t[1] as usize], pos_id[t[2] as usize]];
+        for e in 0..3 {
+            let (u, w) = (p[e], p[(e + 1) % 3]);
+            if u == w {
+                continue;
+            }
+            let ek = (u.min(w), u.max(w));
+            edges
+                .entry(ek)
+                .and_modify(|slot| {
+                    *slot = match *slot {
+                        EdgeTris::One(a) if a != ti as u32 => EdgeTris::Two(a, ti as u32),
+                        EdgeTris::One(a) => EdgeTris::One(a),
+                        _ => EdgeTris::NonManifold,
+                    };
+                })
+                .or_insert(EdgeTris::One(ti as u32));
+        }
+    }
+
+    let mut flipped = 0usize;
+    let mut visited = vec![false; nt];
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut comp: Vec<usize> = Vec::new();
+    for start in 0..nt {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.push_back(start);
+        comp.clear();
+        let mut comp_flips = 0usize;
+        while let Some(ti) = queue.pop_front() {
+            comp.push(ti);
+            let p_i = [
+                pos_id[indices[3 * ti] as usize],
+                pos_id[indices[3 * ti + 1] as usize],
+                pos_id[indices[3 * ti + 2] as usize],
+            ];
+            for e in 0..3 {
+                let (u, w) = (p_i[e], p_i[(e + 1) % 3]);
+                if u == w {
+                    continue;
+                }
+                let Some(EdgeTris::Two(a, b)) = edges.get(&(u.min(w), u.max(w))).copied() else {
+                    continue;
+                };
+                let tj = if a as usize == ti { b as usize } else { a as usize };
+                if visited[tj] {
+                    continue;
+                }
+                let p_j = [
+                    pos_id[indices[3 * tj] as usize],
+                    pos_id[indices[3 * tj + 1] as usize],
+                    pos_id[indices[3 * tj + 2] as usize],
+                ];
+                // Consistently oriented manifold neighbors traverse their shared
+                // edge in opposite directions (`u -> w` in `ti`, `w -> u` in `tj`).
+                let same_dir = (0..3).any(|ej| p_j[ej] == u && p_j[(ej + 1) % 3] == w);
+                if same_dir {
+                    indices[3 * tj..3 * tj + 3].swap(1, 2);
+                    comp_flips += 1;
+                }
+                visited[tj] = true;
+                queue.push_back(tj);
+            }
+        }
+        let mut vote = 0.0f64;
+        for &ti in &comp {
+            let t = &indices[3 * ti..3 * ti + 3];
+            let f = face_normal(t);
+            let mut nsum = [0.0f32; 3];
+            for &vi in t {
+                let vi = vi as usize;
+                if !is_invalid[vi] {
+                    for k in 0..3 {
+                        nsum[k] += normals[vi][k];
+                    }
+                }
+            }
+            vote += (f[0] * nsum[0] + f[1] * nsum[1] + f[2] * nsum[2]) as f64;
+        }
+        if vote < 0.0 {
+            for &ti in &comp {
+                indices[3 * ti..3 * ti + 3].swap(1, 2);
+            }
+            flipped += comp.len() - comp_flips;
+        } else {
+            flipped += comp_flips;
+        }
+    }
+
+    // Pass 2: O(N) cross-seam welded normal rebuild across ALL oriented faces.
+    let mut rebuilt_normals = 0usize;
+    if !invalid.is_empty() {
+        let mut acc: Vec<[f32; 3]> = vec![[0.0; 3]; num_pos];
+        for t in indices.chunks_exact(3) {
+            let f = face_normal(t);
+            for &vi in t {
+                let e = &mut acc[pos_id[vi as usize] as usize];
+                for k in 0..3 {
+                    e[k] += f[k];
+                }
+            }
+        }
+        for &i in invalid {
+            if i >= v {
+                continue;
+            }
+            let g = acc[pos_id[i] as usize];
+            let l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            if l > 0.0 {
+                normals[i] = [g[0] / l, g[1] / l, g[2] / l];
+                rebuilt_normals += 1;
+            }
+        }
+    }
+
+    (flipped, rebuilt_normals)
 }
 
 /// A geometry: a mesh blob paired with its meshlet index buffer.
@@ -1688,5 +1828,112 @@ mod meshlet_tests {
         remap[65_636..].copy_from_slice(&[5, 6, 7]);
         ib.extend(remap.iter().flat_map(|v| v.to_le_bytes()));
         assert_eq!(decode_meshlets(&ib, 10), (vec![5, 6, 7], 0));
+    }
+
+    #[test]
+    fn orient_and_rebuild_all_invalid_triangles_via_bfs() {
+        // 3-triangle flat strip along +X on the z=0 plane (outward normal +Z).
+        // Tri 0 has valid +Z normals; Tri 1 & Tri 2 have ALL-invalid ([0,0,0])
+        // normals and inverted winding (-Z) across shared edges, including a
+        // meshlet-split duplicate vertex at (1, 0, 0) / (1, 1, 0).
+        let positions = vec![
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [0.0, 1.0, 0.0], // 2
+            [1.0, 0.0, 0.0], // 3 (duplicate of 1 across meshlet seam)
+            [1.0, 1.0, 0.0], // 4 (invalid)
+            [2.0, 0.0, 0.0], // 5 (invalid)
+            [2.0, 1.0, 0.0], // 6 (invalid)
+        ];
+        let mut normals = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0], // invalid
+            [0.0, 0.0, 0.0], // invalid
+            [0.0, 0.0, 0.0], // invalid
+            [0.0, 0.0, 0.0], // invalid
+        ];
+        let invalid = vec![3, 4, 5, 6];
+        // Tri 0: (0,1,2) -> +Z (valid seed)
+        // Tri 1: (3,2,4) -> -Z (inverted! shares pos edge (1,0)-(0,1) with Tri 0)
+        // Tri 2: (3,4,5) -> -Z (inverted! all 3 verts invalid, shares (1,0)-(1,1) with Tri 1)
+        // Tri 3: (4,6,5) -> -Z (inverted! all 3 verts invalid, shares (1,1)-(2,0) with Tri 2)
+        let mut indices = vec![0, 1, 2, 3, 2, 4, 3, 4, 5, 4, 6, 5];
+
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        assert_eq!(flipped, 3, "all 3 inverted triangles must be flipped via BFS");
+        assert_eq!(rebuilt, 4);
+        for t in indices.chunks_exact(3) {
+            let (a, b, c) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
+            let fz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            assert!(fz > 0.0, "triangle {t:?} must face +Z after BFS, got fz={fz}");
+        }
+        for &vi in &invalid {
+            assert!(normals[vi][2] > 0.999, "rebuilt normal {vi} must point +Z, got {:?}", normals[vi]);
+        }
+    }
+
+    #[test]
+    fn rebuild_normals_cross_uv_seam_includes_valid_neighbor_faces() {
+        // Two angled faces meeting at a UV seam along x=0 (tilted +/-45 deg around Y).
+        // Vertex 0 (left side) has a valid normal; coincident vertex 3 (right side of UV seam)
+        // is invalid. Rebuilding vertex 3 must accumulate BOTH faces (yielding pure +Z),
+        // not just the right face (+X/+Z).
+        let positions = vec![
+            [0.0, 0.0, 0.0],  // 0 (valid seam vertex, left face)
+            [0.0, 1.0, 0.0],  // 1 (valid)
+            [-1.0, 0.0, -1.0], // 2 (valid)
+            [0.0, 0.0, 0.0],  // 3 (invalid seam vertex, coincident with 0, right face)
+            [0.0, 1.0, 0.0],  // 4 (valid seam vertex, coincident with 1)
+            [1.0, 0.0, -1.0], // 5 (valid)
+        ];
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let mut normals = vec![
+            [-s, 0.0, s],
+            [-s, 0.0, s],
+            [-s, 0.0, s],
+            [0.0, 0.0, 0.0], // invalid
+            [s, 0.0, s],
+            [s, 0.0, s],
+        ];
+        let invalid = vec![3];
+        // Left face: (0,1,2) -> normal (-1, 0, +1); Right face: (3,5,4) -> normal (+1, 0, +1).
+        let mut indices = vec![0, 1, 2, 3, 5, 4];
+
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        assert_eq!(flipped, 0);
+        assert_eq!(rebuilt, 1);
+        assert!(normals[3][0].abs() < 1e-5 && normals[3][2] > 0.999, "cross-seam rebuilt normal must average both sides to +Z, got {:?}", normals[3]);
+    }
+
+    #[test]
+    fn non_manifold_edge_does_not_cross_flip() {
+        // Three triangles sharing edge (0, 1): Tri 0 is valid seed (+Z);
+        // Tri 1 and Tri 2 are all-invalid with inverted winding (-Z) sharing
+        // ONLY the non-manifold edge (0, 1) (degree 3). BFS must skip degree > 2 edges.
+        let positions = vec![
+            [0.0, 0.0, 0.0], // 0 (valid)
+            [1.0, 0.0, 0.0], // 1 (valid)
+            [0.0, 1.0, 0.0], // 2 (valid)
+            [0.0, 0.0, 0.0], // 3 (invalid, coincident with 0)
+            [1.0, 0.0, 0.0], // 4 (invalid, coincident with 1)
+            [0.5, -1.0, 0.0], // 5 (invalid)
+            [0.5, 0.0, 1.0],  // 6 (invalid)
+        ];
+        let mut normals = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let invalid = vec![3, 4, 5, 6];
+        let mut indices = vec![0, 1, 2, 3, 4, 5, 3, 4, 6];
+
+        let (flipped, _) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        assert_eq!(flipped, 0, "degree-3 non-manifold edge must not be traversed by BFS");
     }
 }

@@ -102,6 +102,141 @@ pub struct Animation {
     pub morph_channels: Vec<MorphChannel>,
 }
 
+/// Canonicalize `-0.0` to `+0.0` so bit-level float comparisons treat both zeroes identically.
+#[inline]
+fn f32_bits_canon(x: f32) -> u32 {
+    if x == 0.0 { 0 } else { x.to_bits() }
+}
+
+/// Losslessly weld exact-attribute duplicate vertices (e.g., RAGE 64-vertex GPU
+/// meshlet boundary copies that share identical position, normal, tangent, all
+/// UV sets, colours, regions, skin influences, and every morph-target delta).
+///
+/// Returns `Cow::Borrowed(p)` with zero allocation when no exact duplicates
+/// exist. True UV, normal, tangent, skin, region, or morph-target seams are
+/// preserved bit-for-bit.
+pub fn weld_exact_duplicates(p: &TriPrim) -> std::borrow::Cow<'_, TriPrim> {
+    let n = p.positions.len();
+    if n < 2 || p.indices.is_empty() {
+        return std::borrow::Cow::Borrowed(p);
+    }
+
+    let normals = p.normals.as_deref().filter(|v| v.len() == n);
+    let tangents = p.tangents.as_deref().filter(|v| v.len() == n);
+    let colors = p.colors.as_deref().filter(|v| v.len() == n);
+    let colors1 = p.colors1.as_deref().filter(|v| v.len() == n);
+    let regions = p.regions.as_deref().filter(|v| v.len() == n);
+    let tint = p.tint.as_deref().filter(|v| v.len() == n);
+    let joints = p.joints.as_deref().filter(|v| v.len() == n);
+    let weights = p.weights.as_deref().filter(|v| v.len() == n);
+    let joints1 = p.joints1.as_deref().filter(|v| v.len() == n);
+    let weights1 = p.weights1.as_deref().filter(|v| v.len() == n);
+    let uv0 = p.uvs.first().filter(|v| v.len() == n).map(|v| v.as_slice());
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct FastKey {
+        pos: [u32; 3],
+        nrm: [u32; 3],
+        uv0: [u32; 2],
+    }
+
+    let same_full = |a: usize, b: usize| -> bool {
+        if let Some(t) = tangents {
+            let (ta, tb) = (t[a], t[b]);
+            if (0..4).any(|k| f32_bits_canon(ta[k]) != f32_bits_canon(tb[k])) {
+                return false;
+            }
+        }
+        for uv in p.uvs.iter().skip(1) {
+            if uv.len() == n {
+                let (ua, ub) = (uv[a], uv[b]);
+                if f32_bits_canon(ua[0]) != f32_bits_canon(ub[0]) || f32_bits_canon(ua[1]) != f32_bits_canon(ub[1]) {
+                    return false;
+                }
+            }
+        }
+        if colors.is_some_and(|c| c[a] != c[b])
+            || colors1.is_some_and(|c| c[a] != c[b])
+            || regions.is_some_and(|c| c[a] != c[b])
+            || tint.is_some_and(|c| c[a] != c[b])
+            || joints.is_some_and(|j| j[a] != j[b])
+            || weights.is_some_and(|w| w[a] != w[b])
+            || joints1.is_some_and(|j| j[a] != j[b])
+            || weights1.is_some_and(|w| w[a] != w[b])
+        {
+            return false;
+        }
+        for (_, deltas) in &p.morphs {
+            if deltas.len() == n {
+                let (da, db) = (deltas[a], deltas[b]);
+                if (0..3).any(|k| f32_bits_canon(da[k]) != f32_bits_canon(db[k])) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut buckets: std::collections::HashMap<FastKey, Vec<(usize, u32)>> = std::collections::HashMap::with_capacity(n);
+    let mut remap: Vec<u32> = Vec::with_capacity(n);
+    let mut kept: Vec<usize> = Vec::with_capacity(n);
+    let mut any_welded = false;
+
+    for i in 0..n {
+        let pos = p.positions[i];
+        let nrm = normals.map_or([0.0; 3], |ns| ns[i]);
+        let u0 = uv0.map_or([0.0; 2], |u| u[i]);
+        let key = FastKey {
+            pos: [f32_bits_canon(pos[0]), f32_bits_canon(pos[1]), f32_bits_canon(pos[2])],
+            nrm: [f32_bits_canon(nrm[0]), f32_bits_canon(nrm[1]), f32_bits_canon(nrm[2])],
+            uv0: [f32_bits_canon(u0[0]), f32_bits_canon(u0[1])],
+        };
+        let list = buckets.entry(key).or_default();
+        if let Some(&(_, new_idx)) = list.iter().find(|&&(orig_idx, _)| same_full(orig_idx, i)) {
+            remap.push(new_idx);
+            any_welded = true;
+        } else {
+            let new_idx = kept.len() as u32;
+            list.push((i, new_idx));
+            kept.push(i);
+            remap.push(new_idx);
+        }
+    }
+
+    if !any_welded {
+        return std::borrow::Cow::Borrowed(p);
+    }
+
+    let compact = |src: &[[f32; 3]]| -> Vec<[f32; 3]> { kept.iter().map(|&i| src[i]).collect() };
+    let out = TriPrim {
+        name: p.name.clone(),
+        positions: compact(&p.positions),
+        normals: normals.map(compact).or_else(|| p.normals.clone()),
+        tangents: tangents.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.tangents.clone()),
+        uvs: p
+            .uvs
+            .iter()
+            .map(|u| if u.len() == n { kept.iter().map(|&i| u[i]).collect() } else { u.clone() })
+            .collect(),
+        colors: colors.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.colors.clone()),
+        colors1: colors1.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.colors1.clone()),
+        regions: regions.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.regions.clone()),
+        tint: tint.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.tint.clone()),
+        indices: p.indices.iter().map(|&idx| remap.get(idx as usize).copied().unwrap_or(idx)).collect(),
+        material: p.material,
+        joints: joints.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.joints.clone()),
+        weights: weights.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.weights.clone()),
+        joints1: joints1.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.joints1.clone()),
+        weights1: weights1.map(|s| kept.iter().map(|&i| s[i]).collect()).or_else(|| p.weights1.clone()),
+        morphs: p
+            .morphs
+            .iter()
+            .map(|(nm, d)| (nm.clone(), if d.len() == n { compact(d) } else { d.clone() }))
+            .collect(),
+    };
+    std::borrow::Cow::Owned(out)
+}
+
 /// Extra choices for `mesh_glb_with`.
 #[derive(Default)]
 pub struct GlbOptions<'a> {
@@ -500,10 +635,12 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
     let mut prim_nodes: std::collections::HashMap<(usize, usize), (usize, usize)> = Default::default();
     for (gi, g) in groups.iter().enumerate() {
         let mut children = Vec::new();
-        for (pi, p) in g.prims.iter().enumerate() {
-            if p.positions.is_empty() || p.indices.is_empty() {
+        for (pi, p_raw) in g.prims.iter().enumerate() {
+            if p_raw.positions.is_empty() || p_raw.indices.is_empty() {
                 continue;
             }
+            let p_welded = weld_exact_duplicates(p_raw);
+            let p = p_welded.as_ref();
             let pos: Vec<[f32; 3]> = p.positions.iter().map(|&v| yup(v)).collect();
             let mut attrs = json!({"POSITION": b.vec3(&pos, true)});
             if let Some(n) = &p.normals {
@@ -1550,5 +1687,46 @@ mod tests {
         assert!(tr[0].abs() < 1e-5 && (tr[1] + 0.0444).abs() < 1e-5 && (tr[2] + 0.0012).abs() < 1e-5, "{tr:?}");
         let n1 = &doc["nodes"][1];
         assert!(n1.get("scale").is_none() && n1.get("translation").is_none() && n1.get("matrix").is_none());
+    }
+
+    #[test]
+    fn weld_exact_duplicates_merges_meshlet_copies_and_preserves_seams_and_morphs() {
+        // Verts 0 and 1 are identical meshlet-boundary copies (including -0.0 vs +0.0) -> must weld.
+        // Vert 2 has a different UV0 (UV seam) -> must stay split.
+        // Vert 3 has a different morph delta -> must stay split.
+        // Vert 4 has a different skin weight -> must stay split.
+        let p = TriPrim {
+            name: "head".into(),
+            positions: vec![
+                [1.0, -0.0, 2.0],
+                [1.0, 0.0, 2.0],
+                [1.0, 0.0, 2.0],
+                [1.0, 0.0, 2.0],
+                [1.0, 0.0, 2.0],
+            ],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 5]),
+            tangents: None,
+            uvs: vec![vec![[0.5, 0.5], [0.5, 0.5], [0.9, 0.5], [0.5, 0.5], [0.5, 0.5]]],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2, 1, 3, 4],
+            material: None,
+            joints: Some(vec![[1, 0, 0, 0]; 5]),
+            weights: Some(vec![[255, 0, 0, 0], [255, 0, 0, 0], [255, 0, 0, 0], [255, 0, 0, 0], [200, 55, 0, 0]]),
+            joints1: None,
+            weights1: None,
+            morphs: vec![("face_000".into(), vec![[0.1, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0], [0.1, 0.0, 0.0]])],
+        };
+        let w = weld_exact_duplicates(&p);
+        assert!(matches!(w, std::borrow::Cow::Owned(_)));
+        assert_eq!(w.positions.len(), 4, "exact meshlet copy (vert 1) must weld into 0 while UV/morph/weight seams stay split");
+        assert_eq!(w.indices, vec![0, 0, 1, 0, 2, 3]);
+        assert_eq!(w.morphs[0].1.len(), 4);
+        assert_eq!(w.morphs[0].1[2], [0.2, 0.0, 0.0]);
+        assert_eq!(w.weights.as_ref().unwrap()[3], [200, 55, 0, 0]);
+        // Re-running on an already-welded primitive must be zero-copy Cow::Borrowed.
+        assert!(matches!(weld_exact_duplicates(w.as_ref()), std::borrow::Cow::Borrowed(_)));
     }
 }
