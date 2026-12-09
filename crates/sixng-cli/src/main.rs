@@ -821,9 +821,9 @@ enum Cmd {
         /// Output .glb path (textures go beside it).
         #[arg(long, short)]
         out: Option<PathBuf>,
-        /// Which configuration (0 = the first; see --list).
-        #[arg(long, default_value_t = 0)]
-        config: usize,
+        /// Which configuration: 0-based index, display name, or preset name (see --list).
+        #[arg(long, default_value = "0")]
+        config: String,
         /// Leave the wheels out.
         #[arg(long)]
         no_wheels: bool,
@@ -4998,10 +4998,40 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 bail!("no vehicle named {name} in {}", file.display());
             };
             if *list {
-                let cfgs: Vec<serde_json::Value> = v["configurations"].as_array().into_iter().flatten().enumerate().map(|(i, c)| json!({"config": i, "colour": c["colour"]["rgb"], "parts": c["parts"].as_array().map_or(0, |p| p.len()), "parts_key": c["parts_key"]})).collect();
+                let cfgs: Vec<serde_json::Value> = v["configurations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let mut item = json!({
+                            "config": i,
+                            "colour": c["colour"]["rgb"],
+                            "parts": c["parts"].as_array().map_or(0, |p| p.len()),
+                            "parts_key": c["parts_key"],
+                        });
+                        if let Some(dn) = c["display_name"].as_str() {
+                            item["display_name"] = json!(dn);
+                        }
+                        if let Some(n) = c["name"].as_str() {
+                            item["name"] = json!(n);
+                        }
+                        if let Some(r) = c["rim"].as_str() {
+                            item["rim"] = json!(r);
+                        }
+                        if let Some(t) = c["tyre"].as_str() {
+                            item["tyre"] = json!(t);
+                        }
+                        if let Some(n_st) = c["stickers"].as_array().map(|a| a.len()).filter(|n| *n > 0) {
+                            item["stickers"] = json!(n_st);
+                        }
+                        item
+                    })
+                    .collect();
                 out.print(&json!({"ok": true, "vehicle": want, "configurations": cfgs}));
                 return Ok(());
             }
+            let config_idx = sixng_core::vehexport::resolve_config_index(v, config)?;
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             if *list_parts {
@@ -5013,15 +5043,25 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let (with, without) = (parts(with)?, parts(without)?);
             let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
-            let (decals, left) = match livery {
+            let (decals, left, livery_active) = match livery {
+                Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
                 Some(f) => {
                     let f = if f.as_os_str().is_empty() { sixng_core::vehlivery::saved_file(&ws.work, &want) } else { f.clone() };
                     if !f.is_file() {
                         bail!("no livery file {} (save one in the viewer's Liveries panel, or name a file after --livery)", f.display());
                     }
-                    sixng_core::vehlivery::prepare(&ws.game, &f, &dir)?
+                    let (d, l) = sixng_core::vehlivery::prepare(&ws.game, &f, &dir)?;
+                    (d, l, true)
                 }
-                None => Default::default(),
+                None => {
+                    if let Some(stks) = v["configurations"][config_idx]["stickers"].as_array().filter(|a| !a.is_empty()) {
+                        let (d, l) = sixng_core::vehlivery::prepare_preset_stickers(&ws.game, &want, stks, &dir)?;
+                        let active = !d.is_empty() || !l.is_empty();
+                        (d, l, active)
+                    } else {
+                        (Vec::new(), Vec::new(), false)
+                    }
+                }
             };
             let mut eo = oa.opts();
             let lod_sel = eo.lod.clone();
@@ -5042,7 +5082,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         None => cat.default_plate(),
                     };
                     if let Some(pdef) = chosen {
-                        let seed = sixng_core::meta7a::joaat(&want) ^ (*config as u32).wrapping_mul(0x9e37_79b9);
+                        let seed = sixng_core::meta7a::joaat(&want) ^ (config_idx as u32).wrapping_mul(0x9e37_79b9);
                         match sixng_core::vehplates::composite_plate(&ws.game, pdef, plate_text.as_deref(), seed) {
                             Ok(cp) => (Some(cp), Some(pdef.label.clone())),
                             Err(_) => (None, None),
@@ -5091,8 +5131,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             for &lod_level in &target_lods {
                 eo.lod = export::LodSelection::Only(vec![lod_level]);
                 let target_path = export::LodSelection::glb_path_for_lod(glb, lod_level, multi_lod);
-                let mut r = sixng_core::vehexport::export_vehicle_with(&a, &ix, v, *config, &with, &without, !*no_wheels, &decals, &overrides, &target_path, &eo)?;
-                if livery.is_some() {
+                let mut r = sixng_core::vehexport::export_vehicle_with(&a, &ix, v, config_idx, &with, &without, !*no_wheels, &decals, &overrides, &target_path, &eo)?;
+                if livery_active {
                     r["livery"]["left_out"] = json!(left);
                 }
                 results.push(r);

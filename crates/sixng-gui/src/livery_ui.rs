@@ -675,6 +675,69 @@ impl State {
         self.changed();
     }
 
+    /// Apply a vehicle configuration's resolved `86cdf3df` preset stickers onto
+    /// the currently loaded vehicle zones (replacing any previous auto-applied
+    /// preset stickers, or clearing them when `preset` is empty).
+    pub fn apply_preset_stickers(&mut self, title: &str, preset: &[crate::vehicle_db::PresetSticker]) {
+        if preset.is_empty() {
+            if !self.livery.stickers.is_empty() {
+                self.livery.stickers.clear();
+                self.ed.selected = None;
+                self.ed.tool = Tool::None;
+                self.changed();
+            }
+            return;
+        }
+        let mut base: Vec<Sticker> = preset
+            .iter()
+            .filter_map(|p| {
+                let id = sixng_core::vehstickers::parse_texture_id(&p.texture).filter(|id| *id != 0)?;
+                let _ = id;
+                if p.zones.is_empty() {
+                    return None;
+                }
+                let mut s = Sticker::new(Picture::Game(p.texture.clone()));
+                s.name = if title.is_empty() { p.sticker.clone() } else { format!("{title} {}", p.sticker) };
+                s.zones = p.zones.clone();
+                s.uv_set = p.uv_set.min(3);
+                s.mask = p.mask;
+                s.layer = p.layer.min(3);
+                if let Some(em) = p.emissive {
+                    s.emissive = em.map(|v| v.clamp(0.0, 1.0));
+                }
+                s.glass_alpha = p.glass_alpha.clamp(0.0, 1.0);
+                if s.mask && p.colours.len() == 3 {
+                    s.colours = std::array::from_fn(|k| argb(&p.colours[k]));
+                }
+                s.game_uv = Some(p.uv);
+                s.fresh = false;
+                Some(s)
+            })
+            .collect();
+        base.sort_by_key(|s| s.layer);
+        base.truncate(MAX_STICKERS);
+        let mut placed = Vec::new();
+        for st in base {
+            let mut on = 0;
+            for (slot, model) in self.zones.models.iter().enumerate() {
+                if st.zones.iter().any(|z| !matches!(*z, 0 | 63 | 255) && self.zones.zones.contains_key(&(slot as u8, *z))) {
+                    let mut c = st.clone();
+                    c.model = model.clone();
+                    placed.push(c);
+                    on += 1;
+                }
+            }
+            if on == 0 {
+                placed.push(st);
+            }
+        }
+        placed.truncate(MAX_STICKERS);
+        self.livery.stickers = placed;
+        self.ed.selected = None;
+        self.ed.tool = Tool::None;
+        self.changed();
+    }
+
     /// Add the zone to sticker `i`, or take it off. A zone of another model
     /// moves the sticker to that model; a flat sticker that has zones takes
     /// it as well instead (`Sticker::also`).
