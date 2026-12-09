@@ -126,6 +126,9 @@ pub struct GarmentSurface {
     /// `GM_*` garment-surface bones, `BM_*` body-shape bones, and `Wrap` even
     /// when a fur groom's own bone palette lacks the garment's `GM_*` bones).
     pub surface_deform: Option<Arc<sixng_core::hairexport::SurfaceDeform>>,
+    /// Index range of this garment's meshes inside the merged character `glb::Model`
+    /// (used by `FurRig` to scope fallback root skinning strictly to this garment).
+    pub mesh_range: Option<std::ops::Range<usize>>,
 }
 
 impl GarmentSurface {
@@ -206,6 +209,7 @@ impl GarmentSurface {
             rigid_xform_rage: None,
             wrap_deltas_rage: Vec::new(),
             surface_deform: None,
+            mesh_range: None,
         }
     }
 
@@ -448,6 +452,10 @@ pub struct FurRig {
     joints: Vec<(String, Option<usize>, [f32; 16], [f32; 16])>,
     joint_by_hash: HashMap<u32, u16>,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
+    /// Per-garment spatial grids (lowercased garment/mesh name -> cell -> vertex indices
+    /// in `verts`), so clothing-with-fur fallback skinning stays strictly on its own garment
+    /// mesh instead of grabbing adjacent body or accessory vertices across limb gaps.
+    garment_grids: HashMap<String, HashMap<(i32, i32, i32), Vec<u32>>>,
 }
 
 impl FurRig {
@@ -457,9 +465,46 @@ impl FurRig {
         ((p[0] / Self::CELL).floor() as i32, (p[1] / Self::CELL).floor() as i32, (p[2] / Self::CELL).floor() as i32)
     }
 
+    /// Exact root centre of one strand's ribbon vertices (`coat_glb_ramped` `k*2`
+    /// or guide `ribbons` `k*4`, where `vs[0]` and `vs[1]` straddle the root point).
+    fn strand_root(vs: &[glb::Vertex]) -> [f32; 3] {
+        if vs.len() >= 2 {
+            [
+                0.5 * (vs[0].pos[0] + vs[1].pos[0]),
+                0.5 * (vs[0].pos[1] + vs[1].pos[1]),
+                0.5 * (vs[0].pos[2] + vs[1].pos[2]),
+            ]
+        } else if let Some(v) = vs.first() {
+            v.pos
+        } else {
+            [0.0; 3]
+        }
+    }
+
     /// From a loaded model; None when it has no skinned mesh.
     pub fn of(m: &glb::Model) -> Option<FurRig> {
-        let verts: Vec<([f32; 3], [u16; 4], [u8; 4])> = m.meshes.iter().filter(|me| me.skinned).flat_map(|me| me.verts.iter().filter(|v| v.weights.iter().any(|w| *w > 0)).map(|v| (v.pos, v.joints, v.weights))).collect();
+        Self::of_with_garments(m, &HashMap::new())
+    }
+
+    /// Like [`FurRig::of`], also building per-garment spatial grids from
+    /// `garment_skins` mesh ranges (and non-generic mesh names) so clothing-with-fur
+    /// grooms whose bones are garment-local (`GM_*`) bind strictly to their own
+    /// skinned garment mesh.
+    pub fn of_with_garments(m: &glb::Model, garment_skins: &HashMap<String, GarmentSurface>) -> Option<FurRig> {
+        let mut verts: Vec<([f32; 3], [u16; 4], [u8; 4])> = Vec::new();
+        let mut mesh_vert_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(m.meshes.len());
+        for me in &m.meshes {
+            let v0 = verts.len();
+            if me.skinned {
+                verts.extend(
+                    me.verts
+                        .iter()
+                        .filter(|v| v.weights.iter().any(|w| *w > 0))
+                        .map(|v| (v.pos, v.joints, v.weights)),
+                );
+            }
+            mesh_vert_ranges.push(v0..verts.len());
+        }
         if verts.is_empty() || m.joints.is_empty() {
             return None;
         }
@@ -467,17 +512,50 @@ impl FurRig {
         for (i, v) in verts.iter().enumerate() {
             grid.entry(Self::key(v.0)).or_default().push(i as u32);
         }
+        let mut garment_grids: HashMap<String, HashMap<(i32, i32, i32), Vec<u32>>> = HashMap::new();
+        for (gname, gs) in garment_skins {
+            let Some(mrange) = &gs.mesh_range else { continue };
+            let mut ggrid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+            for mi in mrange.clone() {
+                let Some(vrange) = mesh_vert_ranges.get(mi) else { continue };
+                for vi in vrange.clone() {
+                    ggrid.entry(Self::key(verts[vi].0)).or_default().push(vi as u32);
+                }
+            }
+            if !ggrid.is_empty() {
+                garment_grids.insert(gname.to_ascii_lowercase(), ggrid);
+            }
+        }
+        for (mi, me) in m.meshes.iter().enumerate() {
+            let name = me.name.to_ascii_lowercase();
+            if name.is_empty() || name.starts_with("model") || garment_grids.contains_key(&name) {
+                continue;
+            }
+            let vrange = &mesh_vert_ranges[mi];
+            if vrange.is_empty() {
+                continue;
+            }
+            let entry = garment_grids.entry(name).or_default();
+            for vi in vrange.clone() {
+                entry.entry(Self::key(verts[vi].0)).or_default().push(vi as u32);
+            }
+        }
         let mut joint_by_hash: HashMap<u32, u16> = HashMap::new();
         for (i, j) in m.joints.iter().enumerate() {
             if let Ok(idx) = u16::try_from(i) {
                 joint_by_hash.entry(sixng_core::meta7a::joaat(&j.name)).or_insert(idx);
             }
         }
-        Some(FurRig { verts, joints: m.joints.iter().map(|j| (j.name.clone(), j.parent, j.local, j.ibm)).collect(), joint_by_hash, grid })
+        Some(FurRig {
+            verts,
+            joints: m.joints.iter().map(|j| (j.name.clone(), j.parent, j.local, j.ibm)).collect(),
+            joint_by_hash,
+            grid,
+            garment_grids,
+        })
     }
 
-    /// Joints and weights of the skin vertex nearest to `p` (within about 15 cm).
-    fn nearest(&self, p: [f32; 3]) -> Option<([u16; 4], [u8; 4])> {
+    fn nearest_in_grid(&self, grid: &HashMap<(i32, i32, i32), Vec<u32>>, p: [f32; 3]) -> Option<([u16; 4], [u8; 4])> {
         let k = Self::key(p);
         let mut best: Option<(f32, u32)> = None;
         for r in 1..=5i32 {
@@ -488,7 +566,7 @@ impl FurRig {
                         if x.abs().max(y.abs()).max(z.abs()) != r && r > 1 {
                             continue;
                         }
-                        for &i in self.grid.get(&(k.0 + x, k.1 + y, k.2 + z)).into_iter().flatten() {
+                        for &i in grid.get(&(k.0 + x, k.1 + y, k.2 + z)).into_iter().flatten() {
                             let q = self.verts[i as usize].0;
                             let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
                             if best.is_none_or(|b| d < b.0) {
@@ -506,17 +584,50 @@ impl FurRig {
         best.map(|b| (self.verts[b.1 as usize].1, self.verts[b.1 as usize].2))
     }
 
-    /// Bind a groom's display mesh to the skin: joints and weights per
-    /// vertex, and the animal's joint list on the model.
+    /// Joints and weights of the skin vertex nearest to `p` (within about 15 cm).
+    fn nearest(&self, p: [f32; 3]) -> Option<([u16; 4], [u8; 4])> {
+        self.nearest_in_grid(&self.grid, p)
+    }
+
+    /// Like [`FurRig::nearest`], preferring skinned vertices from `garment`
+    /// (lowercased drawable name) when available so garment fur inherits weights
+    /// strictly from its own garment mesh.
+    fn nearest_for(&self, p: [f32; 3], garment: Option<&str>) -> Option<([u16; 4], [u8; 4])> {
+        if let Some(g) = garment {
+            if let Some(ggrid) = self.garment_grids.get(g) {
+                if let Some(hit) = self.nearest_in_grid(ggrid, p) {
+                    return Some(hit);
+                }
+            }
+        }
+        self.nearest(p)
+    }
+
+    /// Bind a groom's display mesh to the skin: joints and weights per strand
+    /// (or per vertex if no strand stride is given), and the skeleton's joints.
     pub fn bind(&self, gm: &mut glb::Model) {
+        self.bind_for(gm, None, None);
+    }
+
+    fn bind_for(&self, gm: &mut glb::Model, garment: Option<&str>, verts_per_strand: Option<usize>) {
         for me in &mut gm.meshes {
-            for v in &mut me.verts {
-                if let Some((j, w)) = self.nearest(v.pos) {
-                    v.joints = j;
-                    v.weights = w;
-                } else {
-                    v.joints = [0; 4];
-                    v.weights = [255, 0, 0, 0];
+            if let Some(per) = verts_per_strand.filter(|&p| p > 0 && me.verts.len() % p == 0) {
+                for vs in me.verts.chunks_exact_mut(per) {
+                    let (j, w) = self.nearest_for(Self::strand_root(vs), garment).unwrap_or(([0; 4], [255, 0, 0, 0]));
+                    for v in vs {
+                        v.joints = j;
+                        v.weights = w;
+                    }
+                }
+            } else {
+                for v in &mut me.verts {
+                    if let Some((j, w)) = self.nearest_for(v.pos, garment) {
+                        v.joints = j;
+                        v.weights = w;
+                    } else {
+                        v.joints = [0; 4];
+                        v.weights = [255, 0, 0, 0];
+                    }
                 }
             }
             me.skinned = true;
@@ -526,10 +637,32 @@ impl FurRig {
 
     /// Bind a groom's display mesh using its stored A4/A5 root skinning
     /// mapped through `g.bones` to this skeleton's joints; strands without
-    /// mapped weights fall back to the nearest skin vertex.
+    /// mapped weights fall back to the nearest skin vertex at the strand's root.
     pub fn bind_groom(&self, gm: &mut glb::Model, g: &sixng_core::groom::Groom, coat: Option<&sixng_core::groom::Coat>) {
+        self.bind_groom_for(gm, g, coat, None);
+    }
+
+    /// Like [`FurRig::bind_groom`], scoping any fallback nearest-root lookup
+    /// to `garment` (lowercased drawable name) so garment-local (`GM_*`) fur
+    /// binds strictly to its own garment mesh without cross-limb tip stretching.
+    pub fn bind_groom_for(
+        &self,
+        gm: &mut glb::Model,
+        g: &sixng_core::groom::Groom,
+        coat: Option<&sixng_core::groom::Coat>,
+        garment: Option<&str>,
+    ) {
+        let verts_per_strand = match coat {
+            Some(c) if gm.meshes.len() == 1 && c.k > 0 && gm.meshes[0].verts.len() == c.guides.len() * c.k * 2 => {
+                Some(c.k * 2)
+            }
+            None if gm.meshes.len() == 1 && g.points_per_strand > 0 && gm.meshes[0].verts.len() == g.strands * g.points_per_strand * 4 => {
+                Some(g.points_per_strand * 4)
+            }
+            _ => None,
+        };
         if g.skin_bones.len() != g.strands || g.skin_weights.len() != g.strands || gm.meshes.len() != 1 {
-            self.bind(gm);
+            self.bind_for(gm, garment, verts_per_strand);
             return;
         }
         let me = &mut gm.meshes[0];
@@ -539,19 +672,16 @@ impl FurRig {
                 let per = c.k * 2;
                 for (s, &(gd, wt)) in c.guides.iter().enumerate() {
                     let vs = &mut me.verts[s * per..(s + 1) * per];
-                    if let Some((j, w)) = g.strand_skin(gd, wt, &self.joint_by_hash) {
-                        for v in vs {
-                            v.joints = j;
-                            v.weights = w;
-                        }
+                    let (j, w) = if let Some(jw) = g.strand_skin(gd, wt, &self.joint_by_hash) {
                         exact += 1;
+                        jw
                     } else {
-                        for v in vs {
-                            let (j, w) = self.nearest(v.pos).unwrap_or(([0; 4], [255, 0, 0, 0]));
-                            v.joints = j;
-                            v.weights = w;
-                        }
                         fallback += 1;
+                        self.nearest_for(Self::strand_root(vs), garment).unwrap_or(([0; 4], [255, 0, 0, 0]))
+                    };
+                    for v in vs {
+                        v.joints = j;
+                        v.weights = w;
                     }
                 }
                 true
@@ -560,19 +690,16 @@ impl FurRig {
                 let per = g.points_per_strand * 4;
                 for s in 0..g.strands {
                     let vs = &mut me.verts[s * per..(s + 1) * per];
-                    if let Some((j, w)) = g.guide_skin(s, &self.joint_by_hash) {
-                        for v in vs {
-                            v.joints = j;
-                            v.weights = w;
-                        }
+                    let (j, w) = if let Some(jw) = g.guide_skin(s, &self.joint_by_hash) {
                         exact += 1;
+                        jw
                     } else {
-                        for v in vs {
-                            let (j, w) = self.nearest(v.pos).unwrap_or(([0; 4], [255, 0, 0, 0]));
-                            v.joints = j;
-                            v.weights = w;
-                        }
                         fallback += 1;
+                        self.nearest_for(Self::strand_root(vs), garment).unwrap_or(([0; 4], [255, 0, 0, 0]))
+                    };
+                    for v in vs {
+                        v.joints = j;
+                        v.weights = w;
                     }
                 }
                 true
@@ -580,11 +707,11 @@ impl FurRig {
             _ => false,
         };
         if !handled {
-            self.bind(gm);
+            self.bind_for(gm, garment, verts_per_strand);
             return;
         }
         if std::env::var_os("SIXNG_DEBUG_RIG").is_some() {
-            eprintln!("[rig] groom skin: {exact} exact A4/A5 strands, {fallback} nearest-skin fallback");
+            eprintln!("[rig] groom skin: {exact} exact A4/A5 strands, {fallback} nearest-root fallback (garment={garment:?})");
         }
         me.skinned = true;
         gm.joints = self.joints.iter().map(|j| glb::Joint { name: j.0.clone(), parent: j.1, local: j.2, ibm: j.3 }).collect();
@@ -3468,9 +3595,10 @@ impl ModelView {
                         }
                         gm.meshes[0].strand_lod = Some(l);
                     }
-                    let use_full_rig = is_animal_model || groom_garment.contains_key(&off);
+                    let garment_name = groom_garment.get(&off).map(String::as_str);
+                    let use_full_rig = is_animal_model || garment_name.is_some();
                     if let Some(r) = rig.as_ref().filter(|_| use_full_rig) {
-                        r.bind_groom(&mut gm, &g, built_coat.as_ref());
+                        r.bind_groom_for(&mut gm, &g, built_coat.as_ref(), garment_name);
                     }
                     let is_skinned_rig = !gm.joints.is_empty();
                     let live_piece = if let (Some(coat), true) = (built_coat.as_ref(), g.sim.is_some()) {
@@ -3482,7 +3610,7 @@ impl ModelView {
                                         if let Some((j, wb)) = g.guide_skin(s, &r.joint_by_hash) {
                                             let sum = wb.iter().map(|&x| x as f32).sum::<f32>().max(1.0);
                                             (j, wb.map(|x| x as f32 / sum))
-                                        } else if let Some((j, wb)) = r.nearest(sixng_core::hairsim::rage_to_yup(rest_pts[s * k])) {
+                                        } else if let Some((j, wb)) = r.nearest_for(sixng_core::hairsim::rage_to_yup(rest_pts[s * k]), garment_name) {
                                             let sum = wb.iter().map(|&x| x as f32).sum::<f32>().max(1.0);
                                             (j, wb.map(|x| x as f32 / sum))
                                         } else {
@@ -6127,7 +6255,10 @@ impl ModelView {
                     body_shape_hash(&l.look.as_ref().and_then(|lk| lk.body_used).unwrap_or(NEUTRAL_BODY))
                 };
                 let has_garment_fur = l.look.as_ref().is_some_and(|lk| lk.hair.iter().any(|h| h.garment_fur));
-                self.hair.rig = ((l.look.is_none() && l.fur.is_some()) || has_garment_fur).then(|| FurRig::of(&l.model)).flatten().map(Arc::new);
+                self.hair.rig = ((l.look.is_none() && l.fur.is_some()) || has_garment_fur)
+                    .then(|| FurRig::of_with_garments(&l.model, &l.garment_skins))
+                    .flatten()
+                    .map(Arc::new);
                 self.hair.bounds = l.hair_bounds.clone();
                 self.hair.head_joint = l.model.joints.iter().position(|j| j.name == "SKEL_Head").and_then(|i| u16::try_from(i).ok()).unwrap_or(0);
                 if l.look.is_none() && l.fur.is_some() {
@@ -10394,6 +10525,8 @@ fn load_parts(
                 if e.name.as_deref().is_some_and(|n| n.contains("_body_") || n.contains("_head_")) {
                     colours.extend(skin_colours(&m, &mut mask));
                 }
+                // (an animal root's placeholder meshes are cleared before the first merge)
+                let mesh0 = if fresh { 0 } else { model.as_ref().map_or(0, |into| into.meshes.len()) };
                 if f.is_some_and(|f| f.has_fur) {
                     if let Some(n) = e.name.as_deref() {
                         let mut gs = GarmentSurface::from_model(&m);
@@ -10401,6 +10534,7 @@ fn load_parts(
                         gs.rigid_xform_rage = part_rigid_rage;
                         gs.wrap_deltas_rage = part_wrap_deltas_rage;
                         gs.surface_deform = part_surface_deform.or_else(|| pre.as_deref().and_then(|p| build_surface_deform(p, &m)));
+                        gs.mesh_range = Some(mesh0..mesh0 + m.meshes.len());
                         garment_skins.insert(n.to_ascii_lowercase(), gs);
                     }
                 }
@@ -10408,8 +10542,6 @@ fn load_parts(
                 if f.is_some_and(|f| f.body) {
                     body_mats.push(mat0..mat0 + m.materials.len());
                 }
-                // (an animal root's placeholder meshes are cleared before the first merge)
-                let mesh0 = if fresh { 0 } else { model.as_ref().map_or(0, |into| into.meshes.len()) };
                 if f.is_some_and(|f| f.body) {
                     skin_meshes.push(mesh0..mesh0 + m.meshes.len());
                 }
@@ -17206,6 +17338,256 @@ mod tests {
     }
 
     #[test]
+    fn fur_rig_fallback_binds_entire_strand_to_root_across_limb_gap() {
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mk_mesh = |verts: Vec<glb::Vertex>, skinned: bool| glb::Mesh {
+            name: String::new(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let mk_model = |meshes: Vec<glb::Mesh>, joints: Vec<glb::Joint>| glb::Model {
+            path: PathBuf::new(),
+            meshes,
+            materials: Vec::new(),
+            joints,
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        // Two limbs separated by a 4 cm gap (like inner thighs / armpit / fingers).
+        let mut limb_a = glb::Vertex::default();
+        limb_a.pos = [0.0, 0.0, 0.0];
+        limb_a.joints = [1, 0, 0, 0];
+        limb_a.weights = [255, 0, 0, 0];
+        let mut limb_b = glb::Vertex::default();
+        limb_b.pos = [0.04, 0.0, 0.0];
+        limb_b.joints = [2, 0, 0, 0];
+        limb_b.weights = [255, 0, 0, 0];
+        let skin_m = mk_model(
+            vec![mk_mesh(vec![limb_a, limb_b], true)],
+            vec![
+                glb::Joint { name: "SKEL_ROOT".into(), parent: None, local: id, ibm: id },
+                glb::Joint { name: "SKEL_L_Thigh".into(), parent: Some(0), local: id, ibm: id },
+                glb::Joint { name: "SKEL_R_Thigh".into(), parent: Some(0), local: id, ibm: id },
+            ],
+        );
+        let rig = FurRig::of(&skin_m).unwrap();
+
+        // Groom whose A4/A5 bones are garment-local hashes absent from the base skeleton,
+        // forcing nearest-skin fallback.
+        let mut g = sixng_core::groom::Groom {
+            tint_weight: 1.0,
+            strands: 1,
+            points_per_strand: 4,
+            points: vec![[0.005, 0.0, 0.0], [0.018, 0.0, 0.0], [0.028, 0.0, 0.0], [0.038, 0.0, 0.0]],
+            w: vec![0.0; 4],
+            roots: vec![],
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![0xdead_beef],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0]],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 0,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 0,
+            guide_tri: vec![],
+            twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        let coat = sixng_core::groom::Coat {
+            k: 4,
+            points: g.points.clone(),
+            guides: vec![([0, 0, 0], [1.0, 0.0, 0.0])],
+            normals: vec![[0.0, 0.0, 1.0]],
+            variants: vec![0],
+            clumps: vec![0],
+            stored: 1,
+        };
+        // Coat ribbon: 4 points * 2 verts/point = 8 verts; root at x=0.005 (near limb_a),
+        // mid/tip cross to x=0.028..0.038 (much closer to limb_b).
+        let xs = [0.005f32, 0.018, 0.028, 0.038];
+        let coat_verts: Vec<glb::Vertex> = xs
+            .iter()
+            .flat_map(|&x| {
+                let mut v0 = glb::Vertex::default();
+                v0.pos = [x, -0.001, 0.0];
+                let mut v1 = glb::Vertex::default();
+                v1.pos = [x, 0.001, 0.0];
+                [v0, v1]
+            })
+            .collect();
+        let mut gm = mk_model(vec![mk_mesh(coat_verts.clone(), false)], Vec::new());
+        rig.bind_groom(&mut gm, &g, Some(&coat));
+        assert!(gm.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+
+        // Guide ribbon layout (4 points * 4 verts/point = 16 verts) also binds uniformly to root.
+        let guide_verts: Vec<glb::Vertex> = xs
+            .iter()
+            .flat_map(|&x| {
+                let mut v = glb::Vertex::default();
+                v.pos = [x, 0.0, 0.0];
+                [v; 4]
+            })
+            .collect();
+        let mut gm_guides = mk_model(vec![mk_mesh(guide_verts, false)], Vec::new());
+        rig.bind_groom(&mut gm_guides, &g, None);
+        assert!(gm_guides.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+
+        // Even with no A4/A5 skin data at all, coat fallback still binds uniformly to root.
+        g.skin_bones.clear();
+        g.skin_weights.clear();
+        let mut gm_no_a4 = mk_model(vec![mk_mesh(coat_verts, false)], Vec::new());
+        rig.bind_groom(&mut gm_no_a4, &g, Some(&coat));
+        assert!(gm_no_a4.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+    }
+
+    #[test]
+    fn fur_rig_garment_scoped_lookup_ignores_closer_foreign_mesh() {
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mk_mesh = |name: &str, verts: Vec<glb::Vertex>, skinned: bool| glb::Mesh {
+            name: name.into(),
+            verts,
+            indices: Vec::new(),
+            material: None,
+            skinned,
+            has_tangents: false,
+            uv_sets: 0,
+            centre: [0.0; 3],
+            strand_lod: None,
+            region2: Vec::new(),
+            morphs: Vec::new(),
+        };
+        let mk_model = |meshes: Vec<glb::Mesh>, joints: Vec<glb::Joint>| glb::Model {
+            path: PathBuf::new(),
+            meshes,
+            materials: Vec::new(),
+            joints,
+            images: Vec::new(),
+            bbox: [[0.0; 3]; 2],
+            triangles: 0,
+            vertices: 0,
+            extras: serde_json::Value::Null,
+        };
+        // Mesh 0 (foreign body/accessory) sits 1 mm from root with joint 2;
+        // Mesh 1 (the fur's own garment) sits 15 mm from root with joint 1.
+        let mut foreign_v = glb::Vertex::default();
+        foreign_v.pos = [0.001, 0.0, 0.0];
+        foreign_v.joints = [2, 0, 0, 0];
+        foreign_v.weights = [255, 0, 0, 0];
+        let mut garment_v = glb::Vertex::default();
+        garment_v.pos = [0.015, 0.0, 0.0];
+        garment_v.joints = [1, 0, 0, 0];
+        garment_v.weights = [255, 0, 0, 0];
+        let m = mk_model(
+            vec![
+                mk_mesh("model0", vec![foreign_v], true),
+                mk_mesh("model0", vec![garment_v], true),
+            ],
+            vec![
+                glb::Joint { name: "SKEL_ROOT".into(), parent: None, local: id, ibm: id },
+                glb::Joint { name: "SKEL_Pelvis".into(), parent: Some(0), local: id, ibm: id },
+                glb::Joint { name: "SKEL_L_Thigh".into(), parent: Some(0), local: id, ibm: id },
+            ],
+        );
+        let gs = GarmentSurface {
+            samples: Vec::new(),
+            uv_surfaces: Vec::new(),
+            skin_by_hash_rage: HashMap::new(),
+            rigid_xform_rage: None,
+            wrap_deltas_rage: Vec::new(),
+            surface_deform: None,
+            mesh_range: Some(1..2),
+        };
+        let garments = HashMap::from([("suit_fur_test".to_string(), gs)]);
+        let rig = FurRig::of_with_garments(&m, &garments).unwrap();
+
+        let g = sixng_core::groom::Groom {
+            tint_weight: 1.0,
+            strands: 1,
+            points_per_strand: 2,
+            points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.02]],
+            w: vec![0.0; 2],
+            roots: vec![],
+            lengths: vec![],
+            root_uv: vec![],
+            bones: vec![0xdead_beef],
+            skin_bones: vec![[0, 0, 0, 0, 0, 0, 0, 0]],
+            skin_weights: vec![[255, 0, 0, 0, 0, 0, 0, 0]],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![],
+            width: 0.0003,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 0,
+            length_var: [0.0, 1.0],
+            head: vec![],
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![],
+            clump_type: 0,
+            guide_tri: vec![],
+            twist: vec![],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            curl: Default::default(),
+            sim: None,
+        };
+        let coat = sixng_core::groom::Coat {
+            k: 2,
+            points: g.points.clone(),
+            guides: vec![([0, 0, 0], [1.0, 0.0, 0.0])],
+            normals: vec![[0.0, 0.0, 1.0]],
+            variants: vec![0],
+            clumps: vec![0],
+            stored: 1,
+        };
+        let mut gm = mk_model(vec![mk_mesh("", vec![glb::Vertex::default(); 4], false)], Vec::new());
+        rig.bind_groom_for(&mut gm, &g, Some(&coat), Some("suit_fur_test"));
+        assert!(gm.meshes[0].verts.iter().all(|v| v.joints == [1, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+
+        // Unscoped lookup falls back to global nearest vertex (joint 2).
+        let mut gm_global = mk_model(vec![mk_mesh("", vec![glb::Vertex::default(); 4], false)], Vec::new());
+        rig.bind_groom_for(&mut gm_global, &g, Some(&coat), None);
+        assert!(gm_global.meshes[0].verts.iter().all(|v| v.joints == [2, 0, 0, 0] && v.weights == [255, 0, 0, 0]));
+    }
+
+    #[test]
     fn rig_by_name_appends_extra_facial_bones_and_rebinds_vertices() {
         let id = Mat4::IDENTITY.to_cols_array();
         let mut head_v = glb::Vertex::default();
@@ -17311,6 +17693,7 @@ mod tests {
             rigid_xform_rage: None,
             wrap_deltas_rage: Vec::new(),
             surface_deform: None,
+            mesh_range: None,
         };
         let mut g = sixng_core::groom::Groom {
             strands: 2,
