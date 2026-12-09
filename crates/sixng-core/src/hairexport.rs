@@ -2255,13 +2255,17 @@ impl SurfaceDeform {
         let (doc, bin) = glb_parts(glb_bytes)?;
         let target_lo = placeholder.to_ascii_lowercase();
         let target_stem = target_lo.trim_end_matches("_full");
+        let match_all = target_lo.is_empty();
         let mut target_pos: Vec<[f32; 3]> = Vec::new();
         let mut target_uv0: Vec<[f32; 2]> = Vec::new();
         for node in doc["nodes"].as_array()? {
-            let (Some(name), Some(mi)) = (node["name"].as_str(), node["mesh"].as_u64()) else { continue };
-            let d = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
-            if d != target_lo && d.trim_end_matches("_full") != target_stem {
-                continue;
+            let Some(mi) = node["mesh"].as_u64() else { continue };
+            if !match_all {
+                let Some(name) = node["name"].as_str() else { continue };
+                let d = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
+                if d != target_lo && d.trim_end_matches("_full") != target_stem {
+                    continue;
+                }
             }
             for pr in doc["meshes"][mi as usize]["primitives"].as_array().into_iter().flatten() {
                 let Some(pos) = glb_floats(&doc, bin, &pr["attributes"]["POSITION"]) else { continue };
