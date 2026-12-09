@@ -83,9 +83,9 @@ impl Caps {
 }
 
 impl Loaded {
-    /// A character or an animal with a skeleton: a clip of anim.rpf can be played on it.
+    /// A character, standalone ped piece, or animal with a skeleton: a clip of anim.rpf can be played on it.
     pub fn takes_clips(&self) -> bool {
-        !self.model.joints.is_empty() && (self.look.is_some() || self.fur.is_some())
+        !self.model.joints.is_empty() && (self.look.is_some() || self.fur.is_some() || self.is_ped_piece())
     }
 }
 
@@ -409,6 +409,22 @@ impl Loaded {
     /// holds `"<archive>#outfit:<prefix>[#look=N]"` and `look` is `Some(...)`.
     pub(crate) fn is_outfit(&self) -> bool {
         self.look.is_some() || self.base.contains("#outfit:") || self.source.contains("#outfit:")
+    }
+
+    /// True when this loaded model is a standalone humanoid ped piece (clothing,
+    /// head, accessory, or body part — not an assembled outfit and not an animal)
+    /// carrying retail `SKEL_*` skeleton joints.
+    pub(crate) fn is_ped_piece(&self) -> bool {
+        if self.is_outfit() || self.fur.is_some() || self.model.joints.is_empty() {
+            return false;
+        }
+        let name = loaded_drawable_name(&self.source, &self.info);
+        if name.as_deref().is_some_and(|n| {
+            crate::assemble::is_animal(n) || sixng_core::partskin::animal_root(n).is_some()
+        }) {
+            return false;
+        }
+        self.model.joints.iter().any(|j| j.name.starts_with("SKEL_"))
     }
 }
 
@@ -1905,6 +1921,155 @@ pub(crate) fn outfit_export_options_ui(
         .on_hover_text("Export with `--cloth`: writes a companion `.cloth.glb` with paired garment Verlet cloth surfaces, pin weights, stretch/bend constraints, and bone-attached collision hulls");
     ui.checkbox(hair_abc, "+Hair .abc")
         .on_hover_text("Export with `--hair-abc`: writes a companion `.hair.abc` Unreal Engine 5 / MetaHuman Groom v1.5 Alembic file (UE5 Z-up cm: imports upright in UE 5.8 with default Rotation=(0,0,0), Scale=(1,1,1); groom_width, groom_root_uv, groom_group_id, groom_group_name, groom_guide, groom_color, groom_id) for hair, beard, brows & lashes");
+}
+
+/// Shared body-shape sliders (overall weight/muscle/breasts/butt, per-region
+/// weights/muscles, and shape detail sliders) used by both the Character panel
+/// and standalone ped piece controls.
+fn body_shape_sliders_ui(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
+    shape: &mut BodyShape,
+    released: &mut bool,
+) {
+    let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
+    let (mut weight, mut muscle) = (mean(&shape[..12]), mean(&shape[12..24]));
+    let (w0, m0) = (weight, muscle);
+    ui.horizontal(|ui| {
+        ui.label("Body");
+        *released |= ui
+            .add(egui::Slider::new(&mut weight, -1.0..=1.0).text("weight"))
+            .on_hover_text("The game's body-shape rig on the shared skeleton (sets all 12 weight regions). Body and clothes follow the same bones, so the clothes change with the body.")
+            .drag_stopped();
+    });
+    ui.horizontal(|ui| {
+        ui.label("        ");
+        *released |= ui
+            .add(egui::Slider::new(&mut muscle, 0.0..=1.0).text("muscle"))
+            .on_hover_text("Sets all 12 muscle regions.")
+            .drag_stopped();
+    });
+    if weight != w0 {
+        shape[..12].fill(weight);
+    }
+    if muscle != m0 {
+        shape[12..24].fill(muscle);
+    }
+    ui.horizontal(|ui| {
+        ui.label("        ");
+        *released |= ui
+            .add(egui::Slider::new(&mut shape[BODY_BREASTS], -1.0..=1.0).text("breasts"))
+            .on_hover_text("The game's gcbreasts control: -1 smaller, 1 larger (breast and pectoral bones).")
+            .drag_stopped();
+    });
+    ui.horizontal(|ui| {
+        ui.label("        ");
+        *released |= ui
+            .add(egui::Slider::new(&mut shape[BODY_BUTT], 0.0..=1.0).text("butt"))
+            .on_hover_text("The game's gcbutt control: 0 neutral, 1 fuller.")
+            .drag_stopped();
+    });
+    egui::CollapsingHeader::new("Regions")
+        .id_salt((id_prefix, "regions"))
+        .show(ui, |ui| {
+            egui::Grid::new((id_prefix, "region_grid")).num_columns(3).show(ui, |ui| {
+                for k in 0..12 {
+                    ui.label(sixng_core::bodyshape::CONTROLS[k].0.trim_start_matches("gcweight"));
+                    *released |= ui.add(egui::Slider::new(&mut shape[k], -1.0..=1.0).text("weight")).drag_stopped();
+                    *released |= ui.add(egui::Slider::new(&mut shape[12 + k], 0.0..=1.0).text("muscle")).drag_stopped();
+                    ui.end_row();
+                }
+            });
+        });
+    egui::CollapsingHeader::new("Shape details")
+        .id_salt((id_prefix, "details"))
+        .show(ui, |ui| {
+            egui::Grid::new((id_prefix, "detail_grid")).num_columns(2).show(ui, |ui| {
+                for k in BODY_DETAILS..shape.len() {
+                    let name = sixng_core::bodyshape::CONTROLS[k].0;
+                    let lo = sixng_core::bodyshape::control_min(name);
+                    let more = if name == "gcheadscale" {
+                        " The rig scales the head by 1 + v (x 2 at 1); below -0.5 the head shrinks out of sight (1 % at -1), so the slider stops at half size."
+                    } else {
+                        ""
+                    };
+                    ui.label(detail_label(name)).on_hover_text(format!("The game's {name} control ({lo}..1).{more}"));
+                    *released |= ui.add(egui::Slider::new(&mut shape[k], lo..=1.0)).drag_stopped();
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+/// Shared humanoid pose controls (preset buttons + joint angles + spine/eyes/head)
+/// used by both the Character panel and standalone ped piece controls.
+fn ped_pose_controls_ui(ui: &mut egui::Ui, grid_id: &str, p: &mut PedPose) {
+    ui.horizontal_wrapped(|ui| {
+        for name in PedPose::PRESETS {
+            if ui.button(*name).clicked() {
+                *p = PedPose::preset(name).unwrap_or_default();
+            }
+        }
+    });
+    let pair = |ui: &mut egui::Ui, label: &str, a: &mut f32, b: &mut f32, lo: f32, hi: f32| {
+        ui.label(label);
+        ui.add(egui::DragValue::new(a).range(lo..=hi).speed(1.0).suffix("°").prefix("L "));
+        ui.add(egui::DragValue::new(b).range(lo..=hi).speed(1.0).suffix("°").prefix("R "));
+        ui.end_row();
+    };
+    egui::Grid::new(grid_id).num_columns(3).show(ui, |ui| {
+        let [sl, sr] = &mut p.shoulder;
+        pair(ui, "shoulder shrug", &mut sl[0], &mut sr[0], -15.0, 35.0);
+        pair(ui, "shoulder forward", &mut sl[1], &mut sr[1], -25.0, 35.0);
+        let [al, ar] = &mut p.arm;
+        pair(ui, "arm raise", &mut al[0], &mut ar[0], -90.0, 90.0);
+        pair(ui, "arm swing", &mut al[1], &mut ar[1], -90.0, 120.0);
+        let [tl, tr] = &mut p.arm_twist;
+        pair(ui, "arm twist", tl, tr, -90.0, 90.0);
+        let [el, er] = &mut p.elbow;
+        pair(ui, "elbow", el, er, 0.0, 140.0);
+        let [fl, fr] = &mut p.forearm_twist;
+        pair(ui, "forearm twist", fl, fr, -90.0, 90.0);
+        let [wl, wr] = &mut p.wrist;
+        pair(ui, "wrist bend", &mut wl[0], &mut wr[0], -80.0, 70.0);
+        pair(ui, "wrist side", &mut wl[1], &mut wr[1], -30.0, 20.0);
+        let [ll, lr] = &mut p.leg;
+        pair(ui, "leg lift", &mut ll[0], &mut lr[0], -45.0, 110.0);
+        pair(ui, "leg spread", &mut ll[1], &mut lr[1], -20.0, 60.0);
+        let [gl, gr] = &mut p.leg_twist;
+        pair(ui, "leg twist", gl, gr, -45.0, 45.0);
+        let [kl, kr] = &mut p.knee;
+        pair(ui, "knee", kl, kr, 0.0, 140.0);
+        let [nl, nr] = &mut p.ankle;
+        pair(ui, "ankle", nl, nr, -45.0, 30.0);
+    });
+    if ui.button("Reset pose").on_hover_text("Every angle back to zero: the stored pose.").clicked() {
+        *p = PedPose::default();
+    }
+    ui.horizontal(|ui| {
+        ui.label("spine");
+        ui.add(egui::DragValue::new(&mut p.spine[0]).range(-40.0..=80.0).suffix("°").prefix("bend "));
+        ui.add(egui::DragValue::new(&mut p.spine[1]).range(-60.0..=60.0).suffix("°").prefix("twist "));
+        ui.add(egui::DragValue::new(&mut p.spine[2]).range(-40.0..=40.0).suffix("°").prefix("lean "));
+    });
+    ui.horizontal(|ui| {
+        ui.label("eyes");
+        ui.add(egui::DragValue::new(&mut p.eyes[0]).range(-35.0..=35.0).suffix("°").prefix("left "));
+        ui.add(egui::DragValue::new(&mut p.eyes[1]).range(-25.0..=25.0).suffix("°").prefix("up "));
+    });
+    ui.horizontal(|ui| {
+        ui.label("head");
+        ui.add(egui::DragValue::new(&mut p.head[0]).range(-50.0..=60.0).suffix("°").prefix("nod "));
+        ui.add(egui::DragValue::new(&mut p.head[1]).range(-80.0..=80.0).suffix("°").prefix("turn "));
+        ui.add(egui::DragValue::new(&mut p.head[2]).range(-40.0..=40.0).suffix("°").prefix("tilt "));
+    });
+    ui.label(
+        egui::RichText::new(
+            "Angles on the main bones of the shared skeleton (collar bone, upper arm, forearm, hand, thigh, calf, foot, spine, neck and head); zero is the stored pose. The limits are a person's rough range, not from the game. Drag a value or type it.",
+        )
+        .weak()
+        .small(),
+    );
 }
 
 /// Texture output format choice for queued GUI model exports (`--tex png|both|dds`).
@@ -4425,7 +4590,12 @@ impl ModelView {
         }
         let Some(l) = self.loaded.as_ref().filter(|l| l.takes_clips()) else { return };
         let want = self.ped_clip.want.trim().to_string();
-        let part_names: Vec<String> = l.parts.iter().filter(|p| l.selected.contains(&p.off)).map(|p| p.name.clone()).collect();
+        let mut part_names: Vec<String> = l.parts.iter().filter(|p| l.selected.contains(&p.off)).map(|p| p.name.clone()).collect();
+        if part_names.is_empty() {
+            if let Some(dname) = loaded_drawable_name(&l.source, &l.info) {
+                part_names.push(dname);
+            }
+        }
         let head_key = part_names.iter().find(|n| n.to_ascii_lowercase().contains("_head_")).map(String::as_str).unwrap_or("");
         let key = format!("{want}#{}#{}#{head_key}", l.model.joints.len(), l.model.joints[0].name);
         if want.is_empty() {
@@ -4606,6 +4776,10 @@ impl ModelView {
         if !same_model {
             self.standalone_fx = None;
             self.drawable_variant_pick = want_var;
+            if !query.contains("#outfit:") && !BODY_PINNED.load(std::sync::atomic::Ordering::Relaxed) {
+                *BODY_SHAPE.lock().unwrap() = NEUTRAL_BODY;
+                self.body_shape_shown = NEUTRAL_BODY;
+            }
         } else if want_var.is_some() {
             self.drawable_variant_pick = want_var;
         }
@@ -5205,8 +5379,10 @@ impl ModelView {
     }
 
     /// Extra `sixng extract` flags preserving active Model Viewer choices
-    /// (animal coat variation `--coat`, standalone ped head skin `--head-skin`)
-    /// when exporting a matching model from Library or Model Viewer.
+    /// (animal coat variation `--coat`, standalone ped head skin `--head-skin`,
+    /// standalone ped rig mode `--rig`, wardrobe variation `--variant`, and
+    /// non-neutral `--body-shape`) when exporting a matching model from Library
+    /// or Model Viewer.
     pub(crate) fn extract_extra_args(&self, id: &str, name: &str) -> Vec<String> {
         let mut extra = Vec::new();
         let coat = ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed);
@@ -5229,6 +5405,24 @@ impl ModelView {
                 }))
         {
             extra.extend(["--head-skin".into(), head.to_string()]);
+        }
+        let matches_loaded = self.loaded.as_ref().is_some_and(|l| {
+            l.source.split_whitespace().next() == Some(id)
+                || split_variant(&l.base).0 == id
+                || l.source.contains(id)
+        });
+        let is_ped = sixng_core::outfit::is_ped_part(name)
+            || (matches_loaded && self.loaded.as_ref().is_some_and(Loaded::is_ped_piece));
+        if is_ped && self.export_rig_mode != sixng_core::outfit::RigMode::Native {
+            extra.extend(["--rig".into(), self.export_rig_mode.as_str().into()]);
+        }
+        if matches_loaded {
+            if let Some(vi) = self.drawable_variant_pick {
+                extra.extend(["--variant".into(), (vi + 1).to_string()]);
+            }
+            if is_ped && self.body_shape_shown != NEUTRAL_BODY {
+                extra.extend(["--body-shape".into(), body_shape_spec(&self.body_shape_shown)]);
+            }
         }
         extra
     }
@@ -5486,7 +5680,7 @@ impl ModelView {
     /// "Animation" for an animal: the clip dictionaries of its species to
     /// pick from, and the same playback controls as a character has.
     fn animal_clip_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(l) = self.loaded.as_ref().filter(|l| l.look.is_none() && l.takes_clips()) else { return };
+        let Some(l) = self.loaded.as_ref().filter(|l| l.look.is_none() && !l.is_ped_piece() && l.takes_clips()) else { return };
         let fit = sixng_core::anim::ClipFit::Animal(l.source.clone());
         let out_root = if self.out.trim().is_empty() {
             Path::new(&self.work).join("out").display().to_string()
@@ -5584,54 +5778,7 @@ impl ModelView {
         let mut shape = *BODY_SHAPE.lock().unwrap();
         let before = shape;
         let mut released = false;
-        // the overall sliders show the mean and set every region
-        let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
-        let (mut weight, mut muscle) = (mean(&shape[..12]), mean(&shape[12..24]));
-        let (w0, m0) = (weight, muscle);
-        ui.horizontal(|ui| {
-            ui.label("Body");
-            released |= ui.add(egui::Slider::new(&mut weight, -1.0..=1.0).text("weight")).on_hover_text("The game's body-shape rig on the shared skeleton (sets all 12 weight regions). Body and clothes follow the same bones, so the clothes change with the body.").drag_stopped();
-        });
-        ui.horizontal(|ui| {
-            ui.label("        ");
-            released |= ui.add(egui::Slider::new(&mut muscle, 0.0..=1.0).text("muscle")).on_hover_text("Sets all 12 muscle regions.").drag_stopped();
-        });
-        if weight != w0 {
-            shape[..12].fill(weight);
-        }
-        if muscle != m0 {
-            shape[12..24].fill(muscle);
-        }
-        ui.horizontal(|ui| {
-            ui.label("        ");
-            released |= ui.add(egui::Slider::new(&mut shape[BODY_BREASTS], -1.0..=1.0).text("breasts")).on_hover_text("The game's gcbreasts control: -1 smaller, 1 larger (breast and pectoral bones).").drag_stopped();
-        });
-        ui.horizontal(|ui| {
-            ui.label("        ");
-            released |= ui.add(egui::Slider::new(&mut shape[BODY_BUTT], 0.0..=1.0).text("butt")).on_hover_text("The game's gcbutt control: 0 neutral, 1 fuller.").drag_stopped();
-        });
-        egui::CollapsingHeader::new("Regions").id_salt("body_regions").show(ui, |ui| {
-            egui::Grid::new("body_region_grid").num_columns(3).show(ui, |ui| {
-                for k in 0..12 {
-                    ui.label(sixng_core::bodyshape::CONTROLS[k].0.trim_start_matches("gcweight"));
-                    released |= ui.add(egui::Slider::new(&mut shape[k], -1.0..=1.0).text("weight")).drag_stopped();
-                    released |= ui.add(egui::Slider::new(&mut shape[12 + k], 0.0..=1.0).text("muscle")).drag_stopped();
-                    ui.end_row();
-                }
-            });
-        });
-        egui::CollapsingHeader::new("Shape details").id_salt("body_details").show(ui, |ui| {
-            egui::Grid::new("body_detail_grid").num_columns(2).show(ui, |ui| {
-                for k in BODY_DETAILS..shape.len() {
-                    let name = sixng_core::bodyshape::CONTROLS[k].0;
-                    let lo = sixng_core::bodyshape::control_min(name);
-                    let more = if name == "gcheadscale" { " The rig scales the head by 1 + v (x 2 at 1); below -0.5 the head shrinks out of sight (1 % at -1), so the slider stops at half size." } else { "" };
-                    ui.label(detail_label(name)).on_hover_text(format!("The game's {name} control ({lo}..1).{more}"));
-                    released |= ui.add(egui::Slider::new(&mut shape[k], lo..=1.0)).drag_stopped();
-                    ui.end_row();
-                }
-            });
-        });
+        body_shape_sliders_ui(ui, "body", &mut shape, &mut released);
         ui.horizontal(|ui| {
             let preset = look.body_preset;
             ui.label("Preset");
@@ -5684,67 +5831,7 @@ impl ModelView {
             reload = reload.or_else(|| Some(self.query.clone()));
         }
         egui::CollapsingHeader::new("Pose").default_open(true).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for name in PedPose::PRESETS {
-                    if ui.button(*name).clicked() {
-                        self.ped_pose = PedPose::preset(name).unwrap_or_default();
-                    }
-                }
-            });
-            let p = &mut self.ped_pose;
-            let pair = |ui: &mut egui::Ui, label: &str, a: &mut f32, b: &mut f32, lo: f32, hi: f32| {
-                ui.label(label);
-                ui.add(egui::DragValue::new(a).range(lo..=hi).speed(1.0).suffix("°").prefix("L "));
-                ui.add(egui::DragValue::new(b).range(lo..=hi).speed(1.0).suffix("°").prefix("R "));
-                ui.end_row();
-            };
-            egui::Grid::new("pose_grid").num_columns(3).show(ui, |ui| {
-                let [sl, sr] = &mut p.shoulder;
-                pair(ui, "shoulder shrug", &mut sl[0], &mut sr[0], -15.0, 35.0);
-                pair(ui, "shoulder forward", &mut sl[1], &mut sr[1], -25.0, 35.0);
-                let [al, ar] = &mut p.arm;
-                pair(ui, "arm raise", &mut al[0], &mut ar[0], -90.0, 90.0);
-                pair(ui, "arm swing", &mut al[1], &mut ar[1], -90.0, 120.0);
-                let [tl, tr] = &mut p.arm_twist;
-                pair(ui, "arm twist", tl, tr, -90.0, 90.0);
-                let [el, er] = &mut p.elbow;
-                pair(ui, "elbow", el, er, 0.0, 140.0);
-                let [fl, fr] = &mut p.forearm_twist;
-                pair(ui, "forearm twist", fl, fr, -90.0, 90.0);
-                let [wl, wr] = &mut p.wrist;
-                pair(ui, "wrist bend", &mut wl[0], &mut wr[0], -80.0, 70.0);
-                pair(ui, "wrist side", &mut wl[1], &mut wr[1], -30.0, 20.0);
-                let [ll, lr] = &mut p.leg;
-                pair(ui, "leg lift", &mut ll[0], &mut lr[0], -45.0, 110.0);
-                pair(ui, "leg spread", &mut ll[1], &mut lr[1], -20.0, 60.0);
-                let [gl, gr] = &mut p.leg_twist;
-                pair(ui, "leg twist", gl, gr, -45.0, 45.0);
-                let [kl, kr] = &mut p.knee;
-                pair(ui, "knee", kl, kr, 0.0, 140.0);
-                let [nl, nr] = &mut p.ankle;
-                pair(ui, "ankle", nl, nr, -45.0, 30.0);
-            });
-            if ui.button("Reset pose").on_hover_text("Every angle back to zero: the stored pose.").clicked() {
-                *p = PedPose::default();
-            }
-            ui.horizontal(|ui| {
-                ui.label("spine");
-                ui.add(egui::DragValue::new(&mut p.spine[0]).range(-40.0..=80.0).suffix("°").prefix("bend "));
-                ui.add(egui::DragValue::new(&mut p.spine[1]).range(-60.0..=60.0).suffix("°").prefix("twist "));
-                ui.add(egui::DragValue::new(&mut p.spine[2]).range(-40.0..=40.0).suffix("°").prefix("lean "));
-            });
-            ui.horizontal(|ui| {
-                ui.label("eyes");
-                ui.add(egui::DragValue::new(&mut p.eyes[0]).range(-35.0..=35.0).suffix("°").prefix("left "));
-                ui.add(egui::DragValue::new(&mut p.eyes[1]).range(-25.0..=25.0).suffix("°").prefix("up "));
-            });
-            ui.horizontal(|ui| {
-                ui.label("head");
-                ui.add(egui::DragValue::new(&mut p.head[0]).range(-50.0..=60.0).suffix("°").prefix("nod "));
-                ui.add(egui::DragValue::new(&mut p.head[1]).range(-80.0..=80.0).suffix("°").prefix("turn "));
-                ui.add(egui::DragValue::new(&mut p.head[2]).range(-40.0..=40.0).suffix("°").prefix("tilt "));
-            });
-            ui.label(egui::RichText::new("Angles on the main bones of the shared skeleton (collar bone, upper arm, forearm, hand, thigh, calf, foot, spine, neck and head); zero is the stored pose. The limits are a person's rough range, not from the game. Drag a value or type it.").weak().small());
+            ped_pose_controls_ui(ui, "pose_grid", &mut self.ped_pose);
         });
         let mut clip_export_req: Option<(String, Vec<String>)> = None;
         let out_root = if self.out.trim().is_empty() {
@@ -5822,6 +5909,92 @@ impl ModelView {
         if clip_export_req.is_some() {
             self.export_request = clip_export_req;
         }
+        ui.separator();
+        reload
+    }
+
+    /// Standalone humanoid ped piece controls (clothing, heads, body parts):
+    /// Body shape sliders (reloading with `BODY_SHAPE`), compact Pose angles,
+    /// and Animation clip picker (so facial expression clips & animations play
+    /// live alongside `Expression` morph sliders).
+    fn standalone_ped_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let l = self.loaded.as_ref().filter(|l| l.is_ped_piece())?;
+        let female = sixng_core::pedskel::is_female_name(&l.source);
+        let mut reload = None;
+        let mut shape = *BODY_SHAPE.lock().unwrap();
+        let before = shape;
+        let mut released = false;
+        egui::CollapsingHeader::new("Body shape")
+            .id_salt("standalone_body_shape")
+            .show(ui, |ui| {
+                body_shape_sliders_ui(ui, "standalone_body", &mut shape, &mut released);
+                if ui
+                    .button("Neutral (0)")
+                    .on_hover_text("Reset every body-shape control back to 0 (unshaped neutral skeleton).")
+                    .clicked()
+                {
+                    shape = NEUTRAL_BODY;
+                    released = true;
+                }
+            });
+        if shape != before {
+            *BODY_SHAPE.lock().unwrap() = shape;
+        }
+        if !self.loading && (released || !ui.ctx().input(|i| i.pointer.any_down())) && shape != self.body_shape_shown {
+            self.body_shape_shown = shape;
+            reload = Some(self.query.clone());
+        }
+        egui::CollapsingHeader::new("Pose")
+            .id_salt("standalone_ped_pose")
+            .show(ui, |ui| {
+                ped_pose_controls_ui(ui, "standalone_pose_grid", &mut self.ped_pose);
+            });
+        egui::CollapsingHeader::new("Animation")
+            .id_salt("standalone_ped_anim")
+            .show(ui, |ui| {
+                if self.clip_picker.ui(
+                    ui,
+                    &mut self.ped_clip.want,
+                    sixng_core::anim::ClipFit::Person,
+                    &self.game,
+                    &self.work,
+                ) {
+                    self.ped_clip.playing = !self.ped_clip.want.trim().is_empty();
+                }
+                if ui
+                    .button("Walk")
+                    .on_hover_text("A walk clip of the game for this body type")
+                    .clicked()
+                {
+                    self.ped_clip.want = format!(
+                        "gameplay@locomotion@{}_character@{}@normal@standing@walk@stance_neutral/move",
+                        if female { "female" } else { "male" },
+                        if female { "kat" } else { "raul" }
+                    );
+                    self.ped_clip.playing = true;
+                    self.ped_pose = PedPose::default();
+                }
+                if self.ped_clip.anim.is_some() {
+                    ui.horizontal(|ui| {
+                        if ui.button(if self.ped_clip.playing { "⏸" } else { "▶" }).clicked() {
+                            self.ped_clip.playing = !self.ped_clip.playing;
+                        }
+                        ui.add(egui::Slider::new(&mut self.ped_clip.pos, 0.0..=1.0).show_value(false));
+                        ui.checkbox(&mut self.ped_clip.in_place, "in place")
+                            .on_hover_text("Leave out the clip's own movement over the ground (its mover tracks).");
+                    });
+                }
+                if !self.ped_clip.status.is_empty() {
+                    ui.label(egui::RichText::new(&self.ped_clip.status).weak().small());
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Play any humanoid body or facial clip from anim.rpf directly on this standalone piece (facial clips also drive head shape keys alongside the Expression panel).",
+                    )
+                    .weak()
+                    .small(),
+                );
+            });
         ui.separator();
         reload
     }
@@ -7916,8 +8089,8 @@ impl ModelView {
                 swing.insert(i, m);
             }
         }
-        // characters: the pose turns its bones about the model's axes
-        if l.look.is_some() && self.ped_pose != PedPose::default() {
+        // characters & standalone ped pieces: the pose turns its bones about the model's axes
+        if (l.look.is_some() || l.is_ped_piece()) && self.ped_pose != PedPose::default() {
             for (name, deg) in self.ped_pose.bones() {
                 let Some(i) = js.iter().position(|j| j.name == name) else { continue };
                 // the bone's bind orientation in model space
@@ -8373,6 +8546,8 @@ impl ModelView {
                     &mut self.export_cloth,
                     &mut self.export_hair_abc,
                 );
+            } else if self.loaded.as_ref().is_some_and(Loaded::is_ped_piece) {
+                rig_mode_combo_ui(ui, "mv_standalone_rig_mode", &mut self.export_rig_mode);
             }
         });
         if self.status.starts_with("error:") {
@@ -9828,7 +10003,12 @@ impl ModelView {
             ui.separator();
         }
         self.animal_clip_ui(ui);
-        if let Some(q) = self.look_ui(ui).or_else(|| self.parts_ui(ui)).or_else(|| self.parts_request.take()) {
+        if let Some(q) = self
+            .look_ui(ui)
+            .or_else(|| self.standalone_ped_ui(ui))
+            .or_else(|| self.parts_ui(ui))
+            .or_else(|| self.parts_request.take())
+        {
             self.keep_cam_once = true;
             let ctx = ui.ctx().clone();
             self.open(&q, 0, &ctx);
@@ -13813,6 +13993,10 @@ fn load_query_sel(
     } else {
         None
     };
+    let is_animal_entry = e.name.as_deref().is_some_and(|n| {
+        crate::assemble::is_animal(n) || sixng_core::partskin::animal_root(n).is_some()
+    });
+    let standalone_shape = if is_animal_entry { NEUTRAL_BODY } else { *BODY_SHAPE.lock().unwrap() };
     let (model, lods, mut info) = if let Some((lbl, f)) = &resolved_fx {
         let (mut m, _, lods, mut info) = export_load_shaped(
             &a,
@@ -13821,7 +14005,7 @@ fn load_query_sel(
             lod,
             &f.skins,
             (&[], 0),
-            NEUTRAL_BODY,
+            standalone_shape,
             &[],
             &f.tex_remap,
             fx_export_tint(f),
@@ -13836,6 +14020,22 @@ fn load_query_sel(
             o.insert("standalone_variant".into(), serde_json::json!(lbl));
         }
         (m, lods, info)
+    } else if standalone_shape != NEUTRAL_BODY {
+        export_load_shaped(
+            &a,
+            e,
+            cache,
+            lod,
+            &[],
+            (&[], 0),
+            standalone_shape,
+            &[],
+            &[],
+            None,
+            None,
+            (None, None),
+        )
+        .map(|(m, _, lods, info)| (m, lods, info))?
     } else {
         export_load(&a, e, cache, lod)?
     };
@@ -15756,10 +15956,15 @@ fn export_load_shaped(
     let shaped = shape != NEUTRAL_BODY || !extra_rig.is_empty();
     let is_animal = e.name.as_deref().is_some_and(|n| sixng_core::partskin::animal_root(n).is_some());
     let animal_coat = if is_animal { ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
-    let shaped_dir = cache.join("shaped");
+    let shape_hash = body_shape_hash(&shape);
+    let var_key = variant_cache_key(skins, (decorations, skin_tone), tex_remap, ped_tint);
+    let shaped_dir = match var_key {
+        Some(vk) => cache.join(format!("shaped_{shape_hash:016x}_v{vk:016x}")),
+        None => cache.join(format!("shaped_{shape_hash:016x}")),
+    };
     let coat_dir = cache.join(format!("coat_{animal_coat}"));
     let variant_dir = (!shaped && animal_coat == 0)
-        .then(|| variant_cache_key(skins, (decorations, skin_tone), tex_remap, ped_tint))
+        .then_some(var_key)
         .flatten()
         .map(|k| cache.join(format!("variant_{k:016x}")));
     let cache = if shaped {
@@ -19055,5 +19260,140 @@ mod vehicle_lamp_tests {
                 last.1
             );
         }
+    }
+
+    #[test]
+    fn loaded_is_ped_piece_distinguishes_standalone_ped_from_outfits_animals_and_props() {
+        let mk_joint = |name: &str| crate::glb::Joint {
+            name: name.into(),
+            parent: None,
+            local: glam::Mat4::IDENTITY.to_cols_array(),
+            ibm: glam::Mat4::IDENTITY.to_cols_array(),
+        };
+        let mk_loaded = |source: &str, base: &str, joints: Vec<crate::glb::Joint>, look: bool| super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::from("model.glb"),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                joints,
+                images: Vec::new(),
+                bbox: [[0.0; 3], [1.0; 3]],
+                triangles: 0,
+                vertices: 0,
+                extras: serde_json::json!({}),
+            },
+            lods: vec![std::path::PathBuf::from("model.glb")],
+            lod: 0,
+            out_root: std::path::PathBuf::from("."),
+            source: source.into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: base.into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: look.then(super::LookInfo::default),
+            hair_bounds: None,
+        };
+
+        let shirt = mk_loaded(
+            "packs.rpf@1234 sample_fr1_000_tshirt_full",
+            "packs.rpf@1234",
+            vec![mk_joint("SKEL_ROOT"), mk_joint("SKEL_Spine2")],
+            false,
+        );
+        assert!(shirt.is_ped_piece());
+        assert!(shirt.takes_clips());
+
+        let head = mk_loaded(
+            "packs.rpf@2345 sample_mr1_000_head_full",
+            "packs.rpf@2345",
+            vec![mk_joint("SKEL_ROOT"), mk_joint("SKEL_Head")],
+            false,
+        );
+        assert!(head.is_ped_piece());
+        assert!(head.takes_clips());
+
+        let outfit = mk_loaded(
+            "sample_ped (outfit, 4 parts)",
+            "packs.rpf#outfit:sample_ped",
+            vec![mk_joint("SKEL_ROOT"), mk_joint("SKEL_Head")],
+            true,
+        );
+        assert!(!outfit.is_ped_piece());
+
+        let animal = mk_loaded(
+            "packs.rpf@3456 crr_sample_m_01_body_000",
+            "packs.rpf@3456",
+            vec![mk_joint("SKEL_ROOT"), mk_joint("SKEL_Head")],
+            false,
+        );
+        assert!(!animal.is_ped_piece());
+
+        let prop = mk_loaded(
+            "levels.rpf@4567 prop_chair_01",
+            "levels.rpf@4567",
+            vec![mk_joint("root_bone")],
+            false,
+        );
+        assert!(!prop.is_ped_piece());
+        assert!(!prop.takes_clips());
+    }
+
+    #[test]
+    fn standalone_ped_current_export_forwards_rig_variant_and_body_shape() {
+        let mut mv = super::ModelView::new("", "/work_dir");
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::from("model.glb"),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                joints: vec![crate::glb::Joint {
+                    name: "SKEL_ROOT".into(),
+                    parent: None,
+                    local: glam::Mat4::IDENTITY.to_cols_array(),
+                    ibm: glam::Mat4::IDENTITY.to_cols_array(),
+                }],
+                images: Vec::new(),
+                bbox: [[0.0; 3], [1.0; 3]],
+                triangles: 0,
+                vertices: 0,
+                extras: serde_json::json!({}),
+            },
+            lods: vec![std::path::PathBuf::from("model.glb")],
+            lod: 0,
+            out_root: std::path::PathBuf::from("."),
+            source: "packs.rpf@9999 sample_fr1_000_tshirt_full".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf@9999".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: None,
+            hair_bounds: None,
+        });
+
+        // Default native + neutral + no variant: none of --rig / --variant / --body-shape are emitted.
+        let (_, base_args) = mv.current_export("/out_dir", false).expect("standalone export args");
+        assert!(!base_args.iter().any(|a| a == "--rig" || a == "--variant" || a == "--body-shape"));
+
+        // Non-native rig + variant pick + non-neutral body shape: all three forward cleanly.
+        mv.export_rig_mode = sixng_core::outfit::RigMode::BakedHelpers;
+        mv.drawable_variant_pick = Some(1); // 0-based index 1 => 1-based --variant 2
+        mv.body_shape_shown[0] = 0.5;
+        let (_, args) = mv.current_export("/out_dir", false).expect("standalone export args");
+        assert!(args.windows(2).any(|w| w == ["--rig", "helpers"]), "args={args:?}");
+        assert!(args.windows(2).any(|w| w == ["--variant", "2"]), "args={args:?}");
+        assert!(
+            args.windows(2).any(|w| w[0] == "--body-shape" && w[1].contains("=0.5")),
+            "args={args:?}"
+        );
+
+        // Unrelated non-ped prop never receives --rig, --variant, or --body-shape.
+        let prop_extra = mv.extract_extra_args("levels.rpf@4567", "prop_bench_01");
+        assert!(prop_extra.is_empty(), "prop_extra={prop_extra:?}");
     }
 }

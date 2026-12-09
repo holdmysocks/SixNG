@@ -226,10 +226,12 @@ pub const BAKE_RES_PRESETS: &[u32] = &[0, 1024, 2048, 4096, 8192];
 /// (like [`REGION`] and `rawtex`) so all procedural/composited bakers share the
 /// setting without altering [`ExportOptions`]'s struct layout.
 static BAKE_RES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RIG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static HIGH_RES_BAKE_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static BAKE_RES_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static RIG_MODE_OVERRIDE: std::cell::Cell<Option<crate::outfit::RigMode>> = const { std::cell::Cell::new(None) };
     static IN_HIGH_RES_BAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VIEWER_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -301,6 +303,80 @@ impl Drop for BakeResGuard {
 pub fn enter_bake_res(res: u32) -> BakeResGuard {
     let prev = BAKE_RES_OVERRIDE.with(|c| c.replace(Some(normalize_bake_res(res))));
     BakeResGuard { prev }
+}
+
+fn rig_mode_to_u8(mode: crate::outfit::RigMode) -> u8 {
+    match mode {
+        crate::outfit::RigMode::Native => 0,
+        crate::outfit::RigMode::Clean => 1,
+        crate::outfit::RigMode::BakedHelpers => 2,
+        crate::outfit::RigMode::Simple => 3,
+    }
+}
+
+fn rig_mode_from_u8(v: u8) -> crate::outfit::RigMode {
+    match v {
+        1 => crate::outfit::RigMode::Clean,
+        2 => crate::outfit::RigMode::BakedHelpers,
+        3 => crate::outfit::RigMode::Simple,
+        _ => crate::outfit::RigMode::Native,
+    }
+}
+
+/// Set the process-wide standalone rig export mode (`Native`, `Clean`,
+/// `BakedHelpers`, or `Simple`), shared without altering [`ExportOptions`]'s
+/// struct layout.
+pub fn set_rig_mode(mode: crate::outfit::RigMode) {
+    RIG_MODE.store(rig_mode_to_u8(mode), Ordering::Relaxed);
+}
+
+/// Current standalone rig export mode, honoring any thread-local
+/// [`enter_rig_mode`] override first before the process-wide setting.
+pub fn rig_mode() -> crate::outfit::RigMode {
+    RIG_MODE_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or_else(|| rig_mode_from_u8(RIG_MODE.load(Ordering::Relaxed)))
+}
+
+/// Scoped RAII guard for a thread-local [`rig_mode`] override, restoring the
+/// previous thread-local state on drop without mutating the process-wide atomic.
+pub struct RigModeGuard {
+    prev: Option<crate::outfit::RigMode>,
+}
+
+impl Drop for RigModeGuard {
+    fn drop(&mut self) {
+        RIG_MODE_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Temporarily override [`rig_mode`] on the current thread for the lifetime of
+/// the returned guard (restoring the previous override on drop).
+pub fn enter_rig_mode(mode: crate::outfit::RigMode) -> RigModeGuard {
+    let prev = RIG_MODE_OVERRIDE.with(|c| c.replace(Some(mode)));
+    RigModeGuard { prev }
+}
+
+fn maybe_simplify_lod_rig(
+    groups: &[crate::gltf::NodeGroup],
+    joints: &[crate::gltf::Joint],
+    mode: crate::outfit::RigMode,
+) -> Option<(Vec<crate::gltf::NodeGroup>, Vec<crate::gltf::Joint>, crate::outfit::SimpleRigReport)> {
+    if mode == crate::outfit::RigMode::Native || joints.is_empty() {
+        return None;
+    }
+    let mut g = groups.to_vec();
+    let mut j: Vec<crate::gltf::Joint> = joints
+        .iter()
+        .map(|jn| crate::gltf::Joint {
+            name: jn.name.clone(),
+            parent: jn.parent,
+            bind: jn.bind,
+            pose: jn.pose,
+        })
+        .collect();
+    let rep = crate::outfit::simplify_rig_with(&mut g, &mut j, mode)?;
+    Some((g, j, rep))
 }
 
 /// Scoped RAII guard marking the current thread as extracting a live 3D viewer
@@ -2712,6 +2788,7 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
             // Convertibles: the roof-folding clip as a glTF animation.
             let (roof_anims, roof_info) = roof_animation(a, e.name.as_deref().unwrap_or(""), &joints);
             if ntris > 0 {
+                let active_rig = rig_mode();
                 for (lod, fname) in &lods {
                     let lod = *lod;
                     let groups = &lod_groups[lod];
@@ -2721,14 +2798,25 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                     let nm = format!("{}{}", e.name.as_deref().unwrap_or("model"), if lod == 0 { String::new() } else { format!("_lod{lod}") });
                     ex["roof_animation"] = roof_info.clone();
                     let opt = crate::gltf::GlbOptions { animations: &roof_anims, ..Default::default() };
-                    crate::atomic::write(&p, crate::gltf::mesh_glb_with(&nm, groups, &mats, &joints, ex, &opt))?;
+                    let simplified = maybe_simplify_lod_rig(groups, &joints, active_rig);
+                    let (use_groups, use_joints) = if let Some((g, j, rep)) = &simplified {
+                        ex["rig"] = serde_json::json!({
+                            "mode": active_rig.as_str(),
+                            "original_joints": rep.original_joints,
+                            "kept_joints": rep.kept_joints,
+                        });
+                        (g.as_slice(), j.as_slice())
+                    } else {
+                        (groups.as_slice(), joints.as_slice())
+                    };
+                    crate::atomic::write(&p, crate::gltf::mesh_glb_with(&nm, use_groups, &mats, use_joints, ex, &opt))?;
                     item.files.push(rel(&o.out, &p));
                     if glb_file.is_none() {
                         glb_file = Some(rel(&dir, &p));
                     }
                     lod_files.push(rel(&dir, &p));
                     if o.obj {
-                        let (op, mp) = crate::obj::write_obj_mtl(&p.with_extension("obj"), &nm, groups, &mats)?;
+                        let (op, mp) = crate::obj::write_obj_mtl(&p.with_extension("obj"), &nm, use_groups, &mats)?;
                         item.files.push(rel(&o.out, &op));
                         item.files.push(rel(&o.out, &mp));
                         if obj_file.is_none() {
@@ -2742,11 +2830,22 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                     let mut ex = extras.clone();
                     ex["parts"] = serde_json::json!(true);
                     let pnm = format!("{}_parts", e.name.as_deref().unwrap_or("model"));
-                    crate::atomic::write(&p, crate::gltf::mesh_glb(&pnm, &part_groups, &mats, &joints, ex))?;
+                    let simplified = maybe_simplify_lod_rig(&part_groups, &joints, active_rig);
+                    let (use_groups, use_joints) = if let Some((g, j, rep)) = &simplified {
+                        ex["rig"] = serde_json::json!({
+                            "mode": active_rig.as_str(),
+                            "original_joints": rep.original_joints,
+                            "kept_joints": rep.kept_joints,
+                        });
+                        (g.as_slice(), j.as_slice())
+                    } else {
+                        (part_groups.as_slice(), joints.as_slice())
+                    };
+                    crate::atomic::write(&p, crate::gltf::mesh_glb(&pnm, use_groups, &mats, use_joints, ex))?;
                     item.files.push(rel(&o.out, &p));
                     parts_file = Some(rel(&dir, &p));
                     if o.obj {
-                        let (op, mp) = crate::obj::write_obj_mtl(&dir.join("model_parts.obj"), &pnm, &part_groups, &mats)?;
+                        let (op, mp) = crate::obj::write_obj_mtl(&dir.join("model_parts.obj"), &pnm, use_groups, &mats)?;
                         item.files.push(rel(&o.out, &op));
                         item.files.push(rel(&o.out, &mp));
                         parts_obj = Some(rel(&dir, &op));
@@ -6107,17 +6206,29 @@ fn export_entry_in_siblings(a: &ArchiveInfo, sibs: &SiblingIndex<'_>, e: &Entry,
         let fname = if lod_idx == 0 { "model.glb".to_string() } else { format!("model_lod{lod_idx}.glb") };
         let p = dir.join(&fname);
         let (roof_anims, roof_info) = roof_animation(a, src.name.as_deref().unwrap_or(""), &b.joints);
-        let ex = serde_json::json!({
+        let mut ex = serde_json::json!({
             "source_id": src.id, "type": src.rtype, "coordinate_system": COORDS,
             "surface_hint": src.name.as_deref().and_then(surface_hint),
             "lod": lod_idx, "source_lod": slot, "roof_animation": roof_info,
         });
         let nm = format!("{}{}", e.name.as_deref().unwrap_or("model"), if lod_idx == 0 { String::new() } else { format!("_lod{lod_idx}") });
         let opt = crate::gltf::GlbOptions { animations: &roof_anims, ..Default::default() };
-        crate::atomic::write(&p, crate::gltf::mesh_glb_with(&nm, groups, &b.materials, &b.joints, ex, &opt))?;
+        let active_rig = rig_mode();
+        let simplified = maybe_simplify_lod_rig(groups, &b.joints, active_rig);
+        let (use_groups, use_joints) = if let Some((g, j, rep)) = &simplified {
+            ex["rig"] = serde_json::json!({
+                "mode": active_rig.as_str(),
+                "original_joints": rep.original_joints,
+                "kept_joints": rep.kept_joints,
+            });
+            (g.as_slice(), j.as_slice())
+        } else {
+            (groups.as_slice(), b.joints.as_slice())
+        };
+        crate::atomic::write(&p, crate::gltf::mesh_glb_with(&nm, use_groups, &b.materials, use_joints, ex, &opt))?;
         item.files.push(rel(&o.out, &p));
         if o.obj {
-            let (op, mp) = crate::obj::write_obj_mtl(&p.with_extension("obj"), &nm, groups, &b.materials)?;
+            let (op, mp) = crate::obj::write_obj_mtl(&p.with_extension("obj"), &nm, use_groups, &b.materials)?;
             item.files.push(rel(&o.out, &op));
             item.files.push(rel(&o.out, &mp));
             if obj_file.is_none() {
@@ -8790,5 +8901,50 @@ mod dictionary_tests {
             assert!(is_viewer_preview());
         }
         assert!(!is_viewer_preview());
+    }
+
+    #[test]
+    fn enter_rig_mode_scopes_override_and_simplifies_only_ped_skeletons() {
+        use crate::outfit::RigMode;
+        assert_eq!(rig_mode(), RigMode::Native);
+        {
+            let _g1 = enter_rig_mode(RigMode::BakedHelpers);
+            assert_eq!(rig_mode(), RigMode::BakedHelpers);
+            {
+                let _g2 = enter_rig_mode(RigMode::Simple);
+                assert_eq!(rig_mode(), RigMode::Simple);
+            }
+            assert_eq!(rig_mode(), RigMode::BakedHelpers);
+        }
+        assert_eq!(rig_mode(), RigMode::Native);
+
+        // Non-ped skeleton (no SKEL_* joints) returns None untouched.
+        let id = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let veh_joints = vec![crate::gltf::Joint {
+            name: "chassis".into(),
+            parent: None,
+            bind: id,
+            pose: None,
+        }];
+        assert!(maybe_simplify_lod_rig(&[], &veh_joints, RigMode::Simple).is_none());
+        assert!(maybe_simplify_lod_rig(&[], &veh_joints, RigMode::Clean).is_none());
+
+        // Humanoid ped skeleton prunes zero-weight clutter (PH_*) in Clean/BakedHelpers/Simple.
+        let ped_joints = vec![
+            crate::gltf::Joint { name: "SKEL_ROOT".into(), parent: None, bind: id, pose: None },
+            crate::gltf::Joint { name: "SKEL_Pelvis".into(), parent: Some(0), bind: id, pose: None },
+            crate::gltf::Joint { name: "PH_R_Hand".into(), parent: Some(1), bind: id, pose: None },
+        ];
+        let (_, j_clean, rep_clean) = maybe_simplify_lod_rig(&[], &ped_joints, RigMode::Clean)
+            .expect("ped skeleton should simplify in Clean mode");
+        assert_eq!(rep_clean.original_joints, 3);
+        assert_eq!(j_clean.len(), 2);
+        assert!(!j_clean.iter().any(|j| j.name == "PH_R_Hand"));
+        assert!(maybe_simplify_lod_rig(&[], &ped_joints, RigMode::Native).is_none());
     }
 }

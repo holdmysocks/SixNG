@@ -101,6 +101,10 @@ fn parse_bake_res_cli(s: &str) -> std::result::Result<u32, String> {
     export::parse_bake_res(s).map_err(|e| e.to_string())
 }
 
+fn parse_rig_mode_cli(s: &str) -> std::result::Result<sixng_core::outfit::RigMode, String> {
+    sixng_core::outfit::RigMode::parse(s).map_err(|e| e.to_string())
+}
+
 #[derive(clap::Args, Clone)]
 struct OutArgs {
     /// Output directory.
@@ -161,6 +165,19 @@ struct OutArgs {
     /// raw unbaked textures and lossless `.dds` exports untouched.
     #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
     bake_res: u32,
+    /// Skeleton rig mode for standalone ped drawables (clothing, heads, body parts):
+    /// `native` (default: full retail skeleton), `clean` (prunes zero-weight clutter
+    /// bones), `helpers` (bakes active body-shape offsets into rest pose while keeping
+    /// deformation helper bones), or `simple` (~68 core `SKEL_*` humanoid bones).
+    /// Non-ped models without humanoid `SKEL_*` joints are left untouched.
+    #[arg(long, default_value = "native", value_parser = parse_rig_mode_cli)]
+    rig: sixng_core::outfit::RigMode,
+    /// 1-based ped wardrobe variation index for standalone clothing/accessory
+    /// drawables (`--variant 1` = first variation in Model Viewer's Variation
+    /// picker, applying its skins, garment preset/colours, flat colour, tint,
+    /// decals, and texture remaps; `0` or omitted = default unstyled drawable).
+    #[arg(long)]
+    variant: Option<usize>,
 }
 
 impl OutArgs {
@@ -2329,7 +2346,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let ix = ws.load_index(&a)?;
             let selected = filter.to_filter()?.select_exports(&ix)?;
             let sel: Vec<_> = selected.iter().collect();
-            do_export(&a, &ix, &sel, oa, pr, out)?;
+            do_export(&ws.game, &a, &ix, &sel, oa, pr, out)?;
         }
         Cmd::ExtractCategory { category, name, limit, out: oa } => {
             let parts = export::category(category)?;
@@ -2345,7 +2362,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 f.limit = *limit;
                 let sel = f.select(&ix)?;
-                all.push(do_export_collect(&a, &ix, &sel, oa, pr.clone())?);
+                all.push(do_export_collect(&ws.game, &a, &ix, &sel, oa, pr.clone())?);
             }
             out.print(&json!({"ok": true, "category": category, "results": all}));
         }
@@ -2564,6 +2581,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
         }
         Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res } => {
             export::set_bake_res(*bake_res);
+            export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let items: Vec<_> = presets
@@ -2817,7 +2835,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res };
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
@@ -4983,6 +5001,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
         }
         Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps, raw_textures, bake_res } => {
             export::set_bake_res(*bake_res);
+            export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
             let file = match data {
@@ -5041,7 +5060,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left, livery_active) = match livery {
                 Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
@@ -5158,6 +5177,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
         }
         Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj, raw_textures, bake_res } => {
             export::set_bake_res(*bake_res);
+            export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             let t = Instant::now();
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
@@ -5207,6 +5227,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 obj: *obj,
                 raw_textures: *raw_textures,
                 bake_res: *bake_res,
+                rig: sixng_core::outfit::RigMode::Native,
+                variant: None,
             };
             let presets = sixng_core::matlib::Index::load_or_build(&ws).ok();
             let eo = oa.opts();
@@ -6449,7 +6471,68 @@ fn toc_walk(cipher: &mut dyn sixng_core::rpf9toc::ArchiveCipher, f: &mut std::fs
     Ok(())
 }
 
+fn apply_look_part_to_export_opts(
+    eo: &mut ExportOptions,
+    game_root: &std::path::Path,
+    key: &str,
+    p: &sixng_core::pedlook::LookPart,
+) {
+    let key_low = key.to_ascii_lowercase();
+    for (from, to) in &p.tex_remap {
+        if let (Ok(k), Ok(v)) = (u64::from_str_radix(from, 16), u64::from_str_radix(to, 16)) {
+            eo.tex_remap.entry(k).or_insert(v);
+        }
+    }
+    let skin_part = matches!(p.slot.as_str(), "head" | "body upper" | "body lower")
+        || sixng_core::pedlook::is_skin_insert(&p.slot);
+    if !p.skins.is_empty() {
+        let src: &[(String, String)] = if skin_part || p.preset.is_none() { &p.skins } else { &p.skins[..1] };
+        let pairs: Vec<(u64, u64)> = src
+            .iter()
+            .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
+            .filter(|&(a, _)| {
+                if skin_part {
+                    true
+                } else if matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2) {
+                    false
+                } else if p.preset.is_some() {
+                    sixng_core::ttpf::global(game_root)
+                        .get(a)
+                        .is_some_and(|(_, t)| sixng_core::clothskin::is_srgb_format(t.dxgi_format) && t.width > 8 && t.height > 8)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if !pairs.is_empty() {
+            eo.part_skins.entry(key_low.clone()).or_insert(pairs);
+        }
+    }
+    if !p.decorations.is_empty() {
+        eo.part_decorations
+            .entry(key_low.clone())
+            .or_insert_with(|| p.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect());
+    }
+    if (!p.decorations.is_empty() || !p.skin_overlays.is_empty()) && eo.skin_tone == 0 {
+        if let Some(t) = p.skin_tone.as_deref().and_then(|t| u32::from_str_radix(t, 16).ok()) {
+            eo.skin_tone = t;
+        }
+    }
+    if p.preset_colours.iter().any(|c| c.is_some()) {
+        eo.part_colours.entry(key_low.clone()).or_insert_with(|| p.preset_colours.clone());
+        if let Some(h) = p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
+            eo.part_presets.entry(key_low.clone()).or_insert(h);
+        }
+    } else if let Some(c) = p.colour {
+        eo.part_flat_colours.entry(key_low.clone()).or_insert([c[1], c[2], c[3]]);
+    }
+    if let Some((pal, t)) = p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t))) {
+        eo.ped_tints.entry(key_low).or_insert((pal, t.rows));
+    }
+}
+
 fn do_export_collect(
+    game_root: &std::path::Path,
     a: &sixng_core::game::ArchiveInfo,
     ix: &sixng_core::scan::ArchiveIndex,
     sel: &[&sixng_core::scan::Entry],
@@ -6462,6 +6545,38 @@ fn do_export_collect(
             "ids": sel.iter().take(50).map(|e| &e.id).collect::<Vec<_>>()}));
     }
     let t = Instant::now();
+    export::set_rig_mode(oa.rig);
+    let mut eo = oa.opts();
+    let mut applied_variants: Vec<serde_json::Value> = Vec::new();
+    if let Some(var_num) = oa.variant.filter(|&n| n >= 1) {
+        for e in sel {
+            let Some(dname) = e.name.as_deref() else { continue };
+            match sixng_core::pedlook::drawable_variants(game_root, a, ix, dname) {
+                Ok(vset) if !vset.variants.is_empty() => {
+                    if let Some(v) = vset.variants.get(var_num - 1) {
+                        apply_look_part_to_export_opts(&mut eo, game_root, dname, &v.part);
+                        eo.force = true;
+                        applied_variants.push(json!({
+                            "drawable": dname,
+                            "variant": var_num,
+                            "total": vset.variants.len(),
+                            "label": v.label,
+                            "summary": v.summary,
+                        }));
+                    } else {
+                        eprintln!(
+                            "warning: --variant {var_num} out of range for {dname} (has {} variation(s)); exporting default",
+                            vset.variants.len()
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("warning: --variant {var_num} lookup failed for {dname}: {err}");
+                }
+            }
+        }
+    }
     let raw_dir = if sel.len() == 1 {
         oa.out
             .join("models")
@@ -6472,7 +6587,7 @@ fn do_export_collect(
         oa.out.join("raw_textures")
     };
     let raw_guard = oa.raw_textures.then(|| sixng_core::rawtex::enter(raw_dir));
-    let items = export::export_many_in_index(a, ix, sel, &oa.opts(), pr)?;
+    let items = export::export_many_in_index(a, ix, sel, &eo, pr)?;
     let raw_report = match raw_guard {
         Some(g) => g.finish()?,
         None => None,
@@ -6487,15 +6602,18 @@ fn do_export_collect(
     let warnings: Vec<_> = items.iter().flat_map(|i| i.warnings.iter().map(move |w| json!({"id": i.id, "warning": w}))).take(50).collect();
     let mut summary = json!({"archive": a.id, "selected": sel.len(), "exported": ok, "skipped": skipped,
         "error_count": n_err, "errors": errors, "warning_count": n_warn, "warnings": warnings, "seconds": t.elapsed().as_secs_f64(), "out": oa.out,
-        "manifest": oa.out.join("manifest.jsonl")});
+        "manifest": oa.out.join("manifest.jsonl"), "rig": oa.rig.as_str()});
+    if !applied_variants.is_empty() {
+        summary["variants"] = json!(applied_variants);
+    }
     if let Some(rr) = raw_report {
         summary["raw_textures"] = rr;
     }
     Ok(summary)
 }
 
-fn do_export(a: &sixng_core::game::ArchiveInfo, ix: &sixng_core::scan::ArchiveIndex, sel: &[&sixng_core::scan::Entry], oa: &OutArgs, pr: Progress, out: &Out) -> Result<()> {
-    let v = do_export_collect(a, ix, sel, oa, pr)?;
+fn do_export(game_root: &std::path::Path, a: &sixng_core::game::ArchiveInfo, ix: &sixng_core::scan::ArchiveIndex, sel: &[&sixng_core::scan::Entry], oa: &OutArgs, pr: Progress, out: &Out) -> Result<()> {
+    let v = do_export_collect(game_root, a, ix, sel, oa, pr)?;
     out.print(&json!({"ok": true, "result": v}));
     Ok(())
 }
@@ -6588,5 +6706,26 @@ mod tests {
             assert_eq!(got, *expected, "argv={argv:?}");
         }
         assert!(Cli::try_parse_from(["sixng", "outfit", "demo", "-o", "out/demo.glb", "--bake-res", "16k"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_extract_rig_and_variant_flags() {
+        use sixng_core::outfit::RigMode;
+        let cases: &[(&[&str], RigMode, Option<usize>)] = &[
+            (&["sixng", "extract", "packs", "-o", "out"], RigMode::Native, None),
+            (&["sixng", "extract", "packs", "-o", "out", "--rig", "clean"], RigMode::Clean, None),
+            (&["sixng", "extract", "packs", "-o", "out", "--rig", "helpers", "--variant", "2"], RigMode::BakedHelpers, Some(2)),
+            (&["sixng", "extract-category", "people", "-o", "out", "--rig", "simple", "--variant", "1"], RigMode::Simple, Some(1)),
+        ];
+        for (argv, exp_rig, exp_var) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed for {argv:?}: {e}"));
+            let (got_rig, got_var) = match cli.cmd.expect("parsed command") {
+                Cmd::Extract { out, .. } | Cmd::ExtractCategory { out, .. } => (out.rig, out.variant),
+                _ => panic!("unexpected command variant"),
+            };
+            assert_eq!(got_rig, *exp_rig, "argv={argv:?}");
+            assert_eq!(got_var, *exp_var, "argv={argv:?}");
+        }
+        assert!(Cli::try_parse_from(["sixng", "extract", "packs", "-o", "out", "--rig", "bogus"]).is_err());
     }
 }
