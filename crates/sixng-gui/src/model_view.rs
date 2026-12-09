@@ -1790,6 +1790,13 @@ pub struct ModelView {
     /// the user customizes paint or parts (`veh_cfg = None`) so exports still
     /// build on top of that base configuration.
     veh_last_cfg: usize,
+    /// Pending preset `86cdf3df` stickers queued by `apply_config`, applied in
+    /// `sync_livery` once the vehicle (and any requested config parts) finish
+    /// loading, unless the user has a saved or manually edited livery.
+    pending_preset_stickers: Option<(String, Vec<crate::vehicle_db::PresetSticker>)>,
+    /// Snapshot of stickers last auto-applied from a configuration preset so
+    /// switching configs cleanly swaps them without clobbering user edits.
+    preset_stickers_applied: Vec<crate::livery::Sticker>,
     /// Finished wheel loads, each with the rim|tyre key it was asked for:
     /// only the one for the current key is used (an older request can
     /// finish after a newer one was made).
@@ -2970,6 +2977,8 @@ impl ModelView {
             wheel_xs: (String::new(), Vec::new()),
             veh_cfg: None,
             veh_last_cfg: 0,
+            pending_preset_stickers: None,
+            preset_stickers_applied: Vec::new(),
             wheel_pending: Arc::new(Mutex::new(Vec::new())),
             wheel_key: String::new(),
             wheels: Vec::new(),
@@ -6464,6 +6473,8 @@ impl ModelView {
                 || (!v.configs.is_empty() && v.configs.iter().all(|c| c.rim.is_none()) && v.wheel_scale.is_some_and(|w| w < 0.1) && self.discs().iter().all(|d| d.is_none()));
             self.veh_cfg = None;
             self.veh_last_cfg = 0;
+            self.pending_preset_stickers = None;
+            self.preset_stickers_applied.clear();
             if !v.configs.is_empty() {
                 self.apply_config(v, self.cfg_request.filter(|i| *i < v.configs.len()).unwrap_or(0));
             } else {
@@ -6495,15 +6506,7 @@ impl ModelView {
             ws(v.wheel_scale_rear)
         ));
         if !v.configs.is_empty() {
-            let label = |i: usize| {
-                let c = &v.configs[i];
-                format!(
-                    "{} · {} · {}",
-                    i + 1,
-                    c.rim.as_deref().unwrap_or("no rim"),
-                    c.tyre.as_deref().unwrap_or("no tyre")
-                )
-            };
+            let label = |i: usize| v.configs[i].label(i);
             let mut pick = None;
             egui::ComboBox::from_label(format!("config ({})", v.configs.len()))
                 .selected_text(self.veh_cfg.map(label).unwrap_or_else(|| "custom".into()))
@@ -6521,6 +6524,7 @@ impl ModelView {
                             }
                             if ui
                                 .selectable_label(self.veh_cfg == Some(i), label(i))
+                                .on_hover_text(v.configs[i].hover_text(i))
                                 .clicked()
                             {
                                 pick = Some(i);
@@ -6528,6 +6532,27 @@ impl ModelView {
                         });
                     }
                 });
+            // Surface localized Standout / named custom presets directly as one-click chips.
+            let named_presets: Vec<(usize, &str)> = v
+                .configs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.display_name.as_deref().map(|dn| (i, dn)))
+                .collect();
+            if !named_presets.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Presets:").weak().small());
+                    for (i, dn) in named_presets {
+                        if ui
+                            .selectable_label(self.veh_cfg == Some(i), format!("★ {dn}"))
+                            .on_hover_text(v.configs[i].hover_text(i))
+                            .clicked()
+                        {
+                            pick = Some(i);
+                        }
+                    }
+                });
+            }
             if let Some(i) = pick {
                 self.apply_config(v, i);
             }
@@ -6779,6 +6804,12 @@ impl ModelView {
         self.veh_rim_light = sixng_core::vehexport::rim_light_axles(&ring_models);
         self.veh_cfg = Some(i);
         self.veh_last_cfg = i;
+        let title = c
+            .display_name
+            .clone()
+            .or_else(|| c.name.clone())
+            .unwrap_or_else(|| format!("config {}", i + 1));
+        self.pending_preset_stickers = Some((title, c.stickers.clone()));
         self.apply_scale(v);
     }
 
@@ -7373,6 +7404,17 @@ impl ModelView {
             Vec::new()
         };
         self.livery.sync(rs, ren, g, &l.model, &key, &parts, &mut wheels, Path::new(&self.game), Path::new(&self.work), &cache);
+        if !self.loading && self.parts_request.is_none() && self.livery.ed.auto_brand.is_none() {
+            if let Some((title, preset)) = self.pending_preset_stickers.take() {
+                let untouched = self.livery.saved.stickers.is_empty()
+                    && (self.livery.livery.stickers.is_empty() || self.livery.livery.stickers == self.preset_stickers_applied);
+                if untouched {
+                    self.livery.apply_preset_stickers(&title, &preset);
+                    self.preset_stickers_applied = self.livery.livery.stickers.clone();
+                    self.livery.sync(rs, ren, g, &l.model, &key, &parts, &mut wheels, Path::new(&self.game), Path::new(&self.work), &cache);
+                }
+            }
+        }
     }
 
     fn update_wheels(&mut self, rs: &egui_wgpu::RenderState, ctx: &egui::Context) {

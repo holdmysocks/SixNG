@@ -500,6 +500,91 @@ pub fn liveries(ws: &crate::export::Workspace, models: &HashMap<u32, String>) ->
     Ok(collect_liveries(&library, &packs, &groups, models))
 }
 
+/// Resolve direct `86cdf3df` sticker placements per mod part hash (`0caef606.name`)
+/// from a set of decoded `data.rpf` / `packs.rpf` records and `data.rpf` layout
+/// groups. Only concrete placements (non-zero texture id, non-empty layout zones,
+/// and a valid UV transform) are returned so vehicle configurations (`51019114`)
+/// can auto-apply their preset stickers directly.
+fn collect_part_stickers(library: &[Records], packs: &[Records], groups: &HashMap<u32, HashMap<u32, Value>>) -> HashMap<u32, Vec<Value>> {
+    let mut all_parts: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut all_entries: HashMap<u32, &Value> = HashMap::new();
+    let mut all_stickers: HashMap<u32, &Value> = HashMap::new();
+    for r in library.iter().chain(packs.iter()) {
+        for (part, mods) in &r.parts {
+            let dst = all_parts.entry(*part).or_default();
+            for &m in mods {
+                if !dst.contains(&m) {
+                    dst.push(m);
+                }
+            }
+        }
+        all_entries.extend(r.entries.iter().map(|(k, v)| (*k, v)));
+        all_stickers.extend(r.stickers.iter().map(|(k, v)| (*k, v)));
+    }
+    let f = |v: Option<&Value>, h: u32| v.and_then(|v| get(v, h)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+    let mut out: HashMap<u32, Vec<Value>> = HashMap::new();
+    for (part, mods) in all_parts {
+        let mut placed: Vec<Value> = Vec::new();
+        let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
+        for m in mods {
+            let Some(e) = all_entries.get(&m).copied() else { continue };
+            let (sticker, group, layout) = (u(named(e, "sticker")), u(get(e, ENTRY_PRESET)), u(named(e, "layout")));
+            if sticker == 0 || group == 0 || layout == 0 || !seen.insert((sticker, group, layout)) {
+                continue;
+            }
+            let Some(s) = all_stickers.get(&sticker).copied() else { continue };
+            let Some(tex) = get(s, STICKER_TEXTURE).and_then(|x| x.as_str()).filter(|t| parse_texture_id(t).is_some_and(|id| id != 0)) else {
+                continue;
+            };
+            let Some(l) = groups.get(&group).and_then(|g| g.get(&layout)) else { continue };
+            let zones: Vec<u32> = list(get(l, LAYOUT_ZONES));
+            if zones.is_empty() {
+                continue;
+            }
+            let uv_set = u(get(l, LAYOUT_UV)).clamp(1, 4) - 1;
+            let lo = get(s, STICKER_SCALE_LO).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            let deg = cased(l, "Rotation").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            let uv = game_uv([f(Some(l), LAYOUT_POS[0]), f(Some(l), LAYOUT_POS[1])], [f(Some(l), LAYOUT_SIZE[0]), f(Some(l), LAYOUT_SIZE[1])], deg, lo, f(Some(s), STICKER_TURN), [0.5, 0.5]);
+            let mask = get(s, STICKER_MASK).and_then(|x| x.as_bool()).unwrap_or(false);
+            let layer = get(s, STICKER_LAYER).and_then(|x| x.as_u64()).unwrap_or(1).min(3) as u8;
+            let colours: Vec<String> = STICKER_COLOURS.iter().map(|h| hex(u(get(s, *h)))).collect();
+            let emissive: [f32; 3] = std::array::from_fn(|k| f(Some(s), STICKER_EMISSIVE[k]).clamp(0.0, 1.0));
+            let glass_alpha = get(s, STICKER_GLASS_ALPHA).and_then(|x| x.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+            let mut item = json!({
+                "sticker": hex(sticker),
+                "texture": tex,
+                "mask": mask,
+                "colours": colours,
+                "layer": layer,
+                "zones": zones,
+                "uv_set": uv_set,
+                "uv": uv,
+            });
+            if emissive.iter().any(|x| *x > 0.0) {
+                item["emissive"] = json!(emissive);
+            }
+            if (glass_alpha - 1.0).abs() > 1e-4 {
+                item["glass_alpha"] = json!(glass_alpha);
+            }
+            placed.push(item);
+        }
+        if !placed.is_empty() {
+            placed.sort_by_key(|v| v["layer"].as_u64().unwrap_or(1));
+            out.insert(part, placed);
+        }
+    }
+    out
+}
+
+/// Build the per-part resolved `86cdf3df` sticker table across `data.rpf` and `packs.rpf`.
+pub fn part_stickers_table(game_root: &std::path::Path, work: &std::path::Path) -> Result<HashMap<u32, Vec<Value>>> {
+    let ws = crate::export::Workspace::new(game_root, work);
+    let library = metas(&ws, "data")?;
+    let packs = metas(&ws, "packs")?;
+    let groups = layouts(&ws)?;
+    Ok(collect_part_stickers(&library, &packs, &groups))
+}
+
 /// Write `<out>/vehicles/liveries.json`: per vehicle its brands, each with
 /// the stickers it places. `models`: joaat -> model name.
 pub fn build(ws: &crate::export::Workspace, models: &HashMap<u32, String>, out: &std::path::Path) -> Result<Value> {
@@ -662,5 +747,80 @@ mod tests {
         assert_eq!(st[0]["usage"], 3);
         assert_eq!(st[1]["sticker_pack"], "4bd761d6");
         assert_eq!(st[1]["pack_stickers"], json!(["2c1f8e17"]));
+    }
+
+    #[test]
+    fn collect_part_stickers_resolves_direct_entries_and_sorts_by_layer() {
+        use serde_json::json;
+        use std::collections::HashMap;
+        let fnm = crate::meta7a::field_name;
+        let part = 0x1234_5678u32;
+        let e_top = 0xaaaa_0001u32;
+        let e_under = 0xaaaa_0002u32;
+        let s_top = 0xbbbb_0001u32;
+        let s_under = 0xbbbb_0002u32;
+        let grp = 0xcccc_0001u32;
+        let lay = 0xdddd_0001u32;
+
+        let mut pack = super::Records::default();
+        pack.parts.insert(part, vec![e_top, e_under]);
+        pack.entries.insert(
+            e_top,
+            json!({
+                fnm(crate::meta7a::joaat("name")): e_top,
+                fnm(crate::meta7a::joaat("sticker")): s_top,
+                fnm(super::ENTRY_PRESET): grp,
+                fnm(crate::meta7a::joaat("layout")): lay,
+            }),
+        );
+        pack.entries.insert(
+            e_under,
+            json!({
+                fnm(crate::meta7a::joaat("name")): e_under,
+                fnm(crate::meta7a::joaat("sticker")): s_under,
+                fnm(super::ENTRY_PRESET): grp,
+                fnm(crate::meta7a::joaat("layout")): lay,
+            }),
+        );
+        pack.stickers.insert(
+            s_top,
+            json!({
+                fnm(crate::meta7a::joaat("name")): s_top,
+                fnm(super::STICKER_TEXTURE): "1111222233334444",
+                fnm(super::STICKER_LAYER): 2,
+                fnm(super::STICKER_MASK): false,
+            }),
+        );
+        pack.stickers.insert(
+            s_under,
+            json!({
+                fnm(crate::meta7a::joaat("name")): s_under,
+                fnm(super::STICKER_TEXTURE): "5555666677778888",
+                fnm(super::STICKER_LAYER): 0,
+                fnm(super::STICKER_MASK): true,
+                fnm(super::STICKER_COLOURS[0]): 0xffff_0000u32,
+                fnm(super::STICKER_COLOURS[1]): 0xff00_ff00u32,
+                fnm(super::STICKER_COLOURS[2]): 0xff00_00ffu32,
+            }),
+        );
+        let layout_val = json!({
+            fnm(super::LAYOUT_ZONES): [1u32, 2u32],
+            fnm(super::LAYOUT_POS[0]): 0.0,
+            fnm(super::LAYOUT_POS[1]): 0.0,
+            fnm(super::LAYOUT_SIZE[0]): 1.0,
+            fnm(super::LAYOUT_SIZE[1]): 1.0,
+            fnm(super::LAYOUT_UV): 3u32,
+        });
+        let groups = HashMap::from([(grp, HashMap::from([(lay, layout_val)]))]);
+        let table = super::collect_part_stickers(&[], &[pack], &groups);
+        let list = &table[&part];
+        assert_eq!(list.len(), 2);
+        // Underlay (layer 0) sorted before top (layer 2).
+        assert_eq!(list[0]["texture"], "5555666677778888");
+        assert_eq!(list[0]["layer"], 0);
+        assert_eq!(list[0]["mask"], true);
+        assert_eq!(list[0]["uv_set"], 2);
+        assert_eq!(list[1]["texture"], "1111222233334444");
+        assert_eq!(list[1]["layer"], 2);
     }
 }

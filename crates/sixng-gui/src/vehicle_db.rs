@@ -190,8 +190,45 @@ pub struct Lights {
     pub lamp_lights: HashMap<u32, ([f32; 3], f32)>,
 }
 
+fn one_u8() -> u8 {
+    1
+}
+
+fn one_f32() -> f32 {
+    1.0
+}
+
+/// Resolved `86cdf3df` preset sticker stored on a configuration in `vehicles.json`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PresetSticker {
+    #[serde(default)]
+    pub sticker: String,
+    pub texture: String,
+    #[serde(default)]
+    pub mask: bool,
+    #[serde(default)]
+    pub colours: Vec<String>,
+    #[serde(default = "one_u8")]
+    pub layer: u8,
+    #[serde(default)]
+    pub emissive: Option<[f32; 3]>,
+    #[serde(default = "one_f32")]
+    pub glass_alpha: f32,
+    #[serde(default)]
+    pub zones: Vec<u8>,
+    #[serde(default)]
+    pub uv_set: u8,
+    pub uv: [f32; 6],
+}
+
 #[derive(Deserialize)]
 struct Cfg {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    stickers: Vec<PresetSticker>,
     #[serde(default)]
     light_patterns: Vec<String>,
     #[serde(default)]
@@ -225,10 +262,17 @@ fn hex(s: &str) -> Option<[f32; 3]> {
     ])
 }
 
-/// One spawn configuration: body colour (sRGB, read as if stored linear) and
-/// the rim / tyre model names (without `_hi`).
+/// One spawn configuration: body colour (sRGB, read as if stored linear),
+/// optional localized/internal preset name, preset stickers, and the rim / tyre
+/// model names (without `_hi`).
 #[derive(Clone)]
 pub struct Config {
+    /// Internal preset name (`51019114.name`), when known.
+    pub name: Option<String>,
+    /// Localized Standout / named preset display name (`3aa9295b` / `51019114.73b59518`).
+    pub display_name: Option<String>,
+    /// Resolved `86cdf3df` stickers carried by this configuration's parts.
+    pub stickers: Vec<PresetSticker>,
     pub colour: Option<[f32; 3]>,
     pub rim: Option<String>,
     pub tyre: Option<String>,
@@ -244,6 +288,46 @@ pub struct Config {
     pub light_patterns: Vec<String>,
     /// The configuration's part list as name hashes.
     pub parts: Vec<u32>,
+}
+
+impl Config {
+    /// Short label for the Model Viewer `config` dropdown.
+    pub fn label(&self, index: usize) -> String {
+        if let Some(dn) = &self.display_name {
+            format!("{} · ★ {}", index + 1, dn)
+        } else if let Some(n) = &self.name {
+            format!("{} · {}", index + 1, n)
+        } else {
+            format!(
+                "{} · {} · {}",
+                index + 1,
+                self.rim.as_deref().unwrap_or("no rim"),
+                self.tyre.as_deref().unwrap_or("no tyre")
+            )
+        }
+    }
+
+    /// Detailed hover tooltip for a configuration row.
+    pub fn hover_text(&self, index: usize) -> String {
+        let mut lines = Vec::new();
+        if let Some(dn) = &self.display_name {
+            lines.push(format!("Preset: {dn} (config #{})", index + 1));
+        } else {
+            lines.push(format!("Configuration #{}", index + 1));
+        }
+        if let Some(n) = &self.name {
+            lines.push(format!("ID: {n}"));
+        }
+        lines.push(format!(
+            "Wheels: {} · {}",
+            self.rim.as_deref().unwrap_or("no rim"),
+            self.tyre.as_deref().unwrap_or("no tyre")
+        ));
+        if !self.stickers.is_empty() {
+            lines.push(format!("Preset stickers: {}", self.stickers.len()));
+        }
+        lines.join("\n")
+    }
 }
 
 #[derive(Clone, Default)]
@@ -446,6 +530,9 @@ fn load(game: &str, work: &str, path: &Path) -> anyhow::Result<HashMap<String, V
             .configurations
             .into_iter()
             .map(|c| Config {
+                name: c.name,
+                display_name: c.display_name,
+                stickers: c.stickers,
                 rim_ratio: c.rim_ratio,
                 parts_key: c.parts_key,
                 light_patterns: c.light_patterns,
@@ -564,4 +651,40 @@ pub fn model_key(source: &str) -> String {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blank_cfg() -> Config {
+        Config {
+            name: None,
+            display_name: None,
+            stickers: Vec::new(),
+            colour: None,
+            rim: Some("rim_street_001".into()),
+            tyre: Some("tyre_car_001".into()),
+            brake_disc: None,
+            caliper: None,
+            rim_ratio: None,
+            parts_key: None,
+            light_patterns: Vec::new(),
+            parts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn config_label_prefers_display_name_then_preset_name_then_wheels() {
+        let mut c = blank_cfg();
+        assert_eq!(c.label(0), "1 · rim_street_001 · tyre_car_001");
+        c.name = Some("CAR_TRACK_PRESET1".into());
+        assert_eq!(c.label(1), "2 · CAR_TRACK_PRESET1");
+        c.display_name = Some("Custom Track".into());
+        assert_eq!(c.label(2), "3 · ★ Custom Track");
+        let tip = c.hover_text(2);
+        assert!(tip.contains("Preset: Custom Track (config #3)"));
+        assert!(tip.contains("ID: CAR_TRACK_PRESET1"));
+        assert!(tip.contains("Wheels: rim_street_001 · tyre_car_001"));
+    }
 }

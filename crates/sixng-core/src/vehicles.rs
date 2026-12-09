@@ -34,7 +34,16 @@ const OWNER: u32 = 0xfb1f_80ff;
 /// `handlingId` (case-sensitive joaat).
 const HANDLING_ID: u32 = 0xec41_bd9c;
 /// Layout version of vehicles.json; the model viewer rebuilds older files.
-pub const FORMAT: u32 = 20;
+pub const FORMAT: u32 = 21;
+/// Standout / named custom vehicle preset record (`3aa9295b`): maps
+/// `76e54c66` (matching `51019114.73b59518`) to its localized `vehicleName`
+/// text-table label hash (`9ca0fea6`).
+const STANDOUT_NAME: u32 = 0x3aa9_295b;
+const STANDOUT_KEY: u32 = 0x76e5_4c66;
+/// `vehicleName` (case-sensitive joaat).
+const STANDOUT_VEHICLE_NAME: u32 = 0x9ca0_fea6;
+/// Display-name / Standout preset key on `51019114`.
+const CONFIG_DISPLAY_KEY: u32 = 0x73b5_9518;
 /// The names of the mod slots, as far as they are known: the slot of a part
 /// is the joaat of one of these. Found by hashing likely names against the
 /// slots the vehicles use; 148 of them answer, the rest stay a number.
@@ -442,19 +451,54 @@ fn name_by_chassis(models: &mut BTreeMap<u32, Value>, names: &HashMap<u32, Strin
     named
 }
 
+/// Resolve a configuration's localized display name from its `51019114.73b59518`
+/// key: first through the `3aa9295b` (`76e54c66 -> vehicleName`) Standout
+/// lookup table, then directly in the `data.rpf` text table.
+fn resolve_preset_display_name(
+    display_key: u32,
+    standout_names: &HashMap<u32, u32>,
+    text: &HashMap<u32, String>,
+) -> Option<String> {
+    if display_key == 0 {
+        return None;
+    }
+    standout_names
+        .get(&display_key)
+        .and_then(|vh| text.get(vh))
+        .or_else(|| text.get(&display_key))
+        .cloned()
+}
+
 /// Write `<out>/vehicles/vehicles.json`. `names`: joaat -> model name.
 pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, out: &std::path::Path) -> Result<Value> {
-    // The resource(s) with model-info records.
+    // The resource(s) with model-info records or standout preset name tables.
     type Switches = (Vec<Value>, HashMap<u32, Vec<u32>>);
-    let found: Vec<(String, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Switches, FitSource)> = metas
+    let found: Vec<(String, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Switches, FitSource, Vec<(u32, u32)>)> = metas
         .par_iter()
         .filter_map(|e| {
             let r = Resource::load_sys(&a.path, e).ok()?;
             let m = Meta::parse(&r)?;
-            if !m.structs.contains_key(&MODEL_INFO) {
+            let has_model = m.structs.contains_key(&MODEL_INFO);
+            let has_standout = m.structs.contains_key(&STANDOUT_NAME);
+            if !has_model && !has_standout {
                 return None;
             }
             let dump = |h: u32| m.objects(h).iter().filter_map(|&o| m.object(h, o, 0)).collect::<Vec<_>>();
+            let standouts: Vec<(u32, u32)> = if has_standout {
+                dump(STANDOUT_NAME)
+                    .iter()
+                    .filter_map(|s| {
+                        let key = get(s, STANDOUT_KEY)?.as_u64()? as u32;
+                        let vname = get(s, STANDOUT_VEHICLE_NAME)?.as_u64()? as u32;
+                        (key != 0 && vname != 0).then_some((key, vname))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !has_model {
+                return Some((e.id.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Default::default(), Default::default(), standouts));
+            }
             // mod parts carry no owner: taken only from a vehicle's own pack
             // (one model info), where they are that vehicle's
             let infos = dump(MODEL_INFO);
@@ -463,7 +507,7 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
             // the chassis part's switches and the keys the pack's own parts set
             let switches = if single { (switches_json(&dump(SWITCH), &dump(MOD_ELEMENT), &dump(MOD)), part_keys(&dump(MOD), &key_mods(&dump(KEY_MOD)))) } else { Default::default() };
             let fit = if single { fit_source(&dump(MOD), &dump(WHEEL_FIT)) } else { Default::default() };
-            Some((e.id.clone(), infos, dump(CONFIG), dump(VARIATION), mods, switches, fit))
+            Some((e.id.clone(), infos, dump(CONFIG), dump(VARIATION), mods, switches, fit, standouts))
         })
         .collect();
     let name = |h: u32| names.get(&h).cloned();
@@ -471,10 +515,16 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
     let fits = crate::names::work_dir().and_then(|w| crate::vehcolour::tables(&crate::export::game_root(a), &w).ok());
     // light patterns (sirens, strobes), reached through configuration parts
     let lights = crate::names::work_dir().and_then(|w| crate::vehlights::build(&crate::export::game_root(a), &w).ok());
+    // resolved 86cdf3df stickers per part, for auto-applying preset stickers
+    let part_stickers = crate::names::work_dir()
+        .and_then(|w| crate::vehstickers::part_stickers_table(&crate::export::game_root(a), &w).ok())
+        .unwrap_or_default();
     let mut parts_of: HashMap<u32, std::collections::BTreeSet<u32>> = HashMap::new();
     let mut models: BTreeMap<u32, Value> = BTreeMap::new();
     let mut sources = Vec::new();
-    let (mut n_cfg, mut n_pal, mut n_rim) = (0, 0, 0);
+    let (mut n_cfg, mut n_pal, mut n_rim, mut n_named_cfg, mut n_sticker_cfg) = (0, 0, 0, 0, 0);
+    let mut standout_names: HashMap<u32, u32> = HashMap::new();
+    let mut cfg_display_keys: HashMap<u32, Vec<u32>> = HashMap::new();
     // Per-vehicle pack resources repeat rows of the merged table: keep each
     // distinct row once per model.
     let mut seen: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
@@ -486,7 +536,13 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
     let mut mods_of: Vec<(u32, Vec<Value>)> = Vec::new();
     let mut switches_of: Vec<(u32, Switches)> = Vec::new();
     let mut fits_of: Vec<(u32, FitSource)> = Vec::new();
-    for (id, infos, cfgs, vars, mods, switches, fit) in found {
+    for (id, infos, cfgs, vars, mods, switches, fit, standouts) in found {
+        for (k, v) in standouts {
+            standout_names.entry(k).or_insert(v);
+        }
+        if infos.is_empty() && cfgs.is_empty() && vars.is_empty() {
+            continue;
+        }
         sources.push(id);
         if let Some(mi) = infos.first().filter(|_| !mods.is_empty()) {
             let h = get(mi, HANDLING_ID).and_then(|x| x.as_u64()).filter(|&h| h != 0).or_else(|| get(mi, GAME_NAME).and_then(|x| x.as_u64())).unwrap_or(0) as u32;
@@ -528,18 +584,50 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
                 n_rim += 1;
             }
             n_cfg += 1;
+            let cfg_name_hash = get(&c, NAME).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let cfg_name = (cfg_name_hash != 0).then(|| crate::names::all(cfg_name_hash).into_iter().next().map(|x| x.0)).flatten();
+            if cfg_name.is_some() {
+                n_named_cfg += 1;
+            }
+            let display_key = get(&c, CONFIG_DISPLAY_KEY).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             let colour = get(&c, COLOUR).and_then(|x| x.as_u64()).map(|x| argb(x as u32));
             let e = models.entry(h).or_insert_with(|| json!({"model": name(h), "model_hash": format!("{h:08x}"), "model_info": null, "configurations": [], "palettes": [], "part_groups": []}));
             let rim_ratio = fits.as_ref().and_then(|t| parts.iter().find_map(|p| t.rim_ratio.get(&format!("{p:08x}"))));
             parts_of.entry(h).or_default().extend(parts.iter().copied());
             let patterns: Vec<String> = lights.as_ref().map(|l| l.linked(&parts).iter().map(|n| format!("{n:08x}")).collect()).unwrap_or_default();
-            e["configurations"].as_array_mut().unwrap().push(json!({
+            let mut cfg_stickers: Vec<Value> = Vec::new();
+            let mut seen_st: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for p in &parts {
+                if let Some(stks) = part_stickers.get(p) {
+                    for s in stks {
+                        if seen_st.insert(s.to_string()) {
+                            cfg_stickers.push(s.clone());
+                        }
+                    }
+                }
+            }
+            if !cfg_stickers.is_empty() {
+                cfg_stickers.sort_by_key(|v| v["layer"].as_u64().unwrap_or(1));
+                n_sticker_cfg += 1;
+            }
+            let mut cfg_obj = json!({
                 "light_patterns": patterns,
                 "rim_ratio": rim_ratio,
                 "parts_key": crate::vehcolour::config_key(&parts),
                 "colour": colour, "rim": rims.first(), "tyre": tyres.first(), "rims": rims, "tyres": tyres,
                 "parts": parts.iter().zip(&pn).map(|(p, n)| n.clone().map(Value::String).unwrap_or(json!(format!("{p:08x}")))).collect::<Vec<_>>(),
-            }));
+            });
+            if cfg_name_hash != 0 {
+                cfg_obj["name_hash"] = json!(format!("{cfg_name_hash:08x}"));
+            }
+            if let Some(n) = cfg_name {
+                cfg_obj["name"] = json!(n);
+            }
+            if !cfg_stickers.is_empty() {
+                cfg_obj["stickers"] = json!(cfg_stickers);
+            }
+            cfg_display_keys.entry(h).or_default().push(display_key);
+            e["configurations"].as_array_mut().unwrap().push(cfg_obj);
         }
         for v in vars {
             let h = get(&v, OWNER).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
@@ -779,13 +867,28 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
         }
     }
     // The game's own names: the text tables in data.rpf hold a string under
-    // the model's name hash (`gameName`) and one under `vehicleMakeName`.
+    // the model's name hash (`gameName`), one under `vehicleMakeName`, and
+    // per-preset display names via `51019114.73b59518` (either directly or
+    // through `3aa9295b` `76e54c66 -> vehicleName`).
     // vehicleMakeName (case-sensitive joaat)
     let make_field = meta7a::field_name(0x3db8df3e);
     let mut want: Vec<u32> = models.keys().copied().collect();
     want.extend(models.values().filter_map(|m| m["model_info"][&make_field].as_u64().map(|x| x as u32)).filter(|h| *h != 0));
+    for keys in cfg_display_keys.values() {
+        for &dk in keys {
+            if dk != 0 {
+                want.push(dk);
+                if let Some(&vh) = standout_names.get(&dk) {
+                    want.push(vh);
+                }
+            }
+        }
+    }
+    want.sort_unstable();
+    want.dedup();
     let text = crate::names::work_dir().map(|w| display_names(&crate::export::game_root(a), &w, &want)).unwrap_or_default();
     let mut n_named = 0;
+    let mut n_display_cfg = 0;
     for (h, m) in models.iter_mut() {
         let make = m["model_info"][&make_field].as_u64().and_then(|x| text.get(&(x as u32)));
         if let Some(n) = text.get(h) {
@@ -794,6 +897,14 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
         }
         if let Some(mk) = make {
             m["make"] = json!(mk);
+        }
+        if let (Some(keys), Some(cfgs)) = (cfg_display_keys.get(h), m["configurations"].as_array_mut()) {
+            for (cfg, &dk) in cfgs.iter_mut().zip(keys.iter()) {
+                if let Some(dn) = resolve_preset_display_name(dk, &standout_names, &text) {
+                    n_display_cfg += 1;
+                    cfg["display_name"] = json!(dn);
+                }
+            }
         }
     }
     // Steering lock, stock suspension raise, and aircraft landing-gear door
@@ -847,7 +958,7 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
         "sources": sources,
         "vehicles": list,
     }))?)?;
-    Ok(json!({"models": list.len(), "named": named, "with_model_info": with_info, "configurations": n_cfg, "configurations_with_rim": n_rim, "palettes": n_pal, "display_names": n_named, "shared_parts": n_shared, "wheel_fits": n_fits, "switches": n_switches, "light_patterns": n_lights, "steering_locks": n_lock, "merged_by_handling": merged, "named_by_chassis": named_by_chassis, "file": path}))
+    Ok(json!({"models": list.len(), "named": named, "with_model_info": with_info, "configurations": n_cfg, "configurations_with_rim": n_rim, "named_presets": n_named_cfg, "display_named_presets": n_display_cfg, "presets_with_stickers": n_sticker_cfg, "palettes": n_pal, "display_names": n_named, "shared_parts": n_shared, "wheel_fits": n_fits, "switches": n_switches, "light_patterns": n_lights, "steering_locks": n_lock, "merged_by_handling": merged, "named_by_chassis": named_by_chassis, "file": path}))
 }
 
 #[cfg(test)]
@@ -931,5 +1042,25 @@ mod merge_tests {
         let count = HashMap::from([(model, ["a".to_string()].into())]);
         assert!(merge_by_handling(&mut models, &users, &count).is_empty());
         assert!(models.contains_key(&handling));
+    }
+
+    #[test]
+    fn preset_display_name_resolves_via_standout_table_and_direct_text() {
+        let standout = HashMap::from([(0x1111_2222u32, 0x3333_4444u32), (0x5555_6666u32, 0x7777_8888u32)]);
+        let text = HashMap::from([
+            (0x3333_4444u32, "Custom Standout".to_string()),
+            (0x9999_aaaau32, "Direct Named Preset".to_string()),
+            (0x5555_6666u32, "Fallback Direct".to_string()),
+        ]);
+        // Indirection through 3aa9295b (76e54c66 -> vehicleName) wins when resolved.
+        assert_eq!(resolve_preset_display_name(0x1111_2222, &standout, &text).as_deref(), Some("Custom Standout"));
+        // Direct text-table hit on 51019114.73b59518 when no 3aa9295b entry exists.
+        assert_eq!(resolve_preset_display_name(0x9999_aaaa, &standout, &text).as_deref(), Some("Direct Named Preset"));
+        // If 3aa9295b points to a missing text hash, falls back to direct key lookup.
+        assert_eq!(resolve_preset_display_name(0x5555_6666, &standout, &text).as_deref(), Some("Fallback Direct"));
+        // Zero key yields None.
+        assert_eq!(resolve_preset_display_name(0, &standout, &text), None);
+        // Case-sensitive joaat check for 3aa9295b.vehicleName.
+        assert_eq!(crate::names::joaat_exact("vehicleName"), STANDOUT_VEHICLE_NAME);
     }
 }

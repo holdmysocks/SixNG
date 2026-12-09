@@ -105,6 +105,60 @@ pub struct VehicleExportOverrides<'a> {
     pub lamps: Option<&'a str>,
 }
 
+/// Resolve a `--config <name|N>` query against a vehicle's `configurations` array:
+/// - 0-based numeric index (`0..len`),
+/// - exact case-insensitive match on `display_name`, `name`, or `name_hash`,
+/// - case-insensitive substring match on `display_name` or `name`.
+pub fn resolve_config_index(vehicle: &Value, query: &str) -> Result<usize> {
+    let cfgs = vehicle["configurations"].as_array().ok_or_else(|| anyhow!("vehicle has no configurations"))?;
+    if cfgs.is_empty() {
+        bail!("vehicle has no configurations");
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(0);
+    }
+    if let Ok(idx) = q.parse::<usize>() {
+        if idx < cfgs.len() {
+            return Ok(idx);
+        }
+        bail!("configuration {idx} out of range (0..{})", cfgs.len());
+    }
+    let ql = q.to_ascii_lowercase();
+    let ql_hex = ql.strip_prefix("0x").unwrap_or(&ql);
+    let field = |c: &Value, k: &str| c[k].as_str().map(|s| s.to_ascii_lowercase());
+    // 1. Exact case-insensitive match on display_name, name, or name_hash
+    if let Some(i) = cfgs.iter().position(|c| {
+        field(c, "display_name").as_deref() == Some(ql.as_str())
+            || field(c, "name").as_deref() == Some(ql.as_str())
+            || field(c, "name_hash").as_deref() == Some(ql_hex)
+    }) {
+        return Ok(i);
+    }
+    // 2. Substring match on display_name first, then internal preset name
+    if let Some(i) = cfgs.iter().position(|c| field(c, "display_name").is_some_and(|s| s.contains(&ql))) {
+        return Ok(i);
+    }
+    if let Some(i) = cfgs.iter().position(|c| field(c, "name").is_some_and(|s| s.contains(&ql))) {
+        return Ok(i);
+    }
+    let named: Vec<String> = cfgs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            c["display_name"]
+                .as_str()
+                .or(c["name"].as_str())
+                .map(|n| format!("{i}:{n}"))
+        })
+        .take(8)
+        .collect();
+    if named.is_empty() {
+        bail!("no configuration matching '{q}' (valid indices: 0..{})", cfgs.len());
+    }
+    bail!("no configuration matching '{q}' (valid indices: 0..{}; named: {})", cfgs.len(), named.join(", "));
+}
+
 /// Retail GTA VI vehicle window tint presets (`ef71c095`) fallback table used
 /// when the `vehplates` catalog is unavailable or queried by index/name.
 pub const DEFAULT_WINDOW_TINTS: [(&str, [u8; 4]); 5] = [
@@ -1345,7 +1399,9 @@ pub fn export_vehicle_with<'x>(
     let write_obj = out_is_obj || o.obj;
     let glb_len = if !out_is_obj {
         let extras = json!({
-            "vehicle": model, "lod": requested_lod, "configuration": config, "parts_key": cfg["parts_key"],
+            "vehicle": model, "lod": requested_lod, "configuration": config,
+            "display_name": cfg["display_name"], "preset_name": cfg["name"],
+            "parts_key": cfg["parts_key"],
             "colour": cfg["colour"], "paint_coat": paint_coat,
             "paint_finish": overrides.finish.map(PaintFinish::as_str),
             "paint_secondary": overrides.paint2,
@@ -1369,6 +1425,7 @@ pub fn export_vehicle_with<'x>(
     };
     let mut rep = json!({
         "glb": (!out_is_obj).then_some(out), "bytes": glb_len.unwrap_or(0), "vehicle": model, "lod": requested_lod, "available_lods": base_stem.tier_count(), "configuration": config, "configurations": configs.len(),
+        "display_name": cfg["display_name"], "preset_name": cfg["name"],
         "pieces": reports, "joints": joints.len(), "stock_triangles_replaced": dropped,
         "part_colours": if look.is_some() { "the configuration's" } else { "as exported (the vehicle has no part colours per configuration)" },
         "paint": paint, "paint_override": paint_override, "paint_coat": paint_coat,
@@ -1719,5 +1776,25 @@ mod tests {
         assert!(m_head.gltf["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap() >= 4.0);
         let m_siren = &mats[groups[0].prims[4].material.unwrap()];
         assert!(m_siren.gltf["emissiveFactor"][2].as_f64().unwrap() > 0.9);
+    }
+
+    #[test]
+    fn resolve_config_index_matches_index_display_name_preset_name_and_hash() {
+        let v = json!({
+            "configurations": [
+                {"name": "CAR_BASE_PRESET0", "name_hash": "11112222"},
+                {"name": "CAR_CUSTOM_PRESET1", "name_hash": "33334444", "display_name": "Special Drift Car"},
+                {"name": "CAR_TRACK_PRESET2", "name_hash": "55556666", "display_name": "Street Racer"},
+            ]
+        });
+        assert_eq!(resolve_config_index(&v, "0").unwrap(), 0);
+        assert_eq!(resolve_config_index(&v, "2").unwrap(), 2);
+        assert!(resolve_config_index(&v, "9").is_err());
+        assert_eq!(resolve_config_index(&v, "Special Drift Car").unwrap(), 1);
+        assert_eq!(resolve_config_index(&v, "drift").unwrap(), 1);
+        assert_eq!(resolve_config_index(&v, "car_track_preset2").unwrap(), 2);
+        assert_eq!(resolve_config_index(&v, "track_preset").unwrap(), 2);
+        assert_eq!(resolve_config_index(&v, "0x33334444").unwrap(), 1);
+        assert!(resolve_config_index(&v, "nonexistent").is_err());
     }
 }

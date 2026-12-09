@@ -173,6 +173,70 @@ pub fn prepare(game: &Path, file: &Path, dir: &Path) -> Result<(Vec<Decal>, Vec<
     Ok((out, left))
 }
 
+/// Parse an 8-hex ARGB colour string into `[r, g, b]`.
+fn argb_hex(s: &str) -> [u8; 3] {
+    let v = u32::from_str_radix(s.trim(), 16).unwrap_or(0xffff_ffff);
+    [((v >> 16) & 255) as u8, ((v >> 8) & 255) as u8, (v & 255) as u8]
+}
+
+/// Prepare `Decal` meshes directly from a configuration's compact preset
+/// `stickers` array in `vehicles.json`, writing decoded PNGs to `dir`.
+pub fn prepare_preset_stickers(game: &Path, vehicle: &str, stickers: &[Value], dir: &Path) -> Result<(Vec<Decal>, Vec<String>)> {
+    if stickers.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let stem: String = vehicle.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
+    std::fs::create_dir_all(dir)?;
+    let cache = dir.join(format!(".livery_{}", std::process::id()));
+    let (mut out, mut left) = (Vec::new(), Vec::new());
+    for (i, s) in stickers.iter().enumerate() {
+        let name = s["sticker"].as_str().filter(|n| !n.is_empty()).map_or_else(|| format!("preset_sticker_{}", i + 1), str::to_string);
+        let Some(tex_str) = s["texture"].as_str() else { continue };
+        let Some(tex_id) = crate::vehstickers::parse_texture_id(tex_str).filter(|id| *id != 0) else { continue };
+        let Some(uv_arr) = s["uv"].as_array().filter(|a| a.len() == 6) else { continue };
+        let mut m = [0.0f32; 6];
+        let mut ok = true;
+        for (k, x) in uv_arr.iter().enumerate() {
+            match x.as_f64() {
+                Some(v) => m[k] = v as f32,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let zones: Vec<u8> = s["zones"].as_array().into_iter().flatten().filter_map(|z| z.as_u64().map(|z| z as u8)).collect();
+        if zones.is_empty() {
+            continue;
+        }
+        let mask = s["mask"].as_bool().unwrap_or(false);
+        let colours: [[u8; 3]; 3] = if mask {
+            std::array::from_fn(|k| s["colours"][k].as_str().map(argb_hex).unwrap_or([255; 3]))
+        } else {
+            [[255; 3]; 3]
+        };
+        let mut img = match crate::vehstickers::sticker_png(game, tex_id, &cache).and_then(|(png, _)| Ok(image::open(&png)?.to_rgba8())) {
+            Ok(i) => i,
+            Err(e) => {
+                left.push(format!("{name}: {e:#}"));
+                continue;
+            }
+        };
+        if mask {
+            mask_picture(&mut img, colours);
+        }
+        let uri = format!("livery_{stem}_preset_{:02}.png", i + 1);
+        img.save(dir.join(&uri))?;
+        let uv_set = s["uv_set"].as_u64().unwrap_or(2).min(3) as usize;
+        out.push(Decal { name, model: "*".to_string(), zones, uv_set, m, uri, factor: [1.0, 1.0, 1.0, 1.0], flat: None, also: Vec::new() });
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+    Ok((out, left))
+}
+
 /// Where the viewer keeps a vehicle's livery.
 pub fn saved_file(work: &Path, vehicle: &str) -> PathBuf {
     work.join("liveries").join(format!("{}.json", vehicle.to_ascii_lowercase()))
@@ -390,6 +454,11 @@ pub fn add(groups: &mut [NodeGroup], materials: &mut Vec<Material>, decals: &[De
             let is = |model: &str| {
                 if model.is_empty() {
                     return g == 0;
+                }
+                if model == "*" {
+                    // Game-layout preset stickers match the body and any fitted part carrying
+                    // one of their specific (non-generic) zones.
+                    return g == 0 || d.zones.iter().any(|z| !matches!(*z, 0 | 63 | 255));
                 }
                 let name = group.name.to_ascii_lowercase();
                 let model = model.to_ascii_lowercase();
