@@ -999,6 +999,16 @@ impl Library {
                         .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                     crate::model_view::tex_format_combo_ui(ui, "lib_model_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                     crate::model_view::bake_res_combo_ui(ui, "lib_model_export_bake_res", &mut mv.export_bake_res);
+                    let is_standalone_ped = it.is_some_and(|i| i.cat == Cat::People)
+                        || sixng_core::outfit::is_ped_part(&name)
+                        || mv.loaded.as_ref().is_some_and(|l| l.is_ped_piece() && l.source.contains(id));
+                    if is_standalone_ped {
+                        crate::model_view::rig_mode_combo_ui(
+                            ui,
+                            "lib_model_export_rig_mode",
+                            &mut mv.export_rig_mode,
+                        );
+                    }
                 });
                 }
             });
