@@ -5082,6 +5082,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         if let Some(n_st) = c["stickers"].as_array().map(|a| a.len()).filter(|n| *n > 0) {
                             item["stickers"] = json!(n_st);
                         }
+                        if let Some(n_wr) = c["wraps"].as_array().map(|a| a.len()).filter(|n| *n > 0) {
+                            item["wraps"] = json!(n_wr);
+                        }
                         item
                     })
                     .collect();
@@ -5111,8 +5114,10 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     (d, l, true)
                 }
                 None => {
-                    if let Some(stks) = v["configurations"][config_idx]["stickers"].as_array().filter(|a| !a.is_empty()) {
-                        let (d, l) = sixng_core::vehlivery::prepare_preset_stickers(&ws.game, &want, stks, &dir)?;
+                    let wraps = v["configurations"][config_idx]["wraps"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+                    let stks = v["configurations"][config_idx]["stickers"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+                    if !wraps.is_empty() || !stks.is_empty() {
+                        let (d, l) = sixng_core::vehlivery::prepare_preset_livery(&ws.game, &want, wraps, stks, &dir)?;
                         let active = !d.is_empty() || !l.is_empty();
                         (d, l, active)
                     } else {

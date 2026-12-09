@@ -179,6 +179,64 @@ fn argb_hex(s: &str) -> [u8; 3] {
     [((v >> 16) & 255) as u8, ((v >> 8) & 255) as u8, (v & 255) as u8]
 }
 
+    /// Prepare `Decal` meshes directly from a configuration's compact preset
+/// `wraps` (`44cc9d8c`) and `stickers` (`86cdf3df`) arrays in `vehicles.json`,
+/// writing decoded/composited PNGs to `dir`. Wraps are emitted first (underlay
+/// layers) so preset stickers layer cleanly on top.
+pub fn prepare_preset_livery(
+    game: &Path,
+    vehicle: &str,
+    wraps: &[Value],
+    stickers: &[Value],
+    dir: &Path,
+) -> Result<(Vec<Decal>, Vec<String>)> {
+    if wraps.is_empty() && stickers.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let stem: String = vehicle.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
+    std::fs::create_dir_all(dir)?;
+    let wrap_cache = dir.join(format!(".wraps_{}", std::process::id()));
+    let (mut out, mut left) = (Vec::new(), Vec::new());
+    for (i, w) in wraps.iter().enumerate() {
+        let spec: crate::vehstickers::WrapSpec = match serde_json::from_value(w.clone()) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if spec.zones.is_empty() {
+            continue;
+        }
+        let name = spec
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("wrap:{n}"))
+            .unwrap_or_else(|| format!("wrap:{}", spec.wrap));
+        match crate::vehstickers::wrap_png(game, &spec, &wrap_cache) {
+            Ok((png_path, _)) => {
+                let uri = format!("livery_{stem}_wrap_{:02}.png", i + 1);
+                std::fs::copy(&png_path, dir.join(&uri))?;
+                out.push(Decal {
+                    name,
+                    model: "*wrap".to_string(),
+                    zones: spec.zones,
+                    uv_set: (spec.uv_set as usize).min(3),
+                    m: spec.uv,
+                    uri,
+                    factor: [1.0, 1.0, 1.0, 1.0],
+                    flat: None,
+                    also: Vec::new(),
+                });
+            }
+            Err(e) => left.push(format!("{name}: {e:#}")),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&wrap_cache);
+    let (st_decals, st_left) = prepare_preset_stickers(game, vehicle, stickers, dir)?;
+    out.extend(st_decals);
+    left.extend(st_left);
+    Ok((out, left))
+}
+
 /// Prepare `Decal` meshes directly from a configuration's compact preset
 /// `stickers` array in `vehicles.json`, writing decoded PNGs to `dir`.
 pub fn prepare_preset_stickers(game: &Path, vehicle: &str, stickers: &[Value], dir: &Path) -> Result<(Vec<Decal>, Vec<String>)> {
@@ -432,7 +490,6 @@ pub fn add(groups: &mut [NodeGroup], materials: &mut Vec<Material>, decals: &[De
     // vehicle glass and alpha shaders (including 389206d1 standard_vehicle_alpha)
     // keep their sticker zone in _COLOR0 byte 0 (with 63 = no sticker on lamp
     // lenses), not _COLOR1 byte 3
-    let skip = |_p: &TriPrim| false;
     let glass_at: Vec<bool> = materials
         .iter()
         .map(|m| {
@@ -444,16 +501,38 @@ pub fn add(groups: &mut [NodeGroup], materials: &mut Vec<Material>, decals: &[De
                 || m.name.ends_with("fa9cc069")
         })
         .collect();
+    let paint_at: Vec<bool> = materials
+        .iter()
+        .map(|m| {
+            let suffix = m.name.len().checked_sub(8).and_then(|i| m.name.get(i..));
+            matches!(
+                suffix,
+                Some("4aa38282" | "476ac73a" | "4d2b05e7" | "697bdce1" | "3f30e16e" | "e0166a30" | "f25d4644" | "87493dca")
+            ) || m.extras["class"].as_str() == Some("car_paint")
+        })
+        .collect();
     let glass = |p: &TriPrim| p.material.is_some_and(|m| glass_at.get(m).copied().unwrap_or(false));
     let mut reports = Vec::new();
     for (n, d) in decals.iter().enumerate() {
         let lift = LIFT + STEP * n as f32;
+        let wrap_paint_only = d.model == "*wrap";
+        let skip_for = |p: &TriPrim| {
+            if wrap_paint_only {
+                // Full-body wraps apply only to painted exterior body materials (never glass, wheels, brakes, or interior).
+                return !p.material.is_some_and(|m| paint_at.get(m).copied().unwrap_or(false));
+            }
+            false
+        };
         let mut placed = Vec::new();
         let mut material = None;
         for (g, group) in groups.iter_mut().enumerate() {
             let is = |model: &str| {
                 if model.is_empty() {
                     return g == 0;
+                }
+                if model == "*wrap" {
+                    // Skip wheel/brake instances (`name@wheel_*`); cover body + fitted painted mod parts.
+                    return g == 0 || !group.name.contains("@wheel_");
                 }
                 if model == "*" {
                     // Game-layout preset stickers match the body and any fitted part carrying
@@ -474,7 +553,7 @@ pub fn add(groups: &mut [NodeGroup], materials: &mut Vec<Material>, decals: &[De
             } else {
                 continue;
             };
-            let Some(mut p) = decal_prim(&group.prims, &skip, &glass, d, lift) else { continue };
+            let Some(mut p) = decal_prim(&group.prims, &skip_for, &glass, d, lift) else { continue };
             let at = *material.get_or_insert_with(|| {
                 materials.push(Material {
                     name: format!("livery/{:02} {}", n + 1, d.name),

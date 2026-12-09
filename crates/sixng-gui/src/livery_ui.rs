@@ -119,6 +119,8 @@ pub struct Env<'a> {
     /// The joint matrices the vehicle is drawn with (doors open, a roof
     /// down), for clicks on it. Empty: as stored.
     pub skin: &'a [Mat4],
+    /// Full-body wraps (`44cc9d8c`) available on this vehicle from `VehicleDb`.
+    pub wraps: &'a [sixng_core::vehstickers::WrapSpec],
 }
 
 /// Export the vehicle with its livery as one GLB: what `sixng vehicle
@@ -675,11 +677,67 @@ impl State {
         self.changed();
     }
 
-    /// Apply a vehicle configuration's resolved `86cdf3df` preset stickers onto
-    /// the currently loaded vehicle zones (replacing any previous auto-applied
-    /// preset stickers, or clearing them when `preset` is empty).
-    pub fn apply_preset_stickers(&mut self, title: &str, preset: &[crate::vehicle_db::PresetSticker]) {
-        if preset.is_empty() {
+    /// Apply a single full-body vehicle wrap (`44cc9d8c` -> `b07176ab`/`d62c0436`).
+    pub fn put_on_wrap(&mut self, game: &Path, cache: &Path, wrap: &sixng_core::vehstickers::WrapSpec, label: &str) {
+        let dir = cache.join("wraps");
+        let png = match sixng_core::vehstickers::wrap_png(game, wrap, &dir) {
+            Ok((p, _)) => p,
+            Err(e) => {
+                self.status = format!("{label}: wrap texture unavailable ({e:#})");
+                return;
+            }
+        };
+        let mut st = Sticker::new(Picture::File(png));
+        st.name = label.to_string();
+        // Exclude zone 63 ("rest of model": trim/interior/lamp lenses) and zero glass_alpha
+        // so full-body wraps cover painted panels without bleeding onto glass or interior.
+        st.zones = wrap.zones.iter().copied().filter(|&z| z != 63).collect();
+        st.uv_set = wrap.uv_set.min(3);
+        st.layer = wrap.layer.min(3);
+        st.glass_alpha = 0.0;
+        st.game_uv = Some(wrap.uv);
+        st.fresh = false;
+        let placed = self.place_wrap_sticker(st);
+        self.status = format!("{label}: full-body wrap applied");
+        self.livery.stickers = placed;
+        self.ed.selected = None;
+        self.ed.tool = Tool::None;
+        self.changed();
+    }
+
+    fn place_wrap_sticker(&self, st: Sticker) -> Vec<Sticker> {
+        let mut out = Vec::new();
+        for (slot, model) in self.zones.models.iter().enumerate() {
+            // Skip wheel/tyre/brake models (`rim_*`, `tyre_*`, `brakedisc_*`, `caliper_*`).
+            let ml = model.to_ascii_lowercase();
+            if ml.starts_with("rim_") || ml.starts_with("tyre_") || ml.starts_with("brakedisc_") || ml.starts_with("drumbrake_") || ml.starts_with("caliper_") {
+                continue;
+            }
+            let has_zone = slot == 0
+                || st.zones.iter().any(|z| !matches!(*z, 0 | 63 | 255) && self.zones.zones.contains_key(&(slot as u8, *z)));
+            if has_zone {
+                let mut c = st.clone();
+                c.model = model.clone();
+                out.push(c);
+            }
+        }
+        if out.is_empty() {
+            out.push(st);
+        }
+        out
+    }
+
+    /// Apply a vehicle configuration's resolved `44cc9d8c` full-body wraps and
+    /// `86cdf3df` preset stickers onto the currently loaded vehicle zones.
+    pub fn apply_preset_livery(
+        &mut self,
+        game: &Path,
+        cache: &Path,
+        title: &str,
+        wraps: &[sixng_core::vehstickers::WrapSpec],
+        preset: &[crate::vehicle_db::PresetSticker],
+    ) {
+        if wraps.is_empty() && preset.is_empty() {
             if !self.livery.stickers.is_empty() {
                 self.livery.stickers.clear();
                 self.ed.selected = None;
@@ -687,6 +745,29 @@ impl State {
                 self.changed();
             }
             return;
+        }
+        let wrap_dir = cache.join("wraps");
+        let mut placed = Vec::new();
+        let mut sorted_wraps: Vec<&sixng_core::vehstickers::WrapSpec> = wraps.iter().collect();
+        sorted_wraps.sort_by_key(|w| w.layer);
+        for w in sorted_wraps {
+            if w.zones.is_empty() {
+                continue;
+            }
+            let Ok((png, _)) = sixng_core::vehstickers::wrap_png(game, w, &wrap_dir) else { continue };
+            let mut st = Sticker::new(Picture::File(png));
+            st.name = w
+                .name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| if title.is_empty() { format!("wrap {}", w.wrap) } else { format!("{title} wrap") });
+            st.zones = w.zones.iter().copied().filter(|&z| z != 63).collect();
+            st.uv_set = w.uv_set.min(3);
+            st.layer = w.layer.min(3);
+            st.glass_alpha = 0.0;
+            st.game_uv = Some(w.uv);
+            st.fresh = false;
+            placed.extend(self.place_wrap_sticker(st));
         }
         let mut base: Vec<Sticker> = preset
             .iter()
@@ -715,8 +796,6 @@ impl State {
             })
             .collect();
         base.sort_by_key(|s| s.layer);
-        base.truncate(MAX_STICKERS);
-        let mut placed = Vec::new();
         for st in base {
             let mut on = 0;
             for (slot, model) in self.zones.models.iter().enumerate() {
@@ -910,39 +989,66 @@ impl State {
             }
             let menu = ui.menu_button("Game livery", |ui| {
                 self.ed.start_brands(env, ui.ctx());
-                match self.ed.brands() {
-                    None => {
-                        ui.label("Reading the game's liveries (once, about a minute)…");
-                    }
-                    Some(Err(e)) => {
-                        ui.colored_label(egui::Color32::from_rgb(230, 90, 70), e);
-                    }
-                    Some(Ok(all)) => {
-                        let list = brands_of(&all, &self.vehicle);
-                        if list.is_empty() {
-                            ui.label("The game has no livery for this vehicle.");
+                let wraps = env.wraps;
+                let brands_state = self.ed.brands();
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    if !wraps.is_empty() {
+                        ui.label(egui::RichText::new(format!("Full-body wraps ({})", wraps.len())).strong().small());
+                        for (wi, w) in wraps.iter().enumerate() {
+                            let label = match &w.name {
+                                Some(n) if !n.is_empty() => format!("★ {n}"),
+                                _ => format!("Wrap #{}", wi + 1),
+                            };
+                            let tip = if w.diffuse.is_some() {
+                                "Full-colour vehicle wrap"
+                            } else {
+                                "Palette-masked vehicle wrap"
+                            };
+                            if ui.button(&label).on_hover_text(tip).clicked() {
+                                self.put_on_wrap(Path::new(env.game), env.cache, w, &label);
+                                ui.close();
+                            }
                         }
-                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                            for b in list {
-                                let v = variants(b);
-                                ui.horizontal_wrapped(|ui| {
-                                    let name = b["name"].as_str().or(b["brand"].as_str()).unwrap_or("?");
-                                    if ui.button(name).on_hover_text(if v > 1 { "Put on its first variant" } else { "Put on this livery" }).clicked() {
-                                        self.put_on_brand(b, 0);
-                                        ui.close();
-                                    }
-                                    // the game fits one option of a slot with several, at random
-                                    for k in 1..v {
-                                        if ui.small_button(format!("{}", k + 1)).on_hover_text(format!("Variant {} of {v}: the game picks one of a slot's options at random", k + 1)).clicked() {
-                                            self.put_on_brand(b, k);
+                        ui.separator();
+                    }
+                    match brands_state {
+                        None => {
+                            ui.label("Reading the game's sticker brands (once, about a minute)…");
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(egui::Color32::from_rgb(230, 90, 70), e);
+                        }
+                        Some(Ok(all)) => {
+                            // Hide empty/null-texture stickerPack-only brands that place zero decals.
+                            let list: Vec<&serde_json::Value> = brands_of(&all, &self.vehicle)
+                                .iter()
+                                .filter(|b| !brand_stickers(b, 0).is_empty())
+                                .collect();
+                            if list.is_empty() && wraps.is_empty() {
+                                ui.label("The game has no livery for this vehicle.");
+                            } else if !list.is_empty() {
+                                ui.label(egui::RichText::new(format!("Sticker brands ({})", list.len())).strong().small());
+                                for b in list {
+                                    let v = variants(b);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let name = b["name"].as_str().or(b["brand"].as_str()).unwrap_or("?");
+                                        if ui.button(name).on_hover_text(if v > 1 { "Put on its first variant" } else { "Put on this livery" }).clicked() {
+                                            self.put_on_brand(b, 0);
                                             ui.close();
                                         }
-                                    }
-                                });
+                                        // the game fits one option of a slot with several, at random
+                                        for k in 1..v {
+                                            if ui.small_button(format!("{}", k + 1)).on_hover_text(format!("Variant {} of {v}: the game picks one of a slot's options at random", k + 1)).clicked() {
+                                                self.put_on_brand(b, k);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
                             }
-                        });
+                        }
                     }
-                }
+                });
             });
             menu.response.on_hover_text("Put on one of the game's own liveries of this vehicle (its brands): their stickers replace the placed ones, where the game's layouts put them");
         });
