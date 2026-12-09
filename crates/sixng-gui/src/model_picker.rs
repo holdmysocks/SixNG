@@ -756,18 +756,21 @@ impl ModelPicker {
             return None;
         }
         ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("search names / ids")
-                    .desired_width(ui.available_width() - 28.0),
-            );
-            if r.changed() {
-                self.dirty = true;
-            }
-            if ui.small_button("✖").on_hover_text("clear").clicked() {
-                self.search.clear();
-                self.dirty = true;
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("clear").clicked() {
+                    self.search.clear();
+                    self.dirty = true;
+                }
+                let w = ui.available_width().max(60.0);
+                let h = ui.spacing().interact_size.y;
+                let r = ui.add_sized(
+                    [w, h],
+                    egui::TextEdit::singleline(&mut self.search).hint_text("search names / ids"),
+                );
+                if r.changed() {
+                    self.dirty = true;
+                }
+            });
         });
         ui.horizontal_wrapped(|ui| {
             for (c, label) in CATS {
@@ -784,7 +787,7 @@ impl ModelPicker {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .checkbox(&mut self.favs_only, "★ favourites only")
                 .changed()
@@ -818,7 +821,7 @@ impl ModelPicker {
                 .show(ui, |ui| {
                     for id in self.recents.clone().iter().take(10) {
                         if ui
-                            .selectable_label(current == Some(id.as_str()), self.name_of(id))
+                            .add(egui::Button::selectable(current == Some(id.as_str()), self.name_of(id)).truncate())
                             .on_hover_text(id)
                             .clicked()
                         {
@@ -879,13 +882,15 @@ impl ModelPicker {
                     }
                     let sel = current == Some(it.id.as_str()) || self.cursor == Some(r);
                     let tag = if it.rtype == "ft" { "frag" } else { "draw" };
-                    let resp = ui.selectable_label(sel, self.shown(it)).on_hover_text(format!(
-                        "{}\n{}\n{} · {:.1} MB",
-                        it.name,
-                        it.id,
-                        tag,
-                        it.bytes as f64 / 1e6
-                    ));
+                    let resp = ui
+                        .add(egui::Button::selectable(sel, self.shown(it)).truncate())
+                        .on_hover_text(format!(
+                            "{}\n{}\n{} · {:.1} MB",
+                            it.name,
+                            it.id,
+                            tag,
+                            it.bytes as f64 / 1e6
+                        ));
                     if resp.clicked() {
                         self.cursor = Some(r);
                         open = Some(it.id.clone());
