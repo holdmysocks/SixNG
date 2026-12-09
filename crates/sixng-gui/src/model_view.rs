@@ -1720,6 +1720,9 @@ pub struct ModelView {
     pub export_hair_abc: bool,
     /// Set when the user clicks Export in the Model Viewer toolbar; drained into `App.jobs`.
     pub export_request: Option<(String, Vec<String>)>,
+    /// Cached pretty-printed `model.json` preview for the currently loaded model
+    /// (`(loaded_source, formatted_json)`), populated lazily when `"model.json"` is expanded.
+    model_json_cache: std::cell::RefCell<Option<(String, String)>>,
     pub size: [u32; 2],
     last_shot: Option<String>,
     /// Frames summed for an averaged screenshot (count, linear sums).
@@ -2074,6 +2077,7 @@ pub(crate) fn ped_users_links_ui(
         .max_height(max_height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for u in &peds[..shown] {
                 let label = ped_user_label(u);
                 let tip = if u.named {
@@ -2928,6 +2932,7 @@ impl ModelView {
             export_cloth: false,
             export_hair_abc: false,
             export_request: None,
+            model_json_cache: std::cell::RefCell::new(None),
             size: [0, 0],
             last_shot: None,
             shot_acc: (0, Vec::new()),
@@ -5547,7 +5552,11 @@ impl ModelView {
         egui::Grid::new("look_grid").num_columns(2).show(ui, |ui| {
             ui.label("Outfit");
             let text = |k: usize| format!("{}: {}", k + 1, look.labels.get(k).map(String::as_str).unwrap_or("?"));
-            egui::ComboBox::from_id_salt("look_outfit").selected_text(text(look.current)).width(240.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("look_outfit")
+                .selected_text(text(look.current))
+                .width((ui.available_width() - 60.0).clamp(120.0, 260.0))
+                .truncate()
+                .show_ui(ui, |ui| {
                 for k in 0..look.labels.len() {
                     let label = if k == 0 { format!("{}  (default)", text(k)) } else { text(k) };
                     if ui.selectable_label(k == look.current, label).clicked() && k != look.current {
@@ -5932,6 +5941,7 @@ impl ModelView {
                     egui::ComboBox::from_id_salt(("part", *g))
                         .selected_text(text)
                         .width(240.0)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             let mut set = |keep: Option<u64>| {
                                 sel.retain(|x| !opts.iter().any(|o| o.off == *x));
@@ -5995,6 +6005,7 @@ impl ModelView {
                 egui::ComboBox::from_id_salt("weapon_build_preset")
                     .selected_text(active.map(build_label).unwrap_or_else(|| "custom".into()))
                     .width(240.0)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for b in builds {
                             let on = active.is_some_and(|a| a["preset"] == b["preset"]);
@@ -6034,7 +6045,11 @@ impl ModelView {
                         Some(p) => f["options"].as_array().into_iter().flatten().find(|o| o["preset"] == p.as_str()).map(name_of).unwrap_or_else(|| p.clone()),
                         None => "default".to_string(),
                     };
-                    egui::ComboBox::from_id_salt(("finish", slot.as_str())).selected_text(text).width(240.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("finish", slot.as_str()))
+                        .selected_text(text)
+                        .width(240.0)
+                        .truncate()
+                        .show_ui(ui, |ui| {
                         if ui.selectable_label(cur.is_none(), "default").clicked() && cur.is_some() {
                             cur = None;
                             finish_changed = true;
@@ -6361,6 +6376,7 @@ impl ModelView {
                     }
                 }
                 self.loaded = Some(l);
+                *self.model_json_cache.borrow_mut() = None;
                 self.frames_since_load = 0;
                 // the new meshes carry the colours of their files
                 self.part_look_done = None;
@@ -6371,6 +6387,7 @@ impl ModelView {
                 // do not keep showing the previous model under the new name
                 self.gpu = None;
                 self.loaded = None;
+                *self.model_json_cache.borrow_mut() = None;
                 self.status = format!("error: {e}");
             }
         }
@@ -6491,6 +6508,7 @@ impl ModelView {
             egui::ComboBox::from_label(format!("config ({})", v.configs.len()))
                 .selected_text(self.veh_cfg.map(label).unwrap_or_else(|| "custom".into()))
                 .width(220.0)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for i in 0..v.configs.len() {
                         ui.horizontal(|ui| {
@@ -8325,6 +8343,7 @@ impl ModelView {
         }
         ui.separator();
 
+        let panel_max = side_panel_max_width(ui.available_width());
         if self.show_picker {
             // the game's display names for the list, once the vehicle data is read
             if !self.picker.has_friendly() {
@@ -8343,8 +8362,11 @@ impl ModelView {
             egui::Panel::left("model_picker")
                 .resizable(true)
                 .default_size(300.0)
-                .size_range(220.0..=560.0)
+                .size_range(200.0..=panel_max)
                 .show(ui, |ui| {
+                    let w = ui.available_width();
+                    ui.set_min_width(w);
+                    ui.set_max_width(w);
                     want = self.picker.ui(ui, ws, idx, current.as_deref());
                 });
             if let Some(id) = want {
@@ -8354,8 +8376,18 @@ impl ModelView {
         egui::Panel::right("model_side")
             .resizable(true)
             .default_size(330.0)
+            .size_range(200.0..=panel_max)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.side_ui(ui, rs));
+                let w = ui.available_width();
+                ui.set_min_width(w);
+                ui.set_max_width(w);
+                egui::ScrollArea::both()
+                    .id_salt("model_side_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(w);
+                        self.side_ui(ui, rs);
+                    });
             });
 
         // viewport
@@ -9922,14 +9954,14 @@ impl ModelView {
             });
         }
         ui.collapsing("model.json", |ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(serde_json::to_string_pretty(&l.info).unwrap_or_default())
-                        .monospace()
-                        .small(),
-                )
-                .extend(),
-            );
+            let mut cache = self.model_json_cache.borrow_mut();
+            let need_rebuild = cache.as_ref().is_none_or(|(k, _)| k != &l.source);
+            if need_rebuild {
+                *cache = Some((l.source.clone(), format_model_json_preview(&l.info)));
+            }
+            if let Some((_, pretty)) = cache.as_ref() {
+                model_json_viewer_ui(ui, pretty);
+            }
         });
     }
 }
@@ -10085,7 +10117,7 @@ pub(crate) fn standalone_variant_stepper_ui(
         None => format!("Default ({n} outfit variation{})", if n == 1 { "" } else { "s" }),
         Some(i) => format!("#{}/{n} · {}", i + 1, vset.variants[i].label),
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Variation");
         if ui
             .small_button("<")
@@ -10095,9 +10127,11 @@ pub(crate) fn standalone_variant_stepper_ui(
             let prev = if cur_slot == 0 { total_slots - 1 } else { cur_slot - 1 };
             changed = Some(prev.checked_sub(1));
         }
+        let combo_w = (ui.available_width() - 56.0).clamp(110.0, 220.0);
         egui::ComboBox::from_id_salt(("mv_standalone_variant", drawable_name))
-            .width(205.0)
-            .selected_text(selected_text)
+            .width(combo_w)
+            .truncate()
+            .selected_text(&selected_text)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(current.is_none(), "Default (standalone drawable)").clicked() && current.is_some() {
                     changed = Some(None);
@@ -10108,7 +10142,9 @@ pub(crate) fn standalone_variant_stepper_ui(
                         changed = Some(Some(i));
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text(&selected_text);
         if ui
             .small_button(">")
             .on_hover_text("Next ped/outfit variation")
@@ -10128,14 +10164,56 @@ pub(crate) fn standalone_variant_stepper_ui(
     });
     if let Some(i) = current {
         let v = &vset.variants[i];
-        ui.weak(format!("Active: {}", v.summary));
+        ui.add(egui::Label::new(egui::RichText::new(format!("Active: {}", v.summary)).weak()).wrap());
     } else if vset.total_resources > vset.scanned_resources {
-        ui.weak(format!(
-            "Showing {n} unique variations from top {} of {} wardrobes.",
-            vset.scanned_resources, vset.total_resources
-        ));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Showing {n} unique variations from top {} of {} wardrobes.",
+                    vset.scanned_resources, vset.total_resources
+                ))
+                .weak(),
+            )
+            .wrap(),
+        );
     }
     changed
+}
+
+/// Maximum width for either resizable Model Viewer side panel (`model_picker`
+/// or `model_side`) so long content or user drags can never starve the 3D viewport.
+pub(crate) fn side_panel_max_width(avail_w: f32) -> f32 {
+    (avail_w * 0.45).clamp(240.0, 560.0)
+}
+
+/// Format `model.json` once for the collapsible preview, capping ultra-large
+/// metadata payloads so egui layout stays responsive.
+pub(crate) fn format_model_json_preview(info: &serde_json::Value) -> String {
+    const MAX_BYTES: usize = 256 * 1024;
+    let mut s = serde_json::to_string_pretty(info).unwrap_or_default();
+    if s.len() > MAX_BYTES {
+        let mut end = MAX_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str("\n… (truncated; open model.json on disk for full output)");
+    }
+    s
+}
+
+/// Bounded 2D scrollable container for `model.json` inside `model_side` so
+/// long single-line JSON entries scroll horizontally without blowing up the panel.
+pub(crate) fn model_json_viewer_ui(ui: &mut egui::Ui, pretty_json: &str) {
+    egui::ScrollArea::both()
+        .id_salt("mv_model_json_scroll")
+        .max_height(320.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(pretty_json).monospace().small()).extend(),
+            );
+        });
 }
 
 pub(crate) fn load_query(
@@ -18717,5 +18795,223 @@ mod vehicle_lamp_tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn side_panels_preserve_resized_widths_and_bound_model_json_and_long_variations() {
+        use eframe::egui;
+
+        assert_eq!(super::side_panel_max_width(1280.0), 560.0);
+        assert_eq!(super::side_panel_max_width(800.0), 360.0);
+        assert_eq!(super::side_panel_max_width(400.0), 240.0);
+
+        let huge_val = serde_json::json!({ "blob": "a".repeat(300 * 1024) });
+        let capped = super::format_model_json_preview(&huge_val);
+        assert!(capped.ends_with("truncated; open model.json on disk for full output)"));
+        assert!(capped.len() < 270 * 1024);
+
+        let long_json = super::format_model_json_preview(&serde_json::json!({
+            "looks": ["f".repeat(4096)],
+            "name": "very_long_model_entry_name_for_layout_stress_test"
+        }));
+        let long_label = format!("{} (outfits 1, 2, 3, 4) +99 peds", "character_long_name_".repeat(12));
+        let long_summary = format!("skin {} · preset {} · deco {}", "aaaa".repeat(16), "bbbb".repeat(16), "cccc".repeat(16));
+        let vset = sixng_core::pedlook::DrawableVariantSet {
+            variants: vec![sixng_core::pedlook::DrawableVariant {
+                part: sixng_core::pedlook::LookPart {
+                    slot: "top".into(),
+                    drawable: "shirt_test_full".into(),
+                    item: "1".into(),
+                    strands: false,
+                    guid: None,
+                    tint: None,
+                    colour: None,
+                    colour_tag: None,
+                    hair_preset: None,
+                    hair_colour_set: None,
+                    material_map_preset: None,
+                    layer_set: None,
+                    preset_colours: vec![],
+                    preset: None,
+                    tex_remap: vec![],
+                    skins: vec![],
+                    decorations: vec![],
+                    skin_tone: None,
+                    skin_overlays: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    found_by: "test",
+                    category: None,
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    hair_state: None,
+                    skin_from: None,
+                    state_guids: vec![],
+                },
+                users: vec![],
+                summary: long_summary,
+                label: long_label,
+            }],
+            scanned_resources: 1,
+            total_resources: 1,
+        };
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut search = String::new();
+        let mut f1 = false;
+        let mut f2 = false;
+        let mut f3 = false;
+
+        let run_frame = |ctx: &egui::Context,
+                         search: &mut String,
+                         f1: &mut bool,
+                         f2: &mut bool,
+                         f3: &mut bool|
+         -> (f32, f32, f32) {
+            let mut left_w = 0.0;
+            let mut right_w = 0.0;
+            let mut vp_w = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let panel_max = super::side_panel_max_width(ui.available_width());
+                    let lr = egui::Panel::left("test_model_picker")
+                        .resizable(true)
+                        .default_size(300.0)
+                        .size_range(200.0..=panel_max)
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.set_min_width(w);
+                            ui.set_max_width(w);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let _ = ui.small_button("✖");
+                                    let sw = ui.available_width().max(60.0);
+                                    let sh = ui.spacing().interact_size.y;
+                                    let _ = ui.add_sized(
+                                        [sw, sh],
+                                        egui::TextEdit::singleline(search).hint_text("search names / ids"),
+                                    );
+                                });
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(f1, "★ favourites only");
+                                ui.checkbox(f2, "raw names");
+                                ui.checkbox(f3, "hide LOD copies");
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt("test_picker_list")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let _ = ui.add(egui::Button::new("☆").small().frame(false));
+                                        let _ = ui.add(
+                                            egui::Button::selectable(
+                                                false,
+                                                "very_long_model_name_".repeat(10),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                });
+                        });
+                    left_w = lr.response.rect.width();
+
+                    let rr = egui::Panel::right("test_model_side")
+                        .resizable(true)
+                        .default_size(330.0)
+                        .size_range(200.0..=panel_max)
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.set_min_width(w);
+                            ui.set_max_width(w);
+                            egui::ScrollArea::both()
+                                .id_salt("test_model_side_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_max_width(w);
+                                    let _ = super::standalone_variant_stepper_ui(
+                                        ui,
+                                        "shirt_test_full",
+                                        &vset,
+                                        Some(0),
+                                    );
+                                    super::model_json_viewer_ui(ui, &long_json);
+                                });
+                        });
+                    right_w = rr.response.rect.width();
+                    vp_w = ui.available_width();
+                });
+            });
+            out.textures_delta.clear();
+            (left_w, right_w, vp_w)
+        };
+
+        // 1. Initial layout: both panels stay rock-steady across 10 frames; 4096-char model.json & long variation do NOT collapse viewport.
+        for frame in 0..10 {
+            let last = run_frame(&ctx, &mut search, &mut f1, &mut f2, &mut f3);
+            assert!(
+                (last.0 - 300.0).abs() <= 0.5,
+                "left drifted on default frame {frame}: {}",
+                last.0
+            );
+            assert!(
+                (last.1 - 330.0).abs() <= 0.5,
+                "right drifted on default frame {frame}: {}",
+                last.1
+            );
+            assert!(last.2 > 550.0, "viewport squeezed on frame {frame}: {}", last.2);
+        }
+
+        // 2. Simulating wider dragged panel widths: must persist cleanly across 10 frames (no creep or snap-back).
+        let set_panel_width = |ctx: &egui::Context, id_str: &str, left_side: bool, width: f32| {
+            let id = egui::Id::new(id_str);
+            let rect = if left_side {
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))
+            } else {
+                egui::Rect::from_min_size(egui::pos2(1280.0 - width, 0.0), egui::vec2(width, 800.0))
+            };
+            ctx.data_mut(|d| {
+                d.insert_persisted(id, egui::containers::panel::PanelState { outer_rect: rect });
+            });
+        };
+        set_panel_width(&ctx, "test_model_picker", true, 420.0);
+        set_panel_width(&ctx, "test_model_side", false, 450.0);
+        for frame in 0..10 {
+            let last = run_frame(&ctx, &mut search, &mut f1, &mut f2, &mut f3);
+            assert!(
+                (last.0 - 420.0).abs() <= 0.5,
+                "left panel crept/snapped from 420 on frame {frame}: {}",
+                last.0
+            );
+            assert!(
+                (last.1 - 450.0).abs() <= 0.5,
+                "right panel snapped from 450 on frame {frame}: {}",
+                last.1
+            );
+            assert!(last.2 > 350.0, "viewport too narrow after resize on frame {frame}: {}", last.2);
+        }
+
+        // 3. Simulating narrower dragged panel widths even with long variation & 4096-char model.json open.
+        set_panel_width(&ctx, "test_model_picker", true, 230.0);
+        set_panel_width(&ctx, "test_model_side", false, 240.0);
+        for frame in 0..10 {
+            let last = run_frame(&ctx, &mut search, &mut f1, &mut f2, &mut f3);
+            assert!(
+                (last.0 - 230.0).abs() <= 0.5,
+                "left panel resisted narrowing to 230 on frame {frame}: {}",
+                last.0
+            );
+            assert!(
+                (last.1 - 240.0).abs() <= 0.5,
+                "right panel resisted narrowing to 240 on frame {frame}: {}",
+                last.1
+            );
+        }
     }
 }
