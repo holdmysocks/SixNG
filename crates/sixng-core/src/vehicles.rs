@@ -34,7 +34,7 @@ const OWNER: u32 = 0xfb1f_80ff;
 /// `handlingId` (case-sensitive joaat).
 const HANDLING_ID: u32 = 0xec41_bd9c;
 /// Layout version of vehicles.json; the model viewer rebuilds older files.
-pub const FORMAT: u32 = 22;
+pub const FORMAT: u32 = 23;
 /// Standout / named custom vehicle preset record (`3aa9295b`): maps
 /// `76e54c66` (matching `51019114.73b59518`) to its localized `vehicleName`
 /// text-table label hash (`9ca0fea6`).
@@ -469,18 +469,57 @@ fn resolve_preset_display_name(
         .cloned()
 }
 
+/// Identify the single owning vehicle hash of a pack resource when all of its
+/// `0caef606` mod parts unambiguously belong to one vehicle:
+/// - a pack with exactly one `MODEL_INFO` record uses its `handlingId` (falling
+///   back to `gameName`), matching `mods_of`;
+/// - a pack with no `MODEL_INFO` record whose `CONFIG`/`VARIATION` records all
+///   reference the same non-zero `OWNER` hash uses that owner.
+/// Multi-model or multi-owner tables return `None`.
+fn single_pack_owner(infos: &[Value], cfgs: &[Value], vars: &[Value]) -> Option<u32> {
+    if infos.len() == 1 {
+        let mi = &infos[0];
+        return get(mi, HANDLING_ID)
+            .and_then(|x| x.as_u64())
+            .filter(|&h| h != 0)
+            .or_else(|| get(mi, GAME_NAME).and_then(|x| x.as_u64()))
+            .filter(|&h| h != 0)
+            .map(|h| h as u32);
+    }
+    if !infos.is_empty() {
+        return None;
+    }
+    let mut owner: Option<u32> = None;
+    for rec in cfgs.iter().chain(vars.iter()) {
+        let h = get(rec, OWNER).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        if h == 0 {
+            continue;
+        }
+        match owner {
+            None => owner = Some(h),
+            Some(prev) if prev == h => {}
+            Some(_) => return None,
+        }
+    }
+    owner
+}
+
 /// Write `<out>/vehicles/vehicles.json`. `names`: joaat -> model name.
 pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, out: &std::path::Path) -> Result<Value> {
-    // The resource(s) with model-info records or standout preset name tables.
+    // The resource(s) with model-info records, standout preset name tables, or
+    // single-owner vehicle mod/wrap packs.
     type Switches = (Vec<Value>, HashMap<u32, Vec<u32>>);
-    let found: Vec<(String, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Switches, FitSource, Vec<(u32, u32)>)> = metas
+    type OwnParts = Option<(u32, Vec<u32>)>;
+    let found: Vec<(String, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Switches, FitSource, Vec<(u32, u32)>, OwnParts)> = metas
         .par_iter()
         .filter_map(|e| {
             let r = Resource::load_sys(&a.path, e).ok()?;
             let m = Meta::parse(&r)?;
             let has_model = m.structs.contains_key(&MODEL_INFO);
             let has_standout = m.structs.contains_key(&STANDOUT_NAME);
-            if !has_model && !has_standout {
+            let has_own_mods = m.structs.contains_key(&MOD)
+                && (m.structs.contains_key(&CONFIG) || m.structs.contains_key(&VARIATION));
+            if !has_model && !has_standout && !has_own_mods {
                 return None;
             }
             let dump = |h: u32| m.objects(h).iter().filter_map(|&o| m.object(h, o, 0)).collect::<Vec<_>>();
@@ -496,18 +535,35 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
             } else {
                 Vec::new()
             };
-            if !has_model {
-                return Some((e.id.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Default::default(), Default::default(), standouts));
+            if !has_model && !has_own_mods {
+                return Some((e.id.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Default::default(), Default::default(), standouts, None));
             }
             // mod parts carry no owner: taken only from a vehicle's own pack
-            // (one model info), where they are that vehicle's
-            let infos = dump(MODEL_INFO);
+            // (one model info, or a single-owner wrap/mod pack with no model info)
+            let infos = if has_model { dump(MODEL_INFO) } else { Vec::new() };
+            let cfgs = dump(CONFIG);
+            let vars = dump(VARIATION);
             let single = infos.len() == 1;
-            let mods = if single { mod_parts(&dump(MOD), &dump(MOD_ELEMENT)) } else { Vec::new() };
+            let owner = single_pack_owner(&infos, &cfgs, &vars);
+            let mod_objs = if single || owner.is_some() { dump(MOD) } else { Vec::new() };
+            let own_parts: OwnParts = owner.and_then(|oh| {
+                let ps: Vec<u32> = mod_objs
+                    .iter()
+                    .filter_map(|p| get(p, NAME).and_then(|x| x.as_u64()).filter(|&h| h != 0).map(|h| h as u32))
+                    .collect();
+                (!ps.is_empty()).then_some((oh, ps))
+            });
+            if !has_model {
+                if standouts.is_empty() && own_parts.is_none() {
+                    return None;
+                }
+                return Some((e.id.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Default::default(), Default::default(), standouts, own_parts));
+            }
+            let mods = if single { mod_parts(&mod_objs, &dump(MOD_ELEMENT)) } else { Vec::new() };
             // the chassis part's switches and the keys the pack's own parts set
-            let switches = if single { (switches_json(&dump(SWITCH), &dump(MOD_ELEMENT), &dump(MOD)), part_keys(&dump(MOD), &key_mods(&dump(KEY_MOD)))) } else { Default::default() };
-            let fit = if single { fit_source(&dump(MOD), &dump(WHEEL_FIT)) } else { Default::default() };
-            Some((e.id.clone(), infos, dump(CONFIG), dump(VARIATION), mods, switches, fit, standouts))
+            let switches = if single { (switches_json(&dump(SWITCH), &dump(MOD_ELEMENT), &mod_objs), part_keys(&mod_objs, &key_mods(&dump(KEY_MOD)))) } else { Default::default() };
+            let fit = if single { fit_source(&mod_objs, &dump(WHEEL_FIT)) } else { Default::default() };
+            Some((e.id.clone(), infos, cfgs, vars, mods, switches, fit, standouts, own_parts))
         })
         .collect();
     let name = |h: u32| names.get(&h).cloned();
@@ -521,6 +577,7 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
         .unwrap_or_default();
     let mut parts_of: HashMap<u32, std::collections::BTreeSet<u32>> = HashMap::new();
     let mut var_parts_of: HashMap<u32, std::collections::BTreeSet<u32>> = HashMap::new();
+    let mut own_parts_of: HashMap<u32, std::collections::BTreeSet<u32>> = HashMap::new();
     let mut models: BTreeMap<u32, Value> = BTreeMap::new();
     let mut sources = Vec::new();
     let (mut n_cfg, mut n_pal, mut n_rim, mut n_named_cfg, mut n_sticker_cfg, mut n_wrap_cfg) = (0, 0, 0, 0, 0, 0);
@@ -537,9 +594,12 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
     let mut mods_of: Vec<(u32, Vec<Value>)> = Vec::new();
     let mut switches_of: Vec<(u32, Switches)> = Vec::new();
     let mut fits_of: Vec<(u32, FitSource)> = Vec::new();
-    for (id, infos, cfgs, vars, mods, switches, fit, standouts) in found {
+    for (id, infos, cfgs, vars, mods, switches, fit, standouts, own_parts) in found {
         for (k, v) in standouts {
             standout_names.entry(k).or_insert(v);
+        }
+        if let Some((oh, ps)) = own_parts {
+            own_parts_of.entry(oh).or_default().extend(ps);
         }
         if infos.is_empty() && cfgs.is_empty() && vars.is_empty() {
             continue;
@@ -929,7 +989,8 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
         }
         // Build the vehicle-level full-body wrap catalog (from configurations'
         // wraps, labelled by preset display_name when known, plus any wraps on
-        // the vehicle's variation part_groups).
+        // the vehicle's variation part_groups and modshop-only parts in its own
+        // single-owner pack).
         let mut veh_wraps: Vec<Value> = Vec::new();
         let mut seen_w: std::collections::HashSet<String> = std::collections::HashSet::new();
         for cfg in m["configurations"].as_array().into_iter().flatten() {
@@ -951,7 +1012,12 @@ pub fn export(a: &ArchiveInfo, metas: &[&Entry], names: &HashMap<u32, String>, o
                 veh_wraps.push(w);
             }
         }
-        for p in var_parts_of.get(h).into_iter().flatten() {
+        for p in var_parts_of
+            .get(h)
+            .into_iter()
+            .flatten()
+            .chain(own_parts_of.get(h).into_iter().flatten())
+        {
             if let Some(wrs) = part_wraps.get(p) {
                 for w in wrs {
                     let key = w["data"].as_str().unwrap_or("").to_string();
@@ -1121,5 +1187,24 @@ mod merge_tests {
         assert_eq!(resolve_preset_display_name(0, &standout, &text), None);
         // Case-sensitive joaat check for 3aa9295b.vehicleName.
         assert_eq!(crate::names::joaat_exact("vehicleName"), STANDOUT_VEHICLE_NAME);
+    }
+
+    #[test]
+    fn single_pack_owner_identifies_single_model_and_single_owner_packs() {
+        let fnm = meta7a::field_name;
+        let mi_both = json!({ fnm(HANDLING_ID): 0x1111_2222u32, fnm(GAME_NAME): 0x3333_4444u32 });
+        let mi_game = json!({ fnm(HANDLING_ID): 0u32, fnm(GAME_NAME): 0x3333_4444u32 });
+        assert_eq!(single_pack_owner(&[mi_both.clone()], &[], &[]), Some(0x1111_2222));
+        assert_eq!(single_pack_owner(&[mi_game], &[], &[]), Some(0x3333_4444));
+        // Multi-model pack -> None.
+        assert_eq!(single_pack_owner(&[mi_both.clone(), mi_both], &[], &[]), None);
+        // 0-model pack whose configs/variations share one owner -> Some(owner).
+        let c1 = json!({ fnm(OWNER): 0xaaaa_bbbbu32 });
+        let v1 = json!({ fnm(OWNER): 0xaaaa_bbbbu32 });
+        let v2 = json!({ fnm(OWNER): 0xcccc_ddddu32 });
+        assert_eq!(single_pack_owner(&[], &[c1.clone()], &[v1]), Some(0xaaaa_bbbb));
+        // Multi-owner 0-model pack -> None.
+        assert_eq!(single_pack_owner(&[], &[c1], &[v2]), None);
+        assert_eq!(single_pack_owner(&[], &[], &[]), None);
     }
 }
