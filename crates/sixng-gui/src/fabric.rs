@@ -205,6 +205,9 @@ pub fn bake(
                 v.uv0[0] = sixng_core::fabric::unfold_udim2_u(v.uv0[0], base);
             }
         }
+        if !m.images[image].key.contains("#udim2") {
+            m.images[image].key.push_str("#udim2");
+        }
     }
     m.images[image].mips = glb::mip_chain(b.w, b.h, b.px);
     if let Some((nw, nh, nrm_px)) = final_nrm {

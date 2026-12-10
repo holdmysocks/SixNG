@@ -1246,7 +1246,9 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                 tris
             });
         }
-        let udim_unfold = raw_maps.values().any(|t| peddeco::has_negative_u_udim(t));
+        let fabric_udim2 = base_key.contains("#udim2");
+        let udim_unfold = !fabric_udim2 && raw_maps.values().any(|t| peddeco::has_negative_u_udim(t));
+        let bake_space = if fabric_udim2 || udim_unfold { peddeco::Space::Tiled2X } else { peddeco::Space::Part };
         let (bw, bh) = if udim_unfold { (w * 2, h) } else { (w, h) };
         let mut part_maps: std::collections::HashMap<usize, peddeco::UvMap> = std::collections::HashMap::new();
         for (uv_set, mut tris) in raw_maps {
@@ -1337,7 +1339,7 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
             &per_uv,
             &decal,
             None,
-            peddeco::Space::Part,
+            bake_space,
         );
         m.images[ii].mips = glb::mip_chain(buf.w, buf.h, buf.rgba);
         m.images[ii].key += &tag;

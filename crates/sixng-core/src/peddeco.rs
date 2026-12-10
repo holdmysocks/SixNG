@@ -145,7 +145,7 @@ pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4
 
 const VERSION: u32 = 9;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 19;
+pub const BAKE_RULE: u32 = 20;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -455,6 +455,10 @@ pub enum Space {
     /// width (the legs, for a record on their projection mesh): placed at
     /// `(u, v)`.
     SecondSet,
+    /// A 2-tile horizontal UDIM garment canvas (`2W x H`) already unfolded by
+    /// fabric baking (or `udim_unfold`): each `W x H` half represents wrapped
+    /// `[0, 1]` UV0, so `record_uv == 0` decals place at `((2u) mod 1, v)`.
+    Tiled2X,
 }
 
 impl Space {
@@ -462,6 +466,7 @@ impl Space {
         match self {
             Space::Part | Space::SecondSet => (u, v),
             Space::BodyUpper => (2.0 * u, v),
+            Space::Tiled2X => ((2.0 * u).rem_euclid(1.0), v),
         }
     }
 }
@@ -1626,8 +1631,9 @@ pub fn bake_pbr_mapped(
         let skip_uv = l.flags & SKIP_UV_TRANSFORM != 0;
         let blend = l.blend();
         // a whole sheet (no transform) is drawn in the part's own layout:
-        // on the upper body that is its second UV set, both sides
-        let layer_space = if l.is_sheet() { Space::Part } else { space };
+        // on the upper body that is its second UV set, both sides (never
+        // override `Space::Tiled2X`, where both halves represent `[0, 1]` UV0).
+        let layer_space = if l.is_sheet() && space == Space::BodyUpper { Space::Part } else { space };
 
         // Evaluate layer UV + coverage at pixel `(x, y)` of any `(tw, th)` target,
         // mapping `cap` and `UvMap` from `(w, h)` when resolutions differ.
@@ -2798,5 +2804,42 @@ mod tests {
             "split-mapped forearm must win over later un-split waist tri, got {:?}",
             &out.rgba[o..o + 4]
         );
+    }
+
+    #[test]
+    fn tiled_2x_space_repeats_uv0_decals_across_both_unfolded_udim_halves() {
+        assert_eq!(Space::Tiled2X.place(0.125, 0.5), (0.25, 0.5));
+        assert_eq!(Space::Tiled2X.place(0.625, 0.5), (0.25, 0.5));
+        assert_eq!(Space::Tiled2X.place(0.375, 0.5), (0.75, 0.5));
+        assert_eq!(Space::Tiled2X.place(0.875, 0.5), (0.75, 0.5));
+
+        // 2x2 decal with red in its left half (u < 0.5) and transparent right half.
+        let mut d_rgba = vec![0u8; 2 * 2 * 4];
+        for y in 0..2 {
+            d_rgba[(y * 2) * 4..(y * 2) * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let decal = std::sync::Arc::new(Image { w: 2, h: 2, rgba: d_rgba, srgb: true });
+
+        // Both a whole-sheet (`is_sheet() == true`, identity uv+zone) and a transformed UV0 layer
+        // must paint identically onto BOTH halves of an unfolded 2W x H canvas (16 x 8).
+        for transformed in [false, true] {
+            let mut canvas = Image { w: 16, h: 8, rgba: vec![0, 0, 0, 255].repeat(16 * 8), srgb: true };
+            let mut l = layer();
+            if transformed {
+                l.uv = [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            } else {
+                assert!(l.is_sheet());
+            }
+            bake(&mut canvas, &[(&l, None)], &|_| Some(decal.clone()), None, Space::Tiled2X);
+            // Left half (x = 0..8) and right half (x = 8..16) must be byte-for-byte identical,
+            // with red painted in the left portion of each half and untouched black in the right portion.
+            for y in 0..8 {
+                let row = &canvas.rgba[y * 16 * 4..(y + 1) * 16 * 4];
+                assert_eq!(&row[0..8 * 4], &row[8 * 4..16 * 4], "transformed={transformed} y={y}");
+            }
+            assert!(canvas.rgba[0] > 200 && canvas.rgba[8 * 4] > 200, "expected red in both halves");
+            assert_eq!(canvas.rgba[7 * 4], 0, "expected right edge of left half untouched");
+            assert_eq!(canvas.rgba[15 * 4], 0, "expected right edge of right half untouched");
+        }
     }
 }

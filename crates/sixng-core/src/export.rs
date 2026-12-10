@@ -3865,6 +3865,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         .and_then(|n| o.part_presets.get(n).or_else(|| o.part_presets.get(&n.to_ascii_lowercase())))
         .copied()
         .or(cloth_fallback.preset);
+    let mut fabric_udim2: Vec<usize> = Vec::new();
     if let Some(preset) = part_preset.filter(|&p| p != 0 && o.png) {
         let (baked, tiled_uv1, udim2_unfolded) = bake_fabric(
             a,
@@ -3878,6 +3879,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             &|si| fabric_triangles(&lod_groups, si),
             &|si| stitch_triangles(&lod_groups, si),
         );
+        fabric_udim2.extend(udim2_unfolded.iter().map(|&(si, _)| si));
         // the colour is in the texture now: no per-vertex preset colour on top
         for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
             if p.material.is_some_and(|m| baked.contains(&m)) {
@@ -3972,7 +3974,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // garment prints (shirt logos, patches) bake on top of the garment's
     // fabric/tinted UV0 diffuse via its record UV set (typically TEXCOORD_1).
     if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
-        let udim_unfolded = bake_decorations(a, &mut shader_tex, &info.shaders, names, e.name.as_deref(), dir, o, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
+        let udim_unfolded = bake_decorations(a, &mut shader_tex, &info.shaders, names, e.name.as_deref(), dir, o, &fabric_udim2, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
         if !udim_unfolded.is_empty() {
             for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
                 if p.material.is_some_and(|m| udim_unfolded.contains(&m)) {
@@ -4813,7 +4815,7 @@ fn export_decorations_raw_textures<F>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], part: Option<&str>, dir: &Path, o: &ExportOptions, triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) -> Vec<usize> {
+fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], part: Option<&str>, dir: &Path, o: &ExportOptions, fabric_udim2: &[usize], triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) -> Vec<usize> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     let root = game_root(a);
@@ -4943,21 +4945,29 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
         let corners: Vec<([f32; 2], [f32; 2])> = tris.iter().flatten().copied().collect();
         // legs records on their projection mesh: bake into the layout of the
         // part's second set (their record set) at the same width
+        let is_fabric_udim2 = fabric_udim2.contains(&si);
         let space = if body && crate::peddeco::is_split_layout(&corners) {
             crate::peddeco::Space::BodyUpper
         } else if legs && !triangles(si, 1).is_empty() {
             crate::peddeco::Space::SecondSet
+        } else if is_fabric_udim2 {
+            crate::peddeco::Space::Tiled2X
         } else {
             crate::peddeco::Space::Part
         };
-        let second = space != crate::peddeco::Space::Part;
+        let second = matches!(space, crate::peddeco::Space::BodyUpper | crate::peddeco::Space::SecondSet);
         let mut garment_tris: HashMap<usize, Vec<[([f32; 2], [f32; 2]); 3]>> = HashMap::new();
         if !second && any_garment {
             for &set in garment_uv.iter().flatten() {
                 garment_tris.entry(set).or_insert_with(|| triangles(si, set));
             }
         }
-        let udim_unfold = !second && any_garment && garment_tris.values().any(|t| crate::peddeco::has_negative_u_udim(t));
+        let udim_unfold = !second && !is_fabric_udim2 && any_garment && garment_tris.values().any(|t| crate::peddeco::has_negative_u_udim(t));
+        let bake_space = if !second && (is_fabric_udim2 || udim_unfold) {
+            crate::peddeco::Space::Tiled2X
+        } else {
+            space
+        };
         let is_skin = shaders.get(si).is_some_and(|s| crate::skinspec::is_skin_shader(&s.name_hash));
         let is_eye = shaders.get(si).is_some_and(|s| crate::skinspec::is_eye_or_cap_shader(&s.name_hash));
         let suf = if second { "_uv1" } else if udim_unfold { "_udim2" } else { "" };
@@ -5021,6 +5031,8 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             "space": match space {
                 crate::peddeco::Space::Part if garment_uv.iter().any(|u| u.is_some()) => "part UV0 (garment print mapped from its record UV set, typically TEXCOORD_1)",
                 crate::peddeco::Space::Part => "part UV0",
+                crate::peddeco::Space::Tiled2X if garment_uv.iter().any(|u| u.is_some()) => "part UV0 (2-tile unfolded UDIM fabric canvas; record-UV prints mapped via mesh)",
+                crate::peddeco::Space::Tiled2X => "part UV0 (2-tile unfolded UDIM fabric canvas; UV0 decals tiled per half)",
                 crate::peddeco::Space::BodyUpper => "upper body space (2 u1, v1): the texture is laid out in TEXCOORD_1 (twice the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
                 crate::peddeco::Space::SecondSet => "part UV1: the texture is laid out in TEXCOORD_1 (the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
             },
@@ -5058,7 +5070,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                     crate::peddeco::Space::BodyUpper => bake_wide_target_dims(w, h, 2, bake_res),
                     crate::peddeco::Space::SecondSet => bake_target_dims(w, h, bake_res),
                     crate::peddeco::Space::Part if udim_unfold => bake_wide_target_dims(w, h, 2, bake_res),
-                    crate::peddeco::Space::Part => bake_target_dims(w, h, bake_res),
+                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X => bake_target_dims(w, h, bake_res),
                 };
                 let _high_res_guard = high_res_bake_guard(target_w, target_h);
                 let mut skin = crate::peddeco::Image { w, h, rgba: img.into_raw(), srgb: true };
@@ -5087,7 +5099,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                             skin = crate::peddeco::tile_image_2x_wide(&half);
                         }
                     }
-                    crate::peddeco::Space::Part => {
+                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X => {
                         if (target_w, target_h) != (skin.w, skin.h) {
                             skin.rgba = resize_rgba_bilinear(&skin.rgba, skin.w, skin.h, target_w, target_h);
                             skin.w = target_w;
@@ -5259,7 +5271,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                     &per_uv,
                     &decal,
                     tone,
-                    space,
+                    bake_space,
                 );
                 texture::save_png(&out, &skin.rgba, skin.w, skin.h)?;
                 if let Some(ov) = overlay.filter(|b| b.chunks_exact(4).any(|p| p[3] > 0)) {
