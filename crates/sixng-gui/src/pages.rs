@@ -125,6 +125,31 @@ fn count_rpf(dir: &str) -> usize {
     n
 }
 
+/// True when `dir` directly contains the expected top-level game install files
+/// (`levels.rpf` and `data/ttdb`).
+fn has_direct_game_layout(dir: &Path) -> bool {
+    dir.join("levels.rpf").is_file() && dir.join("data").join("ttdb").exists()
+}
+
+/// If `dir` does not directly contain `levels.rpf` + `data/ttdb`, check whether
+/// exactly one immediate child subfolder does (e.g. `<install>/game/`).
+pub(crate) fn detect_nested_game_root(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() || has_direct_game_layout(dir) {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut hits: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && has_direct_game_layout(p))
+        .collect();
+    if hits.len() == 1 {
+        hits.pop()
+    } else {
+        None
+    }
+}
+
 fn ago(secs: u64) -> String {
     let d = now().saturating_sub(secs);
     if d < 120 {
@@ -204,6 +229,53 @@ impl App {
         changed
     }
 
+    fn nested_game_folder_warning_ui(&mut self, ui: &mut egui::Ui, in_settings: bool) {
+        let trimmed = self.game.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(child) = detect_nested_game_root(Path::new(trimmed)) else {
+            return;
+        };
+        let child_name = child
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| child.display().to_string());
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgba_unmultiplied(120, 80, 20, 48))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 190, 95),
+                    format!(
+                        "⚠ This folder does not directly contain levels.rpf and data/ttdb — they are inside '{child_name}/'."
+                    ),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Pointing Game folder at the parent directory can break texture/archive discovery. If you already indexed with the parent folder, restart SixNG and clear `thumbs` and `gui_cache_v4` inside your work folder after switching.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if ui
+                    .button(format!("Use '{}' as Game folder", child.display()))
+                    .clicked()
+                {
+                    self.game = child.display().to_string();
+                    if in_settings {
+                        let st = self.settings();
+                        self.settings_msg = match save_settings(&st) {
+                            Ok(()) => "Updated Game folder and saved. Restart SixNG and clear `thumbs` / `gui_cache_v4` if already indexed.".into(),
+                            Err(e) => format!("Updated Game folder, but could not save settings: {e}"),
+                        };
+                        self.rebuild_views();
+                    } else {
+                        self.setup.msg = "Updated Game folder to the subfolder containing levels.rpf and data/ttdb.".into();
+                    }
+                }
+            });
+    }
+
     /// First-run wizard: folders, then what to prepare, then progress.
     pub(crate) fn setup_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -265,6 +337,7 @@ impl App {
                 "No .rpf archives in this folder (or one level down). Is it the game install?",
             );
         }
+        self.nested_game_folder_warning_ui(ui, false);
         ui.weak("The work folder needs room: about 1 GB for the indexes, 5–15 GB for world data and the map, more for exports.");
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -591,6 +664,7 @@ impl App {
                 self.game = g;
                 self.work = w;
             }
+            self.nested_game_folder_warning_ui(ui, true);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("💾 Save").clicked() {
@@ -1227,5 +1301,35 @@ impl App {
     /// The RPF9 archives (the ones `index` covers; texture stores are read directly).
     pub(crate) fn rpf_archives(&self) -> impl Iterator<Item = &sixng_core::game::ArchiveInfo> {
         self.archives.iter().filter(|a| a.container == "rpf9")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_nested_game_root_finds_single_child_install_without_false_positives() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("sixng-nested-game-test-{}-{stamp}", std::process::id()));
+        let child = root.join("game");
+        std::fs::create_dir_all(child.join("data").join("ttdb")).unwrap();
+        std::fs::write(child.join("levels.rpf"), b"rpf").unwrap();
+
+        // Parent lacks direct layout, single child has it -> detected.
+        assert_eq!(detect_nested_game_root(&root), Some(child.clone()));
+        // Child itself already has direct layout -> None.
+        assert_eq!(detect_nested_game_root(&child), None);
+
+        // Two matching children -> ambiguous -> None.
+        let child2 = root.join("game2");
+        std::fs::create_dir_all(child2.join("data").join("ttdb")).unwrap();
+        std::fs::write(child2.join("levels.rpf"), b"rpf").unwrap();
+        assert_eq!(detect_nested_game_root(&root), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

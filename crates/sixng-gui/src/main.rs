@@ -1564,6 +1564,10 @@ impl App {
                     }
                     Some(library::Action::ShowMap) => self.tab = Tab::Map2D,
                     Some(library::Action::ShowTextures) => self.tab = Tab::Textures,
+                    Some(library::Action::ShowTexture(h)) => {
+                        self.textures.show_hash(h);
+                        self.tab = Tab::Textures;
+                    }
                     Some(library::Action::ShowAudio) => self.tab = Tab::Audio,
                     Some(library::Action::Job(label, args)) => {
                         self.jobs.enqueue(&label, args);
@@ -1608,6 +1612,10 @@ impl App {
             if let Some(m) = self.model.open_scenes.take() {
                 self.scenes.filter_character(&m);
                 self.tab = Tab::Scenes;
+            }
+            if let Some((shop_type, store)) = self.model.open_shop.take() {
+                self.library.open_shops_filter(shop_type, store);
+                self.tab = Tab::Library;
             }
             if let Some((label, args)) = self.model.export_request.take() {
                 self.jobs.enqueue(&label, args);
