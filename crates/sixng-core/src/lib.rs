@@ -37,6 +37,7 @@ pub mod outfit;
 pub mod peddeco;
 pub mod tattooproj;
 pub mod pedlook;
+pub mod shops;
 pub mod packparts;
 pub mod pedset;
 pub mod pedpose;
