@@ -151,7 +151,15 @@ pub fn read_all(a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry], only: 
             if d % 256 == 0 || d == total {
                 progress(&e.id, d, total);
             }
-            let b = crate::scan::read_entry(&a.path, e).ok()?;
+            // a failed read (e.g. an index made before the archive was patched) is an
+            // error, not a silently skipped table
+            let b = match crate::scan::read_entry(&a.path, e) {
+                Ok(b) => b,
+                Err(_) => {
+                    errors.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            };
             if !is_text_table(&b) {
                 return None;
             }

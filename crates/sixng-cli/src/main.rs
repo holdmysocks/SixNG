@@ -2126,8 +2126,8 @@ enum Cmd {
     Ttpf {
         /// Store id or substring (e.g. vehicles/ttdb_vehicles.ttpf).
         store: String,
-        /// Texture hashes (hex) to decode; empty = list.
-        #[arg(long)]
+        /// Texture hashes (hex) to decode; repeat the flag or separate with commas; empty = list.
+        #[arg(long, value_delimiter = ',')]
         hash: Vec<String>,
         /// Decode the first N textures.
         #[arg(long)]
