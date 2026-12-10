@@ -25,19 +25,18 @@ Why this script exists:
      twist axes, isolating pure limb twist with zero Euler swing-to-twist bleed
      during arm raises and thigh lifts across unmodified (`BLENDER`) and
      re-oriented (`TEMPERANCE` / `FORTUNE`) armatures.
-  2. **Surface-offset body helpers** (`MH_*` elbow, knee-rear, and humerus-head
-     helpers sitting off the joint pivot, plus optional `GM_*` garment-surface
-     helpers when `--gm-orbits` is enabled):
+  2. **Surface-offset body & garment helpers** (`MH_*` elbow, knee-rear, and
+     humerus-head helpers plus `GM_*` garment-surface helpers across elbows,
+     wrists/forearms, knees, calves/ankles, shoulders/armpits, trapezius, and
+     hips/pelvis — enabled by default; pass `--no-gm-orbits` to opt out):
      driven by hidden non-deform mechanism pivots (`use_deform = False`,
      prefixed `SixNG_`, placed in a hidden `SixNG_Mechanisms` bone collection)
      centered at each joint pivot doing exact quaternion half-angle slerp
-     (`LOCAL_OWNER_ORIENT -> LOCAL`), plus rest-offset target children copied
-     onto each helper via `COPY_TRANSFORMS (REPLACE, WORLD -> WORLD)`.
-     By default, `GM_*` garment-surface bones stay rigidly parented to their
-     native limb bone so clothing retains SixNG's crisp elbow, knee, and
-     shoulder silhouettes without double-smoothing already-blended garment
-     weights; enable `--gm-orbits` (or `Garment Surface Orbits (GM_*)` in the
-     N-panel) to opt into 50% garment orbits.
+     (`LOCAL_OWNER_ORIENT -> LOCAL`), or parented directly to the underlying
+     constrained `RB_*`/`MH_*`/`BM_*` body helper (`RB_*_Wrist03`,
+     `MH_*_WristVolumeTop`, `MH_*_Calf`, `MH_*_ArmPit`, `BM_*_Trapezius`,
+     `MH_*_HipSide`/`HipFront`/`Butt`), with rest-offset `SixNG_TGT_*` children
+     copied onto each helper via `COPY_TRANSFORMS (REPLACE, WORLD -> WORLD)`.
   3. **Joint-centered `MH_*` helpers** (wrist volume swing on non-twist axes,
      buttock follow, finger knuckles, and 1:1 `MH_*_Toe` follow on `SKEL_*_Toe0`):
      direct quaternion `COPY_ROTATION` without extra mechanism bones.
@@ -65,9 +64,9 @@ Options:
                       from the target armature instead of applying them.
     --no-roll         Skip `RB_*` roll-bone twist constraints.
     --no-bend         Skip `MH_*` / `GM_*` joint-bend and orbit constraints.
-    --gm-orbits       Enable optional 50% joint-center orbits on `GM_*` garment
-                      helpers (off by default to preserve crisp SixNG joint bends).
-    --no-gm-orbits    Keep `GM_*` garment helpers rigidly parented (default).
+    --gm-orbits       Enable garment helper constraints on `GM_*` bones
+                      (enabled by default).
+    --no-gm-orbits    Keep `GM_*` garment helpers rigidly parented instead.
     --no-correctives  Skip `SixNG_Corr_*` corrective muscle `TRANSFORM` constraints.
     --correctives     Enable `SixNG_Corr_*` corrective muscle constraints (default).
     --save <path>     Save the resulting Blender scene as a `.blend` file.
@@ -133,13 +132,14 @@ class PivotSpec:
 
 @dataclass(frozen=True)
 class OrbitSpec:
-    """Pure-Python description of one surface-offset helper orbiting a joint pivot."""
+    """Pure-Python description of one surface-offset helper orbiting a joint pivot or body helper."""
 
     bone: str  # e.g. "GM_L01_L_Knee_CF"
-    pivot_name: str  # e.g. "SixNG_PIVOT_L_Knee"
+    pivot_name: str  # e.g. "SixNG_PIVOT_L_Knee" or existing helper "RB_L_Wrist03"
     target_name: str  # e.g. "SixNG_TGT_GM_L01_L_Knee_CF"
     driver: str  # e.g. "SKEL_L_Calf"
     constraint_name: str = f"{CONSTRAINT_PREFIX}Orbit_Half"
+    inherit_scale: str = "FULL"  # "FULL" or "NONE" (prevents shrink-scale pinch on hip/trap GM_*)
 
 
 @dataclass(frozen=True)
@@ -489,6 +489,7 @@ CORRECTIVE_MUSCLE_RECIPES: tuple[_CorrectiveRecipe, ...] = (
 
 _FINGER_RE = re.compile(r"^MH_([LR])_Finger([0-4])([012])(.*)$")
 _GM_SIDE_RE = re.compile(r"^GM_[A-Za-z0-9]+_([LR])_(.+)$")
+_GM_CENTER_PELVIS_RE = re.compile(r"^GM_[A-Za-z0-9]+_C_Pelvis_([LR])(F|B)?$")
 
 
 def strip_duplicate_suffix(name: str) -> str:
@@ -517,7 +518,7 @@ def parse_args(argv: list[str]) -> dict:
         "clear": False,
         "enable_roll": True,
         "enable_bend": True,
-        "enable_gm_orbits": False,
+        "enable_gm_orbits": True,
         "enable_correctives": True,
         "save": None,
     }
@@ -806,8 +807,101 @@ def _match_rb_roll_spec(base: str) -> tuple[str, float, bool] | None:
     return None
 
 
-def _match_orbit_joint(base: str, *, include_gm: bool = False) -> tuple[str, str] | None:
-    """Return `(side, joint_kind)` (`'Elbow'|'Knee'|'Shoulder'`) for surface-offset helpers."""
+def _match_gm_helper_follow(
+    base: str,
+    bone_name: str,
+    bone_parents: dict[str, str | None],
+) -> tuple[str, str, str, str] | None:
+    """Return `(helper_bone, driver, constraint_name, inherit_scale)` for a `GM_*` bone
+    that should track an existing constrained `RB_*`/`MH_*`/`BM_*` body helper via a
+    rest-offset `SixNG_TGT_*` child.
+
+    Never double-constrains `GM_*` bones already natively parented to an `RB_*` roll bone
+    (e.g. `GM_*_Thigh01_*` on `RB_*_Thigh01`, `GM_*_UpperArm01_*` on `RB_*_Shoulder01`).
+    """
+    if not base.startswith("GM_") or base.startswith("GM_CULL_"):
+        return None
+    cur_parent = bone_parents.get(bone_name)
+    if cur_parent is not None and cur_parent.startswith("RB_"):
+        return None
+
+    def _pick(cands: tuple[str, ...]) -> str | None:
+        for h in cands:
+            if (
+                h in bone_parents
+                and h != bone_name
+                and h != cur_parent
+                and not _is_ancestor(bone_name, h, bone_parents)
+            ):
+                return h
+        return None
+
+    # Lateral pelvis/hip garment ring (`GM_*_C_Pelvis_{L,LF,LB,R,RF,RB}`): track
+    # constrained hip/butt helpers while leaving center `_CB`/`_CF`/`_CM` on SKEL_Pelvis.
+    m_pelvis = _GM_CENTER_PELVIS_RE.match(base)
+    if m_pelvis:
+        side, dir_tag = m_pelvis.group(1), m_pelvis.group(2)
+        driver = f"SKEL_{side}_Thigh"
+        if dir_tag == "F":
+            h = _pick((f"MH_{side}_HipFront",))
+            if h is not None:
+                return (h, driver, f"{CONSTRAINT_PREFIX}GM_HipFollow", "NONE")
+        elif dir_tag == "B":
+            h = _pick((f"MH_{side}_Butt",))
+            if h is not None:
+                return (h, driver, f"{CONSTRAINT_PREFIX}GM_HipFollow", "FULL")
+        else:
+            h = _pick((f"MH_{side}_HipSide",))
+            if h is not None:
+                return (h, driver, f"{CONSTRAINT_PREFIX}GM_HipFollow", "NONE")
+        return None
+
+    m_side = _GM_SIDE_RE.match(base)
+    if not m_side:
+        return None
+    side, rest = m_side.group(1), m_side.group(2)
+
+    # Mid-forearm sleeve ring -> proximal/mid forearm roll bone (`RB_*_Wrist03`/`Wrist02`)
+    if rest.startswith("Forearm01"):
+        h = _pick((f"RB_{side}_Wrist03", f"RB_{side}_Wrist02"))
+        if h is not None:
+            return (h, f"SKEL_{side}_Hand", f"{CONSTRAINT_PREFIX}GM_RollFollow", "FULL")
+        return None
+
+    # Distal wrist cuff -> `MH_*_WristVolume*` (75% twist + 50% hand bend, zero double-twist)
+    # or `RB_*_Wrist01` roll bone; falls through to `SixNG_PIVOT_*_Wrist` if absent.
+    if rest.startswith(("Forearm02", "Wrist")):
+        h = _pick((f"MH_{side}_WristVolumeTop", f"MH_{side}_WristVolumeBottom", f"RB_{side}_Wrist01"))
+        if h is not None:
+            return (h, f"SKEL_{side}_Hand", f"{CONSTRAINT_PREFIX}GM_WristFollow", "FULL")
+        return None
+
+    # Posterior mid-calf pant ring -> `MH_*_Calf` (bulges during deep knee flexion)
+    if rest == "Calf01_CB":
+        h = _pick((f"MH_{side}_Calf",))
+        if h is not None:
+            return (h, f"SKEL_{side}_Calf", f"{CONSTRAINT_PREFIX}GM_CalfFollow", "FULL")
+        return None
+
+    # Armpit gusset -> `MH_*_ArmPit` corrective
+    if rest.startswith("Armpit"):
+        h = _pick((f"MH_{side}_ArmPit",))
+        if h is not None:
+            return (h, f"SKEL_{side}_UpperArm", f"{CONSTRAINT_PREFIX}GM_ArmpitFollow", "FULL")
+        return None
+
+    # Lateral neck/shoulder trapezius -> `BM_*_Trapezius` corrective (NONE inherit_scale avoids shrink pinch)
+    if rest.startswith("Trap"):
+        h = _pick((f"BM_{side}_Trapezius",))
+        if h is not None:
+            return (h, f"SKEL_{side}_Clavicle", f"{CONSTRAINT_PREFIX}GM_TrapFollow", "NONE")
+        return None
+
+    return None
+
+
+def _match_orbit_joint(base: str, *, include_gm: bool = True) -> tuple[str, str] | None:
+    """Return `(side, joint_kind)` (`'Elbow'|'Knee'|'Shoulder'|'Wrist'|'Ankle'`) for surface-offset helpers."""
     if base.startswith("GM_CULL_"):
         return None
 
@@ -824,6 +918,10 @@ def _match_orbit_joint(base: str, *, include_gm: bool = False) -> tuple[str, str
             return (side, "Knee")
         if rest.startswith("Delt"):
             return (side, "Shoulder")
+        if rest.startswith(("Calf02", "Ankle")):
+            return (side, "Ankle")
+        if rest.startswith(("Forearm02", "Wrist")):
+            return (side, "Wrist")
         return None
 
     if base.startswith("MH_"):
@@ -847,6 +945,7 @@ def _pivot_def_for_joint(
     bone_parents: dict[str, str | None],
 ) -> PivotSpec | None:
     """Build a cycle-free `PivotSpec` for `(side, joint_kind)` if required SKEL bones exist."""
+    influence = 0.50
     if joint_kind == "Elbow":
         driver = f"SKEL_{side}_Forearm"
         preferred_parents = (f"RB_{side}_Shoulder03", f"SKEL_{side}_UpperArm")
@@ -856,6 +955,13 @@ def _pivot_def_for_joint(
     elif joint_kind == "Shoulder":
         driver = f"SKEL_{side}_UpperArm"
         preferred_parents = (f"SKEL_{side}_Clavicle",)
+    elif joint_kind == "Wrist":
+        driver = f"SKEL_{side}_Hand"
+        preferred_parents = (f"SKEL_{side}_Forearm",)
+        influence = 0.65
+    elif joint_kind == "Ankle":
+        driver = f"SKEL_{side}_Foot"
+        preferred_parents = (f"SKEL_{side}_Calf",)
     else:
         return None
 
@@ -875,7 +981,7 @@ def _pivot_def_for_joint(
         parent=parent,
         pivot_bone=driver,
         driver=driver,
-        influence=0.50,
+        influence=influence,
     )
 
 
@@ -1065,7 +1171,7 @@ def plan_helper_rig(
     bone_axes: dict[str, Axes3] | None = None,
     enable_roll: bool = True,
     enable_bend: bool = True,
-    enable_gm_orbits: bool = False,
+    enable_gm_orbits: bool = True,
     enable_correctives: bool = True,
 ) -> HelperRigPlan:
     """Build a complete, cycle-free, deterministic plan of constraints, orbits, and correctives.
@@ -1073,8 +1179,10 @@ def plan_helper_rig(
     Safe to call in pure Python without Blender. Guarantees:
     - Every referenced bone exists in `bone_parents`.
     - No direct or indirect dependency cycles.
-    - `GM_*` garment-surface orbits are opt-in (`enable_gm_orbits=False` by default) so
-      garment helpers stay rigidly parented and preserve SixNG's crisp elbow/knee/shoulder bends.
+    - `GM_*` garment-surface helpers are constrained by default (`enable_gm_orbits=True`) so
+      sleeves, pant cuffs, armpits, shoulders, elbows, knees, and hips track their underlying
+      `RB_*`/`MH_*`/`BM_*` helpers and joint pivots cleanly; pass `enable_gm_orbits=False`
+      (`--no-gm-orbits`) to keep `GM_*` rigidly parented instead.
     - No orphaned `SixNG_TGT_*` mechanism bones when `enable_correctives=True` supersedes
       `MH_*_Knee` / `MH_*_KneeCrease`, and no unused `SixNG_PIVOT_*` bones.
     - Every constraint name and mechanism bone name starts with `SixNG_`.
@@ -1128,9 +1236,32 @@ def plan_helper_rig(
         if not enable_bend:
             continue
 
-        # 2. Surface-offset elbow / knee / shoulder helpers -> joint-center orbit pivot
-        # Skip GM_* garment helpers unless opt-in `enable_gm_orbits=True`, and skip bones
-        # already handled by `SixNG_Corr_*` TRANSFORM constraints (zero orphaned targets!).
+        # 2a. GM_* garment helpers that directly track an underlying constrained RB_*/MH_*/BM_*
+        # body helper (forearm/wrist roll+swing, posterior calf bulge, armpit, trapezius, hip/pelvis).
+        if enable_gm_orbits and base.startswith("GM_"):
+            gm_follow = _match_gm_helper_follow(base, bone_name, bone_parents)
+            if gm_follow is not None:
+                helper_bone, driver, cname, inherit_scale = gm_follow
+                if (
+                    driver in bone_parents
+                    and driver != bone_name
+                    and not _is_ancestor(bone_name, driver, bone_parents)
+                ):
+                    orbits.append(
+                        OrbitSpec(
+                            bone=bone_name,
+                            pivot_name=helper_bone,
+                            target_name=make_mechanism_target_name(bone_name),
+                            driver=driver,
+                            constraint_name=cname,
+                            inherit_scale=inherit_scale,
+                        )
+                    )
+                    continue
+
+        # 2b. Surface-offset elbow / knee / shoulder / wrist / ankle helpers -> joint-center orbit pivot
+        # Skip GM_* garment helpers when `enable_gm_orbits=False`, and skip bones already handled
+        # by `SixNG_Corr_*` TRANSFORM constraints (zero orphaned targets!).
         orbit_joint = _match_orbit_joint(base, include_gm=enable_gm_orbits)
         if orbit_joint is not None:
             if base in _CORRECTIVE_SUPERSEDED_ORBITS and bone_name in corrective_bones:
@@ -1213,7 +1344,7 @@ def plan_helper_constraints(
     bone_axes: dict[str, Axes3] | None = None,
     enable_roll: bool = True,
     enable_bend: bool = True,
-    enable_gm_orbits: bool = False,
+    enable_gm_orbits: bool = True,
     enable_correctives: bool = True,
 ) -> list[ConstraintSpec]:
     """Return the direct `ConstraintSpec` list from `plan_helper_rig`."""
@@ -1555,22 +1686,24 @@ def _build_orbit_mechanisms(
     """Create hidden non-deform joint pivots + rest-offset targets and wire `COPY_TRANSFORMS`."""
     import bpy
 
-    if not pivots or not orbits:
+    if not orbits:
         return 0, 0
 
     bpy.context.view_layer.update()
 
+    from mathutils import Matrix
+
+    def _inv_delta_for_bone(bname: str):
+        pb_par = arm.pose.bones.get(bname)
+        b_par = arm.data.bones.get(bname)
+        if pb_par is not None and b_par is not None and abs(pb_par.matrix.determinant()) > 1e-12:
+            return b_par.matrix_local @ pb_par.matrix.inverted()
+        return Matrix.Identity(4)
+
     pivot_edit_mats: dict[str, object] = {}
     pivot_parent_inv_delta: dict[str, object] = {}
     for p in pivots:
-        pb_par = arm.pose.bones.get(p.parent)
-        b_par = arm.data.bones.get(p.parent)
-        if pb_par is not None and b_par is not None and abs(pb_par.matrix.determinant()) > 1e-12:
-            inv_delta = b_par.matrix_local @ pb_par.matrix.inverted()
-        else:
-            from mathutils import Matrix
-
-            inv_delta = Matrix.Identity(4)
+        inv_delta = _inv_delta_for_bone(p.parent)
         pivot_parent_inv_delta[p.name] = inv_delta
 
         pb_piv = arm.pose.bones.get(p.pivot_bone)
@@ -1585,7 +1718,9 @@ def _build_orbit_mechanisms(
         bone = arm.data.bones.get(o.bone)
         if pb is None or bone is None:
             continue
-        inv_delta = pivot_parent_inv_delta[o.pivot_name]
+        inv_delta = pivot_parent_inv_delta.get(o.pivot_name)
+        if inv_delta is None:
+            inv_delta = _inv_delta_for_bone(o.pivot_name)
         orbit_edit_mats[o.bone] = _orthonormalize_mat4(inv_delta @ pb.matrix)
         orbit_scales[o.bone] = (float(pb.scale.x), float(pb.scale.y), float(pb.scale.z))
         orbit_lens[o.bone] = max(float(bone.length), 0.02)
@@ -1629,6 +1764,7 @@ def _build_orbit_mechanisms(
         tb.use_deform = False
         tb.use_connect = False
         tb.parent = piv_eb
+        tb.inherit_scale = o.inherit_scale
         tb.head = (0.0, 0.0, 0.0)
         tb.tail = (0.0, orbit_lens[o.bone], 0.0)
         tb.matrix = orbit_edit_mats[o.bone]
@@ -1698,7 +1834,7 @@ def apply_helper_constraints(
     *,
     enable_roll: bool = True,
     enable_bend: bool = True,
-    enable_gm_orbits: bool = False,
+    enable_gm_orbits: bool = True,
     enable_correctives: bool = True,
 ) -> dict:
     """Apply native Blender Pose Constraints, orbit pivots, and corrective muscle transforms.
@@ -1814,9 +1950,9 @@ def _define_ui_classes():
                 description="Wire joint-center orbit pivots on MH_* body helpers plus wrist, finger, butt, and toe follow",
             ),
             "enable_gm_orbits": BoolProperty(
-                name="Garment Surface Orbits (GM_*)",
-                default=False,
-                description="Optional 50% joint-center orbits on GM_* clothing helpers (off by default to preserve crisp SixNG elbow/knee/shoulder silhouettes)",
+                name="Garment Helpers (GM_*)",
+                default=True,
+                description="Track underlying RB_*/MH_*/BM_* body helpers and joint pivots on GM_* sleeves, pant cuffs, elbows, knees, shoulders, armpits, and hips",
             ),
             "enable_correctives": BoolProperty(
                 name="Corrective Muscles (TRANSFORM)",

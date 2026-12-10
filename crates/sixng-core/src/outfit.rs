@@ -1709,10 +1709,11 @@ pub fn is_baked_helper_bone(name: &str) -> bool {
 }
 
 /// True for garment-morph bend-joint volume-helper bones (`GM_*`, excluding
-/// `GM_CULL_*`, across elbows, knees, upper thighs, pelvis, and shoulders,
-/// including `.N` merged duplicates). Retained by [`RigMode::BakedHelpers`]
-/// only when actively skinned to at least one mesh vertex so major joints keep
-/// volume without adding unused clutter.
+/// `GM_CULL_*`, across elbows, wrists/forearms, knees, calves/ankles, upper
+/// thighs, pelvis, and shoulders, including `.N` merged duplicates). Retained
+/// by [`RigMode::BakedHelpers`] only when actively skinned to at least one mesh
+/// vertex so sleeves, pant cuffs, and major joints deform smoothly without
+/// adding unused clutter.
 pub fn is_gm_joint_volume_bone(name: &str) -> bool {
     if !name.starts_with("GM_") || name.starts_with("GM_CULL_") {
         return false;
@@ -1727,9 +1728,197 @@ pub fn is_gm_joint_volume_bone(name: &str) -> bool {
         "_Armpit",
         "_Trap",
         "_UpperArm01",
+        "_Forearm01",
+        "_Forearm02",
+        "_Wrist",
+        "_Calf01",
+        "_Calf02",
+        "_Ankle",
     ]
     .iter()
     .any(|tok| name.contains(tok))
+}
+
+/// Non-deformation cosmetic/accessory/genital `MH_*` tokens excluded from
+/// pruned `GM_*` proximity collapse targets (must stay 1:1 with
+/// `scripts/blender_simplify_armature.py::COSMETIC_MH_EXCLUDED_TOKENS`).
+const COSMETIC_MH_EXCLUDED_TOKENS: &[&str] = &[
+    "bracelet",
+    "necklace",
+    "beltloop",
+    "watch",
+    "ring",
+    "earring",
+    "pierc",
+    "glass",
+    "holster",
+    "penis",
+    "testicle",
+    "vagina",
+    "genital",
+    "hair",
+    "ponytail",
+    "cloth",
+    "bag",
+    "strap",
+    "pocket",
+    "weapon",
+    "prop",
+    "attach",
+    "camera",
+    "capsule",
+    "cull",
+    "nipple",
+    "breast",
+];
+
+/// Max 3D bind-pose distance (metres) for collapsing a pruned `GM_*` bone onto
+/// a nearby same-side anatomical deformation helper (`RB_*` / anatomical `MH_*`).
+const GM_PROXIMITY_HELPER_MAX_DIST: f32 = 0.14;
+
+/// Tight 3D bind-pose distance (metres) within which a strictly closer kept
+/// `SKEL_*` bone overrides an anatomical helper target for a pruned `GM_*` bone.
+const GM_PROXIMITY_SKEL_OVERRIDE_DIST: f32 = 0.04;
+
+/// True for anatomical deformation helper bones (`RB_*` roll bones and
+/// anatomical muscle/joint `MH_*` helpers, excluding cosmetic/accessory/genital
+/// `MH_*` anchors like bracelets, necklaces, belt loops, and holsters).
+pub fn is_anatomical_deform_helper(name: &str) -> bool {
+    if name.starts_with("RB_") {
+        return true;
+    }
+    if !name.starts_with("MH_") {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    !COSMETIC_MH_EXCLUDED_TOKENS.iter().any(|tok| low.contains(tok))
+}
+
+/// Strip merged-part `.N` numeric suffix (e.g. `GM_U01_L_Elbow_CB.3` -> `GM_U01_L_Elbow_CB`).
+fn strip_numeric_dup_suffix(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => name,
+    }
+}
+
+/// Infer anatomical side (`Some('L')`, `Some('R')`, or `None` for center) from a
+/// `GM_*` / `RB_*` / `MH_*` / `SKEL_*` bone name, including lateral suffixes
+/// (`_L`, `_LB`, `_LF`, `_R`, `_RB`, `_RF`) on center-prefixed `GM_*_C_*` bones.
+fn bone_anatomical_side(name: &str) -> Option<char> {
+    let base = strip_numeric_dup_suffix(name);
+    if base.contains("_L_") {
+        return Some('L');
+    }
+    if base.contains("_R_") {
+        return Some('R');
+    }
+    if base.starts_with("GM_") {
+        if base.ends_with("_L") || base.ends_with("_LB") || base.ends_with("_LF") {
+            return Some('L');
+        }
+        if base.ends_with("_R") || base.ends_with("_RB") || base.ends_with("_RF") {
+            return Some('R');
+        }
+    }
+    None
+}
+
+/// True when `helper_side` is a valid L/R-symmetric match for `gm_side`:
+/// - Center `GM_*` (`None`) matches ONLY center helpers (`None`) so spine/chest
+///   bones never snap asymmetrically to a left or right helper.
+/// - Lateral `GM_*` (`Some('L')` / `Some('R')`) matches same-side helpers or
+///   center helpers, never the opposite side.
+fn helper_side_compatible(gm_side: Option<char>, helper_side: Option<char>) -> bool {
+    match gm_side {
+        None => helper_side.is_none(),
+        Some(s) => helper_side.is_none() || helper_side == Some(s),
+    }
+}
+
+/// Pick the best kept target index (in `new_joints`) for a pruned `GM_*` bone in
+/// [`RigMode::BakedHelpers`]:
+/// 1. If the nearest kept hierarchical ancestor is already an anatomical helper
+///    (`RB_*` / anatomical `MH_*`), preserve it (`_Thigh02` -> `RB_*_Thigh03`).
+/// 2. Otherwise search kept same-side anatomical helpers within
+///    [`GM_PROXIMITY_HELPER_MAX_DIST`]; collapse to the closest helper unless a
+///    kept `SKEL_*` bone is strictly closer AND within
+///    [`GM_PROXIMITY_SKEL_OVERRIDE_DIST`].
+/// 3. If no compatible helper is within range, fall back to `ancestor_new`.
+fn pick_pruned_gm_target(
+    gm_idx: usize,
+    ancestor_old: Option<usize>,
+    ancestor_new: usize,
+    joints: &[Joint],
+    kept_old: &[usize],
+) -> usize {
+    if let Some(a_old) = ancestor_old {
+        if is_anatomical_deform_helper(&joints[a_old].name) {
+            return ancestor_new;
+        }
+    }
+    let gm_pos = glam::Mat4::from_cols_array(&joints[gm_idx].bind).w_axis.truncate();
+    if !gm_pos.is_finite() {
+        return ancestor_new;
+    }
+    let gm_side = bone_anatomical_side(&joints[gm_idx].name);
+
+    // Best compatible anatomical deformation helper (preferring exact side match on ties)
+    let mut best_helper: Option<(usize, f32, bool)> = None;
+    let mut best_skel: Option<(usize, f32)> = None;
+    for (ni, &old_j) in kept_old.iter().enumerate() {
+        let j = &joints[old_j];
+        let pos = glam::Mat4::from_cols_array(&j.bind).w_axis.truncate();
+        if !pos.is_finite() {
+            continue;
+        }
+        let d = gm_pos.distance(pos);
+        if is_anatomical_deform_helper(&j.name) {
+            let h_side = bone_anatomical_side(&j.name);
+            if !helper_side_compatible(gm_side, h_side) {
+                continue;
+            }
+            let exact_side = gm_side.is_some() && h_side == gm_side;
+            let better = match best_helper {
+                None => true,
+                Some((_, bd, bexact)) => {
+                    d + 1e-4 < bd || ((d - bd).abs() <= 1e-4 && exact_side && !bexact)
+                }
+            };
+            if better {
+                best_helper = Some((ni, d, exact_side));
+            }
+        } else if j.name.starts_with("SKEL_") && j.name != "SKEL_ROOT" {
+            let s_side = bone_anatomical_side(&j.name);
+            if !helper_side_compatible(gm_side, s_side) {
+                continue;
+            }
+            if best_skel.is_none_or(|(_, bd)| d < bd) {
+                best_skel = Some((ni, d));
+            }
+        }
+    }
+
+    let anc_dist = ancestor_old
+        .map(|a| glam::Mat4::from_cols_array(&joints[a].bind).w_axis.truncate())
+        .filter(|p| p.is_finite())
+        .map(|p| gm_pos.distance(p))
+        .unwrap_or(f32::INFINITY);
+
+    if let Some((s_new, s_dist)) = best_skel {
+        if s_dist <= GM_PROXIMITY_SKEL_OVERRIDE_DIST
+            && s_dist + 1e-4 < anc_dist
+            && best_helper.is_none_or(|(_, h_dist, _)| s_dist < h_dist)
+        {
+            return s_new;
+        }
+    }
+    if let Some((h_new, h_dist, _)) = best_helper {
+        if h_dist <= GM_PROXIMITY_HELPER_MAX_DIST {
+            return h_new;
+        }
+    }
+    ancestor_new
 }
 
 /// True for body-morph neck/shoulder trapezius bridge bones (`BM_*` containing
@@ -2099,17 +2288,28 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
         }
         let mut cur = joints[i].parent;
         let mut steps = 0usize;
+        let mut ancestor_old: Option<usize> = None;
+        let mut ancestor_new = root_new;
         while let Some(p) = cur {
             if steps > old_n {
                 break;
             }
             if let Some(ni) = keep_new[p] {
-                old_to_new[i] = ni;
+                ancestor_old = Some(p);
+                ancestor_new = ni;
                 break;
             }
             cur = joints[p].parent;
             steps += 1;
         }
+        old_to_new[i] = if mode == RigMode::BakedHelpers
+            && joints[i].name.starts_with("GM_")
+            && !joints[i].name.starts_with("GM_CULL_")
+        {
+            pick_pruned_gm_target(i, ancestor_old, ancestor_new, joints, &kept_old)
+        } else {
+            ancestor_new
+        };
     }
 
     // Bind-to-pose skinning delta S_i = P_i * B_i^-1 for every old joint (RAGE Z-up).
@@ -3805,6 +4005,113 @@ mod tests {
         }
         assert!(!names.contains(&"GM_CULL_C_Pelvis_CF"), "GM_CULL_* must stay excluded");
         assert!(!names.contains(&"GM_L01_R_Thigh01_CB.5"), "unskinned GM duplicate must stay excluded");
+    }
+
+    #[test]
+    fn baked_helpers_keeps_active_wrist_forearm_and_calf_ankle_gm_helpers() {
+        use glam::Mat4;
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mut joints = vec![
+            Joint { name: "SKEL_ROOT".into(), parent: None, bind: id, pose: None },               // 0
+            Joint { name: "SKEL_L_Forearm".into(), parent: Some(0), bind: id, pose: None },       // 1
+            Joint { name: "SKEL_L_Calf".into(), parent: Some(0), bind: id, pose: None },          // 2
+            Joint { name: "GM_U01_L_Forearm01_O".into(), parent: Some(1), bind: id, pose: None }, // 3: keep (skinned)
+            Joint { name: "GM_U01_L_Forearm02_CB".into(), parent: Some(1), bind: id, pose: None },// 4: keep (skinned)
+            Joint { name: "GM_U01_L_Wrist_I".into(), parent: Some(1), bind: id, pose: None },     // 5: keep (skinned)
+            Joint { name: "GM_L01_L_Calf01_CB".into(), parent: Some(2), bind: id, pose: None },   // 6: keep (skinned)
+            Joint { name: "GM_L01_L_Calf02_CF".into(), parent: Some(2), bind: id, pose: None },   // 7: keep (skinned)
+            Joint { name: "GM_L01_L_Ankle_O".into(), parent: Some(2), bind: id, pose: None },     // 8: keep (skinned)
+            Joint { name: "GM_U01_R_Forearm02_CB".into(), parent: Some(1), bind: id, pose: None },// 9: drop (unskinned)
+            Joint { name: "GM_L01_R_Calf02_CF".into(), parent: Some(2), bind: id, pose: None },   // 10: drop (unskinned)
+            Joint { name: "GM_CULL_L_Forearm02_CB".into(), parent: Some(1), bind: id, pose: None },// 11: drop (GM_CULL_*)
+        ];
+        let prim = TriPrim {
+            name: "garment".into(),
+            material: None,
+            positions: vec![[0.0, 0.0, 1.0]; 3],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            joints: Some(vec![[3, 4, 5, 6], [7, 8, 11, 0], [0, 0, 0, 0]]),
+            weights: Some(vec![[64, 64, 64, 63], [85, 85, 85, 0], [255, 0, 0, 0]]),
+            joints1: None,
+            weights1: None,
+            indices: vec![0, 1, 2],
+            morphs: vec![],
+            regions: None,
+            tint: None,
+        };
+        let mut groups = vec![NodeGroup { name: "part".into(), prims: vec![prim] }];
+        let rep = bake_rig_with_helpers(&mut groups, &mut joints).expect("should simplify");
+        assert_eq!(rep.kept_joints, 9);
+        let names: Vec<&str> = joints.iter().map(|j| j.name.as_str()).collect();
+        for keep in [
+            "GM_U01_L_Forearm01_O",
+            "GM_U01_L_Forearm02_CB",
+            "GM_U01_L_Wrist_I",
+            "GM_L01_L_Calf01_CB",
+            "GM_L01_L_Calf02_CF",
+            "GM_L01_L_Ankle_O",
+        ] {
+            assert!(names.contains(&keep), "missing kept wrist/calf GM helper {keep}");
+        }
+        assert!(!names.contains(&"GM_U01_R_Forearm02_CB"));
+        assert!(!names.contains(&"GM_L01_R_Calf02_CF"));
+        assert!(!names.contains(&"GM_CULL_L_Forearm02_CB"));
+    }
+
+    #[test]
+    fn baked_helpers_collapses_pruned_gm_to_closest_anatomical_helper_excluding_cosmetics() {
+        use glam::{Mat4, Vec3};
+        let at = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z)).to_cols_array();
+        let mut joints = vec![
+            Joint { name: "SKEL_ROOT".into(), parent: None, bind: at(0.0, 0.0, 0.0), pose: None },             // 0
+            Joint { name: "SKEL_Spine0".into(), parent: Some(0), bind: at(0.0, 0.0, 1.00), pose: None },       // 1
+            Joint { name: "SKEL_Spine3".into(), parent: Some(1), bind: at(0.0, 0.0, 1.30), pose: None },       // 2
+            Joint { name: "RB_L_Thigh03".into(), parent: Some(0), bind: at(0.10, 0.0, 0.60), pose: None },     // 3
+            Joint { name: "MH_L_HipSide".into(), parent: Some(1), bind: at(0.16, 0.0, 0.98), pose: None },     // 4: anatomical L helper
+            Joint { name: "MH_L_BeltLoop".into(), parent: Some(1), bind: at(0.15, 0.0, 1.01), pose: None },    // 5: cosmetic (excluded!)
+            Joint { name: "MH_L_Teres".into(), parent: Some(2), bind: at(0.05, 0.08, 1.32), pose: None },      // 6: L helper (must NOT grab center GM!)
+            Joint { name: "MH_RibMid".into(), parent: Some(2), bind: at(0.0, 0.02, 1.32), pose: None },        // 7: center anatomical helper
+            // Pruned GM bones:
+            // 8: already parented to RB_L_Thigh03 -> must stay on RB_L_Thigh03
+            Joint { name: "GM_L01_L_Thigh02_O".into(), parent: Some(3), bind: at(0.14, 0.0, 0.64), pose: None },
+            // 9: lateral L spine GM -> must collapse to MH_L_HipSide (5 cm), skipping closer MH_L_BeltLoop (1 cm)
+            Joint { name: "GM_L01_C_Spine0_L".into(), parent: Some(1), bind: at(0.15, 0.0, 1.02), pose: None },
+            // 10: center spine GM -> must collapse to center MH_RibMid (6 cm), NOT closer lateral MH_L_Teres (5 cm) or SKEL_Spine3 (8.2 cm)
+            Joint { name: "GM_U01_C_Spine3_CB".into(), parent: Some(2), bind: at(0.0, 0.08, 1.32), pose: None },
+            // 11: pruned GM sitting very close (2 cm) to SKEL_Spine0 (< 4 cm & closer than any helper) -> SKEL_Spine0
+            Joint { name: "GM_U01_C_Spine0_CF".into(), parent: Some(2), bind: at(0.0, 0.02, 1.00), pose: None },
+        ];
+        // One vertex per pruned GM bone so we can read exact collapsed joint index directly.
+        let prim = TriPrim {
+            name: "garment".into(),
+            material: None,
+            positions: vec![[0.0, 0.0, 1.0]; 4],
+            normals: None,
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            joints: Some(vec![[8, 0, 0, 0], [9, 0, 0, 0], [10, 0, 0, 0], [11, 0, 0, 0]]),
+            weights: Some(vec![[255, 0, 0, 0]; 4]),
+            joints1: None,
+            weights1: None,
+            indices: vec![0, 1, 2, 1, 2, 3],
+            morphs: vec![],
+            regions: None,
+            tint: None,
+        };
+        let mut groups = vec![NodeGroup { name: "part".into(), prims: vec![prim] }];
+        let _rep = bake_rig_with_helpers(&mut groups, &mut joints).expect("should simplify");
+        let idx_of = |n: &str| joints.iter().position(|j| j.name == n).unwrap() as u16;
+        let js = groups[0].prims[0].joints.as_ref().unwrap();
+        assert_eq!(js[0][0], idx_of("RB_L_Thigh03"), "helper-parented Thigh02 must stay on RB_L_Thigh03");
+        assert_eq!(js[1][0], idx_of("MH_L_HipSide"), "lateral Spine0_L must merge to MH_L_HipSide, ignoring MH_L_BeltLoop");
+        assert_eq!(js[2][0], idx_of("MH_RibMid"), "center Spine3_CB must merge to center MH_RibMid, not lateral MH_L_Teres");
+        assert_eq!(js[3][0], idx_of("SKEL_Spine0"), "GM within 4cm of SKEL_Spine0 (< helper dist) must merge to SKEL_Spine0");
     }
 
     #[test]

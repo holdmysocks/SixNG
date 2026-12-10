@@ -43,6 +43,12 @@ def _sample_rage_hierarchy() -> dict[str, str | None]:
         "GM_U01_L_Armpit": "SKEL_Spine0",
         "GM_U01_L_Trap": "SKEL_Spine0",
         "GM_U01_L_UpperArm01_CF": "SKEL_L_UpperArm",
+        "GM_U01_L_Forearm01_O": "SKEL_L_UpperArm",
+        "GM_U01_L_Forearm02_CB": "SKEL_L_UpperArm",
+        "GM_U01_L_Wrist_I": "SKEL_L_UpperArm",
+        "GM_L01_L_Calf01_CB": "SKEL_L_Foot",
+        "GM_L01_L_Calf02_CF": "SKEL_L_Foot",
+        "GM_L01_L_Ankle_O": "SKEL_L_Foot",
         "GM_CULL_L_Elbow_CF": "SKEL_L_UpperArm",
         "SEC_L_Coat": "SKEL_Pelvis",
         "EarRig_L_01": "SKEL_Head",
@@ -165,6 +171,12 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
             "GM_U01_L_Armpit",
             "GM_U01_L_Trap",
             "GM_U01_L_UpperArm01_CF",
+            "GM_U01_L_Forearm01_O",
+            "GM_U01_L_Forearm02_CB",
+            "GM_U01_L_Wrist_I",
+            "GM_L01_L_Calf01_CB",
+            "GM_L01_L_Calf02_CF",
+            "GM_L01_L_Ankle_O",
         ):
             self.assertTrue(bsa.is_gm_joint_volume_bone(gm_vol))
             self.assertTrue(bsa.is_elbow_knee_gm_bone(gm_vol))
@@ -240,6 +252,12 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
             "GM_U01_L_Armpit",
             "GM_U01_L_Trap",
             "GM_U01_L_UpperArm01_CF",
+            "GM_U01_L_Forearm01_O",
+            "GM_U01_L_Forearm02_CB",
+            "GM_U01_L_Wrist_I",
+            "GM_L01_L_Calf01_CB",
+            "GM_L01_L_Calf02_CF",
+            "GM_L01_L_Ankle_O",
             "GM_CULL_L_Elbow_CF",
             "BM_L_Trapezius",
         }
@@ -287,6 +305,12 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
             "GM_U01_L_Armpit",
             "GM_U01_L_Trap",
             "GM_U01_L_UpperArm01_CF",
+            "GM_U01_L_Forearm01_O",
+            "GM_U01_L_Forearm02_CB",
+            "GM_U01_L_Wrist_I",
+            "GM_L01_L_Calf01_CB",
+            "GM_L01_L_Calf02_CF",
+            "GM_L01_L_Ankle_O",
         ):
             self.assertIn(bone, kept_set)
             self.assertEqual(old_to_kept[bone], bone)
@@ -418,6 +442,56 @@ class TestBlenderSimplifyArmature(unittest.TestCase):
     def test_variant_export_path(self):
         self.assertEqual(bsa.variant_export_path("out/char.glb", "simple"), "out/char_simple.glb")
         self.assertEqual(bsa.variant_export_path("out/char.glb", "helpers"), "out/char_helpers.glb")
+
+    def test_pruned_gm_proximity_collapse_matches_outfit_rs(self):
+        # Verify cosmetic MH_* anchors are excluded while RB_* and anatomical MH_* are eligible
+        self.assertTrue(bsa.is_anatomical_deform_helper("RB_L_Wrist03"))
+        self.assertTrue(bsa.is_anatomical_deform_helper("MH_L_HipSide"))
+        self.assertTrue(bsa.is_anatomical_deform_helper("MH_RibMid"))
+        for cosmetic in (
+            "MH_L_BeltLoop",
+            "MH_L_Bracelet03",
+            "MH_Necklace_Neck",
+            "MH_C_PenisBase",
+            "MH_L_Testicle",
+        ):
+            self.assertFalse(bsa.is_anatomical_deform_helper(cosmetic))
+
+        hier = {
+            "SKEL_ROOT": None,
+            "SKEL_Spine0": "SKEL_ROOT",
+            "SKEL_Spine3": "SKEL_Spine0",
+            "RB_L_Thigh03": "SKEL_ROOT",
+            "MH_L_HipSide": "SKEL_Spine0",
+            "MH_L_BeltLoop": "SKEL_Spine0",
+            "MH_L_Teres": "SKEL_Spine3",
+            "MH_RibMid": "SKEL_Spine3",
+            "GM_L01_L_Thigh02_O": "RB_L_Thigh03",
+            "GM_L01_C_Spine0_L": "SKEL_Spine0",
+            "GM_U01_C_Spine3_CB": "SKEL_Spine3",
+            "GM_U01_C_Spine0_CF": "SKEL_Spine3",
+        }
+        heads = {
+            "SKEL_ROOT": (0.0, 0.0, 0.0),
+            "SKEL_Spine0": (0.0, 0.0, 1.00),
+            "SKEL_Spine3": (0.0, 0.0, 1.30),
+            "RB_L_Thigh03": (0.10, 0.0, 0.60),
+            "MH_L_HipSide": (0.16, 0.0, 0.98),
+            "MH_L_BeltLoop": (0.15, 0.0, 1.01),
+            "MH_L_Teres": (0.05, 0.08, 1.32),
+            "MH_RibMid": (0.0, 0.02, 1.32),
+            "GM_L01_L_Thigh02_O": (0.14, 0.0, 0.64),
+            "GM_L01_C_Spine0_L": (0.15, 0.0, 1.02),
+            "GM_U01_C_Spine3_CB": (0.0, 0.08, 1.32),
+            "GM_U01_C_Spine0_CF": (0.0, 0.02, 1.00),
+        }
+        _kept, old_to_kept, _parents = bsa.build_collapse_map(
+            hier, "helpers", active_bones=set(hier.keys()), bone_heads=heads
+        )
+        self.assertEqual(old_to_kept["GM_L01_L_Thigh02_O"], "RB_L_Thigh03")
+        self.assertEqual(old_to_kept["GM_L01_C_Spine0_L"], "MH_L_HipSide")
+        self.assertEqual(old_to_kept["GM_U01_C_Spine3_CB"], "MH_RibMid")
+        self.assertEqual(old_to_kept["GM_U01_C_Spine0_CF"], "SKEL_Spine0")
         self.assertEqual(bsa.variant_export_path("out/char", "simple"), "out/char_simple.glb")
 
 
