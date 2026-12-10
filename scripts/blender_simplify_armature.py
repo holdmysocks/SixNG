@@ -17,12 +17,16 @@ multiple exports from SixNG:
   the kept bone rest transforms.
 - `--mode helpers`: keeps deformation-relevant `SKEL_*`, `MH_*`, `RB_*`, and
   `FB_*` bones plus actively skinned joint-volume `GM_*` helpers across elbows,
-  knees, upper thighs, pelvis, and shoulders (`_Elbow`, `_Knee`, `_Thigh01`,
-  `_ThighButt`, `_Pelvis`, `_Delt`, `_Armpit`, `_Trap`, `_UpperArm01`,
-  excluding `GM_CULL_*`) and actively skinned `BM_*_Trapezius` neck/shoulder
-  bridge bones, stripping static `BM_*` / other `GM_*` morph layers and
-  zero-weight gameplay/camera/holster clutter (`PH_*`, `OH_*`, `HH_*`, `XH_*`,
-  etc.) (max 8 influences/vertex).
+  wrists/forearms, knees, calves/ankles, upper thighs, pelvis, and shoulders
+  (`_Elbow`, `_Knee`, `_Thigh01`, `_ThighButt`, `_Pelvis`, `_Delt`, `_Armpit`,
+  `_Trap`, `_UpperArm01`, `_Forearm01`, `_Forearm02`, `_Wrist`, `_Calf01`,
+  `_Calf02`, `_Ankle`, excluding `GM_CULL_*`) and actively skinned
+  `BM_*_Trapezius` neck/shoulder bridge bones, collapsing pruned `GM_*` bones
+  to their native helper parent or closest same-side anatomical deformation
+  helper (`RB_*` / muscle `MH_*`, excluding cosmetic anchors; falling back to
+  `SKEL_*` only when tightly closer or no helper is nearby) and stripping
+  static `BM_*` morph layers and zero-weight gameplay/camera/holster clutter
+  (`PH_*`, `OH_*`, `HH_*`, `XH_*`, etc.) (max 8 influences/vertex).
 - `--mode clean`: keeps the full raw deformation/morph rig (`SKEL_*`, `BM_*`,
   `GM_*`, `MH_*`, `RB_*`, `FB_*`, `SEC_*`, `EarRig_*`, `EarJaw_*`, `FACIAL_*`),
   any actively skinned bone, and all required ancestor bones WITHOUT baking
@@ -176,7 +180,47 @@ GM_JOINT_VOLUME_TOKENS: tuple[str, ...] = (
     "_Armpit",
     "_Trap",
     "_UpperArm01",
+    "_Forearm01",
+    "_Forearm02",
+    "_Wrist",
+    "_Calf01",
+    "_Calf02",
+    "_Ankle",
 )
+
+# Exact parity with `crates/sixng-core/src/outfit.rs::COSMETIC_MH_EXCLUDED_TOKENS`.
+COSMETIC_MH_EXCLUDED_TOKENS: tuple[str, ...] = (
+    "bracelet",
+    "necklace",
+    "beltloop",
+    "watch",
+    "ring",
+    "earring",
+    "pierc",
+    "glass",
+    "holster",
+    "penis",
+    "testicle",
+    "vagina",
+    "genital",
+    "hair",
+    "ponytail",
+    "cloth",
+    "bag",
+    "strap",
+    "pocket",
+    "weapon",
+    "prop",
+    "attach",
+    "camera",
+    "capsule",
+    "cull",
+    "nipple",
+    "breast",
+)
+
+GM_PROXIMITY_HELPER_MAX_DIST: float = 0.14
+GM_PROXIMITY_SKEL_OVERRIDE_DIST: float = 0.04
 
 # Exact parity with `crates/sixng-core/src/outfit.rs::RigMode::Clean`.
 CLEAN_KEEP_PREFIXES: tuple[str, ...] = (
@@ -274,10 +318,117 @@ def default_max_influences(mode: str) -> int:
     return 8 if mode in ("helpers", "clean") else 4
 
 
+def is_anatomical_deform_helper(name: str) -> bool:
+    """True for anatomical deformation helpers (`RB_*` or non-cosmetic `MH_*`).
+
+    Exact parity with `crates/sixng-core/src/outfit.rs::is_anatomical_deform_helper`.
+    """
+    if name.startswith("RB_"):
+        return True
+    if not name.startswith("MH_"):
+        return False
+    low = name.lower()
+    return not any(tok in low for tok in COSMETIC_MH_EXCLUDED_TOKENS)
+
+
+def _strip_numeric_dup_suffix(name: str) -> str:
+    head, sep, tail = name.rpartition(".")
+    if sep and tail.isdigit():
+        return head
+    return name
+
+
+def _bone_anatomical_side(name: str) -> str | None:
+    base = _strip_numeric_dup_suffix(name)
+    if "_L_" in base:
+        return "L"
+    if "_R_" in base:
+        return "R"
+    if base.startswith("GM_"):
+        if base.endswith(("_L", "_LB", "_LF")):
+            return "L"
+        if base.endswith(("_R", "_RB", "_RF")):
+            return "R"
+    return None
+
+
+def _helper_side_compatible(gm_side: str | None, helper_side: str | None) -> bool:
+    if gm_side is None:
+        return helper_side is None
+    return helper_side is None or helper_side == gm_side
+
+
+def _pick_pruned_gm_target(
+    name: str,
+    ancestor_kept: str,
+    kept_order: list[str],
+    bone_heads: dict[str, tuple[float, float, float]] | None,
+) -> str:
+    """Choose best kept target for a pruned `GM_*` bone in `helpers` mode.
+
+    Exact parity with `crates/sixng-core/src/outfit.rs::pick_pruned_gm_target`.
+    """
+    if is_anatomical_deform_helper(ancestor_kept):
+        return ancestor_kept
+    if not bone_heads or name not in bone_heads:
+        return ancestor_kept
+    gm_pos = bone_heads[name]
+    gm_side = _bone_anatomical_side(name)
+
+    best_helper: tuple[str, float, bool] | None = None
+    best_skel: tuple[str, float] | None = None
+    for cand in kept_order:
+        pos = bone_heads.get(cand)
+        if pos is None:
+            continue
+        dx = gm_pos[0] - pos[0]
+        dy = gm_pos[1] - pos[1]
+        dz = gm_pos[2] - pos[2]
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if is_anatomical_deform_helper(cand):
+            h_side = _bone_anatomical_side(cand)
+            if not _helper_side_compatible(gm_side, h_side):
+                continue
+            exact_side = gm_side is not None and h_side == gm_side
+            if (
+                best_helper is None
+                or dist + 1e-4 < best_helper[1]
+                or (abs(dist - best_helper[1]) <= 1e-4 and exact_side and not best_helper[2])
+            ):
+                best_helper = (cand, dist, exact_side)
+        elif cand.startswith("SKEL_") and cand != "SKEL_ROOT":
+            s_side = _bone_anatomical_side(cand)
+            if not _helper_side_compatible(gm_side, s_side):
+                continue
+            if best_skel is None or dist < best_skel[1]:
+                best_skel = (cand, dist)
+
+    anc_pos = bone_heads.get(ancestor_kept)
+    if anc_pos is not None:
+        adx = gm_pos[0] - anc_pos[0]
+        ady = gm_pos[1] - anc_pos[1]
+        adz = gm_pos[2] - anc_pos[2]
+        anc_dist = math.sqrt(adx * adx + ady * ady + adz * adz)
+    else:
+        anc_dist = float("inf")
+
+    if (
+        best_skel is not None
+        and best_skel[1] <= GM_PROXIMITY_SKEL_OVERRIDE_DIST
+        and best_skel[1] + 1e-4 < anc_dist
+        and (best_helper is None or best_skel[1] < best_helper[1])
+    ):
+        return best_skel[0]
+    if best_helper is not None and best_helper[1] <= GM_PROXIMITY_HELPER_MAX_DIST:
+        return best_helper[0]
+    return ancestor_kept
+
+
 def build_collapse_map(
     bone_parents: dict[str, str | None],
     mode: str,
     active_bones: set[str] | frozenset[str] | None = None,
+    bone_heads: dict[str, tuple[float, float, float]] | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, str | None]]:
     """Compute kept bones, old->kept mapping, and reparented kept hierarchy.
 
@@ -335,6 +486,12 @@ def build_collapse_map(
                 break
             cur = bone_parents.get(cur)
             steps += 1
+        if (
+            norm_mode == "helpers"
+            and name.startswith("GM_")
+            and not name.startswith("GM_CULL_")
+        ):
+            target = _pick_pruned_gm_target(name, target, kept_order, bone_heads)
         old_to_kept[name] = target
 
     kept_parents: dict[str, str | None] = {}
@@ -1006,10 +1163,15 @@ def simplify_armature_in_place(
     skinned_meshes, bone_children = _collect_bound_objects(arm)
     active_bones = _collect_skinned_bone_names(skinned_meshes) if norm_mode in ("helpers", "clean") else None
     bone_parents = {b.name: (b.parent.name if b.parent is not None else None) for b in arm.data.bones}
+    bone_heads = {
+        b.name: (float(b.head_local.x), float(b.head_local.y), float(b.head_local.z))
+        for b in arm.data.bones
+    }
     kept_order, old_to_kept, kept_parents = build_collapse_map(
         bone_parents,
         norm_mode,
         active_bones=active_bones,
+        bone_heads=bone_heads,
     )
     kept_set = set(kept_order)
     root_kept = "SKEL_ROOT" if "SKEL_ROOT" in kept_set else kept_order[0]

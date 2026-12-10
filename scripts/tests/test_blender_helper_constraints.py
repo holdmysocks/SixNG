@@ -97,11 +97,21 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "GM_U01_L_Elbow_O": "SKEL_L_Forearm",
         "GM_U01_L_Elbow_CB.3": "SKEL_L_Forearm",
         "GM_CULL_L_Elbow_CF": "SKEL_L_Forearm",
+        "GM_U01_L_Forearm01_O": "SKEL_L_Forearm",
+        "GM_U01_L_Forearm02_CB": "SKEL_L_Forearm",
+        "GM_U01_L_Wrist_I": "SKEL_L_Forearm",
+        "GM_L01_L_Calf01_CB": "SKEL_L_Calf",
+        "GM_L01_L_Calf01_CF": "SKEL_L_Calf",
+        "GM_L01_L_Calf02_CF": "SKEL_L_Calf",
+        "GM_L01_L_Ankle_O": "SKEL_L_Calf",
         "GM_L01_L_Knee_CF": "RB_L_Thigh03",
         "GM_U01_L_Delt_O": "SKEL_L_Clavicle",
         "GM_U01_L_Armpit": "SKEL_Spine4",
         "GM_U01_L_Trap": "SKEL_Spine5",
+        "GM_U01_C_Trap": "SKEL_Spine5",
+        "GM_L01_C_Pelvis_L": "SKEL_Pelvis",
         "GM_L01_C_Pelvis_LF": "SKEL_Pelvis",
+        "GM_L01_C_Pelvis_LB": "SKEL_Pelvis",
         "GM_L01_C_Pelvis_CF": "SKEL_Pelvis",
         # Already driven via RB_L_Thigh01 / RB_L_Shoulder01 parenting -> must NOT be double-constrained
         "GM_L01_L_Thigh01_CF": "RB_L_Thigh01",
@@ -130,7 +140,7 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         self.assertFalse(opts["clear"])
         self.assertTrue(opts["enable_roll"])
         self.assertTrue(opts["enable_bend"])
-        self.assertFalse(opts["enable_gm_orbits"])
+        self.assertTrue(opts["enable_gm_orbits"])
         self.assertTrue(opts["enable_correctives"])
         self.assertIsNone(opts["save"])
 
@@ -280,15 +290,30 @@ class TestBlenderHelperConstraints(unittest.TestCase):
 
     def test_orbit_pivots_and_direct_bend_filters(self):
         hier = _sample_ped_hierarchy()
-        # Default (enable_gm_orbits=False): GM_* garment helpers stay rigidly parented (crisp SixNG bends)
-        plan_default = bhc.plan_helper_rig(hier, enable_roll=False, enable_bend=True, enable_correctives=False)
-        self.assertEqual(plan_default.correctives, ())
-        orbits_default = {o.bone: o for o in plan_default.orbits}
-        for gm_bone in ("GM_U01_L_Elbow_CF", "GM_U01_L_Elbow_O", "GM_U01_L_Elbow_CB.3", "GM_L01_L_Knee_CF", "GM_U01_L_Delt_O"):
-            self.assertNotIn(gm_bone, orbits_default)
-        # MH_* body orbits still active by default
+        # Explicit opt-out (enable_gm_orbits=False): GM_* garment helpers stay rigidly parented
+        plan_no_gm = bhc.plan_helper_rig(
+            hier, enable_roll=False, enable_bend=True, enable_gm_orbits=False, enable_correctives=False
+        )
+        self.assertEqual(plan_no_gm.correctives, ())
+        orbits_no_gm = {o.bone: o for o in plan_no_gm.orbits}
+        for gm_bone in (
+            "GM_U01_L_Elbow_CF",
+            "GM_U01_L_Elbow_O",
+            "GM_U01_L_Elbow_CB.3",
+            "GM_U01_L_Forearm01_O",
+            "GM_U01_L_Forearm02_CB",
+            "GM_L01_L_Calf01_CB",
+            "GM_L01_L_Calf02_CF",
+            "GM_L01_L_Knee_CF",
+            "GM_U01_L_Delt_O",
+            "GM_U01_L_Armpit",
+            "GM_U01_L_Trap",
+            "GM_L01_C_Pelvis_LF",
+        ):
+            self.assertNotIn(gm_bone, orbits_no_gm)
+        # MH_* body orbits still active when GM orbits disabled
         for mh_bone in ("MH_L_ElbowUpper", "MH_L_KneeRear", "MH_L_HumerusHead"):
-            self.assertIn(mh_bone, orbits_default)
+            self.assertIn(mh_bone, orbits_no_gm)
 
         # No unused pivots created when a joint only has GM_* helpers and enable_gm_orbits=False
         gm_only_hier = {
@@ -300,13 +325,13 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         plan_gm_off = bhc.plan_helper_rig(gm_only_hier, enable_roll=False, enable_bend=True, enable_gm_orbits=False)
         self.assertEqual(plan_gm_off.pivots, ())
         self.assertEqual(plan_gm_off.orbits, ())
-        plan_gm_on = bhc.plan_helper_rig(gm_only_hier, enable_roll=False, enable_bend=True, enable_gm_orbits=True)
+        plan_gm_on = bhc.plan_helper_rig(gm_only_hier, enable_roll=False, enable_bend=True)
         self.assertEqual(len(plan_gm_on.pivots), 1)
         self.assertEqual(len(plan_gm_on.orbits), 1)
 
-        # Opt-in enable_gm_orbits=True with correctives disabled: both MH_* and GM_* elbow/knee/delt orbit pivots active
+        # Default (enable_gm_orbits=True) with correctives disabled: both MH_* and GM_* helpers constrained
         plan = bhc.plan_helper_rig(
-            hier, enable_roll=False, enable_bend=True, enable_gm_orbits=True, enable_correctives=False
+            hier, enable_roll=False, enable_bend=True, enable_correctives=False
         )
         self.assertEqual(plan.correctives, ())
 
@@ -322,8 +347,10 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         self.assertEqual(pivots["SixNG_PIVOT_R_Knee"].parent, "SKEL_R_Thigh")  # fallback when RB_R_Thigh03 absent
         self.assertEqual(pivots["SixNG_PIVOT_L_Shoulder"].parent, "SKEL_L_Clavicle")
         self.assertEqual(pivots["SixNG_PIVOT_L_Shoulder"].driver, "SKEL_L_UpperArm")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Ankle"].parent, "SKEL_L_Calf")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Ankle"].driver, "SKEL_L_Foot")
 
-        # Surface-offset elbow, knee, and deltoid/shoulder helpers route to orbit pivots (NOT in-place rotation)
+        # Surface-offset elbow, knee, shoulder, and ankle helpers route to orbit pivots (NOT in-place rotation)
         for bone, exp_pivot in (
             ("GM_U01_L_Elbow_CF", "SixNG_PIVOT_L_Elbow"),
             ("GM_U01_L_Elbow_O", "SixNG_PIVOT_L_Elbow"),
@@ -338,11 +365,41 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             ("MH_R_Knee", "SixNG_PIVOT_R_Knee"),
             ("GM_U01_L_Delt_O", "SixNG_PIVOT_L_Shoulder"),
             ("MH_L_HumerusHead", "SixNG_PIVOT_L_Shoulder"),
+            ("GM_L01_L_Calf02_CF", "SixNG_PIVOT_L_Ankle"),
+            ("GM_L01_L_Ankle_O", "SixNG_PIVOT_L_Ankle"),
         ):
             self.assertIn(bone, orbits)
             self.assertNotIn(bone, direct)
             self.assertEqual(orbits[bone].pivot_name, exp_pivot)
             self.assertTrue(orbits[bone].target_name.startswith("SixNG_TGT_"))
+
+        # Helper-following GM_* garment bones track their underlying constrained RB_*/MH_*/BM_* body helpers
+        for bone, exp_helper, exp_scale in (
+            ("GM_U01_L_Forearm01_O", "RB_L_Wrist03", "FULL"),
+            ("GM_U01_L_Forearm02_CB", "MH_L_WristVolumeTop", "FULL"),
+            ("GM_U01_L_Wrist_I", "MH_L_WristVolumeTop", "FULL"),
+            ("GM_L01_L_Calf01_CB", "MH_L_Calf", "FULL"),
+            ("GM_U01_L_Armpit", "MH_L_ArmPit", "FULL"),
+            ("GM_U01_L_Trap", "BM_L_Trapezius", "NONE"),
+            ("GM_L01_C_Pelvis_L", "MH_L_HipSide", "NONE"),
+            ("GM_L01_C_Pelvis_LF", "MH_L_HipFront", "NONE"),
+            ("GM_L01_C_Pelvis_LB", "MH_L_Butt", "FULL"),
+        ):
+            self.assertIn(bone, orbits, f"missing default GM helper follow for {bone}")
+            self.assertEqual(orbits[bone].pivot_name, exp_helper)
+            self.assertEqual(orbits[bone].inherit_scale, exp_scale)
+            self.assertTrue(orbits[bone].constraint_name.startswith("SixNG_GM_"))
+
+        # Fallback: when MH_*_WristVolume* and RB_*_Wrist01 are absent, GM_*_Forearm02 uses SixNG_PIVOT_*_Wrist
+        wrist_fb_hier = {
+            "SKEL_ROOT": None,
+            "SKEL_L_Forearm": "SKEL_ROOT",
+            "SKEL_L_Hand": "SKEL_L_Forearm",
+            "GM_U01_L_Forearm02_CB": "SKEL_L_Forearm",
+        }
+        plan_wfb = bhc.plan_helper_rig(wrist_fb_hier, enable_roll=False, enable_bend=True, enable_correctives=False)
+        self.assertEqual({p.name for p in plan_wfb.pivots}, {"SixNG_PIVOT_L_Wrist"})
+        self.assertEqual(plan_wfb.orbits[0].pivot_name, "SixNG_PIVOT_L_Wrist")
 
         # Joint-centered direct helpers: Toe at 1.0, Butt at 0.40, Wrist/Fingers at 0.50
         self.assertAlmostEqual(direct["MH_L_Toe"].influence, 1.00)
@@ -359,13 +416,12 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             self.assertEqual(direct[fbone].target, ftarget)
             self.assertAlmostEqual(direct[fbone].influence, 0.50)
 
-        # Far-offset surface bones & GM_CULL_* & RB-parented Thigh01/UpperArm01 are NOT constrained
+        # Center/anterior non-bulge bones, GM_CULL_*, and RB-parented Thigh01/UpperArm01 are NOT double-constrained
         for skipped in (
             "GM_CULL_L_Elbow_CF",
-            "GM_L01_C_Pelvis_LF",
+            "GM_L01_L_Calf01_CF",
             "GM_L01_C_Pelvis_CF",
-            "GM_U01_L_Armpit",
-            "GM_U01_L_Trap",
+            "GM_U01_C_Trap",
             "MH_L_ArmPit",
             "MH_L_HipFront",
             "MH_L_HiToe",
@@ -396,9 +452,9 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         # MH_*_Knee and MH_*_KneeCrease are superseded by SixNG_Corr_* -> zero orphaned orbit targets!
         for superseded in ("MH_L_Knee", "MH_L_KneeCrease", "MH_R_Knee"):
             self.assertNotIn(superseded, orbits)
-        # MH_L_KneeRear remains on SixNG_PIVOT_L_Knee, while GM_L01_L_Knee_CF is skipped by default
+        # MH_L_KneeRear and GM_L01_L_Knee_CF remain on SixNG_PIVOT_L_Knee by default
         self.assertIn("MH_L_KneeRear", orbits)
-        self.assertNotIn("GM_L01_L_Knee_CF", orbits)
+        self.assertIn("GM_L01_L_Knee_CF", orbits)
         # Right knee pivot is NOT created when no active orbits remain on it
         self.assertNotIn("SixNG_PIVOT_R_Knee", {p.name for p in plan.pivots})
 
