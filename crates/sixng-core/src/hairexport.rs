@@ -945,6 +945,39 @@ pub fn piece_with_skin_mat_map_and_deform(
     (prims, sum)
 }
 
+/// True when the groom represents facial hair (`brows`, `lashes`, `beard`),
+/// which must never be displaced by unconstrained body/garment `Surface::clear`
+/// (e.g. near glasses or facial piercings).
+fn is_facial_groom(name: &str, extras: &Value) -> bool {
+    let slot = extras["slot"].as_str().unwrap_or("");
+    if matches!(slot.to_ascii_lowercase().as_str(), "brows" | "lashes" | "beard") {
+        return true;
+    }
+    let nl = name.to_ascii_lowercase();
+    nl.starts_with("brows")
+        || nl.starts_with("lashes")
+        || nl.starts_with("beard")
+        || nl.contains("eyebrow")
+        || nl.contains("eyelash")
+}
+
+/// Return the post-settle `Surface` clearance target, or `None` when:
+/// - the groom is facial hair (`brows`, `lashes`, `beard`), OR
+/// - `colliders` carries capsule/box body bounds (`dist < f32::MAX`), where
+///   `Groom::settle_in` already resolves body/garment collisions via XPBD
+///   while preserving strand rest lengths (matching GUI preview 1:1 and
+///   avoiding inward-normal pulls from thin chokers/accessories/straps).
+fn surface_for_clear<'a>(name: &str, extras: &Value, colliders: Option<&'a Colliders>) -> Option<&'a Surface> {
+    if is_facial_groom(name, extras) {
+        return None;
+    }
+    let c = colliders?;
+    if c.dist([0.0, 0.0, 0.0]) < f32::MAX {
+        return None;
+    }
+    c.surface.as_ref()
+}
+
 /// Like [`piece_with_skin_mat_map_and_deform`], also building a game-ready
 /// skinned triangle ribbon (`TriPrim`) when `ribbon` is `Some(...)`.
 #[allow(clippy::too_many_arguments)]
@@ -967,6 +1000,7 @@ pub fn piece_with_ribbons(
     let mut pressed = 0;
     let mut lifted = 0;
     let mut settled = false;
+    let clear_surface = o.settle.then(|| surface_for_clear(name, &extras, colliders)).flatten();
     let under;
     let g = if o.settle || hat.is_some() {
         let mut c = g.clone();
@@ -977,7 +1011,7 @@ pub fn piece_with_ribbons(
         if let Some(h) = hat {
             pressed += h.press_strands(&mut c.points, k, 0.003);
         }
-        if let Some(s) = colliders.and_then(|c| c.surface.as_ref()).filter(|_| o.settle) {
+        if let Some(s) = clear_surface {
             lifted += s.clear(&mut c.points, k);
         }
         under = c;
@@ -1016,7 +1050,7 @@ pub fn piece_with_ribbons(
     if let Some(h) = hat {
         pressed += h.press_strands(&mut coat.points, k, 0.003);
     }
-    if let Some(s) = colliders.and_then(|c| c.surface.as_ref()).filter(|_| o.settle) {
+    if let Some(s) = clear_surface {
         lifted += s.clear(&mut coat.points, k);
     }
     let grown = !coat.guides.is_empty();
@@ -3631,17 +3665,16 @@ pub fn character_colliders(a: &crate::game::ArchiveInfo, entries: &[crate::scan:
         }
     }
     if !shapes.is_empty() || !boxes.is_empty() {
-        let mut note = if bound.is_some() {
+        let note = if bound.is_some() {
             format!("{} round pieces and {} boxes of the body bound {} and of {worn} garment bounds", shapes.len(), boxes.len(), bound_label)
         } else {
             format!("{} round pieces and {} boxes of the animal fragment bound {}", shapes.len(), boxes.len(), bound_label)
         };
-        let mut c = Colliders::shapes(shapes).with_boxes(boxes);
-        if let Some((sf, n)) = character_surface(&doc, bin, hats) {
-            c = c.with_surface(sf);
-            note += &format!("; hair kept outside the {n} body and garment meshes");
-        }
-        return Some((c, note));
+        // Match the GUI preview 1:1: rely on XPBD `Groom::settle_in` against
+        // capsule/box body & garment bounds rather than unconstrained per-point
+        // `Surface::clear` (whose inward-facing normals on thin necklaces,
+        // straps, glasses, and piercings yank nearby hair strands sideways).
+        return Some((Colliders::shapes(shapes).with_boxes(boxes), note));
     }
     let hairy = ["hair", "brows", "beard", "lashes", "body hair", "eyes", "eyecaps", "teeth", "teeth accessory"];
     let mut pts: Vec<[f32; 3]> = Vec::new();
@@ -3677,30 +3710,6 @@ fn animal_root_from_drawables(drawables: &[String], entries: &[crate::scan::Entr
         })
         .max_by_key(|n| n.len())
         .map(|n| n.to_ascii_lowercase())
-}
-
-/// The body and garment surfaces of a model GLB (`Surface`): the vertices
-/// and normals of its meshes other than the head, hair, eyes, teeth and the
-/// hats `hats`, in RAGE model space. Also the number of meshes.
-fn character_surface(doc: &Value, bin: &[u8], hats: &[String]) -> Option<(Surface, usize)> {
-    let skip = ["head", "hair", "brows", "beard", "lashes", "body hair", "eyes", "eyecaps", "teeth", "teeth accessory"];
-    let mut meshes: Vec<(Vec<[f32; 3]>, Vec<[f32; 3]>)> = Vec::new();
-    for node in doc["nodes"].as_array()? {
-        let (Some(name), Some(mi)) = (node["name"].as_str(), node["mesh"].as_u64()) else { continue };
-        let d = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
-        if hats.contains(&d) || skip.contains(&crate::pedlook::slot_of(&d).as_str()) {
-            continue;
-        }
-        let Some(pr) = doc["meshes"][mi as usize]["primitives"].get(0) else { continue };
-        let (Some(p), Some(n)) = (glb_floats(doc, bin, &pr["attributes"]["POSITION"]), glb_floats(doc, bin, &pr["attributes"]["NORMAL"])) else { continue };
-        if p.len() != n.len() {
-            continue;
-        }
-        // glTF Y-up back to RAGE Z-up: (x, y, z) -> (x, -z, y)
-        let turn = |v: &[f32]| v.chunks_exact(3).map(|c| [c[0], -c[2], c[1]]).collect::<Vec<_>>();
-        meshes.push((turn(&p), turn(&n)));
-    }
-    (!meshes.is_empty()).then(|| (Surface::new(&meshes), meshes.len()))
 }
 
 /// Which of the head's UV sets a groom's root UVs belong to: at every guide
@@ -4967,5 +4976,163 @@ mod tests {
         assert!(slot_colour(&outfit, "lashes", Some(&sd), None).is_none());
         let resolved = slot_colour_with_assets(&outfit, "lashes", &sets, Some(&sd), None);
         assert_eq!(resolved.map(|x| x.1), Some(col_hash));
+    }
+
+    #[test]
+    fn surface_clear_is_skipped_when_capsule_or_box_bounds_are_present() {
+        let g = Groom {
+            strands: 1,
+            points_per_strand: 4,
+            points: vec![
+                [0.10, 0.0, 0.60],
+                [0.10, 0.0, 0.55],
+                [0.10, 0.0, 0.50],
+                [0.10, 0.0, 0.45],
+            ],
+            w: vec![0.1; 4],
+            roots: Vec::new(),
+            lengths: vec![0.15],
+            root_uv: vec![[0.5, 0.5]],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.10, 0.0, 0.60]; 2],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.001,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        // Thin choker/strap vertex 1.5 cm inward of the hanging strand with an inward (-X) normal:
+        // `(p - v) · n = (0.10 - 0.085) * (-1) = -0.015` (within Surface::DEPTH), which previously
+        // yanked the strand horizontally inward to x = 0.083.
+        let inward_surface = || {
+            Surface::new(&[(
+                vec![[0.085, 0.0, 0.50]],
+                vec![[-1.0, 0.0, 0.0]],
+            )])
+        };
+        let opts = Options { density: 1.0, max_strands: 0, points: 0, guides: false, settle: true };
+
+        // 1. Capsule bounds present: Surface::clear must NOT run.
+        let col_cap = Colliders::shapes(vec![Taper { a: [0.0, 0.0, 0.45], b: [0.0, 0.0, 0.60], ra: 0.05, rb: 0.05 }])
+            .with_surface(inward_surface());
+        let (prims_cap, _, sum_cap) = piece_with_ribbons(
+            &g, "hair_test", &opts, None, None, None, Some(&col_cap), None, None, None, None, json!({"slot": "hair"}),
+        );
+        assert_eq!(sum_cap["lifted_out_of_body"], 0);
+        assert!((prims_cap[0].positions[2][0] - 0.10).abs() < 1e-5, "capsule-bound strand should not be yanked inward");
+
+        // 2. Box bounds present: Surface::clear must NOT run.
+        let col_box = Colliders::shapes(Vec::new())
+            .with_boxes(vec![Cuboid {
+                centre: [0.0, 0.0, 0.50],
+                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                half: [0.05, 0.05, 0.08],
+            }])
+            .with_surface(inward_surface());
+        let (prims_box, _, sum_box) = piece_with_ribbons(
+            &g, "hair_test", &opts, None, None, None, Some(&col_box), None, None, None, None, json!({"slot": "hair"}),
+        );
+        assert_eq!(sum_box["lifted_out_of_body"], 0);
+        assert!((prims_box[0].positions[2][0] - 0.10).abs() < 1e-5, "box-bound strand should not be yanked inward");
+
+        // 3. Point-only Colliders (no capsule/box bounds) on scalp hair: Surface::clear still applies.
+        let col_pts = Colliders::new(&[]).with_surface(inward_surface());
+        let (_, _, sum_pts) = piece_with_ribbons(
+            &g, "hair_test", &opts, None, None, None, Some(&col_pts), None, None, None, None, json!({"slot": "hair"}),
+        );
+        assert_eq!(sum_pts["lifted_out_of_body"], 1);
+    }
+
+    #[test]
+    fn surface_clear_is_never_run_on_facial_grooms() {
+        let g = Groom {
+            strands: 1,
+            points_per_strand: 3,
+            points: vec![
+                [0.03, -0.09, 0.65],
+                [0.03, -0.095, 0.65],
+                [0.03, -0.10, 0.65],
+            ],
+            w: vec![0.1; 3],
+            roots: Vec::new(),
+            lengths: vec![0.01],
+            root_uv: vec![[0.5, 0.5]],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.03, -0.09, 0.65]; 2],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.0005,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        let accessory_surface = Surface::new(&[(
+            vec![[0.03, -0.105, 0.65]],
+            vec![[0.0, -1.0, 0.0]],
+        )]);
+        let col_pts = Colliders::new(&[]).with_surface(accessory_surface);
+        let opts = Options { density: 1.0, max_strands: 0, points: 0, guides: false, settle: true };
+
+        for (piece_name, ex) in [
+            ("brows_001", json!({"slot": "brows"})),
+            ("lashes_001", json!({"slot": "lashes"})),
+            ("beard_001", json!({"slot": "beard"})),
+            ("brows_by_name_only", json!({})),
+            ("lashes_by_name_only", json!({})),
+            ("beard_by_name_only", json!({})),
+        ] {
+            let (prims, _, sum) = piece_with_ribbons(
+                &g, piece_name, &opts, None, None, None, Some(&col_pts), None, None, None, None, ex,
+            );
+            assert_eq!(sum["lifted_out_of_body"], 0, "facial groom {piece_name} must never be cleared");
+            assert!(
+                (prims[0].positions[2][1] - (-0.10)).abs() < 1e-5,
+                "facial groom {piece_name} tip moved unexpectedly: {:?}",
+                prims[0].positions[2]
+            );
+        }
     }
 }
