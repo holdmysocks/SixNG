@@ -1953,6 +1953,44 @@ enum Cmd {
         #[arg(long)]
         groom: Option<String>,
     },
+    /// Clothing, Barbershop (hair/beards/brows/makeup) & Tattoo store catalogs.
+    ///
+    /// Builds and caches `<work>/index/shops_v1.json` from Tier A universal
+    /// catalogs (`packs.rpf` master wardrobe PSO + `data.rpf` decorations) and,
+    /// when table-of-contents access is available, Tier B per-store inventories,
+    /// menu categories, and prices (`story000.rpf`).
+    Shops {
+        /// Force rebuild of `<work>/index/shops_v1.json`.
+        #[arg(long)]
+        build: bool,
+        /// Filter by catalog mode: `clothing`, `barbershop` (or `hair`), or `tattoo`.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter by shop type name, substring, or hex hash (Tier B).
+        #[arg(long)]
+        shop_type: Option<String>,
+        /// Filter by individual store name, substring, or hex hash (Tier B).
+        #[arg(long)]
+        store: Option<String>,
+        /// Filter by slot or category (e.g. `Tops`, `Bottoms`, `Shoes`, `Hair`, `Upper`).
+        #[arg(long)]
+        slot: Option<String>,
+        /// Filter by body fit: `female` (`f`), `male` (`m`), or `unisex` (`u`).
+        #[arg(long)]
+        fit: Option<String>,
+        /// Case-insensitive substring search across item label, id, drawable, slot, or colour.
+        #[arg(long)]
+        search: Option<String>,
+        /// Show store provenance (`sold_in`) and catalog variants for one clothing/hair drawable.
+        #[arg(long)]
+        drawable: Option<String>,
+        /// Maximum number of matched items to include in stdout JSON (default: 50; 0 = all).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Optional output path to write the full JSON result.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Characters and animals that `outfit` can assemble: named characters
     /// (outfit prefixes such as cs_ali, sc_slow_demon) and animal roots
     /// (crb_eagle_bald_m_00), with their part counts. JSON to stdout.
@@ -3723,6 +3761,105 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 "unnamed_count": unnamed_count,
                 "peds": peds,
             }));
+        }
+        Cmd::Shops { build, kind, shop_type, store, slot, fit, search, drawable, limit, out: out_file } => {
+            use sixng_core::shops::{CatalogKind, ShopCatalog, ShopQuery};
+            let cat = if *build {
+                ShopCatalog::build(&ws.game, &ws.work)?
+            } else {
+                ShopCatalog::load_or_build(&ws.game, &ws.work)?
+            };
+            let payload = if let Some(dr) = drawable.as_deref() {
+                let matched = cat.items_for_drawable(dr);
+                let sold_in = cat.sold_in_drawable(dr);
+                let styled_count = matched
+                    .iter()
+                    .filter(|it| it.styling.as_ref().is_some_and(|s| s.has_visual_override()))
+                    .count();
+                let mut total_variants: Option<usize> = None;
+                if let Ok(a) = ws.resolve("packs") {
+                    if let Ok(ix) = ws.load_index(&a) {
+                        if let Ok(vset) = sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, dr) {
+                            total_variants = Some(vset.variants.len());
+                        }
+                    }
+                }
+                let shown: Vec<_> = if *limit == 0 {
+                    matched.iter().copied().collect()
+                } else {
+                    matched.iter().take(*limit).copied().collect()
+                };
+                json!({
+                    "ok": true,
+                    "cache": ShopCatalog::path(&ws.work),
+                    "has_stores": cat.has_stores,
+                    "stores_note": cat.stores_note,
+                    "drawable": dr,
+                    "catalog_items": matched.len(),
+                    "styled_catalog_items": styled_count,
+                    "drawable_variants": total_variants,
+                    "sold_in_count": sold_in.len(),
+                    "sold_in": sold_in,
+                    "items": shown,
+                })
+            } else {
+                let parsed_kind = match kind.as_deref() {
+                    Some(k) => Some(
+                        CatalogKind::parse(k)
+                            .ok_or_else(|| anyhow!("unknown --kind {k:?}; expected clothing, barbershop/hair, or tattoo"))?,
+                    ),
+                    None => None,
+                };
+                let matched = cat.filter(&ShopQuery {
+                    kind: parsed_kind,
+                    shop_type: shop_type.as_deref(),
+                    store: store.as_deref(),
+                    slot: slot.as_deref(),
+                    fit: fit.as_deref(),
+                    search: search.as_deref(),
+                });
+                let clothing_n = cat.items.iter().filter(|i| i.kind == CatalogKind::Clothing).count();
+                let barber_n = cat.items.iter().filter(|i| i.kind == CatalogKind::Barbershop).count();
+                let tattoo_n = cat.items.iter().filter(|i| i.kind == CatalogKind::Tattoo).count();
+                let shown: Vec<_> = if *limit == 0 {
+                    matched.iter().copied().collect()
+                } else {
+                    matched.iter().take(*limit).copied().collect()
+                };
+                json!({
+                    "ok": true,
+                    "cache": ShopCatalog::path(&ws.work),
+                    "has_stores": cat.has_stores,
+                    "stores_note": cat.stores_note,
+                    "counts": {
+                        "total": cat.items.len(),
+                        "clothing": clothing_n,
+                        "barbershop": barber_n,
+                        "tattoo": tattoo_n,
+                        "shop_types": cat.shop_types.len(),
+                        "stores": cat.stores.len(),
+                    },
+                    "matched": matched.len(),
+                    "returned": shown.len(),
+                    "shop_types": cat.shop_types,
+                    "stores_count": cat.stores.len(),
+                    "items": shown,
+                })
+            };
+            if let Some(p) = out_file {
+                if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let bytes = if out.pretty {
+                    serde_json::to_vec_pretty(&payload)?
+                } else {
+                    serde_json::to_vec(&payload)?
+                };
+                sixng_core::atomic::write(p, bytes)?;
+                out.print(&json!({"ok": true, "file": p, "has_stores": cat.has_stores}));
+            } else {
+                out.print(&payload);
+            }
         }
         Cmd::Characters { name, kind, archive } => {
             let a = ws.resolve(archive)?;
@@ -7146,5 +7283,44 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["sixng", "extract", "packs", "-o", "out", "--hair-mesh", "invalid"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_shops_flags() {
+        let cli = Cli::try_parse_from([
+            "sixng",
+            "shops",
+            "--build",
+            "--kind",
+            "clothing",
+            "--shop-type",
+            "0x11110001",
+            "--store",
+            "aaaa0001",
+            "--slot",
+            "Tops",
+            "--fit",
+            "female",
+            "--search",
+            "jacket",
+            "--limit",
+            "25",
+        ])
+        .expect("shops flags parse");
+        match cli.cmd.expect("cmd") {
+            Cmd::Shops { build, kind, shop_type, store, slot, fit, search, drawable, limit, out } => {
+                assert!(build);
+                assert_eq!(kind.as_deref(), Some("clothing"));
+                assert_eq!(shop_type.as_deref(), Some("0x11110001"));
+                assert_eq!(store.as_deref(), Some("aaaa0001"));
+                assert_eq!(slot.as_deref(), Some("Tops"));
+                assert_eq!(fit.as_deref(), Some("female"));
+                assert_eq!(search.as_deref(), Some("jacket"));
+                assert_eq!(drawable, None);
+                assert_eq!(limit, 25);
+                assert_eq!(out, None);
+            }
+            _ => panic!("unexpected command variant"),
+        }
     }
 }

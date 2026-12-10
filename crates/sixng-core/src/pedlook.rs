@@ -2074,13 +2074,96 @@ pub(crate) fn collect_drawable_variants_from(
     DrawableVariantSet { variants, scanned_resources, total_resources }
 }
 
+/// Merge styled variants from the master player/shop clothing catalog
+/// (`shops::ShopCatalog`) into `set`, deduplicating against any NPC/story ped
+/// variants already collected via [`variant_signature`].
+///
+/// NPC/story ped variants stay first in `set.variants` (preserving existing
+/// `--variant` numbering); distinct catalog-only presets, tints, albedo swaps,
+/// and garment graphic prints (`peddeco` decals) are appended deterministically.
+pub(crate) fn merge_catalog_variants(
+    set: &mut DrawableVariantSet,
+    target_drawable: &str,
+    catalog_items: &[&crate::shops::CatalogItem],
+) {
+    if catalog_items.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<VariantSig> = set
+        .variants
+        .iter()
+        .map(|v| variant_signature(&v.part))
+        .collect();
+    let mut added: Vec<DrawableVariant> = Vec::new();
+    for item in catalog_items {
+        if item.kind != crate::shops::CatalogKind::Clothing {
+            continue;
+        }
+        let Some(ref st) = item.styling else {
+            continue;
+        };
+        let dname = item.drawable.clone().unwrap_or_else(|| target_drawable.to_string());
+        let part = LookPart {
+            slot: slot_of(&dname),
+            drawable: dname,
+            item: item.id.clone(),
+            strands: false,
+            guid: item.asset_guid.clone(),
+            tint: st.to_part_tint(),
+            colour: st.colour,
+            colour_tag: st.static_colour_tag(),
+            hair_preset: st.hair_preset.clone(),
+            hair_colour_set: st.hair_colour_set.clone(),
+            material_map_preset: st.material_map_preset.clone(),
+            layer_set: None,
+            preset_colours: st.preset_colours.clone(),
+            preset: st.preset.clone(),
+            tex_remap: Vec::new(),
+            skins: st.skins.clone(),
+            decorations: st.decorations.clone(),
+            skin_tone: None,
+            skin_overlays: Vec::new(),
+            rig_presets: Vec::new(),
+            rig_asset_guids: Vec::new(),
+            found_by: "catalog",
+            category: item.category.clone(),
+            layer: None,
+            hides: Vec::new(),
+            hides_sub: Vec::new(),
+            hair_state: None,
+            skin_from: None,
+            state_guids: Vec::new(),
+        };
+        if !variant_has_styling(&part) {
+            continue;
+        }
+        let sig = variant_signature(&part);
+        if !seen.insert(sig) {
+            continue;
+        }
+        let summary = variant_summary(&part);
+        let in_shop = item.price.is_some() || !item.stores.is_empty() || !item.shop_types.is_empty();
+        let src = match (in_shop, item.price) {
+            (true, Some(p)) => format!("Shop · {} (${p})", item.label),
+            (true, None) => format!("Shop · {}", item.label),
+            (false, _) => format!("Catalog · {}", item.label),
+        };
+        let label = format!("{src} · {summary}");
+        added.push(DrawableVariant { part, users: Vec::new(), summary, label });
+    }
+    added.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.part.item.cmp(&b.part.item)));
+    set.variants.extend(added);
+}
+
 /// Collect all distinct texture / preset / tint / decoration variations of a
-/// standalone clothing or accessory drawable across the peds that wear it.
+/// standalone clothing or accessory drawable across the peds that wear it and
+/// the master player/shop clothing catalog (`shops::ShopCatalog`).
 ///
 /// Groups `peds_using_drawable` by unique wardrobe `0x7a` resource offset first
-/// (scanning up to [`MAX_VARIANT_RESOURCES`] unique resources in parallel) so
-/// shared clothing/badge pieces resolve quickly without rescanning identical
-/// wardrobes.
+/// (scanning up to [`MAX_VARIANT_RESOURCES`] unique resources in parallel), then
+/// merges distinct styled catalog variants (presets, tints, albedo swaps, and
+/// garment graphic prints) so shop/player-only garments and prints appear even
+/// when worn by zero NPC peds.
 pub fn drawable_variants(
     game_root: &Path,
     a: &ArchiveInfo,
@@ -2094,49 +2177,54 @@ pub fn drawable_variants(
         return Ok(hit);
     }
     let peds = peds_using_drawable(game_root, drawable_name)?;
-    if peds.is_empty() {
-        return Ok(DrawableVariantSet::default());
-    }
-    let mut by_res: BTreeMap<u64, Vec<PedUser>> = BTreeMap::new();
-    for p in peds {
-        by_res.entry(p.resource).or_default().push(p);
-    }
-    let mut groups: Vec<(u64, Vec<PedUser>)> = by_res.into_iter().collect();
-    // Prioritize resources owned by named story characters first, then by user count.
-    groups.sort_by(|a, b| {
-        let an = a.1.iter().any(|u| u.named);
-        let bn = b.1.iter().any(|u| u.named);
-        bn.cmp(&an).then_with(|| b.1.len().cmp(&a.1.len())).then_with(|| a.0.cmp(&b.0))
-    });
-    let total_resources = groups.len();
-    groups.truncate(MAX_VARIANT_RESOURCES);
-    let scanned_resources = groups.len();
-    let rows: Vec<(Vec<PedUser>, Vec<(String, LookPart)>)> = groups
-        .into_par_iter()
-        .filter_map(|(_, users)| {
-            let rep = users.iter().find(|u| u.named).or_else(|| users.first())?;
-            let l = look(game_root, a, ix, &rep.name).ok()?;
-            let mut matches: Vec<(String, LookPart)> = Vec::new();
-            for (oi, o) in l.outfits.into_iter().enumerate() {
-                let lbl = format!("Outfit {}", oi + 1);
-                for p in o.parts {
-                    if !p.strands && same_or_cull_twin_name(&p.drawable, &target) {
-                        matches.push((lbl.clone(), p));
+    let mut out = if peds.is_empty() {
+        DrawableVariantSet::default()
+    } else {
+        let mut by_res: BTreeMap<u64, Vec<PedUser>> = BTreeMap::new();
+        for p in peds {
+            by_res.entry(p.resource).or_default().push(p);
+        }
+        let mut groups: Vec<(u64, Vec<PedUser>)> = by_res.into_iter().collect();
+        // Prioritize resources owned by named story characters first, then by user count.
+        groups.sort_by(|a, b| {
+            let an = a.1.iter().any(|u| u.named);
+            let bn = b.1.iter().any(|u| u.named);
+            bn.cmp(&an).then_with(|| b.1.len().cmp(&a.1.len())).then_with(|| a.0.cmp(&b.0))
+        });
+        let total_resources = groups.len();
+        groups.truncate(MAX_VARIANT_RESOURCES);
+        let scanned_resources = groups.len();
+        let rows: Vec<(Vec<PedUser>, Vec<(String, LookPart)>)> = groups
+            .into_par_iter()
+            .filter_map(|(_, users)| {
+                let rep = users.iter().find(|u| u.named).or_else(|| users.first())?;
+                let l = look(game_root, a, ix, &rep.name).ok()?;
+                let mut matches: Vec<(String, LookPart)> = Vec::new();
+                for (oi, o) in l.outfits.into_iter().enumerate() {
+                    let lbl = format!("Outfit {}", oi + 1);
+                    for p in o.parts {
+                        if !p.strands && same_or_cull_twin_name(&p.drawable, &target) {
+                            matches.push((lbl.clone(), p));
+                        }
                     }
                 }
-            }
-            for (vi, o) in l.other_variations.into_iter().enumerate() {
-                let lbl = format!("Var {}", vi + 1);
-                for p in o.parts {
-                    if !p.strands && same_or_cull_twin_name(&p.drawable, &target) {
-                        matches.push((lbl.clone(), p));
+                for (vi, o) in l.other_variations.into_iter().enumerate() {
+                    let lbl = format!("Var {}", vi + 1);
+                    for p in o.parts {
+                        if !p.strands && same_or_cull_twin_name(&p.drawable, &target) {
+                            matches.push((lbl.clone(), p));
+                        }
                     }
                 }
-            }
-            (!matches.is_empty()).then_some((users, matches))
-        })
-        .collect();
-    let out = collect_drawable_variants_from(rows, scanned_resources, total_resources);
+                (!matches.is_empty()).then_some((users, matches))
+            })
+            .collect();
+        collect_drawable_variants_from(rows, scanned_resources, total_resources)
+    };
+    if let Some(cat) = crate::shops::ShopCatalog::get_cached(game_root) {
+        let citems = cat.items_for_drawable(&target);
+        merge_catalog_variants(&mut out, &target, &citems);
+    }
     cache.lock().unwrap().insert(target, out.clone());
     Ok(out)
 }
@@ -4724,5 +4812,56 @@ mod tests {
         assert!(set.variants[0].label.contains("+1 peds"));
         assert!(set.variants[0].summary.contains("tint 11223344:0.0.0"));
         assert!(set.variants[1].summary.contains("1 decal"));
+    }
+
+    #[test]
+    fn merge_catalog_variants_dedups_npc_and_adds_shop_presets_and_prints() {
+        use crate::shops::{CatalogItem, CatalogKind, ItemStyling};
+
+        // Start with an empty set (simulating a catalog-only garment worn by 0 NPCs)
+        let mut empty_set = DrawableVariantSet::default();
+        let dup_item = CatalogItem {
+            id: "00000101".into(),
+            id_hash: 0x101,
+            kind: CatalogKind::Clothing,
+            label: "Jacket Racing".into(),
+            slot: "Tops".into(),
+            category: Some("jackets".into()),
+            fit: "female".into(),
+            drawable: Some("jackettest_fr1_000_full".into()),
+            asset_guid: None,
+            styling: Some(ItemStyling {
+                preset: Some("11223344".into()),
+                decorations: vec!["aabbccdd".into()],
+                colour_tag: Some("blue".into()),
+                ..Default::default()
+            }),
+            grooms: vec![],
+            texture: None,
+            textures: vec![],
+            price: Some(325),
+            stores: vec![0],
+            shop_types: vec![0],
+            menu_categories: vec![],
+        };
+        let dup_clone = CatalogItem { id: "00000102".into(), id_hash: 0x102, ..dup_item.clone() };
+        let second_print = CatalogItem {
+            id: "00000103".into(),
+            id_hash: 0x103,
+            label: "Jacket Flame".into(),
+            styling: Some(ItemStyling {
+                preset: Some("55667788".into()),
+                decorations: vec!["eeff0011".into(), "eeff0022".into()],
+                ..Default::default()
+            }),
+            price: None,
+            stores: vec![],
+            shop_types: vec![],
+            ..dup_item.clone()
+        };
+        merge_catalog_variants(&mut empty_set, "jackettest_fr1_000_full", &[&dup_item, &dup_clone, &second_print]);
+        assert_eq!(empty_set.variants.len(), 2, "duplicate visual signature must collapse");
+        assert!(empty_set.variants.iter().any(|v| v.label.contains("Shop · Jacket Racing ($325)") && v.summary.contains("1 decal")));
+        assert!(empty_set.variants.iter().any(|v| v.label.contains("Catalog · Jacket Flame") && v.summary.contains("2 decals")));
     }
 }
