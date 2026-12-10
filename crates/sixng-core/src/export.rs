@@ -483,7 +483,259 @@ pub fn bake_wide_target_dims(w: u32, h: u32, wide_k: u32, bake_res: u32) -> (u32
     }
 }
 
-/// Rayon-parallel bilinear (`Triangle`) resize for RGBA8 diffuse/MR/spec maps.
+/// Smooth cubic Hermite ramp `0.0 -> 1.0` over `[edge0, edge1]`.
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Edge-preserving deblocking weight (`1.0` on gentle 4x4 BC block quantization
+/// steps between locally smooth blocks, smoothly rolling off to `0.0` at real
+/// edges or high-frequency interior detail).
+#[inline]
+fn deblock_weight(jump: f32, grad_max: f32) -> f32 {
+    const EDGE_LO: f32 = 10.0;
+    const EDGE_HI: f32 = 24.0;
+    const FLAT_LO: f32 = 10.0;
+    const FLAT_HI: f32 = 22.0;
+    let w_edge = 1.0 - smoothstep_f32(EDGE_LO, EDGE_HI, jump);
+    let w_flat = 1.0 - smoothstep_f32(FLAT_LO, FLAT_HI, grad_max);
+    w_edge * w_flat
+}
+
+/// Ramp-preserving 4-tap boundary correction for `[p1, p0 | q0, q1]`.
+/// Returns `delta` such that `p0' = p0 + delta` and `q0' = q0 - delta`.
+/// Identically `0.0` on any true linear ramp, eliminates a constant-block
+/// staircase into a linear ramp (`delta = d / 3`), and is clamped to `[0, d/2]`
+/// (same sign as `d = q0 - p0`) so it can never overshoot or invert a seam.
+#[inline]
+fn deblock_tap_delta(p1: f32, p0: f32, q0: f32, q1: f32, weight: f32) -> f32 {
+    if weight <= 0.0 {
+        return 0.0;
+    }
+    let d = q0 - p0;
+    let ideal = (3.0 * d - (q1 - p1)) * (1.0 / 6.0);
+    let clamped = if d >= 0.0 {
+        ideal.clamp(0.0, 0.5 * d)
+    } else {
+        ideal.clamp(0.5 * d, 0.0)
+    };
+    clamped * weight
+}
+
+/// Edge-preserving 4x4 BC-block-boundary deblocking for RGBA8 textures.
+/// Operates exclusively on texel pairs straddling `4k-1 | 4k` block seams so
+/// interior detail stays untouched, using a joint RGB edge gate (zero color
+/// fringing) and an independent alpha gate (sharp cutout masks).
+fn deblock_4x4_rgba(rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
+    let mut buf: Vec<f32> = rgba.iter().map(|&b| b as f32).collect();
+    let row_len = w * 4;
+    // Horizontal seams (`x = 4, 8, ...`): 4-texel windows `[x-2..x+2]` are disjoint.
+    if w >= 8 {
+        buf.par_chunks_exact_mut(row_len).for_each(|row| {
+            let mut x = 4;
+            while x + 1 < w {
+                let ip1 = (x - 2) * 4;
+                let ip0 = (x - 1) * 4;
+                let iq0 = x * 4;
+                let iq1 = (x + 1) * 4;
+                let jump_rgb = (row[iq0] - row[ip0])
+                    .abs()
+                    .max((row[iq0 + 1] - row[ip0 + 1]).abs())
+                    .max((row[iq0 + 2] - row[ip0 + 2]).abs());
+                let grad_rgb = (row[ip0] - row[ip1])
+                    .abs()
+                    .max((row[ip0 + 1] - row[ip1 + 1]).abs())
+                    .max((row[ip0 + 2] - row[ip1 + 2]).abs())
+                    .max((row[iq1] - row[iq0]).abs())
+                    .max((row[iq1 + 1] - row[iq0 + 1]).abs())
+                    .max((row[iq1 + 2] - row[iq0 + 2]).abs());
+                let w_rgb = deblock_weight(jump_rgb, grad_rgb);
+                if w_rgb > 0.0 {
+                    for ch in 0..3 {
+                        let d = deblock_tap_delta(row[ip1 + ch], row[ip0 + ch], row[iq0 + ch], row[iq1 + ch], w_rgb);
+                        row[ip0 + ch] += d;
+                        row[iq0 + ch] -= d;
+                    }
+                }
+                let jump_a = (row[iq0 + 3] - row[ip0 + 3]).abs();
+                let grad_a = (row[ip0 + 3] - row[ip1 + 3]).abs().max((row[iq1 + 3] - row[iq0 + 3]).abs());
+                let w_a = deblock_weight(jump_a, grad_a);
+                if w_a > 0.0 {
+                    let d = deblock_tap_delta(row[ip1 + 3], row[ip0 + 3], row[iq0 + 3], row[iq1 + 3], w_a);
+                    row[ip0 + 3] += d;
+                    row[iq0 + 3] -= d;
+                }
+                x += 4;
+            }
+        });
+    }
+    // Vertical seams (`y = 4, 8, ...`): 4-row bands `[4k+2..4k+6]` are disjoint.
+    if h >= 8 {
+        buf[2 * row_len..].par_chunks_exact_mut(4 * row_len).for_each(|band| {
+            let (r_p1, rest) = band.split_at_mut(row_len);
+            let (r_p0, rest) = rest.split_at_mut(row_len);
+            let (r_q0, r_q1) = rest.split_at_mut(row_len);
+            for x in 0..w {
+                let o = x * 4;
+                let jump_rgb = (r_q0[o] - r_p0[o])
+                    .abs()
+                    .max((r_q0[o + 1] - r_p0[o + 1]).abs())
+                    .max((r_q0[o + 2] - r_p0[o + 2]).abs());
+                let grad_rgb = (r_p0[o] - r_p1[o])
+                    .abs()
+                    .max((r_p0[o + 1] - r_p1[o + 1]).abs())
+                    .max((r_p0[o + 2] - r_p1[o + 2]).abs())
+                    .max((r_q1[o] - r_q0[o]).abs())
+                    .max((r_q1[o + 1] - r_q0[o + 1]).abs())
+                    .max((r_q1[o + 2] - r_q0[o + 2]).abs());
+                let w_rgb = deblock_weight(jump_rgb, grad_rgb);
+                if w_rgb > 0.0 {
+                    for ch in 0..3 {
+                        let d = deblock_tap_delta(r_p1[o + ch], r_p0[o + ch], r_q0[o + ch], r_q1[o + ch], w_rgb);
+                        r_p0[o + ch] += d;
+                        r_q0[o + ch] -= d;
+                    }
+                }
+                let jump_a = (r_q0[o + 3] - r_p0[o + 3]).abs();
+                let grad_a = (r_p0[o + 3] - r_p1[o + 3]).abs().max((r_q1[o + 3] - r_q0[o + 3]).abs());
+                let w_a = deblock_weight(jump_a, grad_a);
+                if w_a > 0.0 {
+                    let d = deblock_tap_delta(r_p1[o + 3], r_p0[o + 3], r_q0[o + 3], r_q1[o + 3], w_a);
+                    r_p0[o + 3] += d;
+                    r_q0[o + 3] -= d;
+                }
+            }
+        });
+    }
+    buf
+}
+
+/// Edge-preserving 4x4 BC-block-boundary deblocking for split R/G tangent-space
+/// normal channels (matching BC5 independent X/Y block compression while using
+/// combined tangent-angle crease detection so sharp normal creases stay crisp).
+fn deblock_4x4_normal_rg(rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
+    let mut buf = vec![0.0f32; w * h * 2];
+    for (dst, src) in buf.chunks_exact_mut(2).zip(rgba.chunks_exact(4)) {
+        dst[0] = src[0] as f32;
+        dst[1] = src[1] as f32;
+    }
+    let row_len = w * 2;
+    if w >= 8 {
+        buf.par_chunks_exact_mut(row_len).for_each(|row| {
+            let mut x = 4;
+            while x + 1 < w {
+                let ip1 = (x - 2) * 2;
+                let ip0 = (x - 1) * 2;
+                let iq0 = x * 2;
+                let iq1 = (x + 1) * 2;
+                let dr = row[iq0] - row[ip0];
+                let dg = row[iq0 + 1] - row[ip0 + 1];
+                let jump_xy = (dr * dr + dg * dg).sqrt();
+                let grad_r = (row[ip0] - row[ip1]).abs().max((row[iq1] - row[iq0]).abs());
+                let grad_g = (row[ip0 + 1] - row[ip1 + 1]).abs().max((row[iq1 + 1] - row[iq0 + 1]).abs());
+                // Joint angular crease gate prevents smoothing across a sharp crease in either axis,
+                // while per-channel interior gradients respect BC5's independent R/G block encoding.
+                let w_r = deblock_weight(jump_xy.max(dr.abs()), grad_r);
+                if w_r > 0.0 {
+                    let d = deblock_tap_delta(row[ip1], row[ip0], row[iq0], row[iq1], w_r);
+                    row[ip0] += d;
+                    row[iq0] -= d;
+                }
+                let w_g = deblock_weight(jump_xy.max(dg.abs()), grad_g);
+                if w_g > 0.0 {
+                    let d = deblock_tap_delta(row[ip1 + 1], row[ip0 + 1], row[iq0 + 1], row[iq1 + 1], w_g);
+                    row[ip0 + 1] += d;
+                    row[iq0 + 1] -= d;
+                }
+                x += 4;
+            }
+        });
+    }
+    if h >= 8 {
+        buf[2 * row_len..].par_chunks_exact_mut(4 * row_len).for_each(|band| {
+            let (r_p1, rest) = band.split_at_mut(row_len);
+            let (r_p0, rest) = rest.split_at_mut(row_len);
+            let (r_q0, r_q1) = rest.split_at_mut(row_len);
+            for x in 0..w {
+                let o = x * 2;
+                let dr = r_q0[o] - r_p0[o];
+                let dg = r_q0[o + 1] - r_p0[o + 1];
+                let jump_xy = (dr * dr + dg * dg).sqrt();
+                let grad_r = (r_p0[o] - r_p1[o]).abs().max((r_q1[o] - r_q0[o]).abs());
+                let grad_g = (r_p0[o + 1] - r_p1[o + 1]).abs().max((r_q1[o + 1] - r_q0[o + 1]).abs());
+                let w_r = deblock_weight(jump_xy.max(dr.abs()), grad_r);
+                if w_r > 0.0 {
+                    let d = deblock_tap_delta(r_p1[o], r_p0[o], r_q0[o], r_q1[o], w_r);
+                    r_p0[o] += d;
+                    r_q0[o] -= d;
+                }
+                let w_g = deblock_weight(jump_xy.max(dg.abs()), grad_g);
+                if w_g > 0.0 {
+                    let d = deblock_tap_delta(r_p1[o + 1], r_p0[o + 1], r_q0[o + 1], r_q1[o + 1], w_g);
+                    r_p0[o + 1] += d;
+                    r_q0[o + 1] -= d;
+                }
+            }
+        });
+    }
+    buf
+}
+
+/// Mitchell-Netravali (`B = 1/3, C = 1/3`) cubic filter kernel: crisp
+/// upsampling with minimal overshoot/ringing (`max negative lobe ~ -0.036`).
+#[inline]
+fn mitchell_netravali(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        ((7.0 / 6.0) * ax - 2.0) * ax * ax + (8.0 / 9.0)
+    } else if ax < 2.0 {
+        (((-7.0 / 18.0) * ax + 2.0) * ax - (10.0 / 3.0)) * ax + (16.0 / 9.0)
+    } else {
+        0.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BicubicTap {
+    idx: [usize; 4],
+    w: [f32; 4],
+}
+
+fn build_mitchell_taps(src_len: usize, dst_len: usize) -> Vec<BicubicTap> {
+    let max_i = (src_len - 1) as isize;
+    let scale = src_len as f32 / dst_len as f32;
+    (0..dst_len)
+        .map(|i| {
+            let pos = (i as f32 + 0.5) * scale - 0.5;
+            let base = pos.floor() as isize;
+            let mut idx = [0usize; 4];
+            let mut w = [0.0f32; 4];
+            let mut sum = 0.0f32;
+            for k in 0..4 {
+                let s = base + (k as isize - 1);
+                idx[k] = s.clamp(0, max_i) as usize;
+                let wk = mitchell_netravali(pos - s as f32);
+                w[k] = wk;
+                sum += wk;
+            }
+            if sum.abs() > 1e-6 {
+                let inv = 1.0 / sum;
+                for wk in &mut w {
+                    *wk *= inv;
+                }
+            }
+            BicubicTap { idx, w }
+        })
+        .collect()
+}
+
+/// Rayon-parallel resize for RGBA8 diffuse/MR/spec maps.
+/// When upscaling (`nw > w || nh > h`), applies edge-preserving 4x4 BC-block
+/// boundary deblocking followed by separable Mitchell-Netravali (`B=1/3, C=1/3`)
+/// bicubic resampling; 1:1 native-res returns an untouched copy and pure
+/// downscaling uses bilinear filtering.
 pub fn resize_rgba_bilinear(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
     if w == 0 || h == 0 || nw == 0 || nh == 0 {
         return Vec::new();
@@ -493,6 +745,46 @@ pub fn resize_rgba_bilinear(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Ve
     }
     let (wi, hi) = (w as usize, h as usize);
     let (nwi, nhi) = (nw as usize, nh as usize);
+    if nw > w || nh > h {
+        let src = deblock_4x4_rgba(rgba, wi, hi);
+        let x_taps = build_mitchell_taps(wi, nwi);
+        let y_taps = build_mitchell_taps(hi, nhi);
+        // Horizontal pass: `wi x hi` -> `nwi x hi`.
+        let mut tmp = vec![0.0f32; nwi * hi * 4];
+        tmp.par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(y, dst_row)| {
+            let src_row = &src[y * wi * 4..(y + 1) * wi * 4];
+            for (x, tap) in x_taps.iter().enumerate() {
+                let o0 = tap.idx[0] * 4;
+                let o1 = tap.idx[1] * 4;
+                let o2 = tap.idx[2] * 4;
+                let o3 = tap.idx[3] * 4;
+                let [w0, w1, w2, w3] = tap.w;
+                let d = x * 4;
+                for ch in 0..4 {
+                    dst_row[d + ch] = src_row[o0 + ch] * w0
+                        + src_row[o1 + ch] * w1
+                        + src_row[o2 + ch] * w2
+                        + src_row[o3 + ch] * w3;
+                }
+            }
+        });
+        // Vertical pass: `nwi x hi` -> `nwi x nhi`.
+        let mut out = vec![0u8; nwi * nhi * 4];
+        let tmp_stride = nwi * 4;
+        out.par_chunks_exact_mut(tmp_stride).enumerate().for_each(|(y, out_row)| {
+            let tap = &y_taps[y];
+            let r0 = &tmp[tap.idx[0] * tmp_stride..(tap.idx[0] + 1) * tmp_stride];
+            let r1 = &tmp[tap.idx[1] * tmp_stride..(tap.idx[1] + 1) * tmp_stride];
+            let r2 = &tmp[tap.idx[2] * tmp_stride..(tap.idx[2] + 1) * tmp_stride];
+            let r3 = &tmp[tap.idx[3] * tmp_stride..(tap.idx[3] + 1) * tmp_stride];
+            let [w0, w1, w2, w3] = tap.w;
+            for i in 0..tmp_stride {
+                let v = r0[i] * w0 + r1[i] * w1 + r2[i] * w2 + r3[i] * w3;
+                out_row[i] = (v + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        });
+        return out;
+    }
     let mut out = vec![0u8; nwi * nhi * 4];
     out.par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(y, row)| {
         let v = ((y as f32 + 0.5) / nh as f32) * h as f32 - 0.5;
@@ -548,9 +840,11 @@ pub fn resize_rgba_nearest(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec
     out
 }
 
-/// Rayon-parallel bilinear resize for tangent-space RGBA8 normal maps with
-/// per-texel unit-length renormalization (preserving crisp creases without
-/// flattening normals).
+/// Rayon-parallel resize for tangent-space RGBA8 normal maps with per-texel
+/// unit-length renormalization. When upscaling (`nw > w || nh > h`), applies
+/// edge-preserving 4x4 BC-block-boundary deblocking + separable Mitchell-Netravali
+/// (`B=1/3, C=1/3`) bicubic resampling on split R/G tangent channels with exact
+/// unit-length Z reconstruction (`Z = sqrt(max(0, 1 - X^2 - Y^2))`).
 pub fn resize_normal_rgba(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
     if w == 0 || h == 0 || nw == 0 || nh == 0 {
         return Vec::new();
@@ -560,6 +854,60 @@ pub fn resize_normal_rgba(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<
     }
     let (wi, hi) = (w as usize, h as usize);
     let (nwi, nhi) = (nw as usize, nh as usize);
+    if nw > w || nh > h {
+        let src_rg = deblock_4x4_normal_rg(rgba, wi, hi);
+        let x_taps = build_mitchell_taps(wi, nwi);
+        let y_taps = build_mitchell_taps(hi, nhi);
+        // Horizontal pass on split R/G: `wi x hi` -> `nwi x hi`.
+        let mut tmp_rg = vec![0.0f32; nwi * hi * 2];
+        tmp_rg.par_chunks_exact_mut(nwi * 2).enumerate().for_each(|(y, dst_row)| {
+            let src_row = &src_rg[y * wi * 2..(y + 1) * wi * 2];
+            for (x, tap) in x_taps.iter().enumerate() {
+                let o0 = tap.idx[0] * 2;
+                let o1 = tap.idx[1] * 2;
+                let o2 = tap.idx[2] * 2;
+                let o3 = tap.idx[3] * 2;
+                let [w0, w1, w2, w3] = tap.w;
+                let d = x * 2;
+                dst_row[d] = src_row[o0] * w0 + src_row[o1] * w1 + src_row[o2] * w2 + src_row[o3] * w3;
+                dst_row[d + 1] = src_row[o0 + 1] * w0
+                    + src_row[o1 + 1] * w1
+                    + src_row[o2 + 1] * w2
+                    + src_row[o3 + 1] * w3;
+            }
+        });
+        // Vertical pass on split R/G + exact unit-length Z reconstruction.
+        let mut out = vec![0u8; nwi * nhi * 4];
+        let tmp_stride = nwi * 2;
+        out.par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(y, out_row)| {
+            let tap = &y_taps[y];
+            let r0 = &tmp_rg[tap.idx[0] * tmp_stride..(tap.idx[0] + 1) * tmp_stride];
+            let r1 = &tmp_rg[tap.idx[1] * tmp_stride..(tap.idx[1] + 1) * tmp_stride];
+            let r2 = &tmp_rg[tap.idx[2] * tmp_stride..(tap.idx[2] + 1) * tmp_stride];
+            let r3 = &tmp_rg[tap.idx[3] * tmp_stride..(tap.idx[3] + 1) * tmp_stride];
+            let [w0, w1, w2, w3] = tap.w;
+            for x in 0..nwi {
+                let s = x * 2;
+                let rx = r0[s] * w0 + r1[s] * w1 + r2[s] * w2 + r3[s] * w3;
+                let gy = r0[s + 1] * w0 + r1[s + 1] * w1 + r2[s + 1] * w2 + r3[s + 1] * w3;
+                let nx = (rx * (2.0 / 255.0) - 1.0).clamp(-1.0, 1.0);
+                let ny = (gy * (2.0 / 255.0) - 1.0).clamp(-1.0, 1.0);
+                let r2_xy = nx * nx + ny * ny;
+                let (ux, uy, uz) = if r2_xy >= 1.0 {
+                    let inv = r2_xy.sqrt().recip();
+                    (nx * inv, ny * inv, 0.0)
+                } else {
+                    (nx, ny, (1.0 - r2_xy).sqrt())
+                };
+                let dst = x * 4;
+                out_row[dst] = ((ux * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                out_row[dst + 1] = ((uy * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                out_row[dst + 2] = ((uz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                out_row[dst + 3] = 255;
+            }
+        });
+        return out;
+    }
     let mut out = vec![0u8; nwi * nhi * 4];
     out.par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(y, row)| {
         let v = ((y as f32 + 0.5) / nh as f32) * h as f32 - 0.5;
@@ -8838,6 +9186,136 @@ mod dictionary_tests {
         // Center pixel (x = 2 of 0..5) sits halfway between left and right: must point straight +Z.
         let mid = &up_n[2 * 4..2 * 4 + 4];
         assert!((mid[0] as i32 - 128).abs() <= 1 && mid[2] >= 254, "expected +Z center normal, got {mid:?}");
+    }
+
+    #[test]
+    fn bake_res_deblock_and_mitchell_bicubic_smooth_4x4_seams_preserve_edges_and_unit_normals() {
+        // 1. 4x4 BC staircase on smooth skin is smoothed (~3x seam-step reduction),
+        //    while crisp edges and block interiors remain untouched and 1:1 is a byte-exact no-op.
+        let (w, h) = (16usize, 16usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                if y < 8 {
+                    // Smooth 4x4 block staircase: +10 per 4-texel block in X.
+                    let v = (110 + (x / 4) * 10) as u8;
+                    rgba[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+                } else {
+                    // Sharp high-contrast edge aligned on x = 8, plus sharp interior 1px feature at x = 6.
+                    let v = if x < 8 { if x == 6 { 210 } else { 30 } } else { 210 };
+                    rgba[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+        }
+        // 1:1 native-res must be a byte-for-byte no-op (zero deblocking).
+        assert_eq!(resize_rgba_bilinear(&rgba, w as u32, h as u32, w as u32, h as u32), rgba);
+
+        let deb = deblock_4x4_rgba(&rgba, w, h);
+        // Smooth staircase seam at (y=2, x=3|4): raw step 10.0 -> ~3.33.
+        let seam_p0 = deb[(2 * w + 3) * 4];
+        let seam_q0 = deb[(2 * w + 4) * 4];
+        assert!(
+            (seam_q0 - seam_p0) < 4.0 && seam_p0 > 112.5 && seam_q0 < 117.5,
+            "expected smooth 4x4 staircase seam to be reduced ~3x, got p0={seam_p0}, q0={seam_q0}"
+        );
+        // Block interior texels (y=2, x=1,2) stay untouched.
+        assert_eq!(deb[(2 * w + 1) * 4], 110.0);
+        assert_eq!(deb[(2 * w + 2) * 4], 110.0);
+        // Sharp high-contrast edge at (y=12, x=7|8) and interior feature at (y=12, x=6) stay 100% crisp.
+        assert_eq!(deb[(12 * w + 6) * 4], 210.0);
+        assert_eq!(deb[(12 * w + 7) * 4], 30.0);
+        assert_eq!(deb[(12 * w + 8) * 4], 210.0);
+
+        // True linear ramp has identically zero distortion under 4x4 deblocking.
+        let mut ramp = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                let v = (40 + x * 4) as u8;
+                ramp[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let deb_ramp = deblock_4x4_rgba(&ramp, w, h);
+        for (i, (&src, &dst)) in ramp.iter().zip(&deb_ramp).enumerate() {
+            assert!((src as f32 - dst).abs() < 1e-4, "linear ramp altered at byte {i}: {src} -> {dst}");
+        }
+
+        // 2. Mitchell-Netravali partition of unity & tight overshoot bound on sharp step edge.
+        for step in 0..=10 {
+            let f = step as f32 * 0.1;
+            let sum = mitchell_netravali(1.0 + f)
+                + mitchell_netravali(f)
+                + mitchell_netravali(1.0 - f)
+                + mitchell_netravali(2.0 - f);
+            assert!((sum - 1.0).abs() < 1e-5, "Mitchell-Netravali weights must sum to 1, got {sum}");
+        }
+        let mut edge = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                let v = if x < 8 { 40 } else { 200 };
+                edge[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let up_edge = resize_rgba_bilinear(&edge, w as u32, h as u32, 64, 64);
+        let mut min_v = 255u8;
+        let mut max_v = 0u8;
+        for px in up_edge.chunks_exact(4) {
+            min_v = min_v.min(px[0]);
+            max_v = max_v.max(px[0]);
+        }
+        // Mitchell-Netravali max negative lobe is -32/882 (~3.63%, ~5.8 levels on a 160-level step,
+        // less than half of Catmull-Rom's ~8.3% / 13-level overshoot).
+        assert!(min_v >= 34 && max_v <= 206, "unexpected bicubic ringing on 40->200 step: [{min_v}, {max_v}]");
+        assert_eq!(up_edge[(32 * 64 + 4) * 4], 40);
+        assert_eq!(up_edge[(32 * 64 + 60) * 4], 200);
+
+        // 3. Split R/G normal deblocking + Mitchell-Netravali bicubic + unit-Z reconstruction.
+        let mut nrm = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                let (r, g) = if y < 8 {
+                    // Gentle BC5 4x4 block steps on smooth curved surface.
+                    ((116 + (x / 4) * 10) as u8, (124 + (y / 4) * 8) as u8)
+                } else {
+                    // Sharp normal crease aligned on x = 8, plus grazing normal on right.
+                    if x < 8 { (32u8, 128u8) } else { (224u8, 128u8) }
+                };
+                let nx = r as f32 / 255.0 * 2.0 - 1.0;
+                let ny = g as f32 / 255.0 * 2.0 - 1.0;
+                let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                let b = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                nrm[o..o + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        // 1:1 normal passthrough is byte-exact.
+        assert_eq!(resize_normal_rgba(&nrm, w as u32, h as u32, w as u32, h as u32), nrm);
+
+        let deb_rg = deblock_4x4_normal_rg(&nrm, w, h);
+        // Smooth R seam at (y=2, x=3|4) is softened ~3x; sharp crease at (y=12, x=7|8) is untouched.
+        let nr_p0 = deb_rg[(2 * w + 3) * 2];
+        let nr_q0 = deb_rg[(2 * w + 4) * 2];
+        assert!(
+            (nr_q0 - nr_p0) < 4.0,
+            "expected smooth BC5 normal seam to be deblocked, got p0={nr_p0}, q0={nr_q0}"
+        );
+        assert_eq!(deb_rg[(12 * w + 7) * 2], 32.0);
+        assert_eq!(deb_rg[(12 * w + 8) * 2], 224.0);
+
+        // Upscale 16x16 -> 64x64 and verify unit length + non-negative Z everywhere.
+        let up_nrm = resize_normal_rgba(&nrm, w as u32, h as u32, 64, 64);
+        assert_eq!(up_nrm.len(), 64 * 64 * 4);
+        for px in up_nrm.chunks_exact(4) {
+            let nx = px[0] as f32 / 255.0 * 2.0 - 1.0;
+            let ny = px[1] as f32 / 255.0 * 2.0 - 1.0;
+            let nz = px[2] as f32 / 255.0 * 2.0 - 1.0;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            assert!((len - 1.0).abs() < 0.02, "expected unit normal after bicubic + Z-reconstruct, got {px:?} len={len}");
+            assert!(nz >= -0.01, "expected non-negative tangent Z, got {px:?} nz={nz}");
+            assert_eq!(px[3], 255);
+        }
     }
 
     #[test]
