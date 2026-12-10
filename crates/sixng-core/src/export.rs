@@ -4251,6 +4251,25 @@ fn clothskin_applies(any_placeholder_muv: bool, any_unpainted_muv: bool, srgb_al
     any_placeholder_muv || (any_unpainted_muv && srgb_albedo)
 }
 
+/// Whether `part_skins` may inject a linear (non-sRGB) packed shade/spec map
+/// into an MUV drawable: always for non-preset MUV wearables, and also for
+/// preset variations on all-placeholder MUV drawables (which otherwise bind no
+/// real `speculartex`/`bumptex` at all).
+fn part_skin_allows_linear_muv(has_preset: bool, any_placeholder_muv: bool) -> bool {
+    !has_preset || any_placeholder_muv
+}
+
+/// Whether the `cloth_skins` fallback block should run for an MUV drawable:
+/// - Always runs on all-placeholder MUV drawables (even when an outfit/catalog
+///   variation sets its own preset/tint/colour, so missing placeholder
+///   `speculartex`/`bumptex`/`speculartex2` slots are still populated without
+///   overwriting the variation's own styling).
+/// - Runs on non-placeholder unpainted MUV drawables only when no outfit/catalog
+///   style is active.
+fn clothskin_should_run(has_outfit_style: bool, any_placeholder_muv: bool, any_unpainted_muv: bool) -> bool {
+    any_placeholder_muv || (!has_outfit_style && any_unpainted_muv)
+}
+
 /// Joint list of a drawable's GLB skin, and for ped clothing the joint
 /// index remap of each geometry.
 struct SkinSetup {
@@ -5472,6 +5491,10 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         let low_name = name.to_ascii_lowercase();
         let has_preset = o.part_presets.contains_key(&low_name);
         if any_muv && !shaders.iter().any(|s| crate::skinspec::is_skin_shader(&s.name_hash)) {
+            let is_all_placeholder_muv = |s: &crate::drawable::Shader| {
+                crate::fabric::is_muv_shader(&s.name_hash) && !s.textures.iter().any(stored)
+            };
+            let any_placeholder_muv = shaders.iter().any(is_all_placeholder_muv);
             let slot_is_placeholder = |s: &crate::drawable::Shader, param: &str| {
                 s.textures
                     .iter()
@@ -5491,13 +5514,13 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     && (slot_is_placeholder(s, "1e77bf4c") || slot_is_placeholder(s, crate::skinspec::SLOT_SPEC))
             };
             // Preset MUV wearables: inspect only the item's own `skins[0]`
-            // (never parent fallback `skins[1..]`) and bind only a stored
-            // `*_SRGB > 8x8` ready-painted diffuse (e.g. novelty mascot heads).
+            // (never parent fallback `skins[1..]`) for a ready-painted `*_SRGB > 8x8`
+            // diffuse, and on all-placeholder MUV drawables also allow linear
+            // packed shade/spec/normal injection so selecting a preset variation
+            // does not leave every slot at placeholder textures.
             // Non-preset MUV wearables: bind a stored `*_SRGB > 8x8` diffuse
-            // directly even when `bumptex`/`speculartex` are non-placeholders
-            // (e.g. patterned underwear/lingerie with `GarmentPreset == 0`), or
-            // fall back to linear packed shade/alpha injection (`needs_muv_inject`)
-            // for engraved jewellery/bracelets.
+            // directly even when `bumptex`/`speculartex` are non-placeholders, or
+            // fall back to linear packed shade/alpha injection (`needs_muv_inject`).
             let srgb_skin = if has_preset {
                 list.first().filter(|&&(alb, _)| is_srgb_painted_tex(alb))
             } else {
@@ -5505,7 +5528,7 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             };
             let real_skin = if let Some(s) = srgb_skin {
                 Some((s, true))
-            } else if !has_preset {
+            } else if part_skin_allows_linear_muv(has_preset, any_placeholder_muv) {
                 list.iter()
                     .find(|&&(alb, _)| !crate::clothskin::is_placeholder_albedo(alb) && set.get(alb).is_some())
                     .map(|s| (s, false))
@@ -5515,6 +5538,8 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             let target_shader = |s: &crate::drawable::Shader, is_srgb: bool| {
                 if is_srgb {
                     crate::fabric::is_muv_shader(&s.name_hash) && !has_albedo(s)
+                } else if has_preset {
+                    is_all_placeholder_muv(s)
                 } else {
                     needs_muv_inject(s)
                 }
@@ -5529,6 +5554,30 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                         .or_else(|| list.iter().find(|s| !crate::clothskin::is_placeholder_normal(s.1) && set.get(s.1).is_some()))
                         .map_or(0, |s| s.1);
                     let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
+                    let cs_fallback = crate::clothskin::get(&game_root(a)).ok().and_then(|t| t.of_drawable(name));
+                    let eff_spec = spec
+                        .map(|sp| sp.spec)
+                        .filter(|&h| h != 0 && set.get(h).is_some())
+                        .or_else(|| cs_fallback.map(|c| c.spec).filter(|&h| h != 0 && set.get(h).is_some()))
+                        .unwrap_or(0);
+                    let eff_spec2 = spec
+                        .map(|sp| sp.spec2)
+                        .filter(|&h| h != 0 && set.get(h).is_some())
+                        .or_else(|| cs_fallback.map(|c| c.spec2).filter(|&h| h != 0 && set.get(h).is_some()))
+                        .unwrap_or(0);
+                    let nrm = if nrm != 0 && set.get(nrm).is_some() {
+                        nrm
+                    } else {
+                        cs_fallback
+                            .map(|c| c.normal)
+                            .filter(|&h| h != 0 && set.get(h).is_some())
+                            .unwrap_or(0)
+                    };
+                    let shade_h = if !is_srgb && has_preset {
+                        if eff_spec != 0 { eff_spec } else { alb }
+                    } else {
+                        alb
+                    };
                     let sh = shaders
                         .iter()
                         .map(|s| {
@@ -5540,19 +5589,21 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                                     // `diffusetex` rather than tint-masking or fabric-baking.
                                     s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
                                     s.textures.push(tex(ALBEDO_PARAMS[0], alb));
-                                    if let Some(sp) = spec {
-                                        if sp.spec != 0 && set.get(sp.spec).is_some() && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC) {
-                                            s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
-                                            s.textures.push(tex(crate::skinspec::SLOT_SPEC, sp.spec));
-                                        }
-                                        if sp.spec2 != 0 && set.get(sp.spec2).is_some() && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC2) {
-                                            s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
-                                            s.textures.push(tex(crate::skinspec::SLOT_SPEC2, sp.spec2));
-                                        }
+                                    if eff_spec != 0 && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC) {
+                                        s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                                        s.textures.push(tex(crate::skinspec::SLOT_SPEC, eff_spec));
+                                    }
+                                    if eff_spec2 != 0 && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC2) {
+                                        s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
+                                        s.textures.push(tex(crate::skinspec::SLOT_SPEC2, eff_spec2));
                                     }
                                 } else {
                                     s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
-                                    s.textures.push(tex(crate::skinspec::SLOT_SPEC, alb));
+                                    s.textures.push(tex(crate::skinspec::SLOT_SPEC, shade_h));
+                                    if eff_spec2 != 0 && slot_is_placeholder(&s, crate::skinspec::SLOT_SPEC2) {
+                                        s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC2);
+                                        s.textures.push(tex(crate::skinspec::SLOT_SPEC2, eff_spec2));
+                                    }
                                 }
                                 if nrm != 0 && set.get(nrm).is_some() && slot_is_placeholder(&s, "1e77bf4c") {
                                     s.textures.retain(|t| t.param_hash != "1e77bf4c");
@@ -5579,116 +5630,124 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                                 && !slot_is_placeholder(s, crate::skinspec::SLOT_SPEC)
                         })
                     };
-                    if let Some(sp) = spec.filter(|sp| sp.spec != 0 && set.get(sp.spec).is_some()) {
-                        if !spec_is_drawable_muv_curvature(sp.spec) {
-                            rec["muv_pbr_spec"] = format!("{:016x}", sp.spec).into();
+                    if eff_spec != 0 || eff_spec2 != 0 {
+                        if eff_spec != 0
+                            && (is_srgb || (!has_preset && eff_spec != shade_h))
+                            && !spec_is_drawable_muv_curvature(eff_spec)
+                        {
+                            rec["muv_pbr_spec"] = format!("{eff_spec:016x}").into();
                         }
                         rec["spec"] = serde_json::json!({
-                            "material": format!("{:016x}", sp.material),
-                            "speculartex": format!("{:016x}", sp.spec),
-                            "speculartex2": format!("{:016x}", sp.spec2),
+                            "material": format!("{:016x}", spec.map_or(cs_fallback.map_or(0, |c| c.material), |sp| sp.material)),
+                            "speculartex": format!("{eff_spec:016x}"),
+                            "speculartex2": format!("{eff_spec2:016x}"),
                         });
                     }
                     return Some((sh, rec));
                 }
             }
-            return None;
-        }
-        let can_apply_skin = |s: &crate::drawable::Shader| should_apply_part_skin(name, &s.name_hash, has_albedo(s));
-        let needs_head_fill = |s: &crate::drawable::Shader| head_needs_spec_or_normal_fill(s, stored);
-        if let (Some(&(alb, _)), true) = (
-            list.iter().find(|s| set.get(s.0).is_some()),
-            shaders.iter().any(|s| can_apply_skin(s) || needs_head_fill(s)),
-        ) {
-            // Body/head child states may override `Albedo` with `Normal = 0`,
-            // inheriting their normal from a parent entry in `list` (or `headskin`).
-            let mut nrm = resolve_part_skin_normal(alb, list, |h| set.get(h).is_some());
-            if nrm == 0 && crate::headskin::is_head(name) {
-                nrm = crate::headskin::get(&game_root(a))
-                    .ok()
-                    .and_then(|t| t.choose(name, o.head_skin, |h| set.get(h).is_some()))
-                    .map(|c| c.skin.normal)
-                    .filter(|&h| h != 0 && set.get(h).is_some())
-                    .unwrap_or(0);
+            // If all-placeholder MUV shaders still have no injected textures, fall
+            // through to `cloth_skins` below so placeholder slots still get populated.
+            if !any_placeholder_muv {
+                return None;
             }
-            // the spec maps of the item's material asset (`skinspec`), for
-            // the slots the shader has whose bound texture is in no store
-            let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
-            let put_spec = |s: &mut crate::drawable::Shader, sp_opt: Option<crate::skinspec::Spec>| {
-                let Some(sp) = sp_opt else { return };
-                let head_sh = crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str());
-                for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
-                    let can_inject = if head_sh {
-                        !s.textures.iter().any(|t| t.param_hash == slot && stored(t))
-                    } else {
-                        s.textures.iter().any(|t| t.param_hash == slot && !stored(t))
-                    };
-                    if h != 0 && set.get(h).is_some() && can_inject {
-                        s.textures.retain(|t| t.param_hash != slot);
-                        s.textures.push(tex(slot, h));
-                    }
+        } else {
+            let can_apply_skin = |s: &crate::drawable::Shader| should_apply_part_skin(name, &s.name_hash, has_albedo(s));
+            let needs_head_fill = |s: &crate::drawable::Shader| head_needs_spec_or_normal_fill(s, stored);
+            if let (Some(&(alb, _)), true) = (
+                list.iter().find(|s| set.get(s.0).is_some()),
+                shaders.iter().any(|s| can_apply_skin(s) || needs_head_fill(s)),
+            ) {
+                // Body/head child states may override `Albedo` with `Normal = 0`,
+                // inheriting their normal from a parent entry in `list` (or `headskin`).
+                let mut nrm = resolve_part_skin_normal(alb, list, |h| set.get(h).is_some());
+                if nrm == 0 && crate::headskin::is_head(name) {
+                    nrm = crate::headskin::get(&game_root(a))
+                        .ok()
+                        .and_then(|t| t.choose(name, o.head_skin, |h| set.get(h).is_some()))
+                        .map(|c| c.skin.normal)
+                        .filter(|&h| h != 0 && set.get(h).is_some())
+                        .unwrap_or(0);
                 }
-            };
-            let sh = shaders
-                .iter()
-                .map(|s| {
-                    let mut s = s.clone();
-                    if can_apply_skin(&s) {
-                        s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
-                        s.textures.push(tex(ALBEDO_PARAMS[0], alb));
-                        // the item's normal map over the mesh's: the mesh binds a smooth
-                        // generic body, the items the character's own (muscle, ribs, age)
-                        if nrm != 0 && set.get(nrm).is_some() {
-                            s.textures.retain(|t| t.param_hash != "1e77bf4c");
-                            s.textures.push(tex("1e77bf4c", nrm));
+                // the spec maps of the item's material asset (`skinspec`), for
+                // the slots the shader has whose bound texture is in no store
+                let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
+                let put_spec = |s: &mut crate::drawable::Shader, sp_opt: Option<crate::skinspec::Spec>| {
+                    let Some(sp) = sp_opt else { return };
+                    let head_sh = crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str());
+                    for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {
+                        let can_inject = if head_sh {
+                            !s.textures.iter().any(|t| t.param_hash == slot && stored(t))
+                        } else {
+                            s.textures.iter().any(|t| t.param_hash == slot && !stored(t))
+                        };
+                        if h != 0 && set.get(h).is_some() && can_inject {
+                            s.textures.retain(|t| t.param_hash != slot);
+                            s.textures.push(tex(slot, h));
                         }
-                        s.textures.extend(extras(alb, nrm).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
-                        put_spec(&mut s, spec);
-                    } else if needs_head_fill(&s) {
-                        // Head drawables that already bind `diffusetex` directly may still omit
-                        // still need missing `bumptex`, `speculartex`, `speculartex2`, and face extras.
-                        let bound_alb = s
-                            .textures
-                            .iter()
-                            .find(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && stored(t))
-                            .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
-                            .unwrap_or(alb);
-                        let bound_nrm = s
-                            .textures
-                            .iter()
-                            .find(|t| t.param_hash == "1e77bf4c" && stored(t))
-                            .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
-                            .unwrap_or(nrm);
-                        if nrm != 0 && set.get(nrm).is_some() && !s.textures.iter().any(|t| t.param_hash == "1e77bf4c" && stored(t)) {
-                            s.textures.retain(|t| t.param_hash != "1e77bf4c");
-                            s.textures.push(tex("1e77bf4c", nrm));
-                        }
-                        let head_spec = crate::skinspec::get(&game_root(a))
-                            .ok()
-                            .and_then(|t| t.of_albedo(bound_alb))
-                            .or(spec);
-                        put_spec(&mut s, head_spec);
-                        for (k, h) in extras(bound_alb, bound_nrm) {
-                            let kh = format!("{k:08x}");
-                            if !s.textures.iter().any(|t| t.param_hash == kh) {
-                                s.textures.push(tex(&kh, h));
+                    }
+                };
+                let sh = shaders
+                    .iter()
+                    .map(|s| {
+                        let mut s = s.clone();
+                        if can_apply_skin(&s) {
+                            s.textures.retain(|t| !ALBEDO_PARAMS.contains(&t.param_hash.as_str()));
+                            s.textures.push(tex(ALBEDO_PARAMS[0], alb));
+                            // the item's normal map over the mesh's: the mesh binds a smooth
+                            // generic body, the items the character's own (muscle, ribs, age)
+                            if nrm != 0 && set.get(nrm).is_some() {
+                                s.textures.retain(|t| t.param_hash != "1e77bf4c");
+                                s.textures.push(tex("1e77bf4c", nrm));
+                            }
+                            s.textures.extend(extras(alb, nrm).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
+                            put_spec(&mut s, spec);
+                        } else if needs_head_fill(&s) {
+                            // Head drawables that already bind `diffusetex` directly may still omit
+                            // still need missing `bumptex`, `speculartex`, `speculartex2`, and face extras.
+                            let bound_alb = s
+                                .textures
+                                .iter()
+                                .find(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && stored(t))
+                                .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+                                .unwrap_or(alb);
+                            let bound_nrm = s
+                                .textures
+                                .iter()
+                                .find(|t| t.param_hash == "1e77bf4c" && stored(t))
+                                .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+                                .unwrap_or(nrm);
+                            if nrm != 0 && set.get(nrm).is_some() && !s.textures.iter().any(|t| t.param_hash == "1e77bf4c" && stored(t)) {
+                                s.textures.retain(|t| t.param_hash != "1e77bf4c");
+                                s.textures.push(tex("1e77bf4c", nrm));
+                            }
+                            let head_spec = crate::skinspec::get(&game_root(a))
+                                .ok()
+                                .and_then(|t| t.of_albedo(bound_alb))
+                                .or(spec);
+                            put_spec(&mut s, head_spec);
+                            for (k, h) in extras(bound_alb, bound_nrm) {
+                                let kh = format!("{k:08x}");
+                                if !s.textures.iter().any(|t| t.param_hash == kh) {
+                                    s.textures.push(tex(&kh, h));
+                                }
                             }
                         }
-                    }
-                    s
-                })
-                .collect();
-            let mut rec = serde_json::json!({"source": "outfit item", "group": "", "index": 0, "count": 1, "albedo": format!("{alb:016x}"), "normal": format!("{nrm:016x}"), "extra_textures": extras_json(alb, nrm)});
-            if let Some(sp) = spec {
-                rec["spec"] = serde_json::json!({
-                    "material": format!("{:016x}", sp.material),
-                    "speculartex": format!("{:016x}", sp.spec),
-                    "speculartex2": format!("{:016x}", sp.spec2),
-                    "in_game_files": [set.get(sp.spec).is_some(), set.get(sp.spec2).is_some()],
-                    "note": "the spec maps of the wardrobe state's material asset (skinspec), put in the shader's speculartex (c6f46e79) and speculartex2 (739e3d0d) slots where the mesh binds a texture that is in no store. Channels (skin pixel program): speculartex R translucency mask, G roughness, B occlusion; speculartex2 R detail strength mask, G skin region (high nibble) that picks the detail atlas layer. The maps are as stored."
-                });
+                        s
+                    })
+                    .collect();
+                let mut rec = serde_json::json!({"source": "outfit item", "group": "", "index": 0, "count": 1, "albedo": format!("{alb:016x}"), "normal": format!("{nrm:016x}"), "extra_textures": extras_json(alb, nrm)});
+                if let Some(sp) = spec {
+                    rec["spec"] = serde_json::json!({
+                        "material": format!("{:016x}", sp.material),
+                        "speculartex": format!("{:016x}", sp.spec),
+                        "speculartex2": format!("{:016x}", sp.spec2),
+                        "in_game_files": [set.get(sp.spec).is_some(), set.get(sp.spec2).is_some()],
+                        "note": "the spec maps of the wardrobe state's material asset (skinspec), put in the shader's speculartex (c6f46e79) and speculartex2 (739e3d0d) slots where the mesh binds a texture that is in no store. Channels (skin pixel program): speculartex R translucency mask, G roughness, B occlusion; speculartex2 R detail strength mask, G skin region (high nibble) that picks the detail atlas layer. The maps are as stored."
+                    });
+                }
+                return Some((sh, rec));
             }
-            return Some((sh, rec));
         }
     }
     // A head needs a face when no shader has a colour texture that is in a
@@ -5731,12 +5790,16 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         || o.ped_tints.contains_key(&low_name);
     let any_placeholder_muv = shaders.iter().any(is_all_placeholder_muv);
     let any_unpainted_muv = shaders.iter().any(can_srgb_muv);
-    if !crate::headskin::is_head(name) && !has_outfit_style && (any_placeholder_muv || any_unpainted_muv) {
+    if !crate::headskin::is_head(name) && clothskin_should_run(has_outfit_style, any_placeholder_muv, any_unpainted_muv) {
         if let Some(cs) = crate::clothskin::get(&game_root(a)).ok().and_then(|t| t.of_drawable(name)) {
             let has_tex = |h: u64| h != 0 && set.get(h).is_some();
-            let srgb_albedo = cs.srgb_painted && has_tex(cs.albedo);
+            // When an outfit/catalog variation supplies its own preset/tint/colour
+            // on an all-placeholder MUV drawable, only fill the missing placeholder
+            // spec/normal/spec2 slots — never overwrite the variation's styling with
+            // `cloth_skins`'s default sRGB albedo, preset, tint, or flat colour.
+            let srgb_albedo = !has_outfit_style && cs.srgb_painted && has_tex(cs.albedo);
             let shade_h = if !srgb_albedo {
-                if cs.preset != 0 {
+                if cs.preset != 0 || has_outfit_style {
                     if has_tex(cs.spec) { cs.spec } else if has_tex(cs.albedo) { cs.albedo } else { 0 }
                 } else if has_tex(cs.albedo) {
                     cs.albedo
@@ -5787,7 +5850,7 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     "normal": format!("{:016x}", cs.normal),
                     "srgb_painted": srgb_albedo,
                 });
-                if cs.preset != 0 && !srgb_albedo {
+                if !has_outfit_style && cs.preset != 0 && !srgb_albedo {
                     rec["cloth_preset"] = serde_json::json!(cs.preset);
                 }
                 let spec_is_drawable_muv_curvature = |h: u64| {
@@ -5799,7 +5862,7 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     })
                 };
                 if has_tex(cs.spec)
-                    && (srgb_albedo || (cs.preset == 0 && cs.spec != shade_h))
+                    && (srgb_albedo || (!has_outfit_style && cs.preset == 0 && cs.spec != shade_h))
                     && !spec_is_drawable_muv_curvature(cs.spec)
                 {
                     rec["muv_pbr_spec"] = format!("{:016x}", cs.spec).into();
@@ -5811,11 +5874,13 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                         "speculartex2": format!("{:016x}", cs.spec2),
                     });
                 }
-                if cs.has_tint() && !srgb_albedo {
+                if !has_outfit_style && cs.has_tint() && !srgb_albedo {
                     rec["cloth_tint"] = serde_json::json!({"palette": cs.palette, "rows": cs.rows});
                 }
-                if let Some(fc) = cs.flat_colour.filter(|_| !srgb_albedo) {
-                    rec["cloth_flat_colour"] = serde_json::json!(fc);
+                if !has_outfit_style {
+                    if let Some(fc) = cs.flat_colour.filter(|_| !srgb_albedo) {
+                        rec["cloth_flat_colour"] = serde_json::json!(fc);
+                    }
                 }
                 return Some((sh, rec));
             }
@@ -9117,6 +9182,18 @@ mod dictionary_tests {
         assert!(clothskin_applies(false, true, true));
         assert!(!clothskin_applies(false, true, false));
         assert!(!clothskin_applies(false, false, true));
+
+        // Preset/styled variations on all-placeholder MUV garments still allow
+        // linear `part_skins` injection and `cloth_skins` placeholder slot fill,
+        // while non-placeholder MUV garments keep their own curvature slots.
+        assert!(part_skin_allows_linear_muv(false, false));
+        assert!(part_skin_allows_linear_muv(false, true));
+        assert!(part_skin_allows_linear_muv(true, true));
+        assert!(!part_skin_allows_linear_muv(true, false));
+        assert!(clothskin_should_run(true, true, true));
+        assert!(clothskin_should_run(false, false, true));
+        assert!(!clothskin_should_run(true, false, true));
+        assert!(!clothskin_should_run(false, false, false));
 
         // Raw R=metallic, G=roughness repacking matches glTF G=roughness, B=metallic.
         let packed = pack_rg_to_gltf_mr(&[200, 40, 128, 255, 0, 230, 255, 128]);

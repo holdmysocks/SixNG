@@ -211,6 +211,13 @@ impl ItemStyling {
         let t = self.colour_tag.as_deref()?;
         crate::pedtint::colour_word(joaat(t)).map(|x| x.0)
     }
+
+    /// Resolve `(old_hash, new_hash)` `diffusetex`/`bumptex` remaps from this
+    /// item's `skins` against `drawable_name`'s bound shader slots in
+    /// `<work>/index/texture_users.jsonl.gz` (matching `wardrobe.rs` parity).
+    pub fn resolve_tex_remap(&self, work: &Path, drawable_name: &str) -> Vec<(u64, u64)> {
+        resolve_drawable_tex_remap(work, drawable_name, &self.skins)
+    }
 }
 
 /// One resolved item in the Tier A universal catalog (enriched with Tier B
@@ -390,13 +397,45 @@ impl ShopCatalog {
     /// when `<work>` is configured). Returns `None` without a work folder or
     /// if `packs.rpf` is not indexed yet.
     pub fn get_cached(game_root: &Path) -> Option<&'static ShopCatalog> {
-        static CACHE: crate::names::WorkCache<ShopCatalog> = crate::names::WorkCache::new();
-        CACHE
-            .get_or_try_init(|| {
-                let work = crate::names::work_dir().ok_or_else(|| "no work directory".to_string())?;
-                Self::load_or_build(game_root, &work).map_err(|e| format!("{e:#}"))
-            })
-            .ok()
+        let work = crate::names::work_dir()?;
+        let gen = crate::names::work_dir_gen();
+        if let Some(hit) = cached_catalog_read(gen, &work) {
+            return Some(hit);
+        }
+        let _build_guard = CATALOG_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cached_catalog_read(gen, &work) {
+            return Some(hit);
+        }
+        let cat = Self::load_or_build(game_root, &work).ok()?;
+        Some(cached_catalog_store(gen, work, cat))
+    }
+
+    /// Non-blocking read of the process-wide cached catalog or on-disk
+    /// `<work>/index/shops_v1.json`.
+    ///
+    /// Safe to call from UI threads:
+    /// - Returns immediately in O(1) when already cached in memory (even while
+    ///   a background thread is running [`ShopCatalog::build`]).
+    /// - Never triggers [`ShopCatalog::build`]; returns `None` when
+    ///   `shops_v1.json` has not been built yet or another thread holds the
+    ///   load/build lock.
+    pub fn get_if_loaded(work: &Path) -> Option<&'static ShopCatalog> {
+        if work.as_os_str().is_empty() {
+            return None;
+        }
+        let gen = crate::names::work_dir_gen();
+        if let Some(hit) = cached_catalog_read(gen, work) {
+            return Some(hit);
+        }
+        if !Self::path(work).is_file() {
+            return None;
+        }
+        let _build_guard = CATALOG_BUILD_LOCK.try_lock().ok()?;
+        if let Some(hit) = cached_catalog_read(gen, work) {
+            return Some(hit);
+        }
+        let cat = Self::load(work)?;
+        Some(cached_catalog_store(gen, work.to_path_buf(), cat))
     }
 
     /// Every catalog item matching `drawable_name` (or its `_full` / `_cull_NN` twin).
@@ -579,6 +618,196 @@ impl ShopCatalog {
             .position(|s| s.label.to_ascii_lowercase().contains(&ql))
             .map(|i| i as u32)
     }
+}
+
+/// Process-wide in-memory catalog cache keyed by `(work_dir_gen, work_path)`,
+/// separate from `CATALOG_BUILD_LOCK` so `get_if_loaded` never blocks on a
+/// background `ShopCatalog::build`.
+static CATALOG_CACHE: std::sync::RwLock<Option<(u64, PathBuf, &'static ShopCatalog)>> =
+    std::sync::RwLock::new(None);
+static CATALOG_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn cached_catalog_read(gen: u64, work: &Path) -> Option<&'static ShopCatalog> {
+    let g = CATALOG_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref() {
+        Some((cg, cw, cat)) if *cg == gen && cw.as_path() == work => Some(*cat),
+        _ => None,
+    }
+}
+
+fn cached_catalog_store(gen: u64, work: PathBuf, cat: ShopCatalog) -> &'static ShopCatalog {
+    let leaked: &'static ShopCatalog = Box::leak(Box::new(cat));
+    let mut g = CATALOG_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    *g = Some((gen, work, leaked));
+    leaked
+}
+
+/// Unique single-slot `(diffusetex, bumptex)` map for `packs.rpf` drawables,
+/// built lazily from `texture_users.jsonl.gz` to mirror `wardrobe.rs` texture
+/// remap resolution (`if let [old] = own[..]`).
+struct DrawableSlotMap {
+    by_exact: HashMap<String, (Option<u64>, Option<u64>)>,
+    by_stem: HashMap<String, (Option<u64>, Option<u64>)>,
+}
+
+impl DrawableSlotMap {
+    fn from_tex_users(tu: &crate::texusers::TexUsers) -> Self {
+        let mut model_mats: HashMap<String, Vec<u32>> = HashMap::new();
+        for (mi, ms) in tu.material_models.iter().enumerate() {
+            for &m in ms {
+                let (id, name) = &tu.models[m as usize];
+                if id.starts_with("packs.rpf@") && !name.is_empty() {
+                    model_mats.entry(name.to_ascii_lowercase()).or_default().push(mi as u32);
+                }
+            }
+        }
+        let unique_slot = |mats: &[u32], slot_name: &str, slot_hash: &str| -> Option<u64> {
+            let mut own: Vec<u64> = mats
+                .iter()
+                .flat_map(|&mi| {
+                    tu.materials[mi as usize]
+                        .slots
+                        .iter()
+                        .filter(|(s, _)| s == slot_name || s == slot_hash)
+                        .map(|&(_, h)| h)
+                })
+                .filter(|&h| h != 0)
+                .collect();
+            own.sort_unstable();
+            own.dedup();
+            (own.len() == 1).then(|| own[0])
+        };
+        let mut by_exact: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::with_capacity(model_mats.len());
+        let mut by_stem: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::with_capacity(model_mats.len());
+        for (name, mats) in model_mats {
+            let slots = (
+                unique_slot(&mats, "diffusetex", "c8e8c282"),
+                unique_slot(&mats, "bumptex", "1e77bf4c"),
+            );
+            if slots.0.is_none() && slots.1.is_none() {
+                continue;
+            }
+            let stem = drawable_stem_key(&name);
+            let is_full = name.ends_with("_full");
+            by_exact.insert(name, slots);
+            if !stem.is_empty() {
+                if is_full {
+                    by_stem.insert(stem, slots);
+                } else {
+                    by_stem.entry(stem).or_insert(slots);
+                }
+            }
+        }
+        Self { by_exact, by_stem }
+    }
+
+    fn lookup(&self, drawable_name: &str) -> (Option<u64>, Option<u64>) {
+        let low = drawable_name.trim().to_ascii_lowercase();
+        if let Some(&hit) = self.by_exact.get(&low) {
+            return hit;
+        }
+        let stem = drawable_stem_key(&low);
+        self.by_stem.get(&stem).copied().unwrap_or((None, None))
+    }
+}
+
+/// Compute `(old_hash, new_hash)` texture remaps from an item's `skins`
+/// `(albedo_hex, normal_hex)` list against a drawable's single bound
+/// `diffusetex` / `bumptex` texture hashes (`wardrobe.rs` parity).
+///
+/// Mirrors `wardrobe::set_textures`: takes the first entry in `skins` with a
+/// non-zero albedo or normal override and emits a remap whenever the drawable
+/// binds a single unique texture in that slot that differs from the override
+/// (skipping zero or placeholder overrides).
+pub fn resolve_tex_remap_from_slots(
+    skins: &[(String, String)],
+    bound_diffuse: Option<u64>,
+    bound_bump: Option<u64>,
+) -> Vec<(u64, u64)> {
+    let first = skins.iter().find_map(|(a, n)| {
+        let alb = u64::from_str_radix(a, 16).unwrap_or(0);
+        let nrm = u64::from_str_radix(n, 16).unwrap_or(0);
+        (alb != 0 || nrm != 0).then_some((alb, nrm))
+    });
+    let Some((alb, nrm)) = first else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if alb != 0 && !crate::clothskin::is_placeholder_albedo(alb) {
+        if let Some(old) = bound_diffuse.filter(|&h| h != 0 && h != alb) {
+            out.push((old, alb));
+        }
+    }
+    if nrm != 0 && !crate::clothskin::is_placeholder_normal(nrm) {
+        if let Some(old) = bound_bump.filter(|&h| h != 0 && h != nrm) {
+            out.push((old, nrm));
+        }
+    }
+    out
+}
+
+/// Look up a `packs.rpf` drawable's unique bound `(diffusetex, bumptex)` hashes
+/// from `<work>/index/texture_users.jsonl.gz` (cached per work directory).
+pub fn bound_drawable_slots(work: &Path, drawable_name: &str) -> (Option<u64>, Option<u64>) {
+    static SLOTS_CACHE: std::sync::RwLock<Option<(u64, PathBuf, &'static DrawableSlotMap)>> =
+        std::sync::RwLock::new(None);
+    static SLOTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if work.as_os_str().is_empty() || drawable_name.trim().is_empty() {
+        return (None, None);
+    }
+    let gen = crate::names::work_dir_gen();
+    {
+        let g = SLOTS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((cg, cw, map)) = g.as_ref() {
+            if *cg == gen && cw.as_path() == work {
+                return map.lookup(drawable_name);
+            }
+        }
+    }
+    let _guard = SLOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let g = SLOTS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((cg, cw, map)) = g.as_ref() {
+            if *cg == gen && cw.as_path() == work {
+                return map.lookup(drawable_name);
+            }
+        }
+    }
+    let Ok(tu) = crate::pedlook::tex_users(work) else {
+        return (None, None);
+    };
+    let leaked: &'static DrawableSlotMap = Box::leak(Box::new(DrawableSlotMap::from_tex_users(tu)));
+    {
+        let mut g = SLOTS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        *g = Some((gen, work.to_path_buf(), leaked));
+    }
+    leaked.lookup(drawable_name)
+}
+
+/// Resolve `(old_hash, new_hash)` texture remaps for a catalog item's `skins`
+/// against `drawable_name`'s bound `diffusetex`/`bumptex` slots.
+pub fn resolve_drawable_tex_remap(
+    work: &Path,
+    drawable_name: &str,
+    skins: &[(String, String)],
+) -> Vec<(u64, u64)> {
+    if skins.is_empty() {
+        return Vec::new();
+    }
+    let (bound_diffuse, bound_bump) = bound_drawable_slots(work, drawable_name);
+    resolve_tex_remap_from_slots(skins, bound_diffuse, bound_bump)
+}
+
+/// Hex-formatted variant of [`resolve_drawable_tex_remap`] (`LookPart::tex_remap`).
+pub fn resolve_drawable_tex_remap_hex(
+    work: &Path,
+    drawable_name: &str,
+    skins: &[(String, String)],
+) -> Vec<(String, String)> {
+    resolve_drawable_tex_remap(work, drawable_name, skins)
+        .into_iter()
+        .map(|(old, new)| (format!("{old:016x}"), format!("{new:016x}")))
+        .collect()
 }
 
 /// Normalize a drawable query/name to its `_full`/`_cull_NN`-stripped lowercase stem.
@@ -2406,5 +2635,73 @@ mod tests {
         let parsed = parse_wardrobe_catalog_pso(&wp);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].tags, vec![(crate::peddeco::TAG, vec![0xdead_beef])]);
+    }
+
+    #[test]
+    fn get_if_loaded_never_builds_and_loads_existing_cache() {
+        let dir = std::env::temp_dir().join(format!("sixng_shops_nonblock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing shops_v1.json -> returns None immediately without building or creating files
+        assert!(ShopCatalog::get_if_loaded(&dir).is_none());
+        assert!(!ShopCatalog::path(&dir).exists());
+
+        // Write a valid shops_v1.json cache -> get_if_loaded reads and caches it cleanly
+        let cat = synthetic_catalog();
+        let p = ShopCatalog::path(&dir);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, serde_json::to_vec(&cat).unwrap()).unwrap();
+
+        let loaded = ShopCatalog::get_if_loaded(&dir).expect("loads existing shops_v1.json");
+        assert_eq!(loaded.items.len(), cat.items.len());
+        assert_eq!(loaded.sold_in_drawable("jackettest_fr1_000_full").len(), 1);
+
+        // Second call hits in-memory cache even if disk file is removed
+        let _ = std::fs::remove_file(&p);
+        let hit = ShopCatalog::get_if_loaded(&dir).expect("in-memory cache hit");
+        assert_eq!(hit.items.len(), cat.items.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_tex_remap_matches_wardrobe_single_slot_rules() {
+        let skins = vec![
+            ("1111222233334444".to_string(), "0".to_string()),
+            ("9999888877776666".to_string(), "aaaabbbbccccdddd".to_string()),
+        ];
+        // Remaps single bound diffusetex; ignores parent normal when leaf normal is 0 (wardrobe::set_textures parity)
+        assert_eq!(
+            resolve_tex_remap_from_slots(&skins, Some(0x5555_6666_7777_8888), Some(0x1234_5678_9abc_def0)),
+            vec![(0x5555_6666_7777_8888, 0x1111_2222_3333_4444)]
+        );
+        // Same hash as bound -> no remap
+        assert!(resolve_tex_remap_from_slots(&skins, Some(0x1111_2222_3333_4444), None).is_empty());
+        // Leaf carries both albedo and normal -> remaps both differing slots
+        let both = vec![("1111222233334444".to_string(), "aaaabbbbccccdddd".to_string())];
+        assert_eq!(
+            resolve_tex_remap_from_slots(&both, Some(0x5555_6666_7777_8888), Some(0x1234_5678_9abc_def0)),
+            vec![
+                (0x5555_6666_7777_8888, 0x1111_2222_3333_4444),
+                (0x1234_5678_9abc_def0, 0xaaaa_bbbb_cccc_dddd),
+            ]
+        );
+        // DrawableSlotMap stem fallback matches `_full` and base query identically
+        let tu = crate::texusers::TexUsers {
+            materials: vec![crate::texusers::Material {
+                shader: "ped_standard".into(),
+                slots: vec![
+                    ("diffusetex".into(), 0x5555_6666_7777_8888),
+                    ("bumptex".into(), 0x1234_5678_9abc_def0),
+                ],
+            }],
+            models: vec![("packs.rpf@1000".into(), "testgarment_mr1_000_full".into())],
+            by_texture: HashMap::new(),
+            material_models: vec![vec![0]],
+        };
+        let smap = DrawableSlotMap::from_tex_users(&tu);
+        assert_eq!(smap.lookup("testgarment_mr1_000_full"), (Some(0x5555_6666_7777_8888), Some(0x1234_5678_9abc_def0)));
+        assert_eq!(smap.lookup("testgarment_mr1_000"), (Some(0x5555_6666_7777_8888), Some(0x1234_5678_9abc_def0)));
     }
 }

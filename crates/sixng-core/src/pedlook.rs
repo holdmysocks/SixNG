@@ -2085,6 +2085,7 @@ pub(crate) fn merge_catalog_variants(
     set: &mut DrawableVariantSet,
     target_drawable: &str,
     catalog_items: &[&crate::shops::CatalogItem],
+    bound_slots: (Option<u64>, Option<u64>),
 ) {
     if catalog_items.is_empty() {
         return;
@@ -2103,6 +2104,11 @@ pub(crate) fn merge_catalog_variants(
             continue;
         };
         let dname = item.drawable.clone().unwrap_or_else(|| target_drawable.to_string());
+        let tex_remap: Vec<(String, String)> =
+            crate::shops::resolve_tex_remap_from_slots(&st.skins, bound_slots.0, bound_slots.1)
+                .into_iter()
+                .map(|(old, new)| (format!("{old:016x}"), format!("{new:016x}")))
+                .collect();
         let part = LookPart {
             slot: slot_of(&dname),
             drawable: dname,
@@ -2118,7 +2124,7 @@ pub(crate) fn merge_catalog_variants(
             layer_set: None,
             preset_colours: st.preset_colours.clone(),
             preset: st.preset.clone(),
-            tex_remap: Vec::new(),
+            tex_remap,
             skins: st.skins.clone(),
             decorations: st.decorations.clone(),
             skin_tone: None,
@@ -2155,6 +2161,45 @@ pub(crate) fn merge_catalog_variants(
     set.variants.extend(added);
 }
 
+/// Fallback slot inspector when `<work>/index/texture_users.jsonl.gz` has not
+/// been built yet: reads unique single-slot `(diffusetex, bumptex)` directly
+/// from the matching drawable entry in `packs.rpf`.
+fn fallback_drawable_bound_slots(a: &ArchiveInfo, ix: &ArchiveIndex, target: &str) -> (Option<u64>, Option<u64>) {
+    let entry = ix
+        .entries
+        .iter()
+        .find(|e| {
+            e.rtype.as_deref() == Some("dr")
+                && e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(target))
+        })
+        .or_else(|| {
+            ix.entries.iter().find(|e| {
+                e.rtype.as_deref() == Some("dr")
+                    && e.name.as_deref().is_some_and(|n| same_or_cull_twin_name(n, target))
+            })
+        });
+    let Some(e) = entry else {
+        return (None, None);
+    };
+    let Ok(r) = Resource::load_sys(&a.path, e) else {
+        return (None, None);
+    };
+    let shaders = crate::drawable::find_shaders(&r);
+    let unique_param = |param_hash: &str| -> Option<u64> {
+        let mut own: Vec<u64> = shaders
+            .iter()
+            .flat_map(|s| s.textures.iter())
+            .filter(|t| t.param_hash == param_hash)
+            .filter_map(|t| u64::from_str_radix(&t.hash64, 16).ok())
+            .filter(|&h| h != 0)
+            .collect();
+        own.sort_unstable();
+        own.dedup();
+        (own.len() == 1).then(|| own[0])
+    };
+    (unique_param("c8e8c282"), unique_param("1e77bf4c"))
+}
+
 /// Collect all distinct texture / preset / tint / decoration variations of a
 /// standalone clothing or accessory drawable across the peds that wear it and
 /// the master player/shop clothing catalog (`shops::ShopCatalog`).
@@ -2170,11 +2215,19 @@ pub fn drawable_variants(
     ix: &ArchiveIndex,
     drawable_name: &str,
 ) -> Result<DrawableVariantSet, String> {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, DrawableVariantSet>>> = OnceLock::new();
+    static CACHE: OnceLock<std::sync::Mutex<(u64, HashMap<String, DrawableVariantSet>)>> = OnceLock::new();
+    let gen = crate::names::work_dir_gen();
     let target = normalize_drawable_query(drawable_name);
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(&target).cloned() {
-        return Ok(hit);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((gen, HashMap::new())));
+    {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != gen {
+            g.0 = gen;
+            g.1.clear();
+        }
+        if let Some(hit) = g.1.get(&target).cloned() {
+            return Ok(hit);
+        }
     }
     let peds = peds_using_drawable(game_root, drawable_name)?;
     let mut out = if peds.is_empty() {
@@ -2198,7 +2251,9 @@ pub fn drawable_variants(
             .into_par_iter()
             .filter_map(|(_, users)| {
                 let rep = users.iter().find(|u| u.named).or_else(|| users.first())?;
-                let l = look(game_root, a, ix, &rep.name).ok()?;
+                // Skip `approx_body_skins` BC7 mip decoding & `dressed_first` — variation
+                // scanning only reads each wardrobe item's own styling channels.
+                let l = look_raw(game_root, a, ix, &rep.name).ok()?;
                 let mut matches: Vec<(String, LookPart)> = Vec::new();
                 for (oi, o) in l.outfits.into_iter().enumerate() {
                     let lbl = format!("Outfit {}", oi + 1);
@@ -2223,9 +2278,22 @@ pub fn drawable_variants(
     };
     if let Some(cat) = crate::shops::ShopCatalog::get_cached(game_root) {
         let citems = cat.items_for_drawable(&target);
-        merge_catalog_variants(&mut out, &target, &citems);
+        if !citems.is_empty() {
+            let mut bound_slots = crate::names::work_dir()
+                .map(|w| crate::shops::bound_drawable_slots(&w, &target))
+                .unwrap_or((None, None));
+            if bound_slots.0.is_none() && bound_slots.1.is_none() {
+                bound_slots = fallback_drawable_bound_slots(a, ix, &target);
+            }
+            merge_catalog_variants(&mut out, &target, &citems, bound_slots);
+        }
     }
-    cache.lock().unwrap().insert(target, out.clone());
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != gen {
+        g.0 = gen;
+        g.1.clear();
+    }
+    g.1.insert(target, out.clone());
     Ok(out)
 }
 
@@ -2990,7 +3058,7 @@ pub fn garment_category(category: &str) -> Option<&'static str> {
     ["shirts", "tshirts", "tanktops", "hoodies", "jackets", "pants", "shorts", "skirts", "dresses", "shoes", "boots"].into_iter().find(|w| category == *w || category == format!("{:08x}", joaat(w)))
 }
 
-fn tex_users(work: &Path) -> Result<&'static crate::texusers::TexUsers, String> {
+pub(crate) fn tex_users(work: &Path) -> Result<&'static crate::texusers::TexUsers, String> {
     static T: crate::names::WorkCache<crate::texusers::TexUsers> = crate::names::WorkCache::new();
     T.get_or_try_init(|| {
         let p = work.join("index").join("texture_users.jsonl.gz");
@@ -3038,6 +3106,34 @@ fn pretty(word: &str) -> String {
         Some(s) => format!("{} {}", s, &word[s.len()..]),
         None => word.to_string(),
     }
+}
+
+/// Lightweight cached `look_uncached` (skips `approx_body_skins` BC7 mip
+/// decoding and `dressed_first`), used by [`drawable_variants`] to scan
+/// garment styling without decoding body skin textures.
+fn look_raw(game_root: &Path, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) -> Result<Look, String> {
+    static RAW_CACHE: OnceLock<Mutex<(u64, HashMap<String, Result<Look, String>>)>> = OnceLock::new();
+    let gen = crate::names::work_dir_gen();
+    let cache = RAW_CACHE.get_or_init(|| Mutex::new((gen, HashMap::new())));
+    let key = model.to_ascii_lowercase();
+    {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != gen {
+            g.0 = gen;
+            g.1.clear();
+        }
+        if let Some(r) = g.1.get(&key) {
+            return r.clone();
+        }
+    }
+    let r = look_uncached(game_root, a, ix, &key);
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != gen {
+        g.0 = gen;
+        g.1.clear();
+    }
+    g.1.insert(key, r.clone());
+    r
 }
 
 /// The outfits of a model (`cs_ali`, `player_story000_00` …).
@@ -4859,9 +4955,110 @@ mod tests {
             shop_types: vec![],
             ..dup_item.clone()
         };
-        merge_catalog_variants(&mut empty_set, "jackettest_fr1_000_full", &[&dup_item, &dup_clone, &second_print]);
+        merge_catalog_variants(&mut empty_set, "jackettest_fr1_000_full", &[&dup_item, &dup_clone, &second_print], (None, None));
         assert_eq!(empty_set.variants.len(), 2, "duplicate visual signature must collapse");
         assert!(empty_set.variants.iter().any(|v| v.label.contains("Shop · Jacket Racing ($325)") && v.summary.contains("1 decal")));
         assert!(empty_set.variants.iter().any(|v| v.label.contains("Catalog · Jacket Flame") && v.summary.contains("2 decals")));
+
+        // Verify catalog `skins` resolve `tex_remap` against bound diffuse/bump slots and
+        // deduplicate cleanly against an identical NPC variant that already has `tex_remap`.
+        let npc_part = LookPart {
+            slot: "full".into(),
+            drawable: "garmenttest_mr1_000_full".into(),
+            item: "00000200".into(),
+            strands: false,
+            guid: None,
+            tint: Some(crate::wardrobe::PartTint {
+                spec: "11223344:0.0.0".into(),
+                palette: "11223344".into(),
+                palette_name: None,
+                rows: [0, 0, 0],
+                from_item: "00000200".into(),
+                default_palette: false,
+            }),
+            colour: Some([0, 21, 21, 21]),
+            colour_tag: None,
+            hair_preset: None,
+            hair_colour_set: None,
+            material_map_preset: None,
+            layer_set: None,
+            preset_colours: vec![],
+            preset: None,
+            tex_remap: vec![("9999000011112222".into(), "aaaa111122223333".into())],
+            skins: vec![("aaaa111122223333".into(), "0".into())],
+            decorations: vec![],
+            skin_tone: None,
+            skin_overlays: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+            found_by: "name",
+            category: None,
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            hair_state: None,
+            skin_from: None,
+            state_guids: vec![],
+        };
+        let npc_summary = variant_summary(&npc_part);
+        let mut with_npc = DrawableVariantSet {
+            variants: vec![DrawableVariant {
+                part: npc_part.clone(),
+                users: vec![],
+                summary: npc_summary.clone(),
+                label: format!("NPC · {npc_summary}"),
+            }],
+            scanned_resources: 1,
+            total_resources: 1,
+        };
+        let matching_cat = CatalogItem {
+            id: "00000201".into(),
+            id_hash: 0x201,
+            kind: CatalogKind::Clothing,
+            label: "Garment Dark".into(),
+            slot: "Full".into(),
+            category: None,
+            fit: "male".into(),
+            drawable: Some("garmenttest_mr1_000_full".into()),
+            asset_guid: None,
+            styling: Some(ItemStyling {
+                tint_palette: Some("11223344".into()),
+                tint_rows: Some([0, 0, 0]),
+                tint_from_item: Some("00000201".into()),
+                colour: Some([0, 21, 21, 21]),
+                skins: vec![("aaaa111122223333".into(), "0".into())],
+                ..Default::default()
+            }),
+            grooms: vec![],
+            texture: None,
+            textures: vec![],
+            price: None,
+            stores: vec![],
+            shop_types: vec![],
+            menu_categories: vec![],
+        };
+        let distinct_cat = CatalogItem {
+            id: "00000202".into(),
+            id_hash: 0x202,
+            label: "Garment Alt".into(),
+            styling: Some(ItemStyling {
+                skins: vec![("bbbb444455556666".into(), "0".into())],
+                ..Default::default()
+            }),
+            ..matching_cat.clone()
+        };
+        merge_catalog_variants(
+            &mut with_npc,
+            "garmenttest_mr1_000_full",
+            &[&matching_cat, &distinct_cat],
+            (Some(0x9999_0000_1111_2222), None),
+        );
+        // Matching catalog item deduplicated against NPC variant; distinct catalog item added with tex_remap!
+        assert_eq!(with_npc.variants.len(), 2, "matching catalog variant must dedup against NPC variant");
+        assert_eq!(
+            with_npc.variants[1].part.tex_remap,
+            vec![("9999000011112222".to_string(), "bbbb444455556666".to_string())]
+        );
+        assert!(with_npc.variants[1].summary.contains("1 tex remap"));
     }
 }
