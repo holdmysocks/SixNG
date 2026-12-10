@@ -1935,13 +1935,13 @@ pub struct ModelView {
     /// Async reverse ped-usage lookup for the currently loaded non-outfit drawable.
     drawable_ped_users_key: Option<String>,
     drawable_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
-    drawable_ped_users_slot: PedUsersSlot<String>,
+    drawable_ped_users_slot: AsyncGenSlot<String, Vec<sixng_core::pedlook::PedUser>>,
     drawable_ped_users_show_all: bool,
     /// Async deduplicated wardrobe variations (`skins`, `tint`, `preset`, `colour`,
     /// `tex_remap`, `decorations`) for the currently loaded standalone clothing/accessory drawable.
     drawable_variants_key: Option<String>,
     drawable_variants: Option<Result<sixng_core::pedlook::DrawableVariantSet, String>>,
-    drawable_variants_slot: Arc<Mutex<Option<(String, Result<sixng_core::pedlook::DrawableVariantSet, String>)>>>,
+    drawable_variants_slot: AsyncGenSlot<String, sixng_core::pedlook::DrawableVariantSet>,
     /// Active standalone variation index (`None` = Default, `Some(i)` = `variants[i]`).
     drawable_variant_pick: Option<usize>,
     /// Active standalone variation styling override (`(label, PartFx)`), cleared when opening a different model.
@@ -1949,14 +1949,103 @@ pub struct ModelView {
     /// Cached `"Sold in N store(s)"` provenance entries for the currently viewed standalone drawable.
     drawable_sold_in_key: Option<String>,
     drawable_sold_in: Vec<sixng_core::shops::SoldInEntry>,
+    drawable_sold_in_slot: AsyncGenSlot<String, Vec<sixng_core::shops::SoldInEntry>>,
     /// Async reverse ped-usage lookup for the currently selected grooms in `hair_ui`.
     groom_ped_users_key: Vec<u64>,
     groom_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
-    groom_ped_users_slot: PedUsersSlot<Vec<u64>>,
+    groom_ped_users_slot: AsyncGenSlot<Vec<u64>, Vec<sixng_core::pedlook::PedUser>>,
     groom_ped_users_show_all: bool,
 }
 
 pub(crate) type PedUsersSlot<K> = Arc<Mutex<Option<(K, Result<Vec<sixng_core::pedlook::PedUser>, String>)>>>;
+
+/// Monotonic generation-guarded async one-shot result slot.
+///
+/// Each [`Self::begin`] advances an atomic generation token and clears any
+/// stale buffered result. Background workers deliver results via
+/// [`Self::run_catching`] / [`Self::complete`], which only store a result when
+/// `gen` still matches the active generation — guaranteeing that out-of-order
+/// completions from earlier models never clobber or strand a newer request,
+/// and panics resolve to `Err(...)` instead of leaving a UI spinner stuck.
+pub(crate) struct AsyncGenSlot<K, T> {
+    gen: Arc<std::sync::atomic::AtomicU64>,
+    data: Arc<Mutex<Option<(u64, K, Result<T, String>)>>>,
+}
+
+impl<K, T> Clone for AsyncGenSlot<K, T> {
+    fn clone(&self) -> Self {
+        Self { gen: self.gen.clone(), data: self.data.clone() }
+    }
+}
+
+impl<K, T> Default for AsyncGenSlot<K, T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, T> AsyncGenSlot<K, T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            data: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Advance the active generation token and discard any previous buffered result.
+    pub(crate) fn begin(&self) -> u64 {
+        let g = self.gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        *self.data.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        g
+    }
+
+    /// Store `(gen, key, res)` only if `gen` still matches the current generation.
+    pub(crate) fn complete(&self, gen: u64, key: K, res: Result<T, String>) -> bool {
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if self.gen.load(std::sync::atomic::Ordering::Acquire) == gen {
+            *guard = Some((gen, key, res));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Run `f` inside `std::panic::catch_unwind` and publish its outcome for `gen`.
+    pub(crate) fn run_catching<F>(&self, gen: u64, key: K, f: F) -> bool
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(r) => r,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "background lookup panicked".to_string()
+                };
+                Err(msg)
+            }
+        };
+        self.complete(gen, key, res)
+    }
+
+    /// Take the buffered result if its generation is still current and its key matches.
+    pub(crate) fn take_current(&self, expected_key: &K) -> Option<Result<T, String>>
+    where
+        K: PartialEq,
+    {
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.gen.load(std::sync::atomic::Ordering::Acquire);
+        let (g, k, res) = guard.take()?;
+        if g == cur && &k == expected_key {
+            Some(res)
+        } else {
+            None
+        }
+    }
+}
 
 /// Compact dropdown label for a character export [`sixng_core::outfit::RigMode`].
 pub(crate) fn rig_mode_label(mode: sixng_core::outfit::RigMode) -> &'static str {
@@ -3313,18 +3402,19 @@ impl ModelView {
             open_shop: None,
             drawable_ped_users_key: None,
             drawable_ped_users: None,
-            drawable_ped_users_slot: Arc::new(Mutex::new(None)),
+            drawable_ped_users_slot: AsyncGenSlot::new(),
             drawable_ped_users_show_all: false,
             drawable_variants_key: None,
             drawable_variants: None,
-            drawable_variants_slot: Arc::new(Mutex::new(None)),
+            drawable_variants_slot: AsyncGenSlot::new(),
             drawable_variant_pick: None,
             standalone_fx: None,
             drawable_sold_in_key: None,
             drawable_sold_in: Vec::new(),
+            drawable_sold_in_slot: AsyncGenSlot::new(),
             groom_ped_users_key: Vec::new(),
             groom_ped_users: None,
-            groom_ped_users_slot: Arc::new(Mutex::new(None)),
+            groom_ped_users_slot: AsyncGenSlot::new(),
             groom_ped_users_show_all: false,
         }
     }
@@ -4248,10 +4338,8 @@ impl ModelView {
         let mut key = self.hair.selected.clone();
         key.sort_unstable();
         key.dedup();
-        if let Some((done_key, res)) = self.groom_ped_users_slot.lock().unwrap().take() {
-            if done_key == key {
-                self.groom_ped_users = Some(res);
-            }
+        if let Some(res) = self.groom_ped_users_slot.take_current(&key) {
+            self.groom_ped_users = Some(res);
         }
         if self.groom_ped_users_key != key {
             self.groom_ped_users_key = key.clone();
@@ -4259,37 +4347,42 @@ impl ModelView {
             self.groom_ped_users_show_all = false;
             let game = PathBuf::from(&self.game);
             let slot = self.groom_ped_users_slot.clone();
+            let gen = slot.begin();
             let ctx = ui.ctx().clone();
             let req = key.clone();
             std::thread::spawn(move || {
-                let mut by_hash: HashMap<String, sixng_core::pedlook::PedUser> = HashMap::new();
-                let mut first_err: Option<String> = None;
-                for off in &req {
-                    match sixng_core::pedlook::peds_using_groom(&game, *off) {
-                        Ok(list) => {
-                            for u in list {
-                                by_hash.entry(u.hash.clone()).or_insert(u);
+                let req_key = req.clone();
+                let updated = slot.run_catching(gen, req_key, move || {
+                    let mut by_hash: HashMap<String, sixng_core::pedlook::PedUser> = HashMap::new();
+                    let mut first_err: Option<String> = None;
+                    for off in &req {
+                        match sixng_core::pedlook::peds_using_groom(&game, *off) {
+                            Ok(list) => {
+                                for u in list {
+                                    by_hash.entry(u.hash.clone()).or_insert(u);
+                                }
                             }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
                             }
                         }
                     }
+                    if by_hash.is_empty() {
+                        match first_err {
+                            Some(e) => Err(e),
+                            None => Ok(Vec::new()),
+                        }
+                    } else {
+                        let mut peds: Vec<sixng_core::pedlook::PedUser> = by_hash.into_values().collect();
+                        peds.sort_by(|a, b| (!a.named).cmp(&!b.named).then_with(|| a.name.cmp(&b.name)));
+                        Ok(peds)
+                    }
+                });
+                if updated {
+                    ctx.request_repaint();
                 }
-                let res = if by_hash.is_empty() {
-                    match first_err {
-                        Some(e) => Err(e),
-                        None => Ok(Vec::new()),
-                    }
-                } else {
-                    let mut peds: Vec<sixng_core::pedlook::PedUser> = by_hash.into_values().collect();
-                    peds.sort_by(|a, b| (!a.named).cmp(&!b.named).then_with(|| a.name.cmp(&b.name)));
-                    Ok(peds)
-                };
-                *slot.lock().unwrap() = Some((req, res));
-                ctx.request_repaint();
             });
         }
         let mut clicked = None;
@@ -4342,10 +4435,8 @@ impl ModelView {
         if !may_be_ped {
             return None;
         }
-        if let Some((done_key, res)) = self.drawable_ped_users_slot.lock().unwrap().take() {
-            if done_key == name {
-                self.drawable_ped_users = Some(res);
-            }
+        if let Some(res) = self.drawable_ped_users_slot.take_current(&name) {
+            self.drawable_ped_users = Some(res);
         }
         if self.drawable_ped_users_key.as_deref() != Some(name.as_str()) {
             self.drawable_ped_users_key = Some(name.clone());
@@ -4353,12 +4444,17 @@ impl ModelView {
             self.drawable_ped_users_show_all = false;
             let game = PathBuf::from(&self.game);
             let slot = self.drawable_ped_users_slot.clone();
+            let gen = slot.begin();
             let ctx = ui.ctx().clone();
             let req = name.clone();
             std::thread::spawn(move || {
-                let res = sixng_core::pedlook::peds_using_drawable(&game, &req);
-                *slot.lock().unwrap() = Some((req, res));
-                ctx.request_repaint();
+                let req_key = req.clone();
+                let updated = slot.run_catching(gen, req_key, move || {
+                    sixng_core::pedlook::peds_using_drawable(&game, &req)
+                });
+                if updated {
+                    ctx.request_repaint();
+                }
             });
         }
         let mut clicked = None;
@@ -4368,10 +4464,8 @@ impl ModelView {
         // Discover deduplicated wardrobe variations (NPC outfits + master shop/player
         // catalog presets, tints, colours, and graphic prints) even when 0 NPCs wear
         // the drawable (288+ catalog-only garments).
-        if let Some((done_key, res)) = self.drawable_variants_slot.lock().unwrap().take() {
-            if done_key == name {
-                self.drawable_variants = Some(res);
-            }
+        if let Some(res) = self.drawable_variants_slot.take_current(&name) {
+            self.drawable_variants = Some(res);
         }
         if self.drawable_variants_key.as_deref() != Some(name.as_str()) {
             self.drawable_variants_key = Some(name.clone());
@@ -4379,14 +4473,19 @@ impl ModelView {
             let ws = Workspace::new(&self.game, &self.work);
             let idx = self.indexes.clone();
             let slot = self.drawable_variants_slot.clone();
+            let gen = slot.begin();
             let ctx = ui.ctx().clone();
             let req = name.clone();
             std::thread::spawn(move || {
-                let res = index_for(&ws, "packs.rpf", &idx)
-                    .map_err(|e| format!("{e:#}"))
-                    .and_then(|(a, ix)| sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, &req));
-                *slot.lock().unwrap() = Some((req, res));
-                ctx.request_repaint();
+                let req_key = req.clone();
+                let updated = slot.run_catching(gen, req_key, move || {
+                    index_for(&ws, "packs.rpf", &idx)
+                        .map_err(|e| format!("{e:#}"))
+                        .and_then(|(a, ix)| sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, &req))
+                });
+                if updated {
+                    ctx.request_repaint();
+                }
             });
         }
         match &self.drawable_variants {
@@ -4406,12 +4505,35 @@ impl ModelView {
             Some(Ok(_)) => {}
         }
 
-        // Compact "Sold in N store(s)" badge from cached shops_v1.json (O(1) when loaded).
+        // Compact "Sold in N store(s)" badge from cached shops_v1.json: non-blocking
+        // on the UI thread via `get_if_loaded`, falling back to a generation-guarded
+        // background load when the shop catalog hasn't been built/cached yet.
+        if let Some(Ok(entries)) = self.drawable_sold_in_slot.take_current(&name) {
+            self.drawable_sold_in = entries;
+        }
         if self.drawable_sold_in_key.as_deref() != Some(name.as_str()) {
             self.drawable_sold_in_key = Some(name.clone());
-            self.drawable_sold_in = sixng_core::shops::ShopCatalog::get_cached(Path::new(&self.game))
-                .map(|c| c.sold_in_drawable(&name))
-                .unwrap_or_default();
+            let gen = self.drawable_sold_in_slot.begin();
+            if let Some(cat) = sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&self.work)) {
+                self.drawable_sold_in = cat.sold_in_drawable(&name);
+            } else {
+                self.drawable_sold_in.clear();
+                let game = PathBuf::from(&self.game);
+                let slot = self.drawable_sold_in_slot.clone();
+                let ctx = ui.ctx().clone();
+                let req = name.clone();
+                std::thread::spawn(move || {
+                    let req_key = req.clone();
+                    let updated = slot.run_catching(gen, req_key, move || {
+                        Ok(sixng_core::shops::ShopCatalog::get_cached(&game)
+                            .map(|c| c.sold_in_drawable(&req))
+                            .unwrap_or_default())
+                    });
+                    if updated {
+                        ctx.request_repaint();
+                    }
+                });
+            }
         }
         if !self.drawable_sold_in.is_empty() {
             if let Some(shop_req) = sold_in_badge_ui(ui, ("mv_sold_in", &name), &self.drawable_sold_in) {
@@ -10594,13 +10716,24 @@ fn split_shop_item(q: &str) -> (&str, Option<u32>) {
     (q, None)
 }
 
-/// Convert a `shops::ItemStyling` into a standalone viewer `PartFx`.
-fn part_fx_from_item_styling(st: &sixng_core::shops::ItemStyling) -> PartFx {
+/// Convert a `shops::ItemStyling` into a standalone viewer `PartFx`, resolving
+/// `diffusetex`/`bumptex` texture remaps against `drawable_name`'s bound slots
+/// so `#shop=<id>` links match Model Viewer's `Variation:` picker.
+fn part_fx_from_item_styling(
+    st: &sixng_core::shops::ItemStyling,
+    work: &Path,
+    drawable_name: &str,
+) -> PartFx {
     let skins: Vec<(u64, u64)> = st
         .skins
         .iter()
         .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
         .collect();
+    let tex_remap = if drawable_name.is_empty() {
+        Vec::new()
+    } else {
+        st.resolve_tex_remap(work, drawable_name)
+    };
     PartFx {
         tint: st
             .tint_palette
@@ -10614,6 +10747,7 @@ fn part_fx_from_item_styling(st: &sixng_core::shops::ItemStyling) -> PartFx {
         preset: st.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()),
         decorations: st.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(),
         skins,
+        tex_remap,
         ..Default::default()
     }
 }
@@ -10897,7 +11031,8 @@ fn load_query_with_standalone_fx(
         let cat = sixng_core::shops::ShopCatalog::get_cached(&ws.game)?;
         let item = cat.get(h)?;
         let st = item.styling.as_ref().filter(|s| s.has_visual_override())?;
-        Some((item.label.clone(), part_fx_from_item_styling(st)))
+        let dname = item.drawable.as_deref().unwrap_or("");
+        Some((item.label.clone(), part_fx_from_item_styling(st, &ws.work, dname)))
     });
     let eff_fx = standalone_fx.or_else(|| shop_fx.as_ref().map(|(l, f)| (l.as_str(), f)));
     let mut l = load_query_sel(ws, cache, q_clean, sel, lod, idx, want_variant, eff_fx)?;
@@ -10958,19 +11093,29 @@ fn body_bound_pieces(a: &sixng_core::game::ArchiveInfo, entries: &[sixng_core::s
 }
 
 /// Non-preset palette tint to forward to `ExportOptions::ped_tints` during
-/// viewer part export (preset/flat-colour garments keep untinted shade maps
-/// so `colour_part` can bake their fabric presets in-memory).
+/// viewer part export (preset garments keep untinted shade maps so
+/// `colour_part` can bake their fabric presets in-memory; flat-colour items
+/// still forward `ped_tints` alongside `part_flat_colours` to match CLI
+/// precedence on both `ped_standard` 3-row tint masks and MUV garments).
 fn fx_export_tint(f: &PartFx) -> Option<(u32, [u8; 3])> {
     let has_preset = f.preset.is_some() || f.subs.iter().any(|c| c.is_some());
-    (!has_preset && f.colour.is_none()).then_some(f.tint).flatten()
+    (!has_preset).then_some(f.tint).flatten()
+}
+
+/// Non-preset flat colour to forward to `ExportOptions::part_flat_colours`
+/// during viewer part export so MUV garments carrying both a flat colour and a
+/// placeholder tint keep flat-colour precedence (matching CLI).
+fn fx_export_flat_colour(f: &PartFx) -> Option<[u8; 3]> {
+    let has_preset = f.preset.is_some() || f.subs.iter().any(|c| c.is_some());
+    (!has_preset).then_some(f.colour).flatten()
 }
 
 /// Garment preset hash to pass to `ExportOptions::part_presets` so standalone
 /// `cloth_skins` fallback never hijacks an outfit part that `colour_part` will
-/// fabric-bake in-memory (returns `Some(0)` when the part has flat/sub colours
-/// without a preset hash).
+/// fabric-bake in-memory (returns `Some(0)` when the part has sub-material
+/// preset colours without an explicit preset hash).
 fn fx_export_preset(f: &PartFx) -> Option<u32> {
-    f.preset.or_else(|| (f.subs.iter().any(|c| c.is_some()) || f.colour.is_some()).then_some(0))
+    f.preset.or_else(|| f.subs.iter().any(|c| c.is_some()).then_some(0))
 }
 
 #[allow(clippy::type_complexity)]
@@ -11077,7 +11222,7 @@ fn load_parts(
         for e in parts {
             let Some(f) = fx.get(&e.off) else { continue };
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), outfit_layer_rigs_ref);
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), fx_export_flat_colour(f), outfit_layer_rigs_ref);
             if f.skeletal {
                 if let Ok((m, skin2, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
@@ -11123,7 +11268,7 @@ fn load_parts(
                 continue;
             }
             let Some(f) = fx.get(&e.off) else { continue };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), outfit_layer_rigs_ref);
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), fx_export_flat_colour(f), outfit_layer_rigs_ref);
             if let Ok((m, skin2, _, _)) = &mut r {
                 if f.skeletal || (m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty()) {
                     let pre_fur = f.has_fur.then(|| m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect::<Vec<_>>()).collect::<Vec<_>>());
@@ -11156,6 +11301,7 @@ fn load_parts(
                 f.map_or(&[], |f| &f.tex_remap),
                 f.and_then(fx_export_tint),
                 f.and_then(fx_export_preset),
+                f.and_then(fx_export_flat_colour),
                 (None, None),
             ),
         };
@@ -12395,8 +12541,8 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
             continue;
         }
         let Some(im) = m.images.get_mut(i).filter(|im| im.bc.is_none()) else { continue };
-        // Already palette-baked by `export.rs` (`ExportOptions::ped_tints`): never re-tint.
-        if im.key.contains("_tint_") || im.key.contains("_atint_") {
+        // Already palette/flat-baked by `export.rs` (`ped_tints` / `part_flat_colours`): never re-tint.
+        if im.key.contains("_tint_") || im.key.contains("_atint_") || im.key.contains("_flat_") {
             continue;
         }
         if srgb_grey.contains(&i) {
@@ -14454,6 +14600,7 @@ fn load_query_sel(
             &f.tex_remap,
             fx_export_tint(f),
             fx_export_preset(f),
+            fx_export_flat_colour(f),
             (None, None),
         )?;
         let _ = colour_part(&mut m, f, &ws.game, cache);
@@ -14475,6 +14622,7 @@ fn load_query_sel(
             standalone_shape,
             &[],
             &[],
+            None,
             None,
             None,
             (None, None),
@@ -16399,12 +16547,13 @@ fn export_load_skin(
     skins: &[(u64, u64)],
     decorations: (&[u32], u32),
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
-    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None, None, (None, None))
+    export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None, None, None, (None, None))
         .map(|(m, _, lods, info)| (m, lods, info))
 }
 
 /// Deterministic FNV-1a 64-bit cache key for per-variation export overrides
-/// (`skins`, `decorations` + `skin_tone`, `tex_remap`, `ped_tint`).
+/// (`skins`, `decorations` + `skin_tone`, `tex_remap`, `ped_tint`,
+/// `part_preset`, `part_flat_colour`).
 /// Returns `None` when all inputs are empty/neutral so default unstyled models
 /// keep using the base cache directory unchanged.
 pub(crate) fn variant_cache_key(
@@ -16412,8 +16561,16 @@ pub(crate) fn variant_cache_key(
     (decorations, skin_tone): (&[u32], u32),
     tex_remap: &[(u64, u64)],
     ped_tint: Option<(u32, [u8; 3])>,
+    part_preset: Option<u32>,
+    part_flat_colour: Option<[u8; 3]>,
 ) -> Option<u64> {
-    if skins.is_empty() && decorations.is_empty() && tex_remap.is_empty() && ped_tint.is_none() {
+    if skins.is_empty()
+        && decorations.is_empty()
+        && tex_remap.is_empty()
+        && ped_tint.is_none()
+        && part_preset.is_none()
+        && part_flat_colour.is_none()
+    {
         return None;
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -16445,6 +16602,18 @@ pub(crate) fn variant_cache_key(
     } else {
         mix(&mut h, &[0]);
     }
+    if let Some(preset) = part_preset {
+        mix(&mut h, &[1]);
+        mix(&mut h, &preset.to_le_bytes());
+    } else {
+        mix(&mut h, &[0]);
+    }
+    if let Some(flat) = part_flat_colour {
+        mix(&mut h, &[1]);
+        mix(&mut h, &flat);
+    } else {
+        mix(&mut h, &[0]);
+    }
     Some(h)
 }
 
@@ -16467,6 +16636,7 @@ fn export_load_shaped(
     tex_remap: &[(u64, u64)],
     ped_tint: Option<(u32, [u8; 3])>,
     part_preset: Option<u32>,
+    part_flat_colour: Option<[u8; 3]>,
     layer_rig_sources: (Option<&str>, Option<&str>),
 ) -> anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)> {
     // a content-pack part of an outfit is read from its own archive
@@ -16475,7 +16645,7 @@ fn export_load_shaped(
     let is_animal = e.name.as_deref().is_some_and(|n| sixng_core::partskin::animal_root(n).is_some());
     let animal_coat = if is_animal { ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
     let shape_hash = body_shape_hash(&shape);
-    let var_key = variant_cache_key(skins, (decorations, skin_tone), tex_remap, ped_tint);
+    let var_key = variant_cache_key(skins, (decorations, skin_tone), tex_remap, ped_tint, part_preset, part_flat_colour);
     let shaped_dir = match var_key {
         Some(vk) => cache.join(format!("shaped_{shape_hash:016x}_v{vk:016x}")),
         None => cache.join(format!("shaped_{shape_hash:016x}")),
@@ -16567,13 +16737,13 @@ fn export_load_shaped(
     // Skin meshes and tinted/remapped garments are shared by many outfits:
     // decorations, remaps, or baked tints from an earlier outfit must not stay cached.
     let stale_deco = std::fs::read_to_string(dir.join("model.json"))
-        .is_ok_and(|j| j.contains("\"decorations\"") || j.contains("\"replaced_by\"") || j.contains("\"palette\""));
+        .is_ok_and(|j| j.contains("\"decorations\"") || j.contains("\"replaced_by\"") || j.contains("\"palette\"") || j.contains("\"flat_colour\""));
     let opts = ExportOptions {
         out: cache.to_path_buf(),
         png: true,
         dds: false,
         raw: false,
-        force: head || shaped || (variant_dir.is_none() && (!skins.is_empty() || !decorations.is_empty() || !tex_remap.is_empty() || ped_tint.is_some() || stale_deco)) || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
+        force: head || shaped || (variant_dir.is_none() && (!skins.is_empty() || !decorations.is_empty() || !tex_remap.is_empty() || ped_tint.is_some() || part_preset.is_some() || part_flat_colour.is_some() || stale_deco)) || stale_tint || stale_vehicle || stale_animal || stale_cloth || stale_tyre || stale_glow,
         skip_embedded_textures: false,
         lod: export::LodSelection::Default,
         obj: false,
@@ -16594,7 +16764,10 @@ fn export_load_shaped(
             .and_then(|p| e.name.as_ref().map(|n| (n.to_ascii_lowercase(), p)))
             .into_iter()
             .collect(),
-        part_flat_colours: Default::default(),
+        part_flat_colours: part_flat_colour
+            .and_then(|c| e.name.as_ref().map(|n| (n.to_ascii_lowercase(), c)))
+            .into_iter()
+            .collect(),
         part_hidden: Default::default(),
         part_layers: e
             .name
@@ -19517,20 +19690,98 @@ mod vehicle_lamp_tests {
 
     #[test]
     fn variant_cache_key_distinguishes_styling_channels() {
-        assert_eq!(super::variant_cache_key(&[], (&[], 0), &[], None), None);
-        let k_skin_a = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], None).unwrap();
-        let k_skin_b = super::variant_cache_key(&[(0xbbbb, 0)], (&[], 0), &[], None).unwrap();
-        let k_tint = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [0, 0, 0]))).unwrap();
-        let k_tint2 = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [1, 0, 0]))).unwrap();
-        let k_remap = super::variant_cache_key(&[], (&[], 0), &[(0x1111, 0x2222)], None).unwrap();
-        let k_deco = super::variant_cache_key(&[], (&[0x9999], 0), &[], None).unwrap();
+        assert_eq!(super::variant_cache_key(&[], (&[], 0), &[], None, None, None), None);
+        let k_skin_a = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], None, None, None).unwrap();
+        let k_skin_b = super::variant_cache_key(&[(0xbbbb, 0)], (&[], 0), &[], None, None, None).unwrap();
+        let k_tint = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [0, 0, 0])), None, None).unwrap();
+        let k_tint2 = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [1, 0, 0])), None, None).unwrap();
+        let k_remap = super::variant_cache_key(&[], (&[], 0), &[(0x1111, 0x2222)], None, None, None).unwrap();
+        let k_deco = super::variant_cache_key(&[], (&[0x9999], 0), &[], None, None, None).unwrap();
+        let k_preset_0 = super::variant_cache_key(&[], (&[], 0), &[], None, Some(0), None).unwrap();
+        let k_preset_a = super::variant_cache_key(&[], (&[], 0), &[], None, Some(0x5678), None).unwrap();
+        let k_skin_preset = super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], None, Some(0x5678), None).unwrap();
+        let k_flat_a = super::variant_cache_key(&[], (&[], 0), &[], None, None, Some([0x15, 0x15, 0x15])).unwrap();
+        let k_flat_b = super::variant_cache_key(&[], (&[], 0), &[], None, None, Some([0x20, 0x30, 0x40])).unwrap();
         assert_ne!(k_skin_a, k_skin_b);
         assert_ne!(k_skin_a, k_tint);
         assert_ne!(k_tint, k_tint2);
         assert_ne!(k_skin_a, k_remap);
         assert_ne!(k_skin_a, k_deco);
+        assert_ne!(k_preset_0, k_preset_a);
+        assert_ne!(k_skin_a, k_skin_preset);
+        assert_ne!(k_flat_a, k_flat_b);
+        assert_ne!(k_preset_a, k_flat_a);
         // Deterministic on repeat calls
-        assert_eq!(k_tint, super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [0, 0, 0]))).unwrap());
+        assert_eq!(k_tint, super::variant_cache_key(&[(0xaaaa, 0)], (&[], 0), &[], Some((0x1234, [0, 0, 0])), None, None).unwrap());
+        assert_eq!(k_preset_a, super::variant_cache_key(&[], (&[], 0), &[], None, Some(0x5678), None).unwrap());
+    }
+
+    #[test]
+    fn async_gen_slot_rejects_stale_out_of_order_and_catches_panics() {
+        let slot: super::AsyncGenSlot<String, usize> = super::AsyncGenSlot::new();
+
+        // Simulate rapid A -> B model switch where newer B finishes BEFORE older A.
+        let gen_a = slot.begin();
+        let gen_b = slot.begin();
+        assert!(slot.complete(gen_b, "model_b".into(), Ok(42)));
+        // Stale A finishes later: must NOT overwrite B's result or strand the slot.
+        assert!(!slot.complete(gen_a, "model_a".into(), Ok(7)));
+        assert_eq!(slot.take_current(&"model_b".to_string()), Some(Ok(42)));
+        assert_eq!(slot.take_current(&"model_b".to_string()), None);
+
+        // Simulate rapid A -> B -> C where A completes while C is active, then C completes.
+        let gen_a2 = slot.begin();
+        let _gen_b2 = slot.begin();
+        let gen_c2 = slot.begin();
+        assert!(!slot.complete(gen_a2, "model_a".into(), Ok(1)));
+        assert_eq!(slot.take_current(&"model_c".to_string()), None);
+        assert!(slot.complete(gen_c2, "model_c".into(), Ok(99)));
+        assert_eq!(slot.take_current(&"model_c".to_string()), Some(Ok(99)));
+
+        // Simulate a worker panic: must surface as Err instead of stranding spinner forever.
+        let gen_p = slot.begin();
+        let panicked = slot.run_catching(gen_p, "model_p".into(), || -> Result<usize, String> {
+            panic!("synthetic worker failure");
+        });
+        assert!(panicked);
+        match slot.take_current(&"model_p".to_string()) {
+            Some(Err(msg)) => assert!(msg.contains("synthetic worker failure"), "got: {msg}"),
+            other => panic!("expected caught panic Err, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fx_export_helpers_match_cli_precedence() {
+        // Flat colour + 3-row tint without preset: forwards BOTH tint and flat colour.
+        let flat_and_tint = super::PartFx {
+            tint: Some((0x1234_5678, [0, 0, 0])),
+            colour: Some([0x15, 0x15, 0x15]),
+            ..Default::default()
+        };
+        assert_eq!(super::fx_export_tint(&flat_and_tint), Some((0x1234_5678, [0, 0, 0])));
+        assert_eq!(super::fx_export_flat_colour(&flat_and_tint), Some([0x15, 0x15, 0x15]));
+        assert_eq!(super::fx_export_preset(&flat_and_tint), None);
+
+        // Preset garment: suppresses export tint/flat colour so in-memory fabric bake runs cleanly.
+        let preset_fx = super::PartFx {
+            preset: Some(0xabcd_ef01),
+            tint: Some((0x1234_5678, [1, 2, 3])),
+            colour: Some([0x44, 0x55, 0x66]),
+            ..Default::default()
+        };
+        assert_eq!(super::fx_export_tint(&preset_fx), None);
+        assert_eq!(super::fx_export_flat_colour(&preset_fx), None);
+        assert_eq!(super::fx_export_preset(&preset_fx), Some(0xabcd_ef01));
+
+        // Sub-material preset colours without preset hash: returns Some(0) guard.
+        let subs_fx = super::PartFx {
+            subs: vec![Some([10, 20, 30])],
+            tint: Some((0x1234_5678, [4, 5, 6])),
+            ..Default::default()
+        };
+        assert_eq!(super::fx_export_tint(&subs_fx), None);
+        assert_eq!(super::fx_export_flat_colour(&subs_fx), None);
+        assert_eq!(super::fx_export_preset(&subs_fx), Some(0));
     }
 
     #[test]
