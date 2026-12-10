@@ -384,27 +384,26 @@ pub fn extract_sha256(
     }
 
     // Fallback: parse lines from release body (exact release.yml format and mild variants).
+    let asset_lower = asset_name.to_ascii_lowercase();
     for line in release_body.lines() {
         let trimmed = line.trim();
-        if !trimmed.contains(asset_name) {
-            continue;
-        }
-        // Check that this line is a SHA-256 line referencing this exact asset.
         let lower = trimmed.to_ascii_lowercase();
+        let Some(pos) = lower.find(&asset_lower) else {
+            continue;
+        };
+        // Check that this line is a SHA-256 line referencing this asset.
         if !lower.contains("sha-256") && !lower.contains("sha256") {
             continue;
         }
-        if let Some(pos) = trimmed.find(asset_name) {
-            let after = &trimmed[pos + asset_name.len()..];
-            // Strip optional closing backtick, colon, whitespace, and opening backtick.
-            let after = after.trim_start_matches(['`', ' ', '\t', ':']);
-            let token = after
-                .split(|c: char| c == '`' || c.is_whitespace() || c == ',' || c == ';')
-                .next()
-                .unwrap_or("");
-            if let Some(norm) = normalize_sha256_hex(token) {
-                return Some(norm);
-            }
+        let after = &trimmed[pos + asset_lower.len()..];
+        // Strip optional closing backtick, colon, whitespace, and opening backtick.
+        let after = after.trim_start_matches(['`', ' ', '\t', ':']);
+        let token = after
+            .split(|c: char| c == '`' || c.is_whitespace() || c == ',' || c == ';')
+            .next()
+            .unwrap_or("");
+        if let Some(norm) = normalize_sha256_hex(token) {
+            return Some(norm);
         }
     }
 
@@ -682,6 +681,7 @@ fn evaluate_release(
         .assets
         .iter()
         .find(|a| a.name == wanted_asset)
+        .or_else(|| rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(wanted_asset)))
         .ok_or_else(|| {
             anyhow!(
                 "Release {} does not include expected asset '{}'.",
@@ -1805,5 +1805,33 @@ mod tests {
         assert_eq!(find_macos_app_bundle(&portable_exe), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_asset_and_sha256_match_case_insensitively() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let rel = GhRelease {
+            tag_name: "v0.45.0".into(),
+            html_url: "https://github.com/holdmysocks/SixNG/releases/tag/v0.45.0".into(),
+            draft: false,
+            prerelease: false,
+            body: Some(format!("SHA-256 `SixNG-v0.45.0-windows-x64.zip`: `{hex}`")),
+            assets: vec![GhAsset {
+                name: "sixng-v0.45.0-windows-x64.zip".into(),
+                browser_download_url:
+                    "https://github.com/holdmysocks/SixNG/releases/download/v0.45.0/sixng-v0.45.0-windows-x64.zip"
+                        .into(),
+                size: 12345,
+                digest: None,
+            }],
+        };
+        let out = evaluate_release(&rel, (0, 44, 3), "SixNG-v0.45.0-windows-x64.zip").unwrap();
+        match out {
+            CheckOutcome::Available(info) => {
+                assert_eq!(info.asset_name, "sixng-v0.45.0-windows-x64.zip");
+                assert_eq!(info.sha256, hex);
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
     }
 }

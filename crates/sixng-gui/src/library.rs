@@ -13,6 +13,8 @@ pub enum Action {
     OpenModel(String),
     ShowMap,
     ShowTextures,
+    /// Open the Textures tab focused on a specific 64-bit texture hash (e.g. a tattoo decal).
+    ShowTexture(u64),
     ShowAudio,
     /// queue `sixng <args>` as a job
     Job(String, Vec<String>),
@@ -26,6 +28,7 @@ enum View {
     Home,
     Category(Cat),
     Item(String),
+    Shops,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +97,46 @@ pub struct Library {
     ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
     ped_users_slot: crate::model_view::PedUsersSlot<String>,
     ped_users_show_all: bool,
+    /// Shops & Catalog view state (`shops_v1.json`: Clothing, Barbershop, Tattoos).
+    shops: ShopsState,
+}
+
+type ShopsLoadSlot = Arc<std::sync::Mutex<Option<Result<Option<Arc<sixng_core::shops::ShopCatalog>>, String>>>>;
+
+struct ShopsState {
+    catalog: Option<Result<Arc<sixng_core::shops::ShopCatalog>, String>>,
+    checked_disk: bool,
+    loading: bool,
+    building: bool,
+    slot: ShopsLoadSlot,
+    kind: sixng_core::shops::CatalogKind,
+    shop_type: Option<String>,
+    store: Option<String>,
+    slot_filter: Option<String>,
+    fit: Option<String>,
+    search: String,
+    drawable_map_len: usize,
+    drawable_to_id: std::collections::HashMap<String, String>,
+}
+
+impl Default for ShopsState {
+    fn default() -> Self {
+        Self {
+            catalog: None,
+            checked_disk: false,
+            loading: false,
+            building: false,
+            slot: Arc::new(std::sync::Mutex::new(None)),
+            kind: sixng_core::shops::CatalogKind::Clothing,
+            shop_type: None,
+            store: None,
+            slot_filter: None,
+            fit: None,
+            search: String::new(),
+            drawable_map_len: 0,
+            drawable_to_id: std::collections::HashMap::new(),
+        }
+    }
 }
 
 /// Full option set for GUI `sixng interior-export` (1:1 parity with CLI flags).
@@ -392,11 +435,24 @@ impl Library {
             ped_users: None,
             ped_users_slot: Arc::new(std::sync::Mutex::new(None)),
             ped_users_show_all: false,
+            shops: ShopsState::default(),
         }
     }
 
     pub fn show_item(&mut self, id: &str) {
         self.go(View::Item(id.to_string()));
+    }
+
+    /// Open Library's `Shops & Catalog` view pre-filtered to a shop type and/or
+    /// individual store hash (e.g. when clicking a store from Model Viewer's
+    /// `"Sold in …"` badge).
+    pub fn open_shops_filter(&mut self, shop_type: Option<String>, store: Option<String>) {
+        self.shops.shop_type = shop_type;
+        self.shops.store = store;
+        self.shops.slot_filter = None;
+        self.shops.fit = None;
+        self.shops.search.clear();
+        self.go(View::Shops);
     }
 
     fn go(&mut self, v: View) {
@@ -457,6 +513,9 @@ impl Library {
                     let title = mv.picker.items().map_or_else(|| id.clone(), |items| query_label(&items, id).0);
                     ui.label(format!("› {title}")).on_hover_text(id);
                 }
+                View::Shops => {
+                    ui.label("› Shops & Catalog");
+                }
                 View::Home => {}
             }
             ui.separator();
@@ -504,6 +563,7 @@ impl Library {
             View::Home => self.home(ui, &items, mv, &mut act),
             View::Category(c) => self.grid(ui, &items, c, mv),
             View::Item(id) => self.item(ui, &items, &id, mv, out_root, &mut act),
+            View::Shops => self.shops_ui(ui, &items, mv, &mut act),
         }
         act
     }
@@ -547,6 +607,7 @@ impl Library {
             let glyph = match title {
                 "Map" => "🗺",
                 "Textures" => "🖼",
+                "Shops & Catalog" => "🛍",
                 "Unnamed" => "❓",
                 _ => "",
             };
@@ -597,6 +658,9 @@ impl Library {
                     if self.card(ui, label, &format!("{} models", mv.picker.count(c)), thumb) {
                         self.go(View::Category(c));
                     }
+                }
+                if self.card(ui, "Shops & Catalog", "clothing, barbershop & tattoos", None) {
+                    self.go(View::Shops);
                 }
                 if self.card(ui, "Map", "2D and 3D map", None) {
                     *act = Some(Action::ShowMap);
@@ -671,6 +735,545 @@ impl Library {
             .map(|(i, _)| i as u32)
             .collect();
         self.filter_key = key;
+    }
+
+    fn ensure_shops_drawable_map(&mut self, items: &[Item]) {
+        if self.shops.drawable_map_len == items.len() && !self.shops.drawable_to_id.is_empty() {
+            return;
+        }
+        self.shops.drawable_to_id.clear();
+        for it in items {
+            if !it.variant && !it.id.contains("#outfit:") {
+                let low = it.name.to_ascii_lowercase();
+                self.shops.drawable_to_id.entry(low.clone()).or_insert_with(|| it.id.clone());
+                if let Some(stem) = low.strip_suffix("_full") {
+                    self.shops
+                        .drawable_to_id
+                        .entry(stem.to_string())
+                        .or_insert_with(|| it.id.clone());
+                }
+            }
+        }
+        self.shops.drawable_map_len = items.len();
+    }
+
+    fn start_shops_load(&mut self, game: &str, work: &str, build: bool, ctx: &egui::Context) {
+        if self.shops.loading {
+            return;
+        }
+        self.shops.loading = true;
+        self.shops.building = build;
+        self.shops.checked_disk = true;
+        let game = PathBuf::from(game);
+        let work = PathBuf::from(work);
+        let slot = self.shops.slot.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = if build {
+                sixng_core::shops::ShopCatalog::build(&game, &work)
+                    .map(|c| Some(Arc::new(c)))
+                    .map_err(|e| format!("{e:#}"))
+            } else {
+                Ok(sixng_core::shops::ShopCatalog::load(&work).map(Arc::new))
+            };
+            *slot.lock().unwrap() = Some(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn shops_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        items: &Arc<Vec<Item>>,
+        mv: &ModelView,
+        act: &mut Option<Action>,
+    ) {
+        let ctx = ui.ctx().clone();
+        if let Some(done) = self.shops.slot.lock().unwrap().take() {
+            self.shops.loading = false;
+            self.shops.building = false;
+            match done {
+                Ok(Some(cat)) => self.shops.catalog = Some(Ok(cat)),
+                Ok(None) => self.shops.catalog = None,
+                Err(e) => self.shops.catalog = Some(Err(e)),
+            }
+        }
+        if !self.shops.checked_disk && !self.shops.loading && !mv.work.trim().is_empty() {
+            self.start_shops_load(&mv.game, &mv.work, false, &ctx);
+        }
+        if self.shops.loading {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.spinner();
+                ui.label(if self.shops.building {
+                    "Building Shops & Catalog index (clothing, barbershop, tattoos, and store inventories) …"
+                } else {
+                    "Loading Shops & Catalog index …"
+                });
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        }
+        let cat = match self.shops.catalog.clone() {
+            Some(Ok(c)) => c,
+            Some(Err(e)) => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(30.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(240, 120, 110),
+                        format!("Could not build Shops & Catalog index: {e}"),
+                    );
+                    ui.add_space(8.0);
+                    if ui.button("Retry build").clicked() {
+                        self.start_shops_load(&mv.game, &mv.work, true, &ctx);
+                    }
+                });
+                return;
+            }
+            None => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.heading("🛍 Shops & Catalog");
+                    ui.add_space(4.0);
+                    ui.label("Browse Clothing, Barbershop (hairstyles, beards, brows, makeup), and Tattoos with presets, prices, and store inventories.");
+                    ui.weak("Builds <work>/index/shops_v1.json once (takes a few seconds). Requires indexed packs.rpf and data.rpf.");
+                    ui.add_space(10.0);
+                    if ui
+                        .add_enabled(!mv.game.trim().is_empty(), egui::Button::new("Build Shops & Catalog Index"))
+                        .clicked()
+                    {
+                        self.start_shops_load(&mv.game, &mv.work, true, &ctx);
+                    }
+                });
+                return;
+            }
+        };
+
+        self.ensure_shops_drawable_map(items);
+        let mut rebuild_clicked = false;
+        let mut open_item_detail: Option<String> = None;
+
+        // Mode bar: Clothing · Barbershop · Tattoos + Rebuild
+        let mut n_cloth = 0usize;
+        let mut n_barber = 0usize;
+        let mut n_tattoo = 0usize;
+        for it in &cat.items {
+            match it.kind {
+                sixng_core::shops::CatalogKind::Clothing => n_cloth += 1,
+                sixng_core::shops::CatalogKind::Barbershop => n_barber += 1,
+                sixng_core::shops::CatalogKind::Tattoo => n_tattoo += 1,
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            use sixng_core::shops::CatalogKind;
+            for (kind, label) in [
+                (CatalogKind::Clothing, format!("👕 Clothing ({n_cloth})")),
+                (CatalogKind::Barbershop, format!("✂ Barbershop ({n_barber})")),
+                (CatalogKind::Tattoo, format!("🖋 Tattoos ({n_tattoo})")),
+            ] {
+                if ui.selectable_label(self.shops.kind == kind, label).clicked() && self.shops.kind != kind {
+                    self.shops.kind = kind;
+                    self.shops.slot_filter = None;
+                    if kind == CatalogKind::Tattoo {
+                        self.shops.fit = None;
+                    }
+                }
+            }
+            ui.separator();
+            if ui
+                .small_button("🔄 Rebuild")
+                .on_hover_text("Rebuild shops_v1.json from the game files")
+                .clicked()
+            {
+                rebuild_clicked = true;
+            }
+        });
+
+        if !cat.has_stores {
+            if let Some(note) = &cat.stores_note {
+                ui.label(egui::RichText::new(note).small().weak());
+            } else {
+                ui.label(
+                    egui::RichText::new("Per-store inventories unavailable on this platform — browsing full Clothing, Barbershop & Tattoos catalogs.")
+                        .small()
+                        .weak(),
+                );
+            }
+        }
+
+        // Collect dynamic slot choices and shop-type/store options for current kind.
+        let mut slots: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut active_shop_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut active_stores: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for it in &cat.items {
+            if it.kind == self.shops.kind {
+                slots.insert(it.slot.as_str());
+                for &ti in &it.shop_types {
+                    active_shop_types.insert(ti);
+                }
+                for &si in &it.stores {
+                    active_stores.insert(si);
+                }
+            }
+        }
+
+        // Filter bar
+        ui.horizontal_wrapped(|ui| {
+            if cat.has_stores && !cat.shop_types.is_empty() {
+                let selected_type_label = self
+                    .shops
+                    .shop_type
+                    .as_deref()
+                    .and_then(|h| cat.shop_types.iter().find(|t| t.hash_hex == h))
+                    .map(|t| t.label.as_str())
+                    .unwrap_or("All shop types");
+                egui::ComboBox::from_id_salt("shops_filter_type")
+                    .selected_text(selected_type_label)
+                    .width(170.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(self.shops.shop_type.is_none(), "All shop types").clicked() {
+                            self.shops.shop_type = None;
+                            self.shops.store = None;
+                        }
+                        for (ti, st) in cat.shop_types.iter().enumerate() {
+                            if !active_shop_types.contains(&(ti as u32)) {
+                                continue;
+                            }
+                            let selected = self.shops.shop_type.as_deref() == Some(st.hash_hex.as_str());
+                            let text = format!("{} ({})", st.label, st.item_count);
+                            if ui
+                                .selectable_label(selected, text)
+                                .on_hover_text(format!(
+                                    "{}\nhash: 0x{} · {} items · {} store(s)",
+                                    st.label, st.hash_hex, st.item_count, st.store_count
+                                ))
+                                .clicked()
+                            {
+                                self.shops.shop_type = Some(st.hash_hex.clone());
+                                self.shops.store = None;
+                            }
+                        }
+                    });
+
+                let selected_type_idx = self
+                    .shops
+                    .shop_type
+                    .as_deref()
+                    .and_then(|h| cat.shop_types.iter().position(|t| t.hash_hex == h))
+                    .map(|i| i as u32);
+                let selected_store_label = self
+                    .shops
+                    .store
+                    .as_deref()
+                    .and_then(|h| cat.stores.iter().find(|s| s.hash_hex == h))
+                    .map(|s| s.label.as_str())
+                    .unwrap_or("All stores");
+                egui::ComboBox::from_id_salt("shops_filter_store")
+                    .selected_text(selected_store_label)
+                    .width(175.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(self.shops.store.is_none(), "All stores").clicked() {
+                            self.shops.store = None;
+                        }
+                        for (si, st) in cat.stores.iter().enumerate() {
+                            if !active_stores.contains(&(si as u32)) {
+                                continue;
+                            }
+                            if let Some(ti) = selected_type_idx {
+                                if st.shop_type_index != ti {
+                                    continue;
+                                }
+                            }
+                            let selected = self.shops.store.as_deref() == Some(st.hash_hex.as_str());
+                            let text = format!("{} ({})", st.label, st.item_count);
+                            if ui
+                                .selectable_label(selected, text)
+                                .on_hover_text(format!("{} · hash 0x{}", st.label, st.hash_hex))
+                                .clicked()
+                            {
+                                self.shops.store = Some(st.hash_hex.clone());
+                            }
+                        }
+                    });
+            }
+
+            let slot_lbl = self.shops.slot_filter.as_deref().unwrap_or("All slots");
+            egui::ComboBox::from_id_salt("shops_filter_slot")
+                .selected_text(slot_lbl)
+                .width(120.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(self.shops.slot_filter.is_none(), "All slots").clicked() {
+                        self.shops.slot_filter = None;
+                    }
+                    for sl in &slots {
+                        if ui
+                            .selectable_label(self.shops.slot_filter.as_deref() == Some(*sl), *sl)
+                            .clicked()
+                        {
+                            self.shops.slot_filter = Some((*sl).to_string());
+                        }
+                    }
+                });
+
+            if self.shops.kind != sixng_core::shops::CatalogKind::Tattoo {
+                let fit_lbl = match self.shops.fit.as_deref() {
+                    Some("female") => "Female",
+                    Some("male") => "Male",
+                    Some("unisex") => "Unisex",
+                    _ => "All fits",
+                };
+                egui::ComboBox::from_id_salt("shops_filter_fit")
+                    .selected_text(fit_lbl)
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for (val, lbl) in [
+                            (None, "All fits"),
+                            (Some("female"), "Female"),
+                            (Some("male"), "Male"),
+                            (Some("unisex"), "Unisex"),
+                        ] {
+                            if ui.selectable_label(self.shops.fit.as_deref() == val, lbl).clicked() {
+                                self.shops.fit = val.map(str::to_string);
+                            }
+                        }
+                    });
+            }
+
+            ui.add(
+                egui::TextEdit::singleline(&mut self.shops.search)
+                    .hint_text("Filter name, drawable, category, hash…")
+                    .desired_width(210.0),
+            );
+            if !self.shops.search.is_empty() && ui.small_button("✖").on_hover_text("Clear search").clicked() {
+                self.shops.search.clear();
+            }
+            let any_filter = self.shops.shop_type.is_some()
+                || self.shops.store.is_some()
+                || self.shops.slot_filter.is_some()
+                || self.shops.fit.is_some()
+                || !self.shops.search.trim().is_empty();
+            if any_filter && ui.small_button("Reset").clicked() {
+                self.shops.shop_type = None;
+                self.shops.store = None;
+                self.shops.slot_filter = None;
+                self.shops.fit = None;
+                self.shops.search.clear();
+            }
+        });
+
+        let query = sixng_core::shops::ShopQuery {
+            kind: Some(self.shops.kind),
+            shop_type: self.shops.shop_type.as_deref(),
+            store: self.shops.store.as_deref(),
+            slot: self.shops.slot_filter.as_deref(),
+            fit: self.shops.fit.as_deref(),
+            search: (!self.shops.search.trim().is_empty()).then_some(self.shops.search.trim()),
+        };
+        let matches = cat.filter(&query);
+        ui.label(
+            egui::RichText::new(format!("{} item{} matching", matches.len(), if matches.len() == 1 { "" } else { "s" }))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+
+        if matches.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.weak("No catalog items match the active filters.");
+            });
+        } else {
+            let row_h = 56.0;
+            egui::ScrollArea::vertical()
+                .id_salt("shops_catalog_rows")
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, matches.len(), |ui, range| {
+                    for idx in range {
+                        let it = matches[idx];
+                        let entry_id = it.drawable.as_deref().and_then(|d| {
+                            let low = d.to_ascii_lowercase();
+                            self.shops
+                                .drawable_to_id
+                                .get(&low)
+                                .or_else(|| {
+                                    low.strip_suffix("_full")
+                                        .and_then(|s| self.shops.drawable_to_id.get(s))
+                                })
+                                .cloned()
+                        });
+                        let thumb = entry_id.as_deref().and_then(|id| self.thumbnail(&ctx, id));
+                        egui::Frame::group(ui.style())
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.set_min_height(row_h - 10.0);
+                                ui.horizontal(|ui| {
+                                    // Thumbnail or kind glyph
+                                    let (trect, _) =
+                                        ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+                                    if let Some(t) = thumb {
+                                        ui.painter().image(
+                                            t.id(),
+                                            trect,
+                                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                            egui::Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().rect_filled(trect, 4.0, ui.visuals().extreme_bg_color);
+                                        let glyph = match it.kind {
+                                            sixng_core::shops::CatalogKind::Clothing => "👕",
+                                            sixng_core::shops::CatalogKind::Barbershop => "✂",
+                                            sixng_core::shops::CatalogKind::Tattoo => "🖋",
+                                        };
+                                        ui.painter().text(
+                                            trect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            glyph,
+                                            egui::FontId::proportional(20.0),
+                                            ui.visuals().weak_text_color(),
+                                        );
+                                    }
+
+                                    // Middle text + right action buttons
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        match it.kind {
+                                            sixng_core::shops::CatalogKind::Tattoo => {
+                                                let tex_hash = it
+                                                    .texture
+                                                    .as_deref()
+                                                    .and_then(|h| u64::from_str_radix(h, 16).ok());
+                                                if let Some(h) = tex_hash {
+                                                    if ui
+                                                        .button("🖼 Texture")
+                                                        .on_hover_text(format!(
+                                                            "Open tattoo decal texture 0x{h:016x} in the Textures tab"
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        *act = Some(Action::ShowTexture(h));
+                                                    }
+                                                }
+                                            }
+                                            sixng_core::shops::CatalogKind::Clothing
+                                            | sixng_core::shops::CatalogKind::Barbershop => {
+                                                if let Some(ref eid) = entry_id {
+                                                    let has_style = it
+                                                        .styling
+                                                        .as_ref()
+                                                        .is_some_and(|s| s.has_visual_override());
+                                                    let open_q = if has_style {
+                                                        format!("{eid}#shop={}", it.id)
+                                                    } else {
+                                                        eid.clone()
+                                                    };
+                                                    if ui
+                                                        .button("🧊 View 3D")
+                                                        .on_hover_text("Open in Model Viewer with this item's styling")
+                                                        .clicked()
+                                                    {
+                                                        *act = Some(Action::OpenModel(open_q));
+                                                    }
+                                                    if ui
+                                                        .small_button("Details")
+                                                        .on_hover_text("Open Library item details & export")
+                                                        .clicked()
+                                                    {
+                                                        open_item_detail = Some(eid.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(egui::RichText::new(&it.label).strong())
+                                                        .truncate(),
+                                                );
+                                                if let Some(price) = it.price {
+                                                    ui.colored_label(
+                                                        egui::Color32::from_rgb(120, 210, 130),
+                                                        format!("${price}"),
+                                                    );
+                                                }
+                                                if let Some(st) = &it.styling {
+                                                    if st.preset.is_some() {
+                                                        ui.label(egui::RichText::new("Preset").small().weak());
+                                                    }
+                                                    if !st.decorations.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} print{}",
+                                                                st.decorations.len(),
+                                                                if st.decorations.len() == 1 { "" } else { "s" }
+                                                            ))
+                                                            .small()
+                                                            .weak(),
+                                                        );
+                                                    }
+                                                    if st.tint_rows.is_some() {
+                                                        ui.label(egui::RichText::new("Tint").small().weak());
+                                                    }
+                                                }
+                                                if !it.grooms.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} groom{}",
+                                                            it.grooms.len(),
+                                                            if it.grooms.len() == 1 { "" } else { "s" }
+                                                        ))
+                                                        .small()
+                                                        .weak(),
+                                                    );
+                                                }
+                                            });
+                                            let mut sub_parts: Vec<String> = vec![it.slot.clone()];
+                                            if it.kind != sixng_core::shops::CatalogKind::Tattoo {
+                                                sub_parts.push(it.fit.clone());
+                                            }
+                                            if let Some(d) = &it.drawable {
+                                                sub_parts.push(d.clone());
+                                            } else if let Some(t) = &it.texture {
+                                                sub_parts.push(format!("tex 0x{t}"));
+                                            }
+                                            if !it.stores.is_empty() {
+                                                let first_store = cat
+                                                    .stores
+                                                    .get(it.stores[0] as usize)
+                                                    .map(|s| s.label.as_str())
+                                                    .unwrap_or("Store");
+                                                if it.stores.len() == 1 {
+                                                    sub_parts.push(first_store.to_string());
+                                                } else {
+                                                    sub_parts.push(format!(
+                                                        "{first_store} +{}",
+                                                        it.stores.len() - 1
+                                                    ));
+                                                }
+                                            } else if !it.menu_categories.is_empty() {
+                                                sub_parts.push(it.menu_categories[0].clone());
+                                            }
+                                            let sub = sub_parts.join(" · ");
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new(&sub).small().weak()).truncate(),
+                                            )
+                                            .on_hover_text(format!("{}\nID: 0x{}\n{sub}", it.label, it.id));
+                                        });
+                                    });
+                                });
+                            });
+                    }
+                });
+        }
+
+        if let Some(id) = open_item_detail {
+            self.go(View::Item(id));
+        }
+        if rebuild_clicked {
+            self.start_shops_load(&mv.game, &mv.work, true, &ctx);
+        }
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, items: &Arc<Vec<Item>>, c: Cat, mv: &mut ModelView) {
@@ -1314,5 +1917,103 @@ mod query_tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn shops_view_renders_clothing_barbershop_and_tattoos_headlessly() {
+        use sixng_core::shops::{CatalogKind, ShopCatalog};
+        let cat: ShopCatalog = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "has_stores": true,
+            "shop_types": [{
+                "hash": 0x1111_2222u32,
+                "hash_hex": "11112222",
+                "label": "Clothing (Female)",
+                "item_count": 1,
+                "store_count": 1
+            }],
+            "stores": [{
+                "hash": 0x3333_4444u32,
+                "hash_hex": "33334444",
+                "shop_type_index": 0,
+                "shop_type_hash": 0x1111_2222u32,
+                "label": "Clothing Store #1",
+                "item_count": 1
+            }],
+            "items": [
+                {
+                    "id": "aaaaaaaa",
+                    "id_hash": 0xaaaa_aaaau32,
+                    "kind": "clothing",
+                    "label": "Sample Graphic Jacket",
+                    "slot": "Tops",
+                    "category": "jackets",
+                    "fit": "female",
+                    "drawable": "sample_fr1_000_jacket_full",
+                    "styling": { "decorations": ["12345678"] },
+                    "price": 250,
+                    "stores": [0],
+                    "shop_types": [0],
+                    "menu_categories": ["Jackets"]
+                },
+                {
+                    "id": "bbbbbbbb",
+                    "id_hash": 0xbbbb_bbbbu32,
+                    "kind": "barbershop",
+                    "label": "Sample Hairstyle",
+                    "slot": "Hair",
+                    "category": "hair",
+                    "fit": "female",
+                    "drawable": "sample_fr1_000_hair_full",
+                    "grooms": [4096],
+                    "price": 60
+                },
+                {
+                    "id": "cccccccc",
+                    "id_hash": 0xcccc_ccccu32,
+                    "kind": "tattoo",
+                    "label": "Sample Sleeve Tattoo",
+                    "slot": "Upper",
+                    "category": "upper",
+                    "fit": "unisex",
+                    "texture": "0123456789abcdef",
+                    "textures": ["0123456789abcdef"],
+                    "price": 120
+                }
+            ]
+        }))
+        .expect("deserialize synthetic ShopCatalog");
+
+        let mut lib = Library::new("", "/tmp/work_shops_test", 64);
+        lib.shops.checked_disk = true;
+        lib.shops.catalog = Some(Ok(Arc::new(cat)));
+        lib.open_shops_filter(Some("11112222".into()), Some("33334444".into()));
+        assert!(matches!(lib.view, View::Shops));
+        assert_eq!(lib.shops.shop_type.as_deref(), Some("11112222"));
+        assert_eq!(lib.shops.store.as_deref(), Some("33334444"));
+
+        let mv = ModelView::new("", "/tmp/work_shops_test");
+        let items = Arc::new(vec![Item {
+            id: "packs.rpf@1234".into(),
+            name: "sample_fr1_000_jacket_full".into(),
+            lname: "sample_fr1_000_jacket_full".into(),
+            rtype: "dr",
+            cat: Cat::People,
+            bytes: 1024,
+            variant: false,
+        }]);
+        let ctx = egui::Context::default();
+        for kind in [CatalogKind::Clothing, CatalogKind::Barbershop, CatalogKind::Tattoo] {
+            lib.shops.kind = kind;
+            lib.shops.shop_type = None;
+            lib.shops.store = None;
+            let mut act = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    lib.shops_ui(ui, &items, &mv, &mut act);
+                });
+            });
+            out.textures_delta.clear();
+        }
     }
 }

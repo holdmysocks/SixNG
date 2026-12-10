@@ -1917,6 +1917,9 @@ pub struct ModelView {
     pub view_texture: Option<u64>,
     /// Set when the user asks for a character's cutscenes (outfit prefix).
     pub open_scenes: Option<String>,
+    /// Set when the user clicks a store inside Model Viewer's `"Sold in …"` badge
+    /// (`(shop_type_hash, store_hash)`), opening Library's Shops view pre-filtered.
+    pub open_shop: Option<(Option<String>, Option<String>)>,
     pub show_picker: bool,
     /// Opt-in pure-WGSL 2× frame generation (`framegen.rs`).
     pub frame_gen: crate::framegen::FrameGenMode,
@@ -1941,6 +1944,9 @@ pub struct ModelView {
     drawable_variant_pick: Option<usize>,
     /// Active standalone variation styling override (`(label, PartFx)`), cleared when opening a different model.
     standalone_fx: Option<(String, PartFx)>,
+    /// Cached `"Sold in N store(s)"` provenance entries for the currently viewed standalone drawable.
+    drawable_sold_in_key: Option<String>,
+    drawable_sold_in: Vec<sixng_core::shops::SoldInEntry>,
     /// Async reverse ped-usage lookup for the currently selected grooms in `hair_ui`.
     groom_ped_users_key: Vec<u64>,
     groom_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
@@ -3302,6 +3308,7 @@ impl ModelView {
             rt_lighting: crate::gpu_rt::enabled_by_env(),
             hair: Hair::default(),
             open_scenes: None,
+            open_shop: None,
             drawable_ped_users_key: None,
             drawable_ped_users: None,
             drawable_ped_users_slot: Arc::new(Mutex::new(None)),
@@ -3311,6 +3318,8 @@ impl ModelView {
             drawable_variants_slot: Arc::new(Mutex::new(None)),
             drawable_variant_pick: None,
             standalone_fx: None,
+            drawable_sold_in_key: None,
+            drawable_sold_in: Vec::new(),
             groom_ped_users_key: Vec::new(),
             groom_ped_users: None,
             groom_ped_users_slot: Arc::new(Mutex::new(None)),
@@ -4352,6 +4361,63 @@ impl ModelView {
         }
         let mut clicked = None;
         let mut picked_change: Option<Option<usize>> = None;
+        let mut drew_any = false;
+
+        // Discover deduplicated wardrobe variations (NPC outfits + master shop/player
+        // catalog presets, tints, colours, and graphic prints) even when 0 NPCs wear
+        // the drawable (288+ catalog-only garments).
+        if let Some((done_key, res)) = self.drawable_variants_slot.lock().unwrap().take() {
+            if done_key == name {
+                self.drawable_variants = Some(res);
+            }
+        }
+        if self.drawable_variants_key.as_deref() != Some(name.as_str()) {
+            self.drawable_variants_key = Some(name.clone());
+            self.drawable_variants = None;
+            let ws = Workspace::new(&self.game, &self.work);
+            let idx = self.indexes.clone();
+            let slot = self.drawable_variants_slot.clone();
+            let ctx = ui.ctx().clone();
+            let req = name.clone();
+            std::thread::spawn(move || {
+                let res = index_for(&ws, "packs.rpf", &idx)
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(|(a, ix)| sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, &req));
+                *slot.lock().unwrap() = Some((req, res));
+                ctx.request_repaint();
+            });
+        }
+        match &self.drawable_variants {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("loading outfit variations …");
+                });
+                ui.ctx().request_repaint();
+                drew_any = true;
+            }
+            Some(Err(_)) => {}
+            Some(Ok(vset)) if !vset.variants.is_empty() => {
+                picked_change = standalone_variant_stepper_ui(ui, &name, vset, self.drawable_variant_pick);
+                drew_any = true;
+            }
+            Some(Ok(_)) => {}
+        }
+
+        // Compact "Sold in N store(s)" badge from cached shops_v1.json (O(1) when loaded).
+        if self.drawable_sold_in_key.as_deref() != Some(name.as_str()) {
+            self.drawable_sold_in_key = Some(name.clone());
+            self.drawable_sold_in = sixng_core::shops::ShopCatalog::get_cached(Path::new(&self.game))
+                .map(|c| c.sold_in_drawable(&name))
+                .unwrap_or_default();
+        }
+        if !self.drawable_sold_in.is_empty() {
+            if let Some(shop_req) = sold_in_badge_ui(ui, ("mv_sold_in", &name), &self.drawable_sold_in) {
+                self.open_shop = Some(shop_req);
+            }
+            drew_any = true;
+        }
+
         match &self.drawable_ped_users {
             None => {
                 ui.horizontal(|ui| {
@@ -4359,49 +4425,11 @@ impl ModelView {
                     ui.weak("checking which peds use this model …");
                 });
                 ui.ctx().request_repaint();
+                drew_any = true;
             }
             Some(Err(_)) => {}
             Some(Ok(peds)) if peds.is_empty() => {}
             Some(Ok(peds)) => {
-                // Discover deduplicated wardrobe variations (skins, presets,
-                // tints, colours, decals, texture remaps) across the peds that
-                // wear this standalone piece so users can preview them directly
-                // without switching away from the item.
-                if let Some((done_key, res)) = self.drawable_variants_slot.lock().unwrap().take() {
-                    if done_key == name {
-                        self.drawable_variants = Some(res);
-                    }
-                }
-                if self.drawable_variants_key.as_deref() != Some(name.as_str()) {
-                    self.drawable_variants_key = Some(name.clone());
-                    self.drawable_variants = None;
-                    let ws = Workspace::new(&self.game, &self.work);
-                    let idx = self.indexes.clone();
-                    let slot = self.drawable_variants_slot.clone();
-                    let ctx = ui.ctx().clone();
-                    let req = name.clone();
-                    std::thread::spawn(move || {
-                        let res = index_for(&ws, "packs.rpf", &idx)
-                            .map_err(|e| format!("{e:#}"))
-                            .and_then(|(a, ix)| sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, &req));
-                        *slot.lock().unwrap() = Some((req, res));
-                        ctx.request_repaint();
-                    });
-                }
-                match &self.drawable_variants {
-                    None => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.weak("loading outfit variations …");
-                        });
-                        ui.ctx().request_repaint();
-                    }
-                    Some(Err(_)) => {}
-                    Some(Ok(vset)) if !vset.variants.is_empty() => {
-                        picked_change = standalone_variant_stepper_ui(ui, &name, vset, self.drawable_variant_pick);
-                    }
-                    Some(Ok(_)) => {}
-                }
                 let summary = ped_users_summary(peds);
                 egui::CollapsingHeader::new(format!("Used by {summary}"))
                     .id_salt(("mv_drawable_ped_users", &name))
@@ -4415,8 +4443,11 @@ impl ModelView {
                             180.0,
                         );
                     });
-                ui.separator();
+                drew_any = true;
             }
+        }
+        if drew_any {
+            ui.separator();
         }
         if let Some(new_pick) = picked_change {
             self.apply_standalone_variant(new_pick, ui.ctx());
@@ -4948,11 +4979,12 @@ impl ModelView {
 
     /// Open by entry id, name regex or .glb path, on a worker thread.
     pub fn open(&mut self, query: &str, lod: usize, ctx: &egui::Context) {
-        let (clean_q, want_var) = split_variant(query);
+        let (no_shop, want_shop) = split_shop_item(query);
+        let (clean_q, want_var) = split_variant(no_shop);
         let same_model = self
             .loaded
             .as_ref()
-            .is_some_and(|l| split_variant(&l.base).0 == clean_q);
+            .is_some_and(|l| split_variant(split_shop_item(&l.base).0).0 == clean_q);
         if !same_model {
             self.standalone_fx = None;
             self.drawable_variant_pick = want_var;
@@ -4960,7 +4992,7 @@ impl ModelView {
                 *BODY_SHAPE.lock().unwrap() = NEUTRAL_BODY;
                 self.body_shape_shown = NEUTRAL_BODY;
             }
-        } else if want_var.is_some() {
+        } else if want_var.is_some() || want_shop.is_some() {
             self.drawable_variant_pick = want_var;
         }
         self.query = query.to_string();
@@ -4978,7 +5010,11 @@ impl ModelView {
         let (gen, latest) = self.next_load();
         let idx = self.indexes.clone();
         let ctx = ctx.clone();
-        let fx_pass = if same_model && want_var.is_none() { self.standalone_fx.clone() } else { None };
+        let fx_pass = if same_model && want_var.is_none() && want_shop.is_none() {
+            self.standalone_fx.clone()
+        } else {
+            None
+        };
         std::thread::spawn(move || {
             let r = load_query_with_standalone_fx(&ws, &cache, &q, lod, &idx, fx_pass.as_ref().map(|(l, f)| (l.as_str(), f)))
                 .map_err(|e| format!("{e:#}"));
@@ -10543,6 +10579,133 @@ pub fn index_for(
     Ok((a, ix))
 }
 
+/// Split an optional `#shop=<hex id>` suffix from a standalone model query.
+fn split_shop_item(q: &str) -> (&str, Option<u32>) {
+    if let Some((head, tail)) = q.rsplit_once("#shop=") {
+        let trimmed = tail.trim().trim_start_matches("0x");
+        if !trimmed.is_empty() {
+            if let Ok(h) = u32::from_str_radix(trimmed, 16) {
+                return (head, Some(h));
+            }
+        }
+    }
+    (q, None)
+}
+
+/// Convert a `shops::ItemStyling` into a standalone viewer `PartFx`.
+fn part_fx_from_item_styling(st: &sixng_core::shops::ItemStyling) -> PartFx {
+    let skins: Vec<(u64, u64)> = st
+        .skins
+        .iter()
+        .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
+        .collect();
+    PartFx {
+        tint: st
+            .tint_palette
+            .as_deref()
+            .zip(st.tint_rows)
+            .and_then(|(p, rows)| Some((u32::from_str_radix(p, 16).ok()?, rows)))
+            .filter(|t| t.1[0] != 255),
+        colour: st.colour.map(|c| [c[1], c[2], c[3]]),
+        tag: st.static_colour_tag(),
+        subs: st.preset_colours.clone(),
+        preset: st.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()),
+        decorations: st.decorations.iter().filter_map(|n| u32::from_str_radix(n, 16).ok()).collect(),
+        skins,
+        ..Default::default()
+    }
+}
+
+/// Compact collapsible `"Sold in N store(s)"` badge for standalone clothing/hair
+/// drawables in Model Viewer's right panel. Collapsed by default to avoid clutter;
+/// hovering shows top stores & prices and clicking a store returns
+/// `(shop_type_hash, store_hash)` to jump to Library's Shops view.
+pub(crate) fn sold_in_badge_ui(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    entries: &[sixng_core::shops::SoldInEntry],
+) -> Option<(Option<String>, Option<String>)> {
+    if entries.is_empty() {
+        return None;
+    }
+    let named_stores = entries.iter().filter(|e| e.store.is_some()).count();
+    let summary = if named_stores > 0 {
+        format!("{named_stores} store{}", if named_stores == 1 { "" } else { "s" })
+    } else {
+        format!(
+            "{} shop type{}",
+            entries.len(),
+            if entries.len() == 1 { "" } else { "s" }
+        )
+    };
+    let mut min_p: Option<i32> = None;
+    let mut max_p: Option<i32> = None;
+    for e in entries {
+        if let Some(p) = e.price {
+            min_p = Some(min_p.map_or(p, |m| m.min(p)));
+            max_p = Some(max_p.map_or(p, |m| m.max(p)));
+        }
+    }
+    let price_tag = match (min_p, max_p) {
+        (Some(lo), Some(hi)) if lo == hi => format!(" · ${lo}"),
+        (Some(lo), Some(hi)) => format!(" · ${lo}–${hi}"),
+        _ => String::new(),
+    };
+    let mut tip_lines: Vec<String> = entries
+        .iter()
+        .take(6)
+        .map(|e| {
+            let where_s = e.store.as_deref().unwrap_or(e.shop_type.as_str());
+            match e.price {
+                Some(p) => format!("{where_s} (${p})"),
+                None => where_s.to_string(),
+            }
+        })
+        .collect();
+    if entries.len() > 6 {
+        tip_lines.push(format!("… and {} more", entries.len() - 6));
+    }
+    let tooltip = format!("{}\nClick to expand or jump to Shops & Catalog", tip_lines.join("\n"));
+
+    let mut picked: Option<(Option<String>, Option<String>)> = None;
+    let hdr = egui::CollapsingHeader::new(format!("🛍 Sold in {summary}{price_tag}"))
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(150.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    for e in entries.iter().take(24) {
+                        let base = match &e.store {
+                            Some(s) => format!("{s} ({})", e.shop_type),
+                            None => e.shop_type.clone(),
+                        };
+                        let mut row_txt = base;
+                        if let Some(cat) = &e.menu_category {
+                            row_txt.push_str(&format!(" · {cat}"));
+                        }
+                        if let Some(p) = e.price {
+                            row_txt.push_str(&format!(" · ${p}"));
+                        }
+                        if ui
+                            .add(egui::Button::selectable(false, &row_txt).truncate())
+                            .on_hover_text(format!("{row_txt}\nOpen in Library → Shops & Catalog"))
+                            .clicked()
+                        {
+                            picked = Some((Some(e.shop_type_hash.clone()), e.store_hash.clone()));
+                        }
+                    }
+                    if entries.len() > 24 {
+                        ui.weak(format!("… and {} more stores", entries.len() - 24));
+                    }
+                });
+        });
+    hdr.header_response.on_hover_text(tooltip);
+    picked
+}
+
 /// Split an optional `#variant=<1-based N>` suffix from a standalone model query.
 fn split_variant(q: &str) -> (&str, Option<usize>) {
     if let Some((head, tail)) = q.rsplit_once("#variant=") {
@@ -10725,9 +10888,17 @@ fn load_query_with_standalone_fx(
     idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
     standalone_fx: Option<(&str, &PartFx)>,
 ) -> anyhow::Result<Loaded> {
-    let (q_clean, want_variant) = split_variant(q);
+    let (q_no_shop, want_shop) = split_shop_item(q);
+    let (q_clean, want_variant) = split_variant(q_no_shop);
     let (q_clean, sel) = split_parts(q_clean);
-    let mut l = load_query_sel(ws, cache, q_clean, sel, lod, idx, want_variant, standalone_fx)?;
+    let shop_fx = want_shop.and_then(|h| {
+        let cat = sixng_core::shops::ShopCatalog::get_cached(&ws.game)?;
+        let item = cat.get(h)?;
+        let st = item.styling.as_ref().filter(|s| s.has_visual_override())?;
+        Some((item.label.clone(), part_fx_from_item_styling(st)))
+    });
+    let eff_fx = standalone_fx.or_else(|| shop_fx.as_ref().map(|(l, f)| (l.as_str(), f)));
+    let mut l = load_query_sel(ws, cache, q_clean, sel, lod, idx, want_variant, eff_fx)?;
     l.base = q_clean.to_string();
     Ok(l)
 }
@@ -19899,5 +20070,40 @@ mod vehicle_lamp_tests {
         mv.hair.show = false;
         let (_, hidden_args) = mv.current_export("/out_dir", false).expect("hidden fur export args");
         assert!(!hidden_args.iter().any(|a| a.starts_with("--hair")), "hidden_args={hidden_args:?}");
+    }
+
+    #[test]
+    fn split_shop_item_and_sold_in_badge_render_headlessly() {
+        assert_eq!(super::split_shop_item("packs.rpf@1234#shop=a1b2c3d4"), ("packs.rpf@1234", Some(0xa1b2_c3d4)));
+        assert_eq!(super::split_shop_item("packs.rpf@1234#shop=0xdeadbeef"), ("packs.rpf@1234", Some(0xdead_beef)));
+        assert_eq!(super::split_shop_item("packs.rpf@1234#variant=2"), ("packs.rpf@1234#variant=2", None));
+        assert_eq!(super::split_shop_item("packs.rpf@1234#shop=nothex"), ("packs.rpf@1234#shop=nothex", None));
+
+        let entries = vec![
+            sixng_core::shops::SoldInEntry {
+                shop_type: "Clothing (Female)".into(),
+                shop_type_hash: "11223344".into(),
+                store: Some("Clothing Store #1".into()),
+                store_hash: Some("55667788".into()),
+                menu_category: Some("Tops".into()),
+                price: Some(95),
+            },
+            sixng_core::shops::SoldInEntry {
+                shop_type: "Clothing (Female)".into(),
+                shop_type_hash: "11223344".into(),
+                store: Some("Clothing Store #2".into()),
+                store_hash: Some("99aabbcc".into()),
+                menu_category: Some("Tops".into()),
+                price: Some(140),
+            },
+        ];
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
+                assert!(super::sold_in_badge_ui(ui, "test_empty_sold_in", &[]).is_none());
+                let _ = super::sold_in_badge_ui(ui, "test_sold_in", &entries);
+            });
+        });
+        out.textures_delta.clear();
     }
 }
