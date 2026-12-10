@@ -80,6 +80,14 @@ const WRAP_MASK0_TILING: u32 = 0x8e53_dd5e;
 const WRAP_MASK1_TILING: u32 = 0x523d_6730;
 /// Base/transparent slot bitmask on `b07176ab`/`d62c0436`.
 const WRAP_BASE_MASK: u32 = 0x3b97_f9da;
+/// 32-bit per-slot bitmask on `b07176ab`/`d62c0436` enabling the G-channel
+/// 3-stop material gradient (`liveryMaterials` @ G=0, `984cb76a` @ G=128,
+/// `877c2010` @ G=255) and base-mask overlay rendering when `diffuseTexture` is absent.
+const WRAP_ENABLE_GRADIENT: u32 = 0x75c3_4d79;
+/// Secondary (`G = 255`, `877c2010`) and mid/tertiary (`G = 128`, `984cb76a`)
+/// 32-slot `825d57ab` material arrays on `b07176ab`/`d62c0436`.
+const WRAP_PALETTE_HI: u32 = 0x877c_2010;
+const WRAP_PALETTE_MID: u32 = 0x984c_b76a;
 /// Library colour record (`f1379639`) and tint record (`ef71c095`) for resolving
 /// `825d57ab.albedoPalette` hashes to linear-stored ABGR colours.
 const COLOUR_REC: u32 = 0xf137_9639;
@@ -587,15 +595,30 @@ pub struct WrapSpec {
     pub enable_control: u32,
     #[serde(default)]
     pub base_mask: u32,
+    /// 32-bit per-slot bitmask (`75c34d79`) enabling the G-channel 3-stop
+    /// palette blend (`palette` @ G=0, `palette_mid` @ G=128, `palette_hi` @ G=255)
+    /// and base-mask overlay rendering when `diffuse` is absent.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub enable_gradient: u32,
     /// Resolved sRGB RGB colours indexed by palette slot (`0..32`, `[r, g, b]`).
     #[serde(default)]
     pub palette: Vec<[u8; 3]>,
+    /// Mid-stop (`G = 128`, `984cb76a`) sRGB palette entries indexed by slot (`0..32`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub palette_mid: Vec<[u8; 3]>,
+    /// High-stop (`G = 255`, `877c2010`) sRGB palette entries indexed by slot (`0..32`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub palette_hi: Vec<[u8; 3]>,
     #[serde(default)]
     pub zones: Vec<u8>,
     #[serde(default = "default_wrap_uv_set")]
     pub uv_set: u8,
     #[serde(default = "default_wrap_uv")]
     pub uv: [f32; 6],
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 fn default_wrap_tiling() -> [f32; 3] {
@@ -616,11 +639,42 @@ fn wrap_layer_u8(e: &Value) -> u8 {
         .min(3) as u8
 }
 
+/// Resolve a `825d57ab` material array (`liveryMaterials`, `984cb76a`, or
+/// `877c2010`) to sRGB `[r, g, b]` triples indexed by palette slot (`0..32`).
+/// `b07176ab` stores a flat 32-slot array (`[0..32]`), while `d62c0436` stores
+/// sparse entries tagged by `index` (`0..31`, `255` = default slot 0).
+fn resolve_wrap_palette(arr: Option<&Value>, all_colours: &HashMap<u32, u32>, keep_non_empty: bool) -> Vec<[u8; 3]> {
+    let mut palette = vec![[200u8, 200, 200]; 32];
+    let mut max_slot = 0usize;
+    if let Some(mats) = arr.and_then(|x| x.as_array()) {
+        let dense = mats.len() == 32 && mats.iter().all(|m| u(named(m, "index")) == 0);
+        for (i, m) in mats.iter().enumerate() {
+            let slot = if dense {
+                i
+            } else {
+                let idx = u(named(m, "index")) as usize;
+                if idx == 255 { 0 } else if idx < 32 { idx } else { continue }
+            };
+            let ah = u(cased(m, "albedoPalette"));
+            if let Some(&col) = all_colours.get(&ah) {
+                palette[slot] = linear_abgr_to_srgb(col);
+                max_slot = max_slot.max(slot + 1);
+            }
+        }
+    }
+    if max_slot == 0 && !keep_non_empty {
+        return Vec::new();
+    }
+    palette.truncate(max_slot.max(1));
+    palette
+}
+
 fn resolve_wrap_entry(
     e: &Value,
     all_wrap_data: &HashMap<u32, &Value>,
     all_colours: &HashMap<u32, u32>,
     groups: &HashMap<u32, HashMap<u32, Value>>,
+    is_real_tex: &impl Fn(&str) -> bool,
 ) -> Option<WrapSpec> {
     let wrap_h = u(named(e, "name"));
     let data_h = u(get(e, WRAP_DATA).or_else(|| named(e, "data")));
@@ -630,7 +684,7 @@ fn resolve_wrap_entry(
     let wd = all_wrap_data.get(&data_h).copied()?;
     let tex_opt = |v: Option<&Value>| -> Option<String> {
         v.and_then(|x| x.as_str())
-            .filter(|t| parse_texture_id(t).is_some_and(|id| id != 0))
+            .filter(|t| parse_texture_id(t).is_some_and(|id| id != 0) && is_real_tex(t))
             .map(str::to_string)
     };
     let diffuse = tex_opt(cased(wd, "diffuseTexture"));
@@ -651,28 +705,16 @@ fn resolve_wrap_entry(
     let enable_diffuse = u(cased(wd, "enableDiffuse"));
     let enable_control = u(cased(wd, "enableControl"));
     let base_mask = u(get(wd, WRAP_BASE_MASK));
-    // Resolve `liveryMaterials` (`825d57ab`) albedoPalette entries to sRGB [r,g,b].
-    // `b07176ab` stores a flat 32-slot array (`[0..32]`), while `d62c0436` stores
-    // sparse entries tagged by `index` (`0..31`, `255` = default slot 0).
-    let mut palette = vec![[200u8, 200, 200]; 32];
-    let mut max_slot = 0usize;
-    if let Some(mats) = cased(wd, "liveryMaterials").and_then(|x| x.as_array()) {
-        let dense = mats.len() == 32 && mats.iter().all(|m| u(named(m, "index")) == 0);
-        for (i, m) in mats.iter().enumerate() {
-            let slot = if dense {
-                i
-            } else {
-                let idx = u(named(m, "index")) as usize;
-                if idx == 255 { 0 } else if idx < 32 { idx } else { continue }
-            };
-            let ah = u(cased(m, "albedoPalette"));
-            if let Some(&col) = all_colours.get(&ah) {
-                palette[slot] = linear_abgr_to_srgb(col);
-                max_slot = max_slot.max(slot + 1);
-            }
-        }
-    }
-    palette.truncate(max_slot.max(1));
+    let enable_gradient = u(get(wd, WRAP_ENABLE_GRADIENT));
+    let palette = resolve_wrap_palette(cased(wd, "liveryMaterials"), all_colours, true);
+    let (palette_mid, palette_hi) = if enable_gradient != 0 {
+        (
+            resolve_wrap_palette(get(wd, WRAP_PALETTE_MID), all_colours, false),
+            resolve_wrap_palette(get(wd, WRAP_PALETTE_HI), all_colours, false),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let group_h = u(get(e, ENTRY_PRESET));
     let layout_h = u(named(e, "layout"));
@@ -704,7 +746,10 @@ fn resolve_wrap_entry(
         enable_diffuse,
         enable_control,
         base_mask,
+        enable_gradient,
         palette,
+        palette_mid,
+        palette_hi,
         zones,
         uv_set,
         uv,
@@ -720,7 +765,7 @@ pub fn wrap_cache_key(spec: &WrapSpec) -> u64 {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
     };
-    mix(b"wrap_v1");
+    mix(b"wrap_v2");
     for s in [&spec.diffuse, &spec.mask0, &spec.mask1] {
         mix(s.as_deref().unwrap_or("").as_bytes());
         mix(&[0xff]);
@@ -731,8 +776,12 @@ pub fn wrap_cache_key(spec: &WrapSpec) -> u64 {
     mix(&spec.enable_diffuse.to_le_bytes());
     mix(&spec.enable_control.to_le_bytes());
     mix(&spec.base_mask.to_le_bytes());
-    for c in &spec.palette {
-        mix(c);
+    mix(&spec.enable_gradient.to_le_bytes());
+    for pal in [&spec.palette, &spec.palette_mid, &spec.palette_hi] {
+        for c in pal {
+            mix(c);
+        }
+        mix(&[0xfe]);
     }
     h
 }
@@ -778,6 +827,28 @@ pub fn composite_wrap_rgba(
             .or_else(|| spec.palette.first().copied())
             .unwrap_or([200, 200, 200])
     };
+    let lerp_rgb = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+        let t = t.clamp(0.0, 1.0);
+        [
+            (a[0] as f32 * (1.0 - t) + b[0] as f32 * t).round().clamp(0.0, 255.0) as u8,
+            (a[1] as f32 * (1.0 - t) + b[1] as f32 * t).round().clamp(0.0, 255.0) as u8,
+            (a[2] as f32 * (1.0 - t) + b[2] as f32 * t).round().clamp(0.0, 255.0) as u8,
+        ]
+    };
+    let eval_palette = |slot: usize, g: f32| -> [u8; 3] {
+        let c0 = pal_rgb(slot);
+        let bit = 1u32.checked_shl(slot as u32).unwrap_or(0);
+        if (spec.enable_gradient & bit) == 0 {
+            return c0;
+        }
+        let c_mid = spec.palette_mid.get(slot).copied().unwrap_or(c0);
+        let c_hi = spec.palette_hi.get(slot).copied().unwrap_or(c0);
+        if g <= 128.0 {
+            lerp_rgb(c0, c_mid, g / 128.0)
+        } else {
+            lerp_rgb(c_mid, c_hi, (g - 128.0) / 127.0)
+        }
+    };
     let alpha_over = |dst: &mut [u8; 4], rgb: [u8; 3], a: f32| {
         let a = a.clamp(0.0, 1.0);
         if a <= 1e-4 {
@@ -796,45 +867,50 @@ pub fn composite_wrap_rgba(
     };
 
     let (t_diff, t0, t1) = (spec.tiling[0], spec.tiling[1], spec.tiling[2]);
+    let apply_layer = |px: &mut [u8; 4], p: [u8; 4], x: u32, y: u32, slot_offset: usize, is_mask1: bool| {
+        let slot = slot_offset + (p[2] >> 4) as usize;
+        let bit = 1u32.checked_shl(slot as u32).unwrap_or(0);
+        let is_base = (spec.base_mask & bit) != 0;
+        let use_diff = diff.is_some() && (spec.enable_diffuse & bit) != 0;
+        let has_grad = (spec.enable_gradient & bit) != 0;
+
+        // Layer opacity for the slot's palette material:
+        // - base_mask slots let vehicle base paint show through at R <= 128;
+        // - non-base slots on mask1 are opaque (1.0), and on mask0 fade in over R = 0..128.
+        let base_a = if is_base {
+            0.0
+        } else if is_mask1 {
+            1.0
+        } else {
+            (p[0] as f32 / 128.0).clamp(0.0, 1.0)
+        };
+        let ov_a = ((p[0] as f32 - 128.0) / 127.0).clamp(0.0, 1.0);
+        let pal_c = eval_palette(slot, p[1] as f32);
+
+        if base_a > 0.01 {
+            alpha_over(px, pal_c, base_a);
+        }
+        if ov_a > 0.01 {
+            if use_diff {
+                let dp = sample_tiled(diff.unwrap(), x, y, t_diff);
+                alpha_over(px, [dp[0], dp[1], dp[2]], ov_a);
+            } else if is_base && has_grad {
+                // Multi-tone decal/outline overlay on a base-paint slot (e.g. comic outlines & text).
+                alpha_over(px, pal_c, ov_a);
+            }
+        }
+    };
+
     for y in 0..h {
         for x in 0..w {
             let mut px = [0u8; 4];
             if let Some(im0) = m0 {
                 let p0 = sample_tiled(im0, x, y, t0);
-                let slot = (p0[2] >> 4) as usize;
-                let a0 = (p0[0] as f32 / 128.0).clamp(0.0, 1.0);
-                if a0 > 0.01 {
-                    let use_diff = diff.is_some() && (spec.enable_diffuse & (1u32 << slot)) != 0;
-                    let rgb = if use_diff {
-                        let dp = sample_tiled(diff.unwrap(), x, y, t_diff);
-                        [dp[0], dp[1], dp[2]]
-                    } else {
-                        pal_rgb(slot)
-                    };
-                    alpha_over(&mut px, rgb, a0);
-                }
+                apply_layer(&mut px, p0, x, y, 0, false);
             }
             if let Some(im1) = m1 {
                 let p1 = sample_tiled(im1, x, y, t1);
-                let slot = 16 + (p1[2] >> 4) as usize;
-                let a1 = ((p1[0] as f32 - 128.0) / 127.0).clamp(0.0, 1.0);
-                let use_diff = diff.is_some() && (spec.enable_diffuse & (1u32 << slot)) != 0;
-                if a1 > 0.01 {
-                    let rgb = if use_diff {
-                        let dp = sample_tiled(diff.unwrap(), x, y, t_diff);
-                        [dp[0], dp[1], dp[2]]
-                    } else {
-                        pal_rgb(slot)
-                    };
-                    alpha_over(&mut px, rgb, a1);
-                } else if use_diff {
-                    // Secondary trim/outline region where R <= 128 on a diffuse+mask1 wrap:
-                    // keep the slot's palette tint if non-base and enabled, else let base paint show.
-                    let is_base = (spec.base_mask & (1u32 << slot)) != 0;
-                    if !is_base && (spec.enable_control & (1u32 << slot)) != 0 {
-                        alpha_over(&mut px, pal_rgb(slot), 1.0);
-                    }
-                }
+                apply_layer(&mut px, p1, x, y, 16, true);
             }
             out.put_pixel(x, y, image::Rgba(px));
         }
@@ -884,6 +960,7 @@ fn collect_part_liveries(
     library: &[Records],
     packs: &[Records],
     groups: &HashMap<u32, HashMap<u32, Value>>,
+    is_real_tex: impl Fn(&str) -> bool,
 ) -> (HashMap<u32, Vec<Value>>, HashMap<u32, Vec<Value>>) {
     let mut all_parts: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut all_entries: HashMap<u32, &Value> = HashMap::new();
@@ -920,7 +997,7 @@ fn collect_part_liveries(
             if let Some(we) = all_wrap_entries.get(&m).copied() {
                 let data_h = u(get(we, WRAP_DATA).or_else(|| named(we, "data")));
                 if data_h != 0 && seen_wraps.insert(data_h) {
-                    if let Some(spec) = resolve_wrap_entry(we, &all_wrap_data, &all_colours, groups) {
+                    if let Some(spec) = resolve_wrap_entry(we, &all_wrap_data, &all_colours, groups, &is_real_tex) {
                         if let Ok(val) = serde_json::to_value(&spec) {
                             wraps.push(val);
                         }
@@ -991,7 +1068,13 @@ pub fn part_livery_tables(
     let library = metas(&ws, "data")?;
     let packs = metas(&ws, "packs")?;
     let groups = layouts(&ws)?;
-    Ok(collect_part_liveries(&library, &packs, &groups))
+    let global_tex = crate::ttpf::global(game_root);
+    let is_real_tex = |t: &str| {
+        parse_texture_id(t)
+            .and_then(|id| global_tex.get(id))
+            .is_some_and(|(_, tex)| tex.width > 8 && tex.height > 8)
+    };
+    Ok(collect_part_liveries(&library, &packs, &groups, is_real_tex))
 }
 
 /// Build the per-part resolved `86cdf3df` sticker table across `data.rpf` and `packs.rpf`.
@@ -1226,7 +1309,7 @@ mod tests {
             fnm(super::LAYOUT_UV): 3u32,
         });
         let groups = HashMap::from([(grp, HashMap::from([(lay, layout_val)]))]);
-        let table = super::collect_part_liveries(&[], &[pack], &groups).0;
+        let table = super::collect_part_liveries(&[], &[pack], &groups, |_| true).0;
         let list = &table[&part];
         assert_eq!(list.len(), 2);
         // Underlay (layer 0) sorted before top (layer 2).
@@ -1285,7 +1368,7 @@ mod tests {
             }),
         );
 
-        let (_, wraps) = super::collect_part_liveries(&[lib], &[pack], &HashMap::new());
+        let (_, wraps) = super::collect_part_liveries(&[lib], &[pack], &HashMap::new(), |_| true);
         let list = &wraps[&part];
         assert_eq!(list.len(), 1);
         let spec: super::WrapSpec = serde_json::from_value(list[0].clone()).unwrap();
@@ -1310,5 +1393,112 @@ mod tests {
         let diff = image::RgbaImage::from_pixel(16, 16, image::Rgba([42, 99, 180, 255]));
         let comp_d = super::composite_wrap_rgba(&diff_spec, Some(&diff), None, None).unwrap();
         assert_eq!(comp_d.get_pixel(4, 4).0, [42, 99, 180, 255]);
+    }
+
+    #[test]
+    fn multitone_mask1_base_mask_gradient_and_dummy_filtering() {
+        use serde_json::json;
+        use std::collections::HashMap;
+        let fnm = crate::meta7a::field_name;
+        let part_multi = 0x1010_0001u32;
+        let part_dummy = 0x1010_0002u32;
+        let wrap_multi = 0x2020_0001u32;
+        let wrap_dummy = 0x2020_0002u32;
+        let data_multi = 0x3030_0001u32;
+        let data_dummy = 0x3030_0002u32;
+        let col_white = 0x4040_0001u32;
+        let col_blue = 0x4040_0002u32;
+        let col_red = 0x4040_0003u32;
+        let col_dark = 0x4040_0004u32;
+
+        let mut lib = super::Records::default();
+        lib.colours.insert(col_white, 0xffff_ffff);
+        lib.colours.insert(col_blue, 0xffff_0000);
+        lib.colours.insert(col_red, 0xff00_00ff);
+        lib.colours.insert(col_dark, 0xff01_0101);
+
+        let mut pack = super::Records::default();
+        pack.parts.insert(part_multi, vec![wrap_multi]);
+        pack.parts.insert(part_dummy, vec![wrap_dummy]);
+        for (wh, dh) in [(wrap_multi, data_multi), (wrap_dummy, data_dummy)] {
+            pack.wrap_entries.insert(
+                wh,
+                json!({
+                    fnm(crate::meta7a::joaat("name")): wh,
+                    fnm(super::WRAP_DATA): dh,
+                    fnm(super::STICKER_LAYER): 1u32,
+                }),
+            );
+        }
+        // Dense 32-slot record: slot 16 = white (non-base), slot 17 = base_mask + gradient
+        // (G=0 white, G=128 dark, G=255 red), slot 18 = blue (non-base).
+        let mut prim = vec![json!({"index": 0u32, "albedoPalette": 0u32}); 32];
+        let mut mid = vec![json!({"index": 0u32, "albedoPalette": 0u32}); 32];
+        let mut hi = vec![json!({"index": 0u32, "albedoPalette": 0u32}); 32];
+        prim[16] = json!({"index": 0u32, "albedoPalette": col_white});
+        prim[17] = json!({"index": 0u32, "albedoPalette": col_white});
+        prim[18] = json!({"index": 0u32, "albedoPalette": col_blue});
+        mid[17] = json!({"index": 0u32, "albedoPalette": col_dark});
+        hi[17] = json!({"index": 0u32, "albedoPalette": col_red});
+        pack.wrap_data.insert(
+            data_multi,
+            json!({
+                fnm(crate::meta7a::joaat("name")): data_multi,
+                "diffuseTexture": "0000000000000000",
+                fnm(super::WRAP_MASK0): "dead000000000004",
+                fnm(super::WRAP_MASK1): "1111222233335555",
+                fnm(super::WRAP_BASE_MASK): (1u32 << 17),
+                fnm(super::WRAP_ENABLE_GRADIENT): (1u32 << 17),
+                "liveryMaterials": prim,
+                fnm(super::WRAP_PALETTE_MID): mid,
+                fnm(super::WRAP_PALETTE_HI): hi,
+            }),
+        );
+        // Dummy-only base paint wrap whose only texture is a 4x4 placeholder.
+        pack.wrap_data.insert(
+            data_dummy,
+            json!({
+                fnm(crate::meta7a::joaat("name")): data_dummy,
+                "diffuseTexture": "0000000000000000",
+                fnm(super::WRAP_MASK0): "dead000000000004",
+                fnm(super::WRAP_MASK1): "0000000000000000",
+                "liveryMaterials": [{"index": 0u32, "albedoPalette": col_white}],
+            }),
+        );
+
+        let (_, wraps) = super::collect_part_liveries(&[lib], &[pack], &HashMap::new(), |t| t != "dead000000000004");
+        assert!(!wraps.contains_key(&part_dummy), "dummy 4x4-only base-paint wrap must be filtered out");
+        let spec: super::WrapSpec = serde_json::from_value(wraps[&part_multi][0].clone()).unwrap();
+        assert_eq!(spec.mask0, None, "4x4 dummy mask0 stripped");
+        assert_eq!(spec.mask1.as_deref(), Some("1111222233335555"));
+        assert_eq!(spec.enable_gradient, 1u32 << 17);
+
+        let mut m1 = image::RgbaImage::from_pixel(16, 16, image::Rgba([128, 128, 24, 255]));
+        // (1,1): slot 16 (non-base) R=128, G=0 -> opaque white
+        m1.put_pixel(1, 1, image::Rgba([128, 0, 8, 255]));
+        // (2,1): slot 18 (non-base) R=128, G=0 -> opaque blue
+        m1.put_pixel(2, 1, image::Rgba([128, 0, 40, 255]));
+        // (3,1): slot 17 (base_mask) R=128, G=128 -> transparent base paint
+        m1.put_pixel(3, 1, image::Rgba([128, 128, 24, 255]));
+        // (4,1): slot 17 (base_mask + gradient) R=255, G=0 -> opaque primary white
+        m1.put_pixel(4, 1, image::Rgba([255, 0, 24, 255]));
+        // (5,1): slot 17 (base_mask + gradient) R=255, G=128 -> opaque mid dark
+        m1.put_pixel(5, 1, image::Rgba([255, 128, 24, 255]));
+        // (6,1): slot 17 (base_mask + gradient) R=255, G=255 -> opaque hi red
+        m1.put_pixel(6, 1, image::Rgba([255, 255, 24, 255]));
+        // (7,1): slot 19 (base_mask without gradient) R=255 -> stays transparent
+        let mut spec_base_nograd = spec.clone();
+        spec_base_nograd.base_mask |= 1u32 << 19;
+        m1.put_pixel(7, 1, image::Rgba([255, 128, 56, 255]));
+
+        let comp = super::composite_wrap_rgba(&spec_base_nograd, None, None, Some(&m1)).unwrap();
+        assert_eq!(comp.get_pixel(1, 1).0, [255, 255, 255, 255]);
+        assert_eq!(comp.get_pixel(2, 1).0, [0, 0, 255, 255]);
+        assert_eq!(comp.get_pixel(3, 1).0, [0, 0, 0, 0]);
+        assert_eq!(comp.get_pixel(4, 1).0, [255, 255, 255, 255]);
+        assert_eq!(comp.get_pixel(5, 1).0[3], 255);
+        assert!(comp.get_pixel(5, 1).0[0] < 40, "mid stop should be dark, got {:?}", comp.get_pixel(5, 1).0);
+        assert_eq!(comp.get_pixel(6, 1).0, [255, 0, 0, 255]);
+        assert_eq!(comp.get_pixel(7, 1).0, [0, 0, 0, 0]);
     }
 }
