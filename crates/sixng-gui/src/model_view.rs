@@ -2138,6 +2138,9 @@ pub struct ModelView {
     /// Animation clip for the character shown (`anim.rpf`): what is asked
     /// for (`<dictionary>/<clip>`), what is loaded, and the playback state.
     pub ped_clip: PedClip,
+    /// Opt-in real-time Verlet cloth & `SEC_*` secondary-bone physics preview
+    /// for the Animation Player (all toggles off by default).
+    anim_phys: AnimPhysics,
     /// Animals: the clip dictionaries of the species shown (root name, the
     /// names), from the cached dictionary list.
     clip_picker: crate::clip_picker::ClipPicker,
@@ -3367,6 +3370,491 @@ impl Default for Hair {
     }
 }
 
+/// One render mesh bound to a live [`sixng_core::clothsim::ClothSim`] cage.
+struct LiveClothMesh {
+    mesh_idx: usize,
+    bind: sixng_core::clothsim::ClothCageBind,
+    bind_pos: Vec<[f32; 3]>,
+    bind_nrm: Vec<[f32; 3]>,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+    out_pos: Vec<[f32; 3]>,
+    out_nrm: Vec<[f32; 3]>,
+    out_verts: Vec<glb::Vertex>,
+    dirty_gpu: bool,
+}
+
+/// One active `phVerletCloth` piece and all garment render meshes bound to it.
+struct LiveClothPiece {
+    sim: sixng_core::clothsim::ClothSim,
+    meshes: Vec<LiveClothMesh>,
+}
+
+/// Result delivered by the background lazy cloth loader when the user enables
+/// the Animation Player's opt-in Cloth toggle.
+struct LoadedClothData {
+    sets: Vec<sixng_core::clothsim::OutfitClothSet>,
+    bounds: sixng_core::hairsim::LiveBoundRig,
+}
+
+/// Opt-in real-time Verlet cloth and `SEC_*` secondary-bone physics state for
+/// Model Viewer's Animation Player. All toggles default to `false`, and
+/// `phVerletCloth` sets are loaded lazily on a background thread only when the
+/// user turns Cloth on (zero overhead on default model load).
+struct AnimPhysics {
+    /// Opt-in Verlet garment cloth simulation toggle (off by default).
+    cloth_on: bool,
+    /// Opt-in `SEC_*` secondary-bone damped-spring toggle (off by default).
+    soft_body_on: bool,
+    /// Pending explicit reset (Reset button, clip switch, or large scrub jump).
+    reset_requested: bool,
+    /// Identity key of the currently loaded model.
+    model_key: String,
+    /// Background lazy cloth loader state.
+    cloth_load_started: bool,
+    cloth_loading: bool,
+    cloth_slot: AsyncGenSlot<String, LoadedClothData>,
+    cloth_sims: Vec<LiveClothPiece>,
+    cloth_bounds: Option<Arc<sixng_core::hairsim::LiveBoundRig>>,
+    cloth_status: String,
+    cloth_was_on: bool,
+    cloth_last_step: Option<std::time::Instant>,
+    /// `SEC_*` secondary-bone damped-spring solver for the current skeleton.
+    sec_sim: Option<sixng_core::clothsim::SecondaryBoneSim>,
+    sec_count: usize,
+    sec_inv_bind_yup: Vec<Mat4>,
+    sec_was_on: bool,
+    sec_last_step: Option<std::time::Instant>,
+    sec_world_out: Vec<Mat4>,
+    sec_skin_out: Vec<Mat4>,
+    /// Last observed clip identity & normalized scrubber position for auto-reset.
+    last_clip_name: String,
+    last_clip_pos: f32,
+}
+
+impl Default for AnimPhysics {
+    fn default() -> Self {
+        Self {
+            cloth_on: false,
+            soft_body_on: false,
+            reset_requested: false,
+            model_key: String::new(),
+            cloth_load_started: false,
+            cloth_loading: false,
+            cloth_slot: AsyncGenSlot::new(),
+            cloth_sims: Vec::new(),
+            cloth_bounds: None,
+            cloth_status: String::new(),
+            cloth_was_on: false,
+            cloth_last_step: None,
+            sec_sim: None,
+            sec_count: 0,
+            sec_inv_bind_yup: Vec::new(),
+            sec_was_on: false,
+            sec_last_step: None,
+            sec_world_out: Vec::new(),
+            sec_skin_out: Vec::new(),
+            last_clip_name: String::new(),
+            last_clip_pos: 0.0,
+        }
+    }
+}
+
+/// Compute bind-pose world matrices (`glTF` Y-up) for a model's joints.
+fn compute_bind_world_yup(joints: &[glb::Joint]) -> Vec<Mat4> {
+    fn eval(i: usize, joints: &[glb::Joint], cache: &mut [Option<Mat4>], depth: usize) -> Mat4 {
+        if let Some(m) = cache[i] {
+            return m;
+        }
+        let loc = Mat4::from_cols_array(&joints[i].local);
+        let m = match joints[i].parent {
+            Some(p) if p < joints.len() && p != i && depth < joints.len() => eval(p, joints, cache, depth + 1) * loc,
+            _ => loc,
+        };
+        cache[i] = Some(m);
+        m
+    }
+    let mut cache = vec![None; joints.len()];
+    (0..joints.len()).map(|i| eval(i, joints, &mut cache, 0)).collect()
+}
+
+/// Find render mesh indices on `model` belonging to `garment` (for outfits,
+/// matches by garment drawable name; for standalone pieces, falls back to all
+/// non-empty skinned meshes when mesh names are generic).
+fn cloth_target_meshes(model: &glb::Model, garment: &str, is_outfit: bool) -> Vec<usize> {
+    let g_low = garment.to_ascii_lowercase();
+    let g_stem = g_low.trim_end_matches("_full");
+    let mut matched: Vec<usize> = model
+        .meshes
+        .iter()
+        .enumerate()
+        .filter(|(_, me)| {
+            if !me.skinned || me.verts.is_empty() || me.indices.len() < 3 {
+                return false;
+            }
+            let mn = me.name.to_ascii_lowercase();
+            mn == g_low || mn == g_stem || (!g_stem.is_empty() && mn.starts_with(g_stem))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if matched.is_empty() && !is_outfit {
+        matched = model
+            .meshes
+            .iter()
+            .enumerate()
+            .filter(|(_, me)| me.skinned && !me.verts.is_empty() && me.indices.len() >= 3)
+            .map(|(i, _)| i)
+            .collect();
+    }
+    matched
+}
+
+/// Build a [`LiveClothPiece`] binding `set` to matching render meshes on `model`.
+fn build_live_cloth_piece(
+    model: &glb::Model,
+    garment: &str,
+    set: &sixng_core::cloth::Set,
+    is_outfit: bool,
+    rest_colliders: Option<&sixng_core::groom::Colliders>,
+) -> Option<LiveClothPiece> {
+    let joint_names: Vec<String> = model.joints.iter().map(|j| j.name.clone()).collect();
+    let mut sim = sixng_core::clothsim::ClothSim::new(
+        set,
+        &joint_names,
+        sixng_core::clothsim::ClothSimConfig::default(),
+    );
+    if let Some(rc) = rest_colliders {
+        sim.set_rest_colliders(rc);
+    }
+    let mesh_idxs = cloth_target_meshes(model, garment, is_outfit);
+    let mut meshes = Vec::new();
+    for mi in mesh_idxs {
+        let me = &model.meshes[mi];
+        let bind_pos: Vec<[f32; 3]> = me.verts.iter().map(|v| v.pos).collect();
+        let bind = sixng_core::clothsim::ClothCageBind::bind_yup(&bind_pos, &sim, 0.05);
+        if !bind.has_active_verts() {
+            continue;
+        }
+        let bind_nrm: Vec<[f32; 3]> = me.verts.iter().map(|v| v.nrm).collect();
+        let joints: Vec<[u16; 4]> = me.verts.iter().map(|v| v.joints).collect();
+        let weights: Vec<[f32; 4]> = me
+            .verts
+            .iter()
+            .map(|v| v.weights.map(|w| w as f32 / 255.0))
+            .collect();
+        let n = me.verts.len();
+        meshes.push(LiveClothMesh {
+            mesh_idx: mi,
+            bind,
+            bind_pos,
+            bind_nrm,
+            joints,
+            weights,
+            out_pos: Vec::with_capacity(n),
+            out_nrm: Vec::with_capacity(n),
+            out_verts: me.verts.clone(),
+            dirty_gpu: false,
+        });
+    }
+    (!meshes.is_empty()).then_some(LiveClothPiece { sim, meshes })
+}
+
+/// Detect whether an animation clip switch or large manual scrubber jump
+/// occurred (returns `false` on normal looping wrap-around `~1.0 -> ~0.0`).
+fn detect_clip_reset(
+    last_name: &mut String,
+    last_pos: &mut f32,
+    cur_name: &str,
+    cur_pos: f32,
+    playing: bool,
+) -> bool {
+    let mut should_reset = false;
+    if *last_name != cur_name {
+        if !last_name.is_empty() || !cur_name.is_empty() {
+            should_reset = true;
+        }
+        last_name.clear();
+        last_name.push_str(cur_name);
+        *last_pos = cur_pos;
+        return should_reset;
+    }
+    if !cur_name.is_empty() {
+        let delta = (cur_pos - *last_pos).abs();
+        let loop_wrap = playing && *last_pos > 0.85 && cur_pos < 0.15;
+        if delta > 0.08 && !loop_wrap {
+            should_reset = true;
+        }
+    }
+    *last_pos = cur_pos;
+    should_reset
+}
+
+impl AnimPhysics {
+    /// Reset physics state for a newly loaded model and discover `SEC_*` bones
+    /// in the new skeleton (pure in-memory `O(J)` scan; cloth sets remain lazy).
+    fn on_model_loaded(&mut self, l: &Loaded) {
+        self.model_key = format!("{}|{}|{}", l.source, l.base, l.model.meshes.len());
+        self.cloth_slot.begin();
+        self.cloth_load_started = false;
+        self.cloth_loading = false;
+        self.cloth_sims.clear();
+        self.cloth_bounds = None;
+        self.cloth_status.clear();
+        self.cloth_was_on = false;
+        self.cloth_last_step = None;
+
+        let names: Vec<String> = l.model.joints.iter().map(|j| j.name.clone()).collect();
+        let parents: Vec<Option<usize>> = l.model.joints.iter().map(|j| j.parent).collect();
+        let bind_world = compute_bind_world_yup(&l.model.joints);
+        self.sec_inv_bind_yup = l.model.joints.iter().map(|j| Mat4::from_cols_array(&j.ibm)).collect();
+        self.sec_sim = sixng_core::clothsim::SecondaryBoneSim::new(
+            &names,
+            &parents,
+            &bind_world,
+            sixng_core::clothsim::SecondaryBoneConfig::default(),
+        );
+        self.sec_count = self.sec_sim.as_ref().map_or(0, |s| s.bone_count());
+        self.sec_was_on = false;
+        self.sec_last_step = None;
+        self.reset_requested = true;
+    }
+
+    /// Clear runtime buffers when no model is loaded.
+    fn clear(&mut self) {
+        self.model_key.clear();
+        self.cloth_slot.begin();
+        self.cloth_load_started = false;
+        self.cloth_loading = false;
+        self.cloth_sims.clear();
+        self.cloth_bounds = None;
+        self.cloth_status.clear();
+        self.cloth_was_on = false;
+        self.cloth_last_step = None;
+        self.sec_sim = None;
+        self.sec_count = 0;
+        self.sec_inv_bind_yup.clear();
+        self.sec_was_on = false;
+        self.sec_last_step = None;
+        self.reset_requested = false;
+    }
+
+    /// Step `SEC_*` secondary bones in place on `(globals, skin)` when enabled;
+    /// returns `true` if springs are actively moving (caller should request repaint).
+    fn step_secondary_bones(
+        &mut self,
+        dt_override: Option<f32>,
+        globals: &mut [Mat4],
+        skin: &mut [Mat4],
+    ) -> bool {
+        let Some(sim) = self.sec_sim.as_mut() else {
+            self.sec_was_on = false;
+            self.sec_last_step = None;
+            return false;
+        };
+        if !self.soft_body_on {
+            if self.sec_was_on {
+                sim.reset();
+                self.sec_was_on = false;
+                self.sec_last_step = None;
+            }
+            return false;
+        }
+        let n = self.sec_inv_bind_yup.len();
+        if globals.len() < n || skin.len() < n || n == 0 {
+            return false;
+        }
+        if self.reset_requested || !self.sec_was_on {
+            sim.reset();
+            self.sec_last_step = None;
+        }
+        let dt = match dt_override {
+            Some(d) => d,
+            None => {
+                let d = self
+                    .sec_last_step
+                    .map_or(1.0 / 60.0, |t| t.elapsed().as_secs_f32())
+                    .clamp(1.0 / 240.0, 1.0 / 30.0);
+                self.sec_last_step = Some(std::time::Instant::now());
+                d
+            }
+        };
+        self.sec_world_out.resize(n, Mat4::IDENTITY);
+        self.sec_skin_out.resize(n, Mat4::IDENTITY);
+        let active = sim.step(
+            dt,
+            globals,
+            &self.sec_inv_bind_yup,
+            &mut self.sec_world_out,
+            &mut self.sec_skin_out,
+        );
+        globals[..n].copy_from_slice(&self.sec_world_out[..n]);
+        skin[..n].copy_from_slice(&self.sec_skin_out[..n]);
+        self.sec_was_on = true;
+        active
+    }
+
+    /// Step all bound [`LiveClothPiece`] simulators for one frame and produce
+    /// updated bind-space vertex buffers ready for `ren.write_vertices`.
+    /// Returns `(any_awake, updated_mesh_indices)`.
+    fn step_cloth_pieces(
+        &mut self,
+        model: &glb::Model,
+        dt: f32,
+        skin_yup: &[Mat4],
+        skin_rage: &[Mat4],
+        wind_rage: Vec3,
+        colliders: Option<&sixng_core::groom::Colliders>,
+        force_reset: bool,
+    ) -> (bool, Vec<(usize, usize)>) {
+        let mut any_awake = false;
+        let mut updated = Vec::new();
+        for (pi, piece) in self.cloth_sims.iter_mut().enumerate() {
+            if force_reset {
+                piece.sim.reset(skin_rage);
+            }
+            let stepped = piece.sim.step(dt, skin_rage, wind_rage, colliders);
+            let need_upload = force_reset || stepped || piece.meshes.iter().any(|m| !m.dirty_gpu);
+            if need_upload {
+                let sim_pos = piece.sim.positions_rage();
+                let kin_pos = piece.sim.kinematic_rage();
+                for (mi_local, bm) in piece.meshes.iter_mut().enumerate() {
+                    let Some(src_mesh) = model.meshes.get(bm.mesh_idx) else { continue };
+                    bm.bind.deform_bind_yup(
+                        sim_pos,
+                        kin_pos,
+                        &bm.bind_pos,
+                        &bm.bind_nrm,
+                        &bm.joints,
+                        &bm.weights,
+                        &src_mesh.indices,
+                        skin_yup,
+                        &mut bm.out_pos,
+                        &mut bm.out_nrm,
+                    );
+                    for (dst, (&p, &n)) in bm.out_verts.iter_mut().zip(bm.out_pos.iter().zip(&bm.out_nrm)) {
+                        dst.pos = p;
+                        dst.nrm = n;
+                    }
+                    bm.dirty_gpu = true;
+                    updated.push((pi, mi_local));
+                }
+            }
+            if !piece.sim.is_sleeping() {
+                any_awake = true;
+            }
+        }
+        (any_awake, updated)
+    }
+
+    /// Collect all mesh indices currently modified by cloth simulation and clear
+    /// their dirty flags so the caller can restore verbatim bind vertices to GPU.
+    fn take_dirty_cloth_meshes(&mut self) -> Vec<usize> {
+        let mut restored = Vec::new();
+        for piece in &mut self.cloth_sims {
+            for bm in &mut piece.meshes {
+                if bm.dirty_gpu {
+                    bm.dirty_gpu = false;
+                    restored.push(bm.mesh_idx);
+                }
+            }
+        }
+        restored.sort_unstable();
+        restored.dedup();
+        self.cloth_was_on = false;
+        self.cloth_last_step = None;
+        restored
+    }
+}
+
+/// Compact opt-in physics bar rendered inside Model Viewer's Animation Player
+/// controls (Hair/Fur, Verlet Cloth, Soft-body `SEC_*`, and Reset).
+#[allow(clippy::too_many_arguments)]
+fn anim_physics_bar_ui(
+    ui: &mut egui::Ui,
+    hair_on: &mut bool,
+    hair_last_step: &mut Option<std::time::Instant>,
+    hair_steps_done: &mut u32,
+    hair_reset: &mut bool,
+    show_hair: bool,
+    show_cloth: bool,
+    anim_phys: &mut AnimPhysics,
+) {
+    if !show_hair && !show_cloth && anim_phys.sec_count == 0 {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Physics:").weak().small());
+        if show_hair {
+            if ui
+                .checkbox(hair_on, "Hair/Fur")
+                .on_hover_text("Toggle live guide-strand hair & fur physics during animation playback (same toggle as Hair and fur -> Live hair / fur physics).")
+                .changed()
+            {
+                *hair_last_step = None;
+                *hair_steps_done = 0;
+            }
+        }
+        if show_cloth {
+            let cloth_lbl = if anim_phys.cloth_on && !anim_phys.cloth_sims.is_empty() {
+                format!("Cloth ({})", anim_phys.cloth_sims.len())
+            } else {
+                "Cloth".to_string()
+            };
+            if ui
+                .checkbox(&mut anim_phys.cloth_on, cloth_lbl)
+                .on_hover_text("Opt-in real-time Verlet garment cloth preview using decoded phVerletCloth constraints, pin weights, and bone-attached body colliders (loaded lazily on first enable).")
+                .changed()
+            {
+                anim_phys.cloth_last_step = None;
+                if anim_phys.cloth_on {
+                    anim_phys.reset_requested = true;
+                }
+            }
+        }
+        let sec_lbl = if anim_phys.sec_count > 0 {
+            format!("Soft-body ({})", anim_phys.sec_count)
+        } else {
+            "Soft-body".to_string()
+        };
+        let sec_tip = if anim_phys.sec_count > 0 {
+            "Opt-in damped-spring secondary-bone preview on SEC_* bones (clamped <= 25 deg; approximate spring dynamics while native runtime spring tables are undecoded)."
+        } else {
+            "No SEC_* secondary bones present on this skeleton."
+        };
+        ui.add_enabled_ui(anim_phys.sec_count > 0, |ui| {
+            if ui.checkbox(&mut anim_phys.soft_body_on, sec_lbl).on_hover_text(sec_tip).changed() {
+                anim_phys.sec_last_step = None;
+                if anim_phys.soft_body_on {
+                    anim_phys.reset_requested = true;
+                }
+            }
+        });
+        let any_on = (show_hair && *hair_on)
+            || (show_cloth && anim_phys.cloth_on)
+            || (anim_phys.sec_count > 0 && anim_phys.soft_body_on);
+        if any_on
+            && ui
+                .small_button("Reset")
+                .on_hover_text("Snap all active hair, cloth, and soft-body simulations back to the current posed animation frame.")
+                .clicked()
+        {
+            *hair_reset = true;
+            anim_phys.reset_requested = true;
+        }
+    });
+    if show_cloth && anim_phys.cloth_on {
+        if anim_phys.cloth_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("loading paired Verlet cloth …").weak().small());
+            });
+            ui.ctx().request_repaint();
+        } else if !anim_phys.cloth_status.is_empty() {
+            ui.label(egui::RichText::new(&anim_phys.cloth_status).weak().small());
+        }
+    }
+}
+
 impl Hair {
     /// Apply a character `--hair` export preset to the export settings.
     pub fn apply_export_preset(&mut self, preset: HairExportPreset) {
@@ -3649,6 +4137,7 @@ impl ModelView {
             keep_cam_once: false,
             hair_head: HairHeadCache::default(),
             ped_clip: PedClip::default(),
+            anim_phys: AnimPhysics::default(),
             clip_picker: Default::default(),
             ped_pose: PedPose::default(),
             body_shape_shown: NEUTRAL_BODY,
@@ -6367,6 +6856,17 @@ impl ModelView {
                     ui.checkbox(&mut self.ped_clip.in_place, "in place").on_hover_text("Leave out the clip's own movement over the ground (its mover tracks), so the animal stays where it is.");
                 });
             }
+            let show_hair = !self.hair.gpu.is_empty() || l.fur.is_some();
+            anim_physics_bar_ui(
+                ui,
+                &mut self.hair.physics_on,
+                &mut self.hair.last_step,
+                &mut self.hair.sim_steps_done,
+                &mut self.hair.physics_reset,
+                show_hair,
+                false,
+                &mut self.anim_phys,
+            );
             if let Some(r) = clip_export_buttons_ui(
                 ui,
                 l,
@@ -6524,6 +7024,16 @@ impl ModelView {
                     ui.checkbox(&mut self.ped_clip.in_place, "in place").on_hover_text("Leave out the clip's own movement over the ground (its mover tracks), so the character stays where it is.");
                 });
             }
+            anim_physics_bar_ui(
+                ui,
+                &mut self.hair.physics_on,
+                &mut self.hair.last_step,
+                &mut self.hair.sim_steps_done,
+                &mut self.hair.physics_reset,
+                true,
+                true,
+                &mut self.anim_phys,
+            );
             if let Some(r) = clip_export_buttons_ui(
                 ui,
                 l,
@@ -6651,6 +7161,17 @@ impl ModelView {
                             .on_hover_text("Leave out the clip's own movement over the ground (its mover tracks).");
                     });
                 }
+                let show_hair = !self.hair.gpu.is_empty() || !standalone_fur.is_empty();
+                anim_physics_bar_ui(
+                    ui,
+                    &mut self.hair.physics_on,
+                    &mut self.hair.last_step,
+                    &mut self.hair.sim_steps_done,
+                    &mut self.hair.physics_reset,
+                    show_hair,
+                    true,
+                    &mut self.anim_phys,
+                );
                 if !self.ped_clip.status.is_empty() {
                     ui.label(egui::RichText::new(&self.ped_clip.status).weak().small());
                 }
@@ -7280,6 +7801,7 @@ impl ModelView {
                         e.1 = *w;
                     }
                 }
+                self.anim_phys.on_model_loaded(&l);
                 self.loaded = Some(l);
                 *self.model_json_cache.borrow_mut() = None;
                 self.frames_since_load = 0;
@@ -7292,6 +7814,7 @@ impl ModelView {
                 // do not keep showing the previous model under the new name
                 self.gpu = None;
                 self.loaded = None;
+                self.anim_phys.clear();
                 *self.model_json_cache.borrow_mut() = None;
                 self.status = format!("error: {e}");
             }
@@ -9378,7 +9901,23 @@ impl ModelView {
             ctx.request_repaint();
         }
         self.update_ped_clip(&ctx);
-        let (globals, mut skin) = self.joint_mats();
+        let (mut globals, mut skin) = self.joint_mats();
+        // Auto-reset active hair, cloth, and secondary-bone simulations on clip
+        // switch or large manual scrubber jump (ignoring normal playback wrap).
+        let cur_clip_name = self.ped_clip.anim.as_ref().map_or("", |a| a.name.as_str());
+        if detect_clip_reset(
+            &mut self.anim_phys.last_clip_name,
+            &mut self.anim_phys.last_clip_pos,
+            cur_clip_name,
+            self.ped_clip.pos,
+            self.ped_clip.playing,
+        ) {
+            self.hair.physics_reset = true;
+            self.anim_phys.reset_requested = true;
+        }
+        if self.anim_phys.step_secondary_bones(None, &mut globals, &mut skin) {
+            ctx.request_repaint();
+        }
         // Lit lamps: the light of each lamp bone rides in the bottom row of
         // its joint matrix (see the shader). Not in a Metal 4 build.
         if self.siren_dirty {
@@ -9598,6 +10137,179 @@ impl ModelView {
             }
             self.expr_shown = weights;
         }
+        // Opt-in real-time Verlet garment cloth simulation (`phVerletCloth`).
+        // Loaded lazily on a background thread the first time Cloth is toggled on
+        // for this model so default model load time is unaffected.
+        if self.anim_phys.cloth_on {
+            if let (Some(l), Some(g)) = (&self.loaded, &self.gpu) {
+                let can_have_cloth = l.is_outfit() || l.is_ped_piece();
+                if can_have_cloth {
+                    let mkey = self.anim_phys.model_key.clone();
+                    if let Some(res) = self.anim_phys.cloth_slot.take_current(&mkey) {
+                        self.anim_phys.cloth_loading = false;
+                        match res {
+                            Ok(loaded_cloth) => {
+                                let bounds_arc = (!loaded_cloth.bounds.pieces.is_empty())
+                                    .then(|| Arc::new(loaded_cloth.bounds));
+                                let rest_skin = vec![Mat4::IDENTITY; l.model.joints.len().max(1)];
+                                let rest_col = bounds_arc
+                                    .as_deref()
+                                    .or(l.hair_bounds.as_deref())
+                                    .map(|b| b.evaluate(&rest_skin));
+                                let is_outfit = l.is_outfit();
+                                let mut built = Vec::new();
+                                for ocs in &loaded_cloth.sets {
+                                    if let Some(piece) = build_live_cloth_piece(
+                                        &l.model,
+                                        &ocs.garment,
+                                        &ocs.set,
+                                        is_outfit,
+                                        rest_col.as_ref(),
+                                    ) {
+                                        built.push(piece);
+                                    }
+                                }
+                                self.anim_phys.cloth_bounds = bounds_arc;
+                                if built.is_empty() {
+                                    self.anim_phys.cloth_status =
+                                        "No paired Verlet cloth on this model (or table of contents unavailable).".into();
+                                } else {
+                                    self.anim_phys.cloth_status.clear();
+                                }
+                                self.anim_phys.cloth_sims = built;
+                                self.anim_phys.reset_requested = true;
+                            }
+                            Err(e) => {
+                                self.anim_phys.cloth_status = format!("Cloth physics unavailable: {e}");
+                            }
+                        }
+                    } else if !self.anim_phys.cloth_load_started && !self.game.is_empty() {
+                        self.anim_phys.cloth_load_started = true;
+                        let part_names: Vec<String> = if l.is_outfit() {
+                            let mut names: Vec<String> = l
+                                .parts
+                                .iter()
+                                .filter(|p| l.selected.contains(&p.off))
+                                .map(|p| p.name.clone())
+                                .collect();
+                            if names.is_empty() {
+                                names = l
+                                    .model
+                                    .meshes
+                                    .iter()
+                                    .map(|m| m.name.clone())
+                                    .filter(|n| !n.is_empty())
+                                    .collect();
+                            }
+                            names
+                        } else {
+                            loaded_drawable_name(&l.source, &l.info).into_iter().collect()
+                        };
+                        if part_names.is_empty() {
+                            self.anim_phys.cloth_status = "No garment parts found for cloth physics.".into();
+                        } else {
+                            self.anim_phys.cloth_loading = true;
+                            self.anim_phys.cloth_status.clear();
+                            let ws = Workspace::new(&self.game, &self.work);
+                            let idx = self.indexes.clone();
+                            let glb_joints: Vec<(String, [f32; 16])> =
+                                l.model.joints.iter().map(|j| (j.name.clone(), j.ibm)).collect();
+                            let slot = self.anim_phys.cloth_slot.clone();
+                            let gen = slot.begin();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                let updated = slot.run_catching(gen, mkey, move || {
+                                    let (a, ix) = index_for(&ws, "packs.rpf", &idx)
+                                        .map_err(|e| format!("{e:#}"))?;
+                                    let sets = sixng_core::clothsim::load_outfit_cloth_sets(
+                                        &a,
+                                        &ix.entries,
+                                        &ws.work,
+                                        &part_names,
+                                    )
+                                    .map_err(|e| format!("{e:#}"))?;
+                                    let bounds = if sets.is_empty() {
+                                        sixng_core::hairsim::LiveBoundRig { pieces: Vec::new() }
+                                    } else {
+                                        sixng_core::clothsim::outfit_collider_rig(
+                                            &a,
+                                            &ix.entries,
+                                            &part_names,
+                                            &glb_joints,
+                                        )
+                                    };
+                                    Ok(LoadedClothData { sets, bounds })
+                                });
+                                if updated {
+                                    ctx2.request_repaint();
+                                }
+                            });
+                        }
+                    }
+
+                    if !self.anim_phys.cloth_sims.is_empty() {
+                        let n_joints = l.model.joints.len().max(skin.len()).max(1);
+                        let skin_yup: Vec<Mat4> = if skin.is_empty() {
+                            vec![Mat4::IDENTITY; n_joints]
+                        } else {
+                            let mut v = skin.clone();
+                            if v.len() < n_joints {
+                                v.resize(n_joints, Mat4::IDENTITY);
+                            }
+                            v
+                        };
+                        let skin_rage = sixng_core::hairsim::yup_skins_to_rage(&skin_yup);
+                        let live_col = self
+                            .anim_phys
+                            .cloth_bounds
+                            .as_deref()
+                            .or(l.hair_bounds.as_deref())
+                            .map(|b| b.evaluate(&skin_rage));
+                        let wind_rage = if self.hair.wind_speed > 1e-4 {
+                            let rad = self.hair.wind_yaw_deg.to_radians();
+                            Vec3::new(rad.cos() * self.hair.wind_speed, rad.sin() * self.hair.wind_speed, 0.0)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        let dt = self
+                            .anim_phys
+                            .cloth_last_step
+                            .map_or(1.0 / 60.0, |t| t.elapsed().as_secs_f32())
+                            .clamp(1.0 / 240.0, 1.0 / 30.0);
+                        self.anim_phys.cloth_last_step = Some(std::time::Instant::now());
+                        let force_reset = self.anim_phys.reset_requested || !self.anim_phys.cloth_was_on;
+                        let (any_awake, updated) = self.anim_phys.step_cloth_pieces(
+                            &l.model,
+                            dt,
+                            &skin_yup,
+                            &skin_rage,
+                            wind_rage,
+                            live_col.as_ref(),
+                            force_reset,
+                        );
+                        for (pi, mi_local) in updated {
+                            let bm = &self.anim_phys.cloth_sims[pi].meshes[mi_local];
+                            ren.write_vertices(rs, g, bm.mesh_idx, &bm.out_verts);
+                        }
+                        self.anim_phys.cloth_was_on = true;
+                        if any_awake {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        } else if self.anim_phys.cloth_was_on {
+            if let (Some(l), Some(g)) = (&self.loaded, &self.gpu) {
+                for mi in self.anim_phys.take_dirty_cloth_meshes() {
+                    if let Some(me) = l.model.meshes.get(mi) {
+                        ren.write_vertices(rs, g, mi, &me.verts);
+                    }
+                }
+            } else {
+                let _ = self.anim_phys.take_dirty_cloth_meshes();
+            }
+        }
+        self.anim_phys.reset_requested = false;
         self.update_hair(rs, &ctx);
         let viewer_sky = self.viewer_sky();
         let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
@@ -20826,5 +21538,257 @@ mod vehicle_lamp_tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn anim_physics_defaults_off_and_bar_renders_headlessly() {
+        let mut ap = super::AnimPhysics::default();
+        assert!(!ap.cloth_on, "cloth physics must default to off");
+        assert!(!ap.soft_body_on, "soft-body physics must default to off");
+        assert!(!ap.cloth_was_on);
+        assert!(!ap.sec_was_on);
+        assert_eq!(ap.sec_count, 0);
+
+        let mut hair_on = false;
+        let mut hair_last = None;
+        let mut hair_steps = 0u32;
+        let mut hair_reset = false;
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
+                // Default all-off state
+                super::anim_physics_bar_ui(
+                    ui,
+                    &mut hair_on,
+                    &mut hair_last,
+                    &mut hair_steps,
+                    &mut hair_reset,
+                    true,
+                    true,
+                    &mut ap,
+                );
+                // Active state with loading indicator + SEC_* count
+                hair_on = true;
+                ap.cloth_on = true;
+                ap.cloth_loading = true;
+                ap.sec_count = 3;
+                ap.soft_body_on = true;
+                super::anim_physics_bar_ui(
+                    ui,
+                    &mut hair_on,
+                    &mut hair_last,
+                    &mut hair_steps,
+                    &mut hair_reset,
+                    true,
+                    true,
+                    &mut ap,
+                );
+                // Status note state when no paired Verlet cloth exists
+                ap.cloth_loading = false;
+                ap.cloth_status = "No paired Verlet cloth on this model.".into();
+                super::anim_physics_bar_ui(
+                    ui,
+                    &mut hair_on,
+                    &mut hair_last,
+                    &mut hair_steps,
+                    &mut hair_reset,
+                    true,
+                    true,
+                    &mut ap,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn anim_physics_cloth_and_secondary_restore_cleanly_on_reset_and_toggle_off() {
+        use glam::{Mat4, Vec3};
+
+        // 1. Auto-reset helper: triggers on clip change & large scrub jump, ignores normal loop wrap.
+        let mut last_name = String::new();
+        let mut last_pos = 0.0f32;
+        assert!(super::detect_clip_reset(&mut last_name, &mut last_pos, "walk/move", 0.0, true));
+        assert!(!super::detect_clip_reset(&mut last_name, &mut last_pos, "walk/move", 0.02, true));
+        last_pos = 0.97;
+        assert!(!super::detect_clip_reset(&mut last_name, &mut last_pos, "walk/move", 0.02, true));
+        assert!(super::detect_clip_reset(&mut last_name, &mut last_pos, "walk/move", 0.55, false));
+        assert!(super::detect_clip_reset(&mut last_name, &mut last_pos, "run/move", 0.0, true));
+
+        // 2. Synthetic skeleton with SKEL_Pelvis -> SEC_Hem_L + simple hanging garment quad mesh.
+        let root_w = Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0));
+        let sec_loc = Mat4::from_translation(Vec3::new(0.0, -0.2, 0.0));
+        let sec_w = root_w * sec_loc;
+        let joints = vec![
+            crate::glb::Joint {
+                name: "SKEL_Pelvis".into(),
+                parent: None,
+                local: root_w.to_cols_array(),
+                ibm: root_w.inverse().to_cols_array(),
+            },
+            crate::glb::Joint {
+                name: "SEC_Hem_L".into(),
+                parent: Some(0),
+                local: sec_loc.to_cols_array(),
+                ibm: sec_w.inverse().to_cols_array(),
+            },
+        ];
+
+        // 2x2 hanging quad in glTF Y-up: top y=1.0 (pinned), bottom y=0.6 (free).
+        let base_verts = vec![
+            crate::glb::Vertex { pos: [-0.2, 1.0, 0.0], nrm: [0.0, 0.0, 1.0], joints: [0, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+            crate::glb::Vertex { pos: [0.2, 1.0, 0.0], nrm: [0.0, 0.0, 1.0], joints: [0, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+            crate::glb::Vertex { pos: [-0.2, 0.6, 0.0], nrm: [0.0, 0.0, 1.0], joints: [0, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+            crate::glb::Vertex { pos: [0.2, 0.6, 0.0], nrm: [0.0, 0.0, 1.0], joints: [0, 0, 0, 0], weights: [255, 0, 0, 0], ..Default::default() },
+        ];
+        let model = crate::glb::Model {
+            path: std::path::PathBuf::new(),
+            meshes: vec![crate::glb::Mesh {
+                name: "test_garment_full".into(),
+                verts: base_verts.clone(),
+                indices: vec![0, 2, 1, 1, 2, 3],
+                material: None,
+                skinned: true,
+                has_tangents: false,
+                uv_sets: 1,
+                centre: [0.0, 0.8, 0.0],
+                strand_lod: None,
+                region2: Vec::new(),
+                morphs: Vec::new(),
+            }],
+            materials: Vec::new(),
+            images: Vec::new(),
+            joints,
+            vertices: 4,
+            bbox: [[-0.2, 0.6, -0.05], [0.2, 1.0, 0.05]],
+            triangles: 2,
+            extras: serde_json::Value::Null,
+        };
+        let loaded = super::Loaded {
+            model,
+            lods: Vec::new(),
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "packs.rpf@1234".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf@1234".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: None,
+            standalone_hair: Vec::new(),
+            hair_bounds: None,
+        };
+
+        let mut ap = super::AnimPhysics::default();
+        ap.on_model_loaded(&loaded);
+        assert_eq!(ap.sec_count, 1);
+        assert!(ap.sec_sim.is_some());
+
+        // Build matching phVerletCloth set in RAGE Z-up (x, -z, y) with pinned top & free bottom.
+        let bone_h = sixng_core::meta7a::joaat("SKEL_Pelvis");
+        let skin = sixng_core::cloth::ParticleSkin {
+            bones: [bone_h, 0, 0, 0, 0, 0, 0, 0],
+            weights: [255, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let set = sixng_core::cloth::Set {
+            particles: vec![
+                [-0.2, 0.0, 1.0, 0.0],
+                [0.2, 0.0, 1.0, 0.0],
+                [-0.2, 0.0, 0.6, 1.0],
+                [0.2, 0.0, 0.6, 1.0],
+            ],
+            edges: vec![
+                sixng_core::cloth::Edge { a: 0, b: 1, rest: 0.4, k: 1.0, flags: 0 },
+                sixng_core::cloth::Edge { a: 2, b: 3, rest: 0.4, k: 1.0, flags: 0 },
+                sixng_core::cloth::Edge { a: 0, b: 2, rest: 0.4, k: 1.0, flags: 0 },
+                sixng_core::cloth::Edge { a: 1, b: 3, rest: 0.4, k: 1.0, flags: 0 },
+                sixng_core::cloth::Edge { a: 0, b: 3, rest: (0.4f32 * 0.4 * 2.0).sqrt(), k: 1.0, flags: 0 },
+            ],
+            guid: 0,
+            total_mass_kg: 0.4,
+            n_stretch: 4,
+            n_shear: 1,
+            n_bend: 0,
+            quads: vec![[0, 1, 3, 2]],
+            frame_quats: vec![[0.0, 0.0, 0.0, 1.0]; 4],
+            voronoi_areas: vec![0.04; 4],
+            garment_bindings: vec![skin; 4],
+            body_bindings: vec![skin; 4],
+            channels: vec![sixng_core::cloth::VertexChannel {
+                hash: sixng_core::cloth::CHANNEL_DEFAULT,
+                name: Some("default".into()),
+                values: vec![0, 0, 255, 255],
+            }],
+            selections: Vec::new(),
+        };
+
+        let piece = super::build_live_cloth_piece(&loaded.model, "test_garment_full", &set, false, None)
+            .expect("cloth piece should bind active hem vertices");
+        ap.cloth_sims.push(piece);
+        ap.cloth_on = true;
+
+        // Step cloth under wind so bottom hem visibly moves while top stays pinned.
+        let id_skin = vec![Mat4::IDENTITY; 2];
+        let mut last_updated = Vec::new();
+        for i in 0..20 {
+            let (_, upd) = ap.step_cloth_pieces(
+                &loaded.model,
+                1.0 / 60.0,
+                &id_skin,
+                &id_skin,
+                Vec3::new(0.0, 8.0, 0.0),
+                None,
+                i == 0,
+            );
+            last_updated = upd;
+        }
+        assert!(!last_updated.is_empty());
+        let deformed = &ap.cloth_sims[0].meshes[0].out_verts;
+        let top_disp = Vec3::from_array(deformed[0].pos).distance(Vec3::from_array(base_verts[0].pos));
+        let hem_disp = Vec3::from_array(deformed[2].pos).distance(Vec3::from_array(base_verts[2].pos));
+        assert!(top_disp < 1e-4, "pinned top vertex moved: {top_disp}");
+        assert!(hem_disp > 1e-3, "free hem should deform under wind: {hem_disp}");
+
+        // Toggling cloth off marks modified mesh for verbatim GPU restore.
+        ap.cloth_on = false;
+        let dirty = ap.take_dirty_cloth_meshes();
+        assert_eq!(dirty, vec![0]);
+        assert!(!ap.cloth_was_on);
+
+        // Step SEC_* secondary bone under lateral acceleration, then verify toggle-off restores exact matrices.
+        ap.soft_body_on = true;
+        ap.reset_requested = false;
+        let mut g_cur = vec![root_w, sec_w];
+        let mut s_cur = vec![Mat4::IDENTITY; 2];
+        let mut max_sec_angle = 0.0f32;
+        for step in 0..15 {
+            let x = (step as f32 * 0.25).sin() * 0.15;
+            let rw = Mat4::from_translation(Vec3::new(x, 1.0, 0.0));
+            let sw = rw * sec_loc;
+            g_cur = vec![rw, sw];
+            s_cur = vec![rw * root_w.inverse(), sw * sec_w.inverse()];
+            let _ = ap.step_secondary_bones(Some(1.0 / 60.0), &mut g_cur, &mut s_cur);
+            if let Some(sim) = &ap.sec_sim {
+                for &(_, deg) in &sim.current_angles_deg() {
+                    max_sec_angle = max_sec_angle.max(deg);
+                    assert!(deg <= sixng_core::clothsim::MAX_SECONDARY_ANGLE_DEG + 1e-3);
+                }
+            }
+        }
+        assert!(max_sec_angle > 0.1, "SEC_* spring should deflect under acceleration");
+
+        // Toggle off: leaves animated globals/skin completely untouched and resets solver to 0 deg.
+        ap.soft_body_on = false;
+        let expected_g = vec![root_w, sec_w];
+        let expected_s = vec![Mat4::IDENTITY; 2];
+        let mut check_g = expected_g.clone();
+        let mut check_s = expected_s.clone();
+        assert!(!ap.step_secondary_bones(Some(1.0 / 60.0), &mut check_g, &mut check_s));
+        assert_eq!(check_g, expected_g);
+        assert_eq!(check_s, expected_s);
+        assert!(ap.sec_sim.as_ref().unwrap().current_angles_deg().iter().all(|&(_, d)| d == 0.0));
     }
 }
