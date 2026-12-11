@@ -64,6 +64,7 @@ pub mod gltf;
 pub mod obj;
 pub mod groom;
 pub mod cloth;
+pub mod clothsim;
 pub mod text;
 pub mod gamenames;
 pub mod gameshapes;
