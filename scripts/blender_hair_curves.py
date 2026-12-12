@@ -1,7 +1,7 @@
 """Make Blender hair curves of strand GLBs written by `sixng outfit --hair`
 (or `sixng grooms --full`, one file per groom).
 
-    blender --python scripts/blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--armature <name>] [--save <file.blend>] [--no-surface-deform]
+    blender --python scripts/blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] [--model <model.glb>] [--armature <name>] [--save <file.blend>] [--no-surface-deform] [--physics]
 
 In Blender's Scripting tab (`ARGS = []`), click an already-imported character
 armature or any of its meshes and press Run Script:
@@ -12,6 +12,12 @@ armature or any of its meshes and press Run Script:
   (e.g. after running `blender_simplify_armature.py`).
 - **Case C:** Registers the `SixNG -> Hair Curves` 3D View sidebar panel and
   opens Blender's native file picker to import and attach a `.hair.glb` file.
+
+Pass `--physics` (or enable **Enable Hair Physics (Cloth Guides)** in the
+`SixNG -> Hair Curves` sidebar panel) to wire opt-in Cloth simulation on each
+long hair piece's guide strands (`<piece>_sim_guides`), enable Collision on the
+character's head/body meshes, and deform the dense Hair Curves from the
+simulated guides via Geometry Nodes.
 
 Each strand piece of the GLB becomes one hair curves object with these
 attributes:
@@ -50,9 +56,10 @@ try:
     from mathutils import Matrix, Quaternion, Vector
     from mathutils.bvhtree import BVHTree
     from mathutils.geometry import barycentric_transform, intersect_point_tri_2d
+    from mathutils.kdtree import KDTree
 except ImportError:  # allow pure-Python unit tests outside Blender
     bpy = None
-    Matrix = Quaternion = Vector = BVHTree = None
+    Matrix = Quaternion = Vector = BVHTree = KDTree = None
     barycentric_transform = intersect_point_tri_2d = None
 
 # when run from the Scripting tab: ["<hair.glb>", "--model", "<model.glb>"]
@@ -302,6 +309,7 @@ def parse_args(argv):
         "save": None,
         "armature": None,
         "surface_deform": True,
+        "physics": False,
         "hair": [],
     }
     it = iter(argv)
@@ -323,6 +331,8 @@ def parse_args(argv):
                 raise SystemExit("--armature requires an object name")
         elif a == "--no-surface-deform":
             opts["surface_deform"] = False
+        elif a == "--physics":
+            opts["physics"] = True
         elif a in ("-h", "--help"):
             print(__doc__)
             raise SystemExit(0)
@@ -464,6 +474,168 @@ def _ensure_hair_collections():
     if guides.name not in bpy.context.scene.collection.children:
         bpy.context.scene.collection.children.link(guides)
     return coll, guides
+
+
+def _ensure_sim_collection():
+    sim = bpy.data.collections.get("hair sim") or bpy.data.collections.new("hair sim")
+    if sim.name not in bpy.context.scene.collection.children:
+        bpy.context.scene.collection.children.link(sim)
+    return sim
+
+
+def compute_pin_weights(k):
+    """Per-CV Cloth `Pin` vertex-group weights for a guide strand with `k` points:
+    `1.0` at the scalp root (CV 0), fading smoothly over the first 1-2 segments
+    so roots stay locked without hard kinks, and `0.0` along the free tail."""
+    k = max(0, int(k))
+    if k == 0:
+        return []
+    out = [0.0] * k
+    out[0] = 1.0
+    if k >= 6:
+        out[1] = 0.75
+    elif k >= 2:
+        out[1] = 0.5
+    if k >= 8:
+        out[2] = 0.25
+    return out
+
+
+def is_physics_eligible_piece(ex, k_dense, has_guides):
+    """True when a dense hair piece should receive Cloth Guide physics:
+    must not be a guide itself, must have a paired `_guides` curves object,
+    must have at least 4 CVs per strand (skipping short 2-3 CV fuzz), and
+    must not be facial hair (`brows`, `lashes`, `beard`)."""
+    if not has_guides or ex.get("guides") or int(k_dense) < 4:
+        return False
+    slot = (ex.get("slot") or "").lower()
+    if slot in _FACIAL_HAIR_SLOTS:
+        return False
+    return True
+
+
+def pair_dense_with_guides(items):
+    """Pair dense hair pieces with their guide curves objects.
+    `items` is an iterable of `(name, ex)` pairs. Returns `{dense_name: guide_name}`
+    matching `<name>_guides` first, then `(slot, groom)` fallback."""
+    guide_names = set()
+    guides_by_key = {}
+    dense = []
+    for name, ex in items:
+        if ex.get("guides") or name.endswith("_guides"):
+            guide_names.add(name)
+            key = ((ex.get("slot") or "").lower(), str(ex.get("groom") or ""))
+            if key[1] and key not in guides_by_key:
+                guides_by_key[key] = name
+        else:
+            dense.append((name, ex))
+    pairs = {}
+    for name, ex in dense:
+        exact = f"{name}_guides"
+        if exact in guide_names:
+            pairs[name] = exact
+            continue
+        key = ((ex.get("slot") or "").lower(), str(ex.get("groom") or ""))
+        if key[1] and key in guides_by_key:
+            pairs[name] = guides_by_key[key]
+    return pairs
+
+
+def compute_guide_bindings(dense_roots, dense_clumps, guide_roots, k_dense, k_guide):
+    """Precompute per-point guide vertex indices (`g0, g1, g2`) and per-curve
+    blend weights `(w0, w1, w2)` mapping dense strands onto a guide mesh laid
+    out as `guide_idx * k_guide + cv_idx`.
+
+    - Single-guide clump pieces (e.g. dreadlocks where `clump` in `1..=G` maps
+      directly to guide `clump - 1` within 6 cm of the strand root) lock every
+      strand in the clump to its single guide `(g, g, g)` with weight `(1, 0, 0)`
+      so locks swing cohesively without splitting.
+    - All other hair uses smooth top-3 nearest-guide inverse-distance-squared
+      weights normalized to sum to `1.0`."""
+    n_dense = len(dense_roots)
+    n_guide = len(guide_roots)
+    if n_dense == 0 or n_guide == 0 or k_dense < 1 or k_guide < 1:
+        return [], [], [], []
+
+    # Check whether `dense_clumps` is a direct 1-based guide index (mode-16 locks).
+    use_clump_lock = False
+    if dense_clumps and len(dense_clumps) == n_dense:
+        valid_dists = []
+        nonzero = 0
+        all_in_range = True
+        for i in range(n_dense):
+            c = int(dense_clumps[i])
+            if c <= 0:
+                continue
+            if c > n_guide:
+                all_in_range = False
+                break
+            nonzero += 1
+            rx, ry, rz = dense_roots[i]
+            gx, gy, gz = guide_roots[c - 1]
+            d = math.sqrt((rx - gx) ** 2 + (ry - gy) ** 2 + (rz - gz) ** 2)
+            valid_dists.append(d)
+        if all_in_range and nonzero * 2 >= n_dense and valid_dists:
+            valid_dists.sort()
+            if valid_dists[len(valid_dists) // 2] < 0.06:
+                use_clump_lock = True
+
+    kd = None
+    if not use_clump_lock and KDTree is not None and n_guide > 3:
+        kd = KDTree(n_guide)
+        for gi, gr in enumerate(guide_roots):
+            kd.insert(gr, gi)
+        kd.balance()
+
+    cv_map = [
+        int(round(j * (k_guide - 1) / max(1, k_dense - 1))) if k_dense > 1 else 0
+        for j in range(k_dense)
+    ]
+
+    g0_verts = [0] * (n_dense * k_dense)
+    g1_verts = [0] * (n_dense * k_dense)
+    g2_verts = [0] * (n_dense * k_dense)
+    weights = [0.0] * (n_dense * 3)
+    k_pick = min(3, n_guide)
+
+    for s in range(n_dense):
+        c = int(dense_clumps[s]) if (use_clump_lock and dense_clumps) else 0
+        if use_clump_lock and 1 <= c <= n_guide:
+            gi0 = gi1 = gi2 = c - 1
+            w0, w1, w2 = 1.0, 0.0, 0.0
+        else:
+            r = dense_roots[s]
+            if kd is not None:
+                found = kd.find_n(r, k_pick)
+                picks = [(idx, dist) for _, idx, dist in found]
+            else:
+                rx, ry, rz = r
+                dists = [
+                    (math.sqrt((rx - gx) ** 2 + (ry - gy) ** 2 + (rz - gz) ** 2), gi)
+                    for gi, (gx, gy, gz) in enumerate(guide_roots)
+                ]
+                dists.sort()
+                picks = [(gi, d) for d, gi in dists[:k_pick]]
+            raw = [1.0 / (d * d + 1e-6) for _, d in picks]
+            tot = sum(raw)
+            norm = [v / tot for v in raw]
+            while len(picks) < 3:
+                picks.append((picks[-1][0], 0.0))
+                norm.append(0.0)
+            gi0, gi1, gi2 = picks[0][0], picks[1][0], picks[2][0]
+            w0, w1, w2 = norm[0], norm[1], norm[2]
+
+        weights[3 * s] = w0
+        weights[3 * s + 1] = w1
+        weights[3 * s + 2] = w2
+        b0, b1, b2 = gi0 * k_guide, gi1 * k_guide, gi2 * k_guide
+        base = s * k_dense
+        for j, jg in enumerate(cv_map):
+            g0_verts[base + j] = b0 + jg
+            g1_verts[base + j] = b1 + jg
+            g2_verts[base + j] = b2 + jg
+
+    return g0_verts, g1_verts, g2_verts, weights
 
 
 _NON_SKIN_TOKENS = (
@@ -985,7 +1157,260 @@ def attach(made, surface_deform=True, arm=None):
                 mod.node_group = deform_ng
 
 
-def import_and_attach_hair_files(hair_paths, *, surface_deform=True, arm=None):
+def _follow_sim_guides_node_group(sim_ob):
+    """Geometry Nodes group that transfers per-CV `(pos - rest_pos)` deltas
+    from Cloth-simulated guide polyline mesh `sim_ob` onto dense Hair Curves
+    using precomputed `sim_g0`/`sim_g1`/`sim_g2` indices and `sim_w` weights."""
+    name = f"SixNG Follow Sim Guides ({sim_ob.name})"
+    ng = bpy.data.node_groups.get(name)
+    if ng is not None:
+        bpy.data.node_groups.remove(ng)
+    ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+
+    gin = ng.nodes.new("NodeGroupInput")
+    gout = ng.nodes.new("NodeGroupOutput")
+    obj_info = ng.nodes.new("GeometryNodeObjectInfo")
+    obj_info.transform_space = "ORIGINAL"
+    obj_info.inputs["Object"].default_value = sim_ob
+
+    pos_node = ng.nodes.new("GeometryNodeInputPosition")
+    rest_attr = ng.nodes.new("GeometryNodeInputNamedAttribute")
+    rest_attr.data_type = "FLOAT_VECTOR"
+    rest_attr.inputs["Name"].default_value = "rest_pos"
+
+    delta_sub = ng.nodes.new("ShaderNodeVectorMath")
+    delta_sub.operation = "SUBTRACT"
+    ng.links.new(pos_node.outputs["Position"], delta_sub.inputs[0])
+    ng.links.new(rest_attr.outputs[0], delta_sub.inputs[1])
+
+    w_attr = ng.nodes.new("GeometryNodeInputNamedAttribute")
+    w_attr.data_type = "FLOAT_VECTOR"
+    w_attr.inputs["Name"].default_value = "sim_w"
+    sep = ng.nodes.new("ShaderNodeSeparateXYZ")
+    ng.links.new(w_attr.outputs[0], sep.inputs["Vector"])
+
+    scaled = []
+    for idx_name, comp_name in (("sim_g0", "X"), ("sim_g1", "Y"), ("sim_g2", "Z")):
+        idx_attr = ng.nodes.new("GeometryNodeInputNamedAttribute")
+        idx_attr.data_type = "INT"
+        idx_attr.inputs["Name"].default_value = idx_name
+
+        samp = ng.nodes.new("GeometryNodeSampleIndex")
+        samp.data_type = "FLOAT_VECTOR"
+        samp.domain = "POINT"
+        ng.links.new(obj_info.outputs["Geometry"], samp.inputs["Geometry"])
+        ng.links.new(delta_sub.outputs["Vector"], samp.inputs["Value"])
+        ng.links.new(idx_attr.outputs[0], samp.inputs["Index"])
+
+        mul = ng.nodes.new("ShaderNodeVectorMath")
+        mul.operation = "SCALE"
+        ng.links.new(samp.outputs["Value"], mul.inputs[0])
+        ng.links.new(sep.outputs[comp_name], mul.inputs["Scale"])
+        scaled.append(mul)
+
+    add01 = ng.nodes.new("ShaderNodeVectorMath")
+    add01.operation = "ADD"
+    ng.links.new(scaled[0].outputs["Vector"], add01.inputs[0])
+    ng.links.new(scaled[1].outputs["Vector"], add01.inputs[1])
+
+    add012 = ng.nodes.new("ShaderNodeVectorMath")
+    add012.operation = "ADD"
+    ng.links.new(add01.outputs["Vector"], add012.inputs[0])
+    ng.links.new(scaled[2].outputs["Vector"], add012.inputs[1])
+
+    set_pos = ng.nodes.new("GeometryNodeSetPosition")
+    ng.links.new(gin.outputs["Geometry"], set_pos.inputs["Geometry"])
+    ng.links.new(add012.outputs["Vector"], set_pos.inputs["Offset"])
+    ng.links.new(set_pos.outputs["Geometry"], gout.inputs["Geometry"])
+    return ng
+
+
+def _ensure_collision_on_character(arm):
+    """Enable Blender Collision physics on the character's head/body meshes so
+    Cloth-simulated hair guides collide against the head, neck, and torso."""
+    added = []
+    for ob in _skin_mesh_candidates(arm):
+        if any(m.type == "COLLISION" for m in ob.modifiers):
+            continue
+        mod = ob.modifiers.new("Collision", "COLLISION")
+        col = getattr(ob, "collision", None) or getattr(mod, "settings", None)
+        if col is not None:
+            if hasattr(col, "thickness_outer"):
+                col.thickness_outer = 0.008
+            if hasattr(col, "thickness_inner"):
+                col.thickness_inner = 0.005
+            if hasattr(col, "cloth_friction"):
+                col.cloth_friction = 15.0
+        added.append(ob)
+    return added
+
+
+def _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll):
+    """Create or rebuild `<dense_ob.name>_sim_guides`, a pinned polyline MESH
+    with Cloth physics sharing `dense_ob`'s parent bone/object space."""
+    gcv = guide_ob.data
+    n_guide = len(gcv.curves)
+    if n_guide == 0:
+        return None, [], 0
+    k_guide = gcv.curves[0].points_length
+    if k_guide < 2 or any(c.points_length != k_guide for c in gcv.curves):
+        return None, [], 0
+
+    gpos_attr = gcv.attributes["position"].data
+    n_verts = n_guide * k_guide
+    flat = [0.0] * (n_verts * 3)
+    gpos_attr.foreach_get("vector", flat)
+
+    # Convert guide points into `dense_ob`'s local space if their transforms differ.
+    xf = dense_ob.matrix_world.inverted() @ guide_ob.matrix_world
+    is_ident = all(abs(xf[r][c] - (1.0 if r == c else 0.0)) < 1e-5 for r in range(4) for c in range(4))
+    verts = []
+    guide_roots = []
+    for g in range(n_guide):
+        for j in range(k_guide):
+            idx = (g * k_guide + j) * 3
+            v = Vector((flat[idx], flat[idx + 1], flat[idx + 2]))
+            if not is_ident:
+                v = xf @ v
+            t = (v.x, v.y, v.z)
+            verts.append(t)
+            if j == 0:
+                guide_roots.append(t)
+
+    edges = [
+        (g * k_guide + j, g * k_guide + j + 1)
+        for g in range(n_guide)
+        for j in range(k_guide - 1)
+    ]
+
+    sim_name = f"{dense_ob.name}_sim_guides"
+    old = bpy.data.objects.get(sim_name)
+    if old is not None:
+        old_data = old.data
+        bpy.data.objects.remove(old, do_unlink=True)
+        if old_data is not None and old_data.users == 0:
+            bpy.data.meshes.remove(old_data)
+
+    me = bpy.data.meshes.new(sim_name)
+    me.from_pydata(verts, edges, [])
+    me.update()
+
+    rest_attr = me.attributes.new("rest_pos", "FLOAT_VECTOR", "POINT")
+    rest_attr.data.foreach_set("vector", [c for v in verts for c in v])
+
+    sim_ob = bpy.data.objects.new(sim_name, me)
+    sim_coll.objects.link(sim_ob)
+    sim_ob.parent = dense_ob.parent
+    sim_ob.parent_type = dense_ob.parent_type
+    if dense_ob.parent_type == "BONE":
+        sim_ob.parent_bone = dense_ob.parent_bone
+    sim_ob.matrix_parent_inverse = dense_ob.matrix_parent_inverse.copy()
+    sim_ob.matrix_basis = dense_ob.matrix_basis.copy()
+
+    pin_vg = sim_ob.vertex_groups.new(name="Pin")
+    pin_w = compute_pin_weights(k_guide)
+    for g in range(n_guide):
+        base = g * k_guide
+        for j, w in enumerate(pin_w):
+            if w > 0.0:
+                pin_vg.add([base + j], w, "REPLACE")
+
+    cloth_mod = sim_ob.modifiers.new("Cloth", "CLOTH")
+    cs = cloth_mod.settings
+    cs.vertex_group_mass = "Pin"
+    cs.mass = 0.08
+    cs.tension_stiffness = 15.0
+    cs.compression_stiffness = 15.0
+    cs.bending_stiffness = 2.0
+    cs.air_damping = 1.5
+    cs.quality = 5
+    cloth_mod.collision_settings.use_collision = True
+    cloth_mod.collision_settings.distance_min = 0.008
+
+    # Keep `hide_viewport = False` so Blender's depsgraph always steps Cloth
+    # during animation playback, while hiding the wireframe guide mesh from
+    # renders and normal viewport display (`hide_set(True)`).
+    sim_ob.hide_render = True
+    sim_ob.display_type = "WIRE"
+    try:
+        sim_ob.hide_set(True)
+    except Exception:
+        pass
+    return sim_ob, guide_roots, k_guide
+
+
+def setup_hair_physics(made, arm=None):
+    """Wire opt-in Cloth Guide physics for eligible dense hair pieces in `made`.
+    Creates pinned Cloth guide polyline meshes in the `hair sim` collection,
+    enables Collision on character head/body meshes, and adds a Geometry Nodes
+    `Follow Sim Guides` modifier on each eligible Hair Curves object."""
+    if not made:
+        return []
+    ob_by_name = {ob.name: (ob, ex) for ob, ex in made}
+    # Also allow pairing against guide curves already in the scene (e.g. Case B re-bind
+    # when only dense Hair Curves were selected).
+    for o in bpy.data.objects:
+        if o.type == "CURVES" and o.name not in ob_by_name and (o.name.endswith("_guides") or o.get("guides")):
+            props = {k: o[k] for k in o.keys() if not k.startswith("_")}
+            ob_by_name[o.name] = (o, extract_extras_from_custom_props(props))
+
+    pairs = pair_dense_with_guides([(name, ex) for name, (_, ex) in ob_by_name.items()])
+    if not pairs:
+        return []
+
+    sim_coll = _ensure_sim_collection()
+    wired = []
+
+    for dense_ob, ex in made:
+        guide_name = pairs.get(dense_ob.name)
+        if not guide_name or guide_name not in ob_by_name:
+            continue
+        dcv = dense_ob.data
+        n_dense = len(dcv.curves)
+        if n_dense == 0:
+            continue
+        k_dense = dcv.curves[0].points_length
+        if not is_physics_eligible_piece(ex, k_dense, True):
+            continue
+        if any(c.points_length != k_dense for c in dcv.curves):
+            continue
+
+        guide_ob, _ = ob_by_name[guide_name]
+        sim_ob, guide_roots, k_guide = _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll)
+        if sim_ob is None:
+            continue
+
+        dpos = [0.0] * (n_dense * k_dense * 3)
+        dcv.attributes["position"].data.foreach_get("vector", dpos)
+        dense_roots = [
+            (dpos[s * k_dense * 3], dpos[s * k_dense * 3 + 1], dpos[s * k_dense * 3 + 2])
+            for s in range(n_dense)
+        ]
+        dense_clumps = None
+        if "clump" in dcv.attributes and len(dcv.attributes["clump"].data) == n_dense:
+            dense_clumps = [0] * n_dense
+            dcv.attributes["clump"].data.foreach_get("value", dense_clumps)
+
+        g0, g1, g2, weights = compute_guide_bindings(dense_roots, dense_clumps, guide_roots, k_dense, k_guide)
+        add_attr(dcv, "sim_g0", "INT", "POINT", g0)
+        add_attr(dcv, "sim_g1", "INT", "POINT", g1)
+        add_attr(dcv, "sim_g2", "INT", "POINT", g2)
+        w_at = dcv.attributes.get("sim_w") or dcv.attributes.new("sim_w", "FLOAT_VECTOR", "CURVE")
+        w_at.data.foreach_set("vector", weights)
+
+        mod = dense_ob.modifiers.get("Follow Sim Guides") or dense_ob.modifiers.new("Follow Sim Guides", "NODES")
+        mod.node_group = _follow_sim_guides_node_group(sim_ob)
+        wired.append((dense_ob, sim_ob))
+
+    if wired:
+        _ensure_collision_on_character(arm)
+        bpy.context.view_layer.update()
+    return wired
+
+
+def import_and_attach_hair_files(hair_paths, *, surface_deform=True, physics=False, arm=None):
     """Build hair curves from `.hair.glb` files and attach to `arm` (or active/selected character)."""
     if arm is None:
         arm = resolve_target_armature()
@@ -996,12 +1421,14 @@ def import_and_attach_hair_files(hair_paths, *, surface_deform=True, arm=None):
         if ob.name not in target.objects:
             target.objects.link(ob)
     attach(made, surface_deform=surface_deform, arm=arm)
+    if physics:
+        setup_hair_physics(made, arm=arm)
     for ob, ex in made:
         ob.hide_render = ob.hide_viewport = bool(ex.get("guides"))
     return made
 
 
-def process_in_scene_hair(*, surface_deform=True, arm=None):
+def process_in_scene_hair(*, surface_deform=True, physics=False, arm=None):
     """Case A (convert imported `.hair.glb` line-strip meshes) or Case B (re-bind existing `CURVES`)."""
     if arm is None:
         arm = resolve_target_armature()
@@ -1020,6 +1447,8 @@ def process_in_scene_hair(*, surface_deform=True, arm=None):
             made.append((ob, ex))
         if made:
             attach(made, surface_deform=surface_deform, arm=arm)
+            if physics:
+                setup_hair_physics(made, arm=arm)
             for ob, ex in made:
                 ob.hide_render = ob.hide_viewport = bool(ex.get("guides"))
         return "convert_meshes", made
@@ -1032,6 +1461,8 @@ def process_in_scene_hair(*, surface_deform=True, arm=None):
             ex = extract_extras_from_custom_props(props)
             made.append((ob, ex))
         attach(made, surface_deform=surface_deform, arm=arm)
+        if physics:
+            setup_hair_physics(made, arm=arm)
         return "rebind_curves", made
 
     return "none", []
@@ -1047,6 +1478,7 @@ def main(argv):
         made = import_and_attach_hair_files(
             opts["hair"],
             surface_deform=opts["surface_deform"],
+            physics=opts["physics"],
             arm=arm,
         )
     else:
@@ -1054,7 +1486,11 @@ def main(argv):
         curves = _find_scene_hair_curves(arm)
         action = select_in_scene_hair_mode(raw_meshes, curves, interactive=not bpy.app.background)
         if action in ("convert_meshes", "rebind_curves"):
-            action, made = process_in_scene_hair(surface_deform=opts["surface_deform"], arm=arm)
+            action, made = process_in_scene_hair(
+                surface_deform=opts["surface_deform"],
+                physics=opts["physics"],
+                arm=arm,
+            )
             print(f"hair curves ({action}): {len(made)} objects")
         elif action == "pick_file":
             bpy.ops.sixng.import_hair_curves("INVOKE_DEFAULT")
@@ -1062,7 +1498,7 @@ def main(argv):
         else:
             raise SystemExit(
                 "usage: blender --python blender_hair_curves.py -- <hair.glb> [<hair.glb> ...] "
-                "[--model <model.glb>] [--armature <name>] [--save <file.blend>] [--no-surface-deform]"
+                "[--model <model.glb>] [--armature <name>] [--save <file.blend>] [--no-surface-deform] [--physics]"
             )
 
     strands = sum(len(ob.data.curves) for ob, ex in made if not ex.get("guides"))
@@ -1085,6 +1521,14 @@ def _define_ui_classes():
             default=True,
             description="Bind facial hair, garment fur, and body hair to the mesh surface for shape keys and posing",
         )
+        enable_physics: BoolProperty(
+            name="Enable Hair Physics (Cloth Guides)",
+            default=False,
+            description=(
+                "Convert long hair guides into pinned Cloth simulation meshes, enable Collision on the character, "
+                "and deform dense Hair Curves from the simulated guides via Geometry Nodes"
+            ),
+        )
 
     class SIXNG_OT_import_hair_curves(Operator, ImportHelper):
         bl_idname = "sixng.import_hair_curves"
@@ -1100,6 +1544,7 @@ def _define_ui_classes():
                 made = import_and_attach_hair_files(
                     [self.filepath],
                     surface_deform=p.surface_deform,
+                    physics=p.enable_physics,
                 )
             except Exception as exc:
                 self.report({"ERROR"}, str(exc))
@@ -1117,7 +1562,10 @@ def _define_ui_classes():
         def execute(self, context):
             p = context.scene.sixng_hair_settings
             try:
-                action, made = process_in_scene_hair(surface_deform=p.surface_deform)
+                action, made = process_in_scene_hair(
+                    surface_deform=p.surface_deform,
+                    physics=p.enable_physics,
+                )
             except Exception as exc:
                 self.report({"ERROR"}, str(exc))
                 return {"CANCELLED"}
@@ -1138,6 +1586,7 @@ def _define_ui_classes():
             layout = self.layout
             p = context.scene.sixng_hair_settings
             layout.prop(p, "surface_deform")
+            layout.prop(p, "enable_physics")
             layout.separator()
             layout.operator("sixng.import_hair_curves", icon="IMPORT")
             layout.operator("sixng.attach_scene_hair", icon="CURVES")
