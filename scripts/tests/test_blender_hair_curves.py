@@ -158,18 +158,72 @@ class TestBlenderHairCurvesHelpers(unittest.TestCase):
         self.assertIsNone(empty["model"])
         self.assertIsNone(empty["armature"])
         self.assertTrue(empty["surface_deform"])
+        self.assertFalse(empty["physics"])
 
         full = bhc.parse_args(
-            ["a.hair.glb", "b.hair.glb", "--model", "char.glb", "--armature", "Arm_A", "--no-surface-deform", "--save", "out.blend"]
+            ["a.hair.glb", "b.hair.glb", "--model", "char.glb", "--armature", "Arm_A", "--no-surface-deform", "--physics", "--save", "out.blend"]
         )
         self.assertEqual(full["hair"], ["a.hair.glb", "b.hair.glb"])
         self.assertEqual(full["model"], "char.glb")
         self.assertEqual(full["armature"], "Arm_A")
         self.assertFalse(full["surface_deform"])
+        self.assertTrue(full["physics"])
         self.assertEqual(full["save"], "out.blend")
 
         with self.assertRaises(SystemExit):
             bhc.parse_args(["--unknown-flag"])
+
+    def test_physics_helpers_pin_weights_eligibility_and_guide_pairing(self):
+        self.assertEqual(bhc.compute_pin_weights(0), [])
+        self.assertEqual(bhc.compute_pin_weights(4), [1.0, 0.5, 0.0, 0.0])
+        self.assertEqual(bhc.compute_pin_weights(6), [1.0, 0.75, 0.0, 0.0, 0.0, 0.0])
+        w30 = bhc.compute_pin_weights(30)
+        self.assertEqual(len(w30), 30)
+        self.assertEqual(w30[:4], [1.0, 0.75, 0.25, 0.0])
+        self.assertTrue(all(w == 0.0 for w in w30[3:]))
+
+        self.assertTrue(bhc.is_physics_eligible_piece({"slot": "hair"}, 30, True))
+        self.assertFalse(bhc.is_physics_eligible_piece({"slot": "hair"}, 30, False))
+        self.assertFalse(bhc.is_physics_eligible_piece({"slot": "hair", "guides": True}, 30, True))
+        self.assertFalse(bhc.is_physics_eligible_piece({"slot": "hair"}, 3, True))
+        for slot in ("brows", "lashes", "beard"):
+            self.assertFalse(bhc.is_physics_eligible_piece({"slot": slot}, 8, True))
+
+        pairs = bhc.pair_dense_with_guides(
+            [
+                ("hair_0", {"slot": "hair", "groom": "aaa"}),
+                ("hair_0_guides", {"slot": "hair", "groom": "aaa", "guides": True}),
+                ("hair_alt", {"slot": "hair", "groom": "bbb"}),
+                ("custom_guides", {"slot": "hair", "groom": "bbb", "guides": True}),
+                ("brows_0", {"slot": "brows", "groom": "ccc"}),
+            ]
+        )
+        self.assertEqual(pairs["hair_0"], "hair_0_guides")
+        self.assertEqual(pairs["hair_alt"], "custom_guides")
+        self.assertNotIn("brows_0", pairs)
+
+    def test_compute_guide_bindings_single_guide_clump_lock_and_smooth_idw(self):
+        guide_roots = [(0.0, 0.0, 1.0), (0.10, 0.0, 1.0), (0.0, 0.10, 1.0), (0.10, 0.10, 1.0)]
+        # Mode-16 single-guide lock (e.g. dreadlocks): clump in 1..=4 locks each strand to its guide
+        dense_roots = [(0.005, 0.0, 1.0), (0.095, 0.002, 1.0), (0.001, 0.098, 1.0)]
+        clumps = [1, 2, 3]
+        g0, g1, g2, w = bhc.compute_guide_bindings(dense_roots, clumps, guide_roots, 5, 5)
+        self.assertEqual(len(g0), 15)
+        self.assertEqual(g0[0:5], [0, 1, 2, 3, 4])
+        self.assertEqual(g0[5:10], [5, 6, 7, 8, 9])
+        self.assertEqual(g0[10:15], [10, 11, 12, 13, 14])
+        self.assertEqual(w, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+
+        # Scattered hair (clump=0): top-3 nearest guides with normalized IDW weights + CV remapping (k_dense=3 -> k_guide=5)
+        g0, g1, g2, w = bhc.compute_guide_bindings([(0.05, 0.01, 1.0)], [0], guide_roots, 3, 5)
+        self.assertEqual(len(g0), 3)
+        self.assertAlmostEqual(w[0] + w[1] + w[2], 1.0, places=6)
+        self.assertGreater(w[0], 0.0)
+        self.assertGreater(w[1], 0.0)
+        # CV endpoints map 0 -> 0, 1 -> 2, 2 -> 4 modulo k_guide=5
+        self.assertEqual([v % 5 for v in g0], [0, 2, 4])
+        self.assertEqual([v % 5 for v in g1], [0, 2, 4])
+        self.assertEqual([v % 5 for v in g2], [0, 2, 4])
 
 
 if __name__ == "__main__":

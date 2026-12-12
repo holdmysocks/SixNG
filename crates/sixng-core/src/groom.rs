@@ -1126,35 +1126,57 @@ pub fn parse(r: &Resource) -> Result<Groom> {
     let group_box = (gb[0][0] <= gb[1][0] && gb[0][0].is_finite() && gb[1][0].is_finite() && gb[0][0].abs() < 1e30).then_some(gb);
     let width = Some(f16(r.u16(0xF0))).filter(|w| w.is_finite() && *w > 0.0 && *w < 0.01).unwrap_or(0.0);
     let taper: [u8; 16] = r.sys.get(0x110..0x120).and_then(|b| b.try_into().ok()).unwrap_or([255; 16]);
-    // strand styles: records of 8 + 4N bytes from header +0x20 up to the
-    // next section; a record ends where the arc position starts again at 0
+    // strand styles: records of 8 + 4N bytes from graphics header +0x20.
+    // System page +0x130 stores `style_samples` (N, u8) and +0x131 stores
+    // `style_count` (u8). Coiled/dreadlock style curves intentionally loop
+    // backward along arc fraction z, so we prefer the stored dimensions over
+    // a monotonic-z scan (keeping the monotonic heuristic only as fallback
+    // when the system page lacks those bytes).
     let st = gu32(0x20) as usize;
     let mut styles = Vec::new();
     if st > 0 {
         let end = (0..0x50).step_by(4).map(|o| gu32(o) as usize).filter(|&o| o > st).min().unwrap_or(g.len()).min(g.len());
-        let mut o = st;
-        while o + 12 <= end && styles.len() < 4 {
-            let lo = [f16(gu16(o)), f16(gu16(o + 2))];
-            let hi = [f16(gu16(o + 4)), f16(gu16(o + 6))];
-            let mut samples = Vec::new();
-            let mut q = o + 8;
-            while q + 4 <= end {
-                let v = gu32(q);
-                if !samples.is_empty() && (v >> 20) < (samples[samples.len() - 1] >> 20) {
+        let sys_samples = r.sys.get(0x130).copied().unwrap_or(0) as usize;
+        let sys_count = r.sys.get(0x131).copied().unwrap_or(0) as usize;
+        let stride = 8usize.saturating_add(4usize.saturating_mul(sys_samples));
+        if sys_samples >= 2 && sys_count > 0 && st.saturating_add(stride.saturating_mul(sys_count)) <= end {
+            for idx in 0..sys_count {
+                let o = st + idx * stride;
+                let lo = [f16(gu16(o)), f16(gu16(o + 2))];
+                let hi = [f16(gu16(o + 4)), f16(gu16(o + 6))];
+                if !lo.iter().chain(&hi).all(|x| x.is_finite()) {
+                    styles.clear();
                     break;
                 }
-                samples.push(v);
-                q += 4;
+                let samples = (0..sys_samples).map(|i| gu32(o + 8 + 4 * i)).collect();
+                styles.push(Style { lo, hi, samples });
             }
-            if !(lo.iter().chain(&hi).all(|x| x.is_finite())) || samples.len() < 2 {
-                break;
+        }
+        if styles.is_empty() {
+            let mut o = st;
+            while o + 12 <= end && styles.len() < 4 {
+                let lo = [f16(gu16(o)), f16(gu16(o + 2))];
+                let hi = [f16(gu16(o + 4)), f16(gu16(o + 6))];
+                let mut samples = Vec::new();
+                let mut q = o + 8;
+                while q + 4 <= end {
+                    let v = gu32(q);
+                    if !samples.is_empty() && (v >> 20) < (samples[samples.len() - 1] >> 20) {
+                        break;
+                    }
+                    samples.push(v);
+                    q += 4;
+                }
+                if !(lo.iter().chain(&hi).all(|x| x.is_finite())) || samples.len() < 2 {
+                    break;
+                }
+                // every record of a piece has the same sample count
+                if styles.first().is_some_and(|f: &Style| f.samples.len() != samples.len()) {
+                    break;
+                }
+                styles.push(Style { lo, hi, samples });
+                o = q;
             }
-            // every record of a piece has the same sample count
-            if styles.first().is_some_and(|f: &Style| f.samples.len() != samples.len()) {
-                break;
-            }
-            styles.push(Style { lo, hi, samples });
-            o = q;
         }
     }
     let a0 = gu32(0x00) as usize;
@@ -3353,5 +3375,89 @@ mod tests {
                 assert_eq!(coat.variants[s], expected, "clump_type={clump_type} strand {s} tri={tri:?}");
             }
         }
+    }
+
+    #[test]
+    fn parse_style_records_uses_sys_header_dimensions_for_non_monotonic_curves() {
+        let pack = |x: f32, y: f32, z: f32| -> u32 {
+            let qx = (x.clamp(0.0, 1.0) * 1023.0).round() as u32;
+            let qy = (y.clamp(0.0, 1.0) * 1023.0).round() as u32;
+            let qz = (z.clamp(0.0, 1.0) * 4095.0).round() as u32;
+            qx | (qy << 10) | (qz << 20)
+        };
+        let to_f16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127;
+            let mant = bits & 0x7fffff;
+            if v == 0.0 {
+                return sign;
+            }
+            let h_exp = (exp + 15).clamp(1, 30) as u16;
+            sign | (h_exp << 10) | ((mant >> 13) as u16)
+        };
+        let build_res = |sys_samples: u8, sys_count: u8, z_seq: &[f32]| -> Resource {
+            let mut sys = vec![0u8; 0x180];
+            sys[0x1A] = TYPE_GROOM;
+            sys[0x1C..0x20].copy_from_slice(&GROOM_TAG.to_le_bytes());
+            // buffer descriptor at sys+0x140 (virtual ptr 0x5000_0140)
+            sys[0x70..0x78].copy_from_slice(&0x5000_0140u64.to_le_bytes());
+            // gfx offset 0 (virtual ptr 0x6000_0000)
+            sys[0x140 + 0x18..0x140 + 0x20].copy_from_slice(&0x6000_0000u64.to_le_bytes());
+            sys[0x130] = sys_samples;
+            sys[0x131] = sys_count;
+
+            // Minimal gfx buffer: header (0xC0) + 1 strand x 4 points (32 bytes at 0xC0) + styles at 0xE0.
+            let n_samp = z_seq.len();
+            let n_recs = 2usize;
+            let st_off = 0xE0usize;
+            let rec_stride = 8 + 4 * n_samp;
+            let mut gfx = vec![0u8; st_off + n_recs * rec_stride];
+            gfx[0x20..0x24].copy_from_slice(&(st_off as u32).to_le_bytes());
+            gfx[0x44..0x48].copy_from_slice(&0xC0u32.to_le_bytes()); // b5 = points
+            gfx[0x58..0x5A].copy_from_slice(&1u16.to_le_bytes()); // S = 1
+            gfx[0x5A..0x5C].copy_from_slice(&0u16.to_le_bytes()); // T = 0
+            gfx[0x5C..0x60].copy_from_slice(&4u32.to_le_bytes()); // K = 4
+            for j in 0..4usize {
+                let z = to_f16(j as f32 * 0.1);
+                let p = 0xC0 + j * 8;
+                gfx[p + 4..p + 6].copy_from_slice(&z.to_le_bytes());
+            }
+            for r in 0..n_recs {
+                let o = st_off + r * rec_stride;
+                let lo_x = to_f16(if r == 0 { -0.01 } else { -0.015 });
+                let lo_y = to_f16(-0.01);
+                let hi_x = to_f16(0.01);
+                let hi_y = to_f16(0.015);
+                gfx[o..o + 2].copy_from_slice(&lo_x.to_le_bytes());
+                gfx[o + 2..o + 4].copy_from_slice(&lo_y.to_le_bytes());
+                gfx[o + 4..o + 6].copy_from_slice(&hi_x.to_le_bytes());
+                gfx[o + 6..o + 8].copy_from_slice(&hi_y.to_le_bytes());
+                for (i, &z) in z_seq.iter().enumerate() {
+                    let v = pack(if i % 2 == 0 { 0.0 } else { 1.0 }, 0.5, z);
+                    gfx[o + 8 + 4 * i..o + 12 + 4 * i].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            Resource { sys, gfx, gfx_base: 0 }
+        };
+
+        // Non-monotonic coiled/dreadlock style curve: z dips from 0.20 -> 0.12 and 0.60 -> 0.50 before reaching 1.0.
+        let coiled_z = [0.0f32, 0.20, 0.12, 0.60, 0.50, 1.0];
+        let g = parse(&build_res(coiled_z.len() as u8, 2, &coiled_z)).expect("parse coiled groom");
+        assert_eq!(g.styles.len(), 2, "must parse both style records via sys+0x130/0x131");
+        assert_eq!(g.styles[0].samples.len(), coiled_z.len());
+        assert_eq!(g.styles[1].samples.len(), coiled_z.len());
+        assert!((g.styles[0].at(1.0)[2] - 1.0).abs() < 1e-3, "tip z must reach 1.0, not truncate at first coil");
+
+        // Applying record 0 to a 0.30 m strand must preserve full 0.30 m reach instead of collapsing to 0.06 m.
+        let mut strand = [[0.0f32, 0.0, 0.0], [0.0, 0.0, 0.10], [0.0, 0.0, 0.20], [0.0, 0.0, 0.30]];
+        g.styles[0].apply(&mut strand, &|_| [1.0, 0.0, 0.0], false, &|_| 1.0);
+        assert!((strand[3][2] - 0.30).abs() < 1e-3, "coiled dreadlock tip should stay at full length, got {:?}", strand[3]);
+
+        // Fallback when sys+0x130/0x131 are 0: monotonic curves still parse cleanly.
+        let mono_z = [0.0f32, 0.25, 0.50, 0.75, 1.0];
+        let g_fb = parse(&build_res(0, 0, &mono_z)).expect("parse fallback monotonic groom");
+        assert_eq!(g_fb.styles.len(), 2);
+        assert_eq!(g_fb.styles[0].samples.len(), mono_z.len());
     }
 }
