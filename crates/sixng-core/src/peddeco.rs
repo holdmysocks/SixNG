@@ -143,9 +143,9 @@ pub const TAG: u32 = 0xd9f1_087b;
 /// them when no part has that item category.
 pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4492_5bfd, "body lower"), (0x378a_d10c, "head")];
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 20;
+pub const BAKE_RULE: u32 = 21;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -194,6 +194,18 @@ pub struct Layer {
     /// module notes.
     #[serde(default)]
     pub record_uv: u32,
+    /// Under-skin melanin multiply factor (`458e0d4c`, `0.0..=1.0`, the same
+    /// for all layers of a record): `0.0` for garments and opaque makeup;
+    /// `0.75..=1.0` for skin tattoos, where the skin shader composites the
+    /// per-record transparent overlay onto linear skin via
+    /// `lerp(skin, ink * lerp(1, skin, skin_blend), alpha)`.
+    #[serde(default)]
+    pub skin_blend: f32,
+    /// Owning decoration record's `Name` hash (`acec22be`), grouping layers of
+    /// the same record into one transparent intermediate canvas when
+    /// `skin_blend > 0.0`.
+    #[serde(default)]
+    pub record_name: u32,
 }
 
 fn identity() -> [[f32; 3]; 3] {
@@ -284,6 +296,8 @@ fn read_layer(p: &Pso, o: usize, m: &impl Fn(u32) -> Option<usize>) -> Option<La
         p3: p3.map_or([[0.0; 4]; 3], |p| std::array::from_fn(|i| std::array::from_fn(|k| f32at(d, p + 16 * i + 4 * k)))),
         zone: identity(),
         record_uv: 0,
+        skin_blend: 0.0,
+        record_name: 0,
     })
 }
 
@@ -296,16 +310,26 @@ impl Catalogue {
         let (name, cat, layers) = (rm(0xacec_22be)?, rm(0xb536_67be)?, rm(0xef88_8d7e)?);
         let zone = rm(0x6e82_49bf);
         let (uv_set, projection) = (rm(0x8765_2efd), rm(0x50c3_948e));
+        let skin_blend_off = rm(0x458e_0d4c);
         let d = &p.res.sys;
         let decorations: Vec<Decoration> = p
             .meta()
             .objects(RECORD)
             .into_iter()
             .map(|o| {
+                let rec_name = le32(d, o + name);
                 let z = zone.map_or_else(identity, |z| std::array::from_fn(|i| std::array::from_fn(|k| f32at(d, o + z + 16 * i + 4 * k))));
                 let record_uv = uv_set.map_or(0, |x| le32(d, o + x));
-                let ls = array(p, o + layers).map(|(n, b)| (0..n).filter_map(|i| read_layer(p, b + i * lsize, &lm)).map(|l| Layer { zone: z, record_uv, ..l }).collect()).unwrap_or_default();
-                Decoration { name: le32(d, o + name), category: le32(d, o + cat), layers: ls, projection: projection.map_or(0, |x| le64(d, o + x)) }
+                let skin_blend = skin_blend_off.map_or(0.0, |x| f32at(d, o + x).clamp(0.0, 1.0));
+                let ls = array(p, o + layers)
+                    .map(|(n, b)| {
+                        (0..n)
+                            .filter_map(|i| read_layer(p, b + i * lsize, &lm))
+                            .map(|l| Layer { zone: z, record_uv, skin_blend, record_name: rec_name, ..l })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Decoration { name: rec_name, category: le32(d, o + cat), layers: ls, projection: projection.map_or(0, |x| le64(d, o + x)) }
             })
             .collect();
         let sets = match (member(p, SET, 0xacec_22be), member(p, SET, 0x24b9_ad8a)) {
@@ -1575,7 +1599,72 @@ pub fn bake_pbr_mapped(
     let mut stats = PbrStats::default();
     let (w, h) = (skin.w as usize, skin.h as usize);
     let mut ov = targets.overlay.take().filter(|o| o.len() == w * h * 4);
+    // Reusable per-record straight-alpha sRGB buffer for records with
+    // `skin_blend > 0.0` (skin tattoos). Matches the two-stage pipeline:
+    // Stage 1 bakes each record onto an empty transparent canvas (so intra-
+    // record blend modes like Screen never lighten the skin underneath);
+    // Stage 2 composites onto linear skin with `lerp(1, skin_lin, skin_blend)`.
+    let mut rec_buf: Vec<u8> = Vec::new();
+    let mut active_rec: Option<(u32, f32)> = None;
+    let flush_rec = |skin: &mut Image, ov: &mut Option<&mut [u8]>, rec_buf: &mut [u8], m: f32| {
+        let m = m.clamp(0.0, 1.0);
+        let one_minus_m = 1.0 - m;
+        let composite_row = |row: &mut [u8], rrow: &[u8], mut ov_row: Option<&mut [u8]>| {
+            for x in 0..w {
+                let ra_u8 = rrow[4 * x + 3];
+                if ra_u8 == 0 {
+                    continue;
+                }
+                let a = ra_u8 as f32 / 255.0;
+                let inv_a = 1.0 - a;
+                let p = &mut row[4 * x..4 * x + 3];
+                for i in 0..3 {
+                    let s = srgb_to_lin(p[i] as f32 / 255.0);
+                    let t = srgb_to_lin(rrow[4 * x + i] as f32 / 255.0);
+                    let skin_mod = one_minus_m + m * s;
+                    let ink = t * skin_mod;
+                    p[i] = (lin_to_srgb(s * inv_a + ink * a) * 255.0).round() as u8;
+                }
+                if let Some(or) = ov_row.as_deref_mut() {
+                    let op = &mut or[4 * x..4 * x + 4];
+                    let da = op[3] as f32 / 255.0;
+                    let oa = (a + da * inv_a).clamp(0.0, 1.0);
+                    if oa > 1e-6 {
+                        for i in 0..3 {
+                            let t = srgb_to_lin(rrow[4 * x + i] as f32 / 255.0);
+                            let d_lin = srgb_to_lin(op[i] as f32 / 255.0);
+                            let out_lin = (t * a + d_lin * da * inv_a) / oa;
+                            op[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
+                        }
+                        op[3] = (oa * 255.0).round() as u8;
+                    }
+                }
+            }
+        };
+        if let Some(ov_buf) = ov.as_deref_mut() {
+            skin.rgba
+                .par_chunks_mut(4 * w)
+                .zip(rec_buf.par_chunks(4 * w))
+                .zip(ov_buf.par_chunks_mut(4 * w))
+                .for_each(|((row, rrow), or)| composite_row(row, rrow, Some(or)));
+        } else {
+            skin.rgba
+                .par_chunks_mut(4 * w)
+                .zip(rec_buf.par_chunks(4 * w))
+                .for_each(|(row, rrow)| composite_row(row, rrow, None));
+        }
+        rec_buf.fill(0);
+    };
     for (li, &(l, mask)) in layers.iter().enumerate() {
+        let layer_skin_blend = l.skin_blend.clamp(0.0, 1.0);
+        let want_rec = (layer_skin_blend > 0.0).then_some((l.record_name, layer_skin_blend));
+        if let Some((cur_name, cur_m)) = active_rec {
+            let same_rec = want_rec.is_some_and(|(n, m)| n == cur_name && m.to_bits() == cur_m.to_bits());
+            if !same_rec {
+                flush_rec(skin, &mut ov, &mut rec_buf, cur_m);
+                active_rec = None;
+            }
+        }
         let cap = caps.get(li).copied().flatten().filter(|c| c.len() == w * h);
         let luv = uvs.get(li).copied().unwrap_or_default();
         if let LayerUv::Map(m) | LayerUv::MappedRecord(m) = luv {
@@ -1697,38 +1786,79 @@ pub fn bake_pbr_mapped(
 
         // Pass 1: diffuse + optional straight-alpha overlay at `(w, h)` (skipped when `SKIP_ALBEDO` is set).
         if !skip_albedo {
-            let paint_row = |y: usize, row: &mut [u8], mut ov_row: Option<&mut [u8]>| {
-                for x in 0..w {
-                    let Some(sp) = eval_at(x, y, w, h) else { continue };
-                    let p = &mut row[4 * x..4 * x + 3];
-                    for i in 0..3 {
-                        let s = srgb_to_lin(p[i] as f32 / 255.0);
-                        let d = blend.apply(s, sp.c[i].clamp(0.0, 1.0));
-                        p[i] = (lin_to_srgb(s + (d - s) * sp.k) * 255.0).round() as u8;
+            if layer_skin_blend > 0.0 {
+                if active_rec.is_none() {
+                    if rec_buf.len() != w * h * 4 {
+                        rec_buf.resize(w * h * 4, 0);
                     }
-                    if let Some(or) = ov_row.as_deref_mut() {
-                        let op = &mut or[4 * x..4 * x + 4];
-                        let da = op[3] as f32 / 255.0;
-                        let oa = (sp.k + da * (1.0 - sp.k)).clamp(0.0, 1.0);
-                        if oa > 1e-6 {
+                    active_rec = Some((l.record_name, layer_skin_blend));
+                }
+                rec_buf.par_chunks_mut(4 * w).enumerate().for_each(|(y, rrow)| {
+                    for x in 0..w {
+                        let Some(sp) = eval_at(x, y, w, h) else { continue };
+                        let rp = &mut rrow[4 * x..4 * x + 4];
+                        let da = rp[3] as f32 / 255.0;
+                        let k = sp.k;
+                        if da <= 0.0 {
+                            // Empty pixel on the per-record transparent buffer:
+                            // the decoration blend pass bypasses Multiply/Screen/Overlay
+                            // and writes straight ink color directly.
                             for i in 0..3 {
-                                let d_lin = srgb_to_lin(op[i] as f32 / 255.0);
-                                let out_lin = (sp.c[i].clamp(0.0, 1.0) * sp.k + d_lin * da * (1.0 - sp.k)) / oa;
-                                op[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
+                                rp[i] = (lin_to_srgb(sp.c[i].clamp(0.0, 1.0)) * 255.0).round() as u8;
                             }
-                            op[3] = (oa * 255.0).round() as u8;
+                            rp[3] = (k * 255.0).round() as u8;
+                        } else {
+                            let oa = (k + da * (1.0 - k)).clamp(0.0, 1.0);
+                            if oa > 1e-6 {
+                                let k_over = k * da;
+                                let k_empty = k * (1.0 - da);
+                                let d_keep = da * (1.0 - k);
+                                for i in 0..3 {
+                                    let src = sp.c[i].clamp(0.0, 1.0);
+                                    let dst = srgb_to_lin(rp[i] as f32 / 255.0);
+                                    let blended = blend.apply(dst, src);
+                                    let out_lin = (blended * k_over + src * k_empty + dst * d_keep) / oa;
+                                    rp[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
+                                }
+                                rp[3] = (oa * 255.0).round() as u8;
+                            }
                         }
                     }
-                }
-            };
-            if let Some(ov_buf) = ov.as_deref_mut() {
-                skin.rgba.par_chunks_mut(4 * w).zip(ov_buf.par_chunks_mut(4 * w)).enumerate().for_each(|(y, (row, or))| {
-                    paint_row(y, row, Some(or));
                 });
             } else {
-                skin.rgba.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
-                    paint_row(y, row, None);
-                });
+                let paint_row = |y: usize, row: &mut [u8], mut ov_row: Option<&mut [u8]>| {
+                    for x in 0..w {
+                        let Some(sp) = eval_at(x, y, w, h) else { continue };
+                        let p = &mut row[4 * x..4 * x + 3];
+                        for i in 0..3 {
+                            let s = srgb_to_lin(p[i] as f32 / 255.0);
+                            let d = blend.apply(s, sp.c[i].clamp(0.0, 1.0));
+                            p[i] = (lin_to_srgb(s + (d - s) * sp.k) * 255.0).round() as u8;
+                        }
+                        if let Some(or) = ov_row.as_deref_mut() {
+                            let op = &mut or[4 * x..4 * x + 4];
+                            let da = op[3] as f32 / 255.0;
+                            let oa = (sp.k + da * (1.0 - sp.k)).clamp(0.0, 1.0);
+                            if oa > 1e-6 {
+                                for i in 0..3 {
+                                    let d_lin = srgb_to_lin(op[i] as f32 / 255.0);
+                                    let out_lin = (sp.c[i].clamp(0.0, 1.0) * sp.k + d_lin * da * (1.0 - sp.k)) / oa;
+                                    op[i] = (lin_to_srgb(out_lin) * 255.0).round() as u8;
+                                }
+                                op[3] = (oa * 255.0).round() as u8;
+                            }
+                        }
+                    }
+                };
+                if let Some(ov_buf) = ov.as_deref_mut() {
+                    skin.rgba.par_chunks_mut(4 * w).zip(ov_buf.par_chunks_mut(4 * w)).enumerate().for_each(|(y, (row, or))| {
+                        paint_row(y, row, Some(or));
+                    });
+                } else {
+                    skin.rgba.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
+                        paint_row(y, row, None);
+                    });
+                }
             }
         }
 
@@ -1842,6 +1972,9 @@ pub fn bake_pbr_mapped(
             }
         }
     }
+    if let Some((_, cur_m)) = active_rec.take() {
+        flush_rec(skin, &mut ov, &mut rec_buf, cur_m);
+    }
     stats
 }
 
@@ -1903,7 +2036,7 @@ mod tests {
 
     fn layer() -> Layer {
         let none = [0.0, f32::MAX, f32::MAX, f32::MAX];
-        Layer { textures: vec![1], const_diffuse: 0, const_extra: [0; 4], colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity(), record_uv: 0 }
+        Layer { textures: vec![1], const_diffuse: 0, const_extra: [0; 4], colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity(), record_uv: 0, skin_blend: 0.0, record_name: 0 }
     }
 
     fn corner(u: f32, v: f32, colours: [u8; 8]) -> Corner {
@@ -2841,5 +2974,61 @@ mod tests {
             assert_eq!(canvas.rgba[7 * 4], 0, "expected right edge of left half untouched");
             assert_eq!(canvas.rgba[15 * 4], 0, "expected right edge of right half untouched");
         }
+    }
+
+    #[test]
+    fn skin_blend_melanin_absorption_and_transparent_record_buffer() {
+        // Linear mask decal (G = 128 -> 0.5 stop 1, full alpha).
+        let mask_decal = std::sync::Arc::new(Image {
+            w: 4,
+            h: 4,
+            rgba: [0, 128, 0, 255].repeat(16),
+            srgb: false,
+        });
+        let brown_skin = [99u8, 69, 57, 255];
+
+        // 1) Cool dark-teal ink on dark brown skin with skin_blend = 0.915 must
+        // filter through warm skin melanin into neutral dark charcoal (no cyan cast
+        // and Blue strictly darker than bare skin).
+        let mut skin_tat = Image { w: 4, h: 4, rgba: brown_skin.repeat(16), srgb: true };
+        let mut l_tat = layer();
+        l_tat.colours = [0xff43_8982, 0, 0];
+        l_tat.opacity = 0.90;
+        l_tat.skin_blend = 0.915;
+        l_tat.record_name = 1;
+        bake(&mut skin_tat, &[(&l_tat, None)], &|_| Some(mask_decal.clone()), None, Space::Part);
+        let px = &skin_tat.rgba[0..4];
+        assert!(
+            px[0] <= 40 && px[1] <= 40 && px[2] <= 40 && px[2] < brown_skin[2] && px[0].abs_diff(px[2]) <= 10,
+            "expected neutral dark charcoal ink on brown skin, got {px:?}"
+        );
+
+        // 2) Blend::Screen (0x0800_0000) inside a skin_blend > 0.0 record bakes
+        // onto an empty transparent per-record buffer first, so it must NOT lighten
+        // the underlying brown skin (single-layer Screen matches Normal on empty pixels).
+        let mut skin_screen_tat = Image { w: 4, h: 4, rgba: brown_skin.repeat(16), srgb: true };
+        let mut l_scr = l_tat.clone();
+        l_scr.flags = 0x0800_0000;
+        l_scr.record_name = 2;
+        bake(&mut skin_screen_tat, &[(&l_scr, None)], &|_| Some(mask_decal.clone()), None, Space::Part);
+        assert_eq!(
+            &skin_screen_tat.rgba[0..4],
+            px,
+            "single-layer Screen inside skin_blend > 0 record must match Normal on empty canvas"
+        );
+
+        // 3) skin_blend == 0.0 (garments / opaque makeup) keeps direct compositing
+        // intact: Blend::Screen lightens the base canvas as before.
+        let mut garment_screen = Image { w: 4, h: 4, rgba: brown_skin.repeat(16), srgb: true };
+        let mut l_garm = l_scr.clone();
+        l_garm.skin_blend = 0.0;
+        bake(&mut garment_screen, &[(&l_garm, None)], &|_| Some(mask_decal.clone()), None, Space::Part);
+        assert!(
+            garment_screen.rgba[0] >= brown_skin[0]
+                && garment_screen.rgba[1] > brown_skin[1]
+                && garment_screen.rgba[2] > brown_skin[2],
+            "skin_blend == 0.0 Screen must preserve direct lightening, got {:?}",
+            &garment_screen.rgba[0..4]
+        );
     }
 }

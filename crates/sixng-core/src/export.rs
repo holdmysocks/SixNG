@@ -9013,6 +9013,8 @@ mod dictionary_tests {
             p3: [[0.0; 4]; 3],
             zone: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             record_uv: 0,
+            skin_blend: 0.0,
+            record_name: 0,
         };
         // Skin tattoo with diffuse + normal + paired mask layer, plus garment decal
         let skin_deco = crate::peddeco::Decoration {
