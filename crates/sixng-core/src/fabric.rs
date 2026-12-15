@@ -1477,6 +1477,46 @@ pub fn bake_with_normal(
     bake_with_normal_udim(sw, sh, shade, spec, spec2, base_normal, tris, fab, ids, detail, bake_mr, bake_normal, target_res, None)
 }
 
+/// Unwrap a multi-triangle mesh's `uv0` when decimation or UDIM layout places
+/// vertices of the same seam triangle in different integer UDIM tiles (e.g.
+/// `u = -0.45` and `u = +0.55`, `du = 1.00`, identical modulo `period_u`).
+/// Triangles staying within a single tile (such as cross-atlas decimation
+/// bridges inside `[0, 1]`) are left untouched so the bridge filter can skip
+/// them cleanly.
+fn wrap_tri_uv0(uv0: [[f32; 2]; 3], period_u: f32) -> [[f32; 2]; 3] {
+    if !(period_u > 0.0 && period_u.is_finite()) {
+        return uv0;
+    }
+    let mut out = uv0;
+    let u_min = out.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+    let u_max = out.iter().map(|q| q[0]).fold(f32::MIN, f32::max);
+    if u_min.is_finite()
+        && u_max.is_finite()
+        && (u_max - u_min) > 0.5 * period_u
+        && (u_min / period_u).floor() != (u_max / period_u).floor()
+    {
+        let u_base = out[0][0];
+        for q in out.iter_mut().skip(1) {
+            let du = q[0] - u_base;
+            q[0] -= (du / period_u).round() * period_u;
+        }
+    }
+    let v_min = out.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+    let v_max = out.iter().map(|q| q[1]).fold(f32::MIN, f32::max);
+    if v_min.is_finite()
+        && v_max.is_finite()
+        && (v_max - v_min) > 0.5
+        && v_min.floor() != v_max.floor()
+    {
+        let v_base = out[0][1];
+        for q in out.iter_mut().skip(1) {
+            let dv = q[1] - v_base;
+            q[1] -= dv.round();
+        }
+    }
+    out
+}
+
 /// Like [`bake_with_normal`], optionally unfolding a 2-tile horizontal UDIM
 /// span (`udim2_base = Some(-1)` for `[-1, 0) + [0, 1]` or `Some(0)` for
 /// `[0, 1) + [1, 2]`) onto a `2W × H` canvas so the two UDIM tiles never
@@ -1544,19 +1584,22 @@ pub fn bake_with_normal_udim(
     let any_hard = tris.iter().any(|t| t.cutout && t.hard_alpha > 0.0);
     let mut hard = if any_hard { vec![0f32; n] } else { Vec::new() };
     let multi_tri = tris.len() > 16;
+    let period_u = wide_k as f32;
     for t in tris {
-        let du0 = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
-            - t.uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
-        let dv0 = t.uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max)
-            - t.uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+        let uv0 = if multi_tri { wrap_tri_uv0(t.uv0, period_u) } else { t.uv0 };
+        let du0 = uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
+            - uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+        let dv0 = uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max)
+            - uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
         // Decimated LOD meshes can weld vertices across separate UV0 islands,
         // producing giant bridge triangles (either mixed-sub wide along one
-        // axis, or same-sub diagonal across both axes) that would otherwise
-        // overwrite unrelated leather/cloth islands in UV0.
-        if (t.mixed_sub && (du0 > 0.25 || dv0 > 0.25)) || (multi_tri && du0 > 0.30 && dv0 > 0.30) {
+        // axis, or same-sub spanning across unrelated islands even after
+        // UDIM-tile unwrapping) that would otherwise overwrite unrelated
+        // leather/cloth islands in UV0.
+        if (t.mixed_sub && (du0 > 0.25 || dv0 > 0.25)) || (multi_tri && (du0 > 0.35 || dv0 > 0.35)) {
             continue;
         }
-        let p = t.uv0.map(|q| [(q[0] - u_off) * tile_w as f32, q[1] * h as f32]);
+        let p = uv0.map(|q| [(q[0] - u_off) * tile_w as f32, q[1] * h as f32]);
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
         if area.abs() < 1e-6 || !area.is_finite() {
             continue;
@@ -1939,6 +1982,120 @@ pub struct StitchTri {
     pub uv2: [[f32; 2]; 3],
 }
 
+/// Left U boundary of the zipper & piping columns (columns 14–15 of the
+/// 16-column `ped_stitches_d` atlas).
+pub const ZIPPER_U_MIN: f32 = 0.875;
+
+/// True when `u2` (modulo 1) lands inside one of the three open-zipper teeth
+/// cutout strips in `ped_stitches_d` (`A == 0` between open teeth).
+#[inline]
+pub fn is_open_zipper_u(u2: f32) -> bool {
+    if !u2.is_finite() {
+        return false;
+    }
+    let u = u2.rem_euclid(1.0);
+    (0.904..=0.918).contains(&u) || (0.935..=0.949).contains(&u) || (0.966..=0.976).contains(&u)
+}
+
+/// Summary returned by [`bake_stitches_ex`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StitchBakeResult {
+    /// Number of UV0 texels painted with non-zero stitch/zipper coverage.
+    pub painted: usize,
+    /// Number of UV0 texels inside open-zipper cutout strips whose alpha fell
+    /// below 0.5 (signals the caller to enable `MASK` cutout alpha).
+    pub cutout_pixels: usize,
+}
+
+struct StitchAtlasMips {
+    diffuse: Vec<(u32, u32, Vec<u8>)>,
+    ma: Vec<(u32, u32, Vec<u8>)>,
+    normal: Vec<(u32, u32, Vec<u8>)>,
+}
+
+impl StitchAtlasMips {
+    /// Build a V-axis mip chain (`w` preserved, `h` halved down to `1`) matched
+    /// to `ped_stitches_*`'s vertical strip atlas layout (`2048 x 128`): cleanly
+    /// mip-filters high-repeat seams/zippers along `V2` without bleeding across
+    /// narrow `U2` columns or blurring open-zipper cutout silhouettes.
+    fn build_chain(w: u32, h: u32, src: &[u8], alpha_weighted: bool) -> Vec<(u32, u32, Vec<u8>)> {
+        let mut levels = Vec::new();
+        if w == 0 || h == 0 || src.len() < (w as usize) * (h as usize) * 4 {
+            return levels;
+        }
+        levels.push((w, h, src[..(w as usize) * (h as usize) * 4].to_vec()));
+        let mut ch = h;
+        while ch > 1 {
+            let nh = (ch / 2).max(1);
+            let (_, _, prev) = levels.last().unwrap();
+            let mut next = vec![0u8; (w as usize) * (nh as usize) * 4];
+            for y in 0..nh {
+                let y0 = (y * 2).min(ch - 1) as usize;
+                let y1 = (y * 2 + 1).min(ch - 1) as usize;
+                for x in 0..w as usize {
+                    let o0 = (y0 * w as usize + x) * 4;
+                    let o1 = (y1 * w as usize + x) * 4;
+                    let dst = (y as usize * w as usize + x) * 4;
+                    if alpha_weighted {
+                        let a0 = prev[o0 + 3] as f32;
+                        let a1 = prev[o1 + 3] as f32;
+                        let sum_a = a0 + a1;
+                        if sum_a > 1e-3 {
+                            for c in 0..3 {
+                                let v = (prev[o0 + c] as f32 * a0 + prev[o1 + c] as f32 * a1) / sum_a;
+                                next[dst + c] = (v + 0.5).clamp(0.0, 255.0) as u8;
+                            }
+                        } else {
+                            for c in 0..3 {
+                                next[dst + c] = ((prev[o0 + c] as u32 + prev[o1 + c] as u32 + 1) / 2) as u8;
+                            }
+                        }
+                        next[dst + 3] = (sum_a * 0.5 + 0.5).clamp(0.0, 255.0) as u8;
+                    } else {
+                        for c in 0..4 {
+                            next[dst + c] = ((prev[o0 + c] as u32 + prev[o1 + c] as u32 + 1) / 2) as u8;
+                        }
+                    }
+                }
+            }
+            levels.push((w, nh, next));
+            ch = nh;
+        }
+        levels
+    }
+
+    fn from_atlas(atlas: &StitchAtlas) -> Self {
+        Self {
+            diffuse: Self::build_chain(atlas.w, atlas.h, &atlas.diffuse, true),
+            ma: Self::build_chain(atlas.w, atlas.h, &atlas.ma, false),
+            normal: Self::build_chain(atlas.w, atlas.h, &atlas.normal, false),
+        }
+    }
+
+    fn sample_chain(chain: &[(u32, u32, Vec<u8>)], u: f32, v: f32, foot_px: f32) -> [f32; 4] {
+        if chain.is_empty() {
+            return [0.0; 4];
+        }
+        let max_l = chain.len() - 1;
+        let lod = if foot_px > 1.0 && foot_px.is_finite() {
+            foot_px.log2().clamp(0.0, max_l as f32)
+        } else {
+            0.0
+        };
+        let l0 = (lod.floor() as usize).min(max_l);
+        let l1 = (l0 + 1).min(max_l);
+        let t = lod - l0 as f32;
+        let (w0, h0, ref p0) = chain[l0];
+        let a = StitchAtlas::sample(p0, w0, h0, u, v);
+        if l0 == l1 || t <= 1e-4 {
+            return a;
+        }
+        let (w1, h1, ref p1) = chain[l1];
+        let b = StitchAtlas::sample(p1, w1, h1, u, v);
+        [0, 1, 2, 3].map(|k| a[k] + (b[k] - a[k]) * t)
+    }
+}
+
 /// Composite `ped_standard_muv` seam stitches (`ped_stitches_d` / `ped_stitches_ma` /
 /// `ped_stitches_n` sampled on `TEXCOORD_2`) directly onto a garment's UV0
 /// `diffuse_px` (sRGB RGBA8), optional `mr_px` (glTF metallicRoughness RGBA8:
@@ -1950,7 +2107,7 @@ pub struct StitchTri {
 /// - `S = mix(g, grad(tint0, g), tint0.a)`, then `mix(S, grad(tint1, g), tint1.a * R)`
 ///   and `mix(S, grad(tint2, g), tint2.a * B)` (each tint is a 3-stop gradient via [`matlib::stops`]).
 /// - `albedo = mix(albedo, S, weight)` in linear space, `metallic = mix(metallic, ma.R, weight)`,
-///   `roughness = mix(roughness, ma.G, weight)`, and RNM tangent normal blend.
+///   `roughness = mix(roughness, ma.G, weight)`, and `UV2 -> UV0` tangent-space normal blend.
 ///
 /// Returns the number of UV0 texels painted with non-zero stitch coverage.
 #[allow(clippy::too_many_arguments)]
@@ -1959,46 +2116,103 @@ pub fn bake_stitches(
     h: u32,
     diffuse_px: &mut [u8],
     mr_px: Option<&mut [u8]>,
-    mut normal_px: Option<(&mut [u8], u32, u32)>,
+    normal_px: Option<(&mut [u8], u32, u32)>,
     tris: &[StitchTri],
     atlas: &StitchAtlas,
     params: &matlib::StitchParams,
 ) -> usize {
+    bake_stitches_ex(w, h, diffuse_px, mr_px, normal_px, tris, atlas, params).painted
+}
+
+/// Like [`bake_stitches`], returning both painted texel count and the number of
+/// open-zipper cutout pixels written with alpha `< 0.5`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_stitches_ex(
+    w: u32,
+    h: u32,
+    diffuse_px: &mut [u8],
+    mr_px: Option<&mut [u8]>,
+    mut normal_px: Option<(&mut [u8], u32, u32)>,
+    tris: &[StitchTri],
+    atlas: &StitchAtlas,
+    params: &matlib::StitchParams,
+) -> StitchBakeResult {
+    const PRIO_MASK: u8 = 0x03;
+    const FLAG_FLIP: u8 = 0x80;
+
     let blend = params.blend.clamp(0.0, 1.0);
     if blend <= 0.0 || w == 0 || h == 0 || diffuse_px.len() < (w * h * 4) as usize || tris.is_empty() {
-        return 0;
+        return StitchBakeResult::default();
     }
     let _high_res_guard = crate::export::high_res_bake_guard(w, h);
+    let mips = StitchAtlasMips::from_atlas(atlas);
     let tints: [Option<([[f32; 3]; 3], f32)>; 3] = params.tints.map(|c| {
         c.filter(|x| x[3] > 0).map(|x| (matlib::stops([x[0], x[1], x[2]]), x[3] as f32 / 255.0))
     });
     let n = (w * h) as usize;
-    // Rasterize only active seam triangles: skip collapsed UV2 triangles AND
-    // shrunk non-seam UV2 parking boxes (`max_edge_uv2 / max_edge_uv0 < 0.5`,
-    // where artists scaled full body UV islands down to ~7%..40% to park them
-    // off seams, occasionally clipping an adjacent atlas column).
     let mut uv2_map: Vec<[f32; 2]> = vec![[f32::NAN; 2]; n];
+    let mut uv2_foot: Vec<f32> = vec![f32::INFINITY; n];
+    let mut uv2_prio: Vec<u8> = vec![0u8; n];
+    let mut uv2_rot: Vec<u8> = vec![0u8; n];
     let mut any_seam = false;
+    let multi_tri = tris.len() > 16;
     let max_edge = |tri: [[f32; 2]; 3]| -> f32 {
         let d = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
         d(tri[0], tri[1]).max(d(tri[1], tri[2])).max(d(tri[2], tri[0]))
     };
+    let aw = atlas.w as f32;
+    let ah = atlas.h as f32;
     for t in tris {
         let u2_span = t.uv2.iter().map(|q| q[0]).fold(f32::MIN, f32::max) - t.uv2.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
         let v2_span = t.uv2.iter().map(|q| q[1]).fold(f32::MIN, f32::max) - t.uv2.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
-        if !u2_span.is_finite() || !v2_span.is_finite() || (u2_span.abs() < 1e-4 && v2_span.abs() < 1e-4) {
+        if !u2_span.is_finite() || !v2_span.is_finite() {
             continue;
         }
-        let e0 = max_edge(t.uv0);
+        // Zipper & piping strips live in columns 14-15 (`u2 mod 1 >= 0.875`) and
+        // are very narrow in UV2 (`~0.009` wide), so exempt them from the
+        // `e2 < 0.5 * e0` shrunk non-seam parking-box filter.
+        let is_zipper = t.uv2.iter().all(|q| q[0].is_finite() && q[0].rem_euclid(1.0) >= ZIPPER_U_MIN);
+        let min_span = if is_zipper { 1e-5 } else { 1e-4 };
+        if u2_span.abs() < min_span && v2_span.abs() < min_span {
+            continue;
+        }
+        let uv0 = if multi_tri { wrap_tri_uv0(t.uv0, 1.0) } else { t.uv0 };
+        let du0 = uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max) - uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+        let dv0 = uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max) - uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+        if multi_tri && (du0 > 0.35 || dv0 > 0.35) {
+            continue;
+        }
+        let e0 = max_edge(uv0);
         let e2 = max_edge(t.uv2);
-        if !e0.is_finite() || !e2.is_finite() || e2 < 0.5 * e0 {
+        if !e0.is_finite() || !e2.is_finite() || (!is_zipper && e2 < 0.5 * e0) {
             continue;
         }
-        let p = t.uv0.map(|q| [q[0] * w as f32, q[1] * h as f32]);
+        let p = uv0.map(|q| [q[0] * w as f32, q[1] * h as f32]);
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
         if area.abs() < 1e-6 || !area.is_finite() {
             continue;
         }
+        // Jacobian of UV2 wrt UV0 pixel coordinates -> mip footprint + tangent rotation.
+        let d2 = |k: usize| {
+            let (a, b) = (t.uv2[1][k] - t.uv2[0][k], t.uv2[2][k] - t.uv2[0][k]);
+            [
+                (a * (p[2][1] - p[0][1]) - b * (p[1][1] - p[0][1])) / area,
+                (b * (p[1][0] - p[0][0]) - a * (p[2][0] - p[0][0])) / area,
+            ]
+        };
+        let (du2, dv2) = (d2(0), d2(1));
+        let foot_px = (dv2[0] * ah).hypot(dv2[1] * ah).max(0.0);
+        // Scale U/V derivatives into isotropic atlas texel space before measuring
+        // tangent orientation so the 16:1 aspect ratio of `ped_stitches_n`
+        // (`2048 x 128`) does not skew the UV2 -> UV0 rotation angle.
+        let du2_px = [du2[0] * aw, du2[1] * aw];
+        let dv2_px = [dv2[0] * ah, dv2[1] * ah];
+        let uv2_det = du2_px[0] * dv2_px[1] - du2_px[1] * dv2_px[0];
+        let uv2_flip = uv2_det < 0.0;
+        let phi = du2_px[1].atan2(du2_px[0]).rem_euclid(std::f32::consts::TAU);
+        let tri_rot_byte = ((phi / std::f32::consts::TAU) * 256.0).round() as u32 as u8;
+        let prio: u8 = if is_zipper { 2 } else { 1 };
+        let prio_packed = prio | if uv2_flip { FLAG_FLIP } else { 0 };
         let (x0, x1) = (p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor() as i64, p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil() as i64);
         let (y0, y1) = (p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor() as i64, p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil() as i64);
         if (x1 - x0) > 4 * w as i64 || (y1 - y0) > 4 * h as i64 {
@@ -2014,34 +2228,70 @@ pub fn bake_stitches(
                     continue;
                 }
                 let k = (y.rem_euclid(h as i64) * w as i64 + x.rem_euclid(w as i64)) as usize;
+                let cur_prio = uv2_prio[k] & PRIO_MASK;
+                // Keep zipper strips over lower-priority seams, and among stacked
+                // UV0 strips prefer the crisper (lower-footprint) triangle.
+                if prio < cur_prio || (prio == cur_prio && foot_px > uv2_foot[k] * 1.05) {
+                    continue;
+                }
                 uv2_map[k] = [0, 1].map(|i| t.uv2[0][i] + (t.uv2[1][i] - t.uv2[0][i]) * b1 + (t.uv2[2][i] - t.uv2[0][i]) * b2);
+                uv2_foot[k] = foot_px;
+                uv2_prio[k] = prio_packed;
+                uv2_rot[k] = tri_rot_byte;
                 any_seam = true;
             }
         }
     }
     if !any_seam {
-        return 0;
+        return StitchBakeResult::default();
     }
 
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let painted = AtomicUsize::new(0);
+    let cutout_pixels = AtomicUsize::new(0);
     let wi = w as usize;
     let paint_row = |y: usize, drow: &mut [u8], mut mrow: Option<&mut [u8]>| {
         let mut row_painted = 0usize;
+        let mut row_cutout = 0usize;
         let base_k = y * wi;
         for x in 0..wi {
-            let [u2, v2] = uv2_map[base_k + x];
+            let k = base_k + x;
+            let [u2, v2] = uv2_map[k];
             if !u2.is_finite() || !v2.is_finite() {
                 continue;
             }
-            let d = StitchAtlas::sample(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
+            let foot_px = uv2_foot[k];
+            let d = StitchAtlasMips::sample_chain(&mips.diffuse, u2, v2, foot_px);
+            let open_zip = is_open_zipper_u(u2);
+            let o = x * 4;
+            if open_zip {
+                // Open-zipper teeth strip: atlas alpha defines the tooth cutout.
+                let a_out = (d[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                drow[o + 3] = a_out;
+                if a_out < 128 {
+                    row_cutout += 1;
+                    // Neutralize gap RGB toward tape/tooth colour so bilinear
+                    // filtering at tooth silhouettes does not fringe crimson.
+                    if let Some((st0, a0)) = tints[0] {
+                        let k0 = gradient(&st0, 0.25);
+                        let sc = [0, 1, 2].map(|i| 0.05 * (1.0 - a0) + k0[i] * a0);
+                        for i in 0..3 {
+                            drow[o + i] = (srgb(sc[i]).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        }
+                    }
+                    continue;
+                }
+            }
             let weight = (blend * d[3]).clamp(0.0, 1.0);
             if weight <= 1e-4 {
                 continue;
             }
             row_painted += 1;
-            let o = x * 4;
+            if !open_zip && drow[o + 3] < 255 {
+                let w_byte = (weight * 255.0).round().clamp(0.0, 255.0) as u8;
+                drow[o + 3] = drow[o + 3].max(w_byte);
+            }
             // Retail `ped_standard_muv` PS gates the stitch albedo blend on
             // `stitchtint[0].a >= 1/255`; when `stitchtint[0]` is unset, base
             // diffuse is preserved while metallic/roughness and normal still blend.
@@ -2066,7 +2316,7 @@ pub fn bake_stitches(
                 }
             }
             if let Some(mp) = mrow.as_deref_mut() {
-                let ma = StitchAtlas::sample(&atlas.ma, atlas.w, atlas.h, u2, v2);
+                let ma = StitchAtlasMips::sample_chain(&mips.ma, u2, v2, foot_px);
                 let dst_r = mp[o + 1] as f32 / 255.0;
                 let dst_m = mp[o + 2] as f32 / 255.0;
                 // ped_stitches_ma: R = metallic -> glTF B; G = roughness -> glTF G.
@@ -2077,6 +2327,9 @@ pub fn bake_stitches(
         }
         if row_painted > 0 {
             painted.fetch_add(row_painted, Ordering::Relaxed);
+        }
+        if row_cutout > 0 {
+            cutout_pixels.fetch_add(row_cutout, Ordering::Relaxed);
         }
     };
     if let Some(mp) = mr_px.filter(|m| m.len() >= n * 4) {
@@ -2096,22 +2349,57 @@ pub fn bake_stitches(
     if let Some((npx, nw, nh)) = normal_px.as_mut() {
         let (nwi, nhi) = (*nw as usize, *nh as usize);
         if nwi > 0 && nhi > 0 && npx.len() >= nwi * nhi * 4 {
+            let rot_lut: [(f32, f32); 256] = std::array::from_fn(|i| {
+                let a = (i as f32 / 256.0) * std::f32::consts::TAU;
+                a.sin_cos()
+            });
             npx[..nwi * nhi * 4].par_chunks_exact_mut(nwi * 4).enumerate().for_each(|(ny, row)| {
                 let sy = (((ny as f32 + 0.5) / *nh as f32) * h as f32).floor().clamp(0.0, (h - 1) as f32) as usize;
                 for nx in 0..nwi {
                     let sx = (((nx as f32 + 0.5) / *nw as f32) * w as f32).floor().clamp(0.0, (w - 1) as f32) as usize;
-                    let [u2, v2] = uv2_map[sy * wi + sx];
+                    let k = sy * wi + sx;
+                    let [u2, v2] = uv2_map[k];
                     if !u2.is_finite() || !v2.is_finite() {
                         continue;
                     }
-                    let d = StitchAtlas::sample(&atlas.diffuse, atlas.w, atlas.h, u2, v2);
+                    let foot_px = uv2_foot[k];
+                    let d = StitchAtlasMips::sample_chain(&mips.diffuse, u2, v2, foot_px);
                     let weight = (blend * d[3]).clamp(0.0, 1.0);
                     if weight <= 1e-4 {
                         continue;
                     }
-                    let sn = StitchAtlas::sample(&atlas.normal, atlas.w, atlas.h, u2, v2);
+                    let sn = StitchAtlasMips::sample_chain(&mips.normal, u2, v2, foot_px);
+                    let nx2 = sn[0] * 2.0 - 1.0;
+                    let ny2 = sn[1] * 2.0 - 1.0;
+                    // Rotate stitch normal from UV2 tangent space into UV0 tangent space via J^T.
+                    let (s_uv, c_uv) = rot_lut[uv2_rot[k] as usize];
+                    let flipped = (uv2_prio[k] & FLAG_FLIP) != 0;
+                    let (nx0, ny0) = if flipped {
+                        (c_uv * nx2 + s_uv * ny2, s_uv * nx2 - c_uv * ny2)
+                    } else {
+                        (c_uv * nx2 - s_uv * ny2, s_uv * nx2 + c_uv * ny2)
+                    };
                     let o = nx * 4;
-                    let out = crate::peddeco::blend_normal_rnm([row[o], row[o + 1], row[o + 2]], sn[0] * 2.0 - 1.0, sn[1] * 2.0 - 1.0, 1.0, weight, false);
+                    let is_zipper = (uv2_prio[k] & PRIO_MASK) == 2;
+                    let out = if is_zipper {
+                        // Solid zipper/piping strips replace underlying base fabric detail
+                        // normal by `weight` so sub0 leather wrinkles never bleed onto metal teeth.
+                        let bx = row[o] as f32 * (2.0 / 255.0) - 1.0;
+                        let by = row[o + 1] as f32 * (2.0 / 255.0) - 1.0;
+                        let bz = (1.0 - (bx * bx + by * by).min(1.0)).sqrt();
+                        let sz = (1.0 - (nx0 * nx0 + ny0 * ny0).min(1.0)).sqrt();
+                        let mx = bx + (nx0 - bx) * weight;
+                        let my = by + (ny0 - by) * weight;
+                        let mz = (bz + (sz - bz) * weight).max(1e-4);
+                        let inv = (mx * mx + my * my + mz * mz).sqrt().max(1e-5).recip();
+                        [
+                            ((mx * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ((my * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ((mz * inv * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ]
+                    } else {
+                        crate::peddeco::blend_normal_rnm([row[o], row[o + 1], row[o + 2]], nx0, ny0, 1.0, weight, false)
+                    };
                     row[o] = out[0];
                     row[o + 1] = out[1];
                     row[o + 2] = out[2];
@@ -2120,7 +2408,10 @@ pub fn bake_stitches(
             });
         }
     }
-    painted.into_inner()
+    StitchBakeResult {
+        painted: painted.into_inner(),
+        cutout_pixels: cutout_pixels.into_inner(),
+    }
 }
 
 /// Export raw native-resolution fabric preset source textures (`tilematerialmap`,
@@ -2227,6 +2518,182 @@ pub fn export_preset_raw_textures(
         let mip = if skipped == 0 { 0 } else { store.best_mip(t)? };
         crate::ttpf::decode_rgba(t, &data, mip).ok()
     });
+}
+
+fn stops_to_srgb(stops: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    stops.map(|rgb| rgb.map(srgb))
+}
+
+fn raw_fabric_file(hex: &str) -> Option<String> {
+    let h = u64::from_str_radix(hex, 16).ok().filter(|&v| v != 0)?;
+    Some(format!("fabric/{h:016x}.png"))
+}
+
+/// Build a self-contained JSON recipe of every decoded fabric sub-material
+/// (`0..8`), pattern, tint-mask layer, and seam/zipper stitch configuration for
+/// `preset` (consumed by `raw_textures/manifest.json` and Blender shader scripts).
+pub fn preset_recipe_json_with(lib: &Library, preset: u32, has_stitches: bool) -> Option<serde_json::Value> {
+    if !lib.presets.contains_key(&preset) {
+        return None;
+    }
+    let pwear = lib.preset_wear(preset);
+    let st_params = lib.stitches(preset);
+    let mut subs = Vec::new();
+    for s in 0..8usize {
+        let Some(c_a) = lib.colour(preset, s, 0) else { continue };
+        let stops_a = matlib::stops([c_a[0], c_a[1], c_a[2]]);
+        let c_b = lib.colour(preset, s, 2).filter(|x| x[0] != 0 || x[1] != 0 || x[2] != 0 || x[3] != 0);
+        let stops_b = c_b.map(|x| matlib::stops([x[0], x[1], x[2]]));
+        let tile = lib.tile(preset, s);
+        let scale = tile.as_ref().and_then(|t| t.scale).unwrap_or(1.0);
+        let sw = lib.sub_wear(preset, s);
+        let ss = lib.sub_surface(preset, s);
+        let pat = lib.pattern(preset, s);
+        let layers: Vec<serde_json::Value> = lib
+            .layers(preset, s)
+            .into_iter()
+            .filter(|l| {
+                l.tint.is_some_and(|_| l.opacity > 0.0)
+                    || l.roughness_opacity > 0.0
+                    || l.metallic_opacity > 0.0
+            })
+            .map(|l| {
+                let l_stops_a = l.tint.map(|c| matlib::stops([c[0], c[1], c[2]]));
+                let l_weight_a = l.tint.map_or(0.0, |c| (l.opacity * c[3] as f32 / 255.0).clamp(0.0, 1.0));
+                let l_stops_b = l.tint2.map(|c| matlib::stops([c[0], c[1], c[2]]));
+                let l_weight_b = l.tint2.map_or(0.0, |c| (l.opacity * c[3] as f32 / 255.0).clamp(0.0, 1.0));
+                let l_scale = [l.scale[0].unwrap_or(scale), l.scale[1].or(l.scale[0]).unwrap_or(scale)];
+                let l_shift = [l.translation[0].unwrap_or(0.0), l.translation[1].unwrap_or(0.0)];
+                serde_json::json!({
+                    "layer": l.layer,
+                    "mask_map": raw_fabric_file(&l.mask_map),
+                    "mask_hash": l.mask_map,
+                    "scale": l_scale,
+                    "rotation_deg": l.rotation.map(f32::to_degrees).unwrap_or(0.0),
+                    "shift": l_shift,
+                    "invert": l.invert,
+                    "opacity": l.opacity,
+                    "weight_a": l_weight_a,
+                    "stops_a": l_stops_a,
+                    "stops_a_srgb": l_stops_a.as_ref().map(stops_to_srgb),
+                    "weight_b": l_weight_b,
+                    "stops_b": l_stops_b,
+                    "roughness_opacity": l.roughness_opacity,
+                    "roughness_value": l.roughness,
+                    "metallic_opacity": l.metallic_opacity,
+                    "metallic_value": l.metallic,
+                })
+            })
+            .collect();
+        let pattern_json = pat.map(|p| {
+            let to_tint = |arr: [Option<[u8; 4]>; 3]| -> Vec<serde_json::Value> {
+                arr.into_iter()
+                    .map(|opt| match opt {
+                        Some(c) if c[3] > 0 => {
+                            let st = matlib::stops([c[0], c[1], c[2]]);
+                            serde_json::json!({
+                                "rgba_u8": c,
+                                "alpha": c[3] as f32 / 255.0,
+                                "stops_linear": st,
+                                "stops_srgb": stops_to_srgb(&st),
+                            })
+                        }
+                        _ => serde_json::Value::Null,
+                    })
+                    .collect()
+            };
+            let p_scale = [p.scale[0].unwrap_or(scale), p.scale[1].or(p.scale[0]).unwrap_or(scale)];
+            let p_shift = [p.translation[0].unwrap_or(0.0), p.translation[1].unwrap_or(0.0)];
+            serde_json::json!({
+                "map": raw_fabric_file(&p.map),
+                "hash": p.map,
+                "scale": p_scale,
+                "rotation_deg": p.rotation.map(f32::to_degrees).unwrap_or(0.0),
+                "shift": p_shift,
+                "opacity": p.opacity,
+                "tints_a": to_tint(p.tints),
+                "tints_b": to_tint(p.tints2),
+            })
+        });
+        let tile_json = tile.map(|t| {
+            serde_json::json!({
+                "tile_hash": t.tile,
+                "material_map": raw_fabric_file(&t.material_map),
+                "material_hash": t.material_map,
+                "normal_map": raw_fabric_file(&t.normal_map),
+                "normal_hash": t.normal_map,
+                "scale": t.scale.unwrap_or(1.0),
+                "rotation_deg": t.rotation.map(f32::to_degrees).unwrap_or(0.0),
+                "detail_normal_blend": ss.detail_normal_blend,
+            })
+        });
+        subs.push(serde_json::json!({
+            "index": s,
+            "rgba_a_u8": c_a,
+            "alpha_a": c_a[3] as f32 / 255.0,
+            "stops_a": stops_a,
+            "stops_a_srgb": stops_to_srgb(&stops_a),
+            "rgba_b_u8": c_b,
+            "alpha_b": c_b.map_or(0.0, |x| x[3] as f32 / 255.0),
+            "stops_b": stops_b,
+            "stops_b_srgb": stops_b.as_ref().map(stops_to_srgb),
+            "tile": tile_json,
+            "surface": {
+                "metallic": ss.metallic,
+                "roughness_mult": ss.roughness_mult,
+                "roughness_blend": ss.roughness_blend,
+                "curvature_mult": sw.curv_mult,
+                "curvature_blend": sw.curv_blend,
+                "detail_blend": sw.detail_blend,
+                "specular_fresnel": ss.specular_fresnel,
+                "tile_sheen": ss.tile_sheen,
+                "metal_from_tile_b": ss.use_metal_map,
+            },
+            "pattern": pattern_json,
+            "tint_masks": layers,
+        }));
+    }
+    let stitch_tints: Vec<serde_json::Value> = st_params
+        .tints
+        .into_iter()
+        .map(|opt| match opt {
+            Some(c) if c[3] > 0 => {
+                let st = matlib::stops([c[0], c[1], c[2]]);
+                serde_json::json!({
+                    "rgba_u8": c,
+                    "alpha": c[3] as f32 / 255.0,
+                    "stops_linear": st,
+                    "stops_srgb": stops_to_srgb(&st),
+                })
+            }
+            _ => serde_json::Value::Null,
+        })
+        .collect();
+    let stitches_json = serde_json::json!({
+        "active": has_stitches && st_params.blend > 0.0,
+        "blend": st_params.blend,
+        "uv_channel": 2,
+        "diffuse": if has_stitches { Some("fabric/stitch_atlas_diffuse.png") } else { None },
+        "ma": if has_stitches { Some("fabric/stitch_atlas_ma.png") } else { None },
+        "normal": if has_stitches { Some("fabric/stitch_atlas_normal.png") } else { None },
+        "tints": stitch_tints,
+    });
+    Some(serde_json::json!({
+        "preset": format!("{preset:08x}"),
+        "uv_channels": { "base": 0, "tile": 1, "stitch": 2 },
+        "albedo_variation_blend": pwear.albedo_var,
+        "curvature_pivot_linear": srgb_to_linear(pwear.curv_pivot),
+        "detail_pivot": pwear.detail_pivot,
+        "roughness_pivot": pwear.roughness_pivot,
+        "subs": subs,
+        "stitches": stitches_json,
+    }))
+}
+
+/// Build a JSON fabric/stitch recipe for `preset` using the cached game material library.
+pub fn preset_recipe_json(game: &Path, preset: u32, has_stitches: bool) -> Option<serde_json::Value> {
+    let lib = library(game)?;
+    preset_recipe_json_with(lib, preset, has_stitches)
 }
 
 #[cfg(test)]
@@ -3140,5 +3607,145 @@ mod tests {
         let b_zero = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), None, &full_quad(0), &fab_1to1, &|_, _| None, false, true, false, 8).unwrap();
         let r_zero = b_zero.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4 + 1] as f32 / 255.0;
         assert!((r_zero - 0.470).abs() <= 0.02, "zero detail_normal_blend should not add Toksvig roughness, got {r_zero:.3}");
+    }
+
+    #[test]
+    fn udim_tile_shifted_seam_triangle_wraps_without_horizontal_smear() {
+        let dark = [[0.03, 0.03, 0.03]; 3];
+        let bright = [[0.9, 0.2, 0.9]; 3];
+        let fab = Fabric {
+            subs: vec![
+                Sub { stops: Some(dark), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, rough_mult: 0.8, rough_blend: 1.0, metallic: 0.0, ..Default::default() },
+                Sub { stops: Some(bright), alpha: 1.0, scale: 1.0, rot: (0.0, 1.0), curv_mult: 1.0, rough_mult: 0.2, rough_blend: 1.0, metallic: 1.0, ..Default::default() },
+            ],
+            albedo_var: 0.0,
+            curv_pivot_lin: srgb_to_linear(0.5),
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        let mut tris = Vec::new();
+        for gy in 0..4 {
+            for gx in 0..4 {
+                let (u0, v0) = (gx as f32 * 0.25, gy as f32 * 0.25);
+                let (u1, v1) = (u0 + 0.25, v0 + 0.25);
+                tris.push(tri([[u0, v0], [u1, v0], [u0, v1]], 0));
+                tris.push(tri([[u1, v0], [u1, v1], [u0, v1]], 0));
+            }
+        }
+        // Multi-LOD UDIM-tile-shifted seam triangle: u = -0.45 (tile -1) and u = +0.55..+0.57 (tile 0).
+        // Raw du = 1.02, wrapped du = 0.02; must NOT smear a horizontal bar across u = 0.15!
+        tris.push(tri([[0.55, 0.50], [-0.45, 0.50], [0.57, 0.55]], 1));
+        // Vertical cross-island decimation bridge (`dv = 0.43 > 0.35`): must be skipped too.
+        tris.push(tri([[0.12, 0.05], [0.18, 0.48], [0.15, 0.45]], 1));
+
+        let shade = vec![125u8; 32 * 32 * 4];
+        let b = bake_at_res(32, 32, &shade, None, None, &tris, &fab, &|_, _| None, false, false, 32).unwrap();
+        let px_left = ((16 * 32) + 5) * 4;
+        assert!(b.px[px_left] < 80, "UDIM-shifted seam triangle must not smear horizontally across u=0.15: {:?}", &b.px[px_left..px_left + 4]);
+        let px_mid = ((8 * 32) + 5) * 4;
+        assert!(b.px[px_mid] < 80, "vertical cross-island decimation bridge must be skipped: {:?}", &b.px[px_mid..px_mid + 4]);
+    }
+
+    #[test]
+    fn bake_stitches_preserves_zipper_columns_rotates_normals_and_writes_open_zipper_cutout() {
+        let (aw, ah) = (256u32, 16u32);
+        let mut diff = vec![0u8; (aw * ah * 4) as usize];
+        let mut ma = vec![0u8; (aw * ah * 4) as usize];
+        let mut nrm = vec![0u8; (aw * ah * 4) as usize];
+        for y in 0..ah as usize {
+            for x in 0..aw as usize {
+                let o = (y * aw as usize + x) * 4;
+                let u = (x as f32 + 0.5) / aw as f32;
+                let v = (y as f32 + 0.5) / ah as f32;
+                if u >= ZIPPER_U_MIN {
+                    let is_gap = is_open_zipper_u(u) && v >= 0.5;
+                    diff[o..o + 4].copy_from_slice(&[0, 180, 255, if is_gap { 0 } else { 255 }]);
+                    ma[o..o + 4].copy_from_slice(&[230, 50, 0, 255]);
+                    nrm[o..o + 4].copy_from_slice(&[255, 128, 128, 255]);
+                } else {
+                    diff[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    ma[o..o + 4].copy_from_slice(&[0, 240, 0, 255]);
+                    nrm[o..o + 4].copy_from_slice(&[128, 128, 255, 255]);
+                }
+            }
+        }
+        let atlas = StitchAtlas { w: aw, h: ah, diffuse: diff, ma, normal: nrm };
+        let params = matlib::StitchParams {
+            blend: 1.0,
+            tints: [
+                Some([40, 40, 40, 255]),
+                Some([30, 30, 30, 255]),
+                Some([125, 100, 254, 255]),
+            ],
+        };
+        // Narrow zipper strip mapped 90 deg rotated (+U0 -> +V2, +V0 -> -U2) with `e2 < 0.5 * e0`.
+        let tris = vec![
+            StitchTri {
+                uv0: [[0.25, 0.25], [0.75, 0.25], [0.25, 0.50]],
+                uv2: [[0.916, 0.10], [0.916, 0.30], [0.905, 0.10]],
+            },
+            StitchTri {
+                uv0: [[0.75, 0.25], [0.75, 0.50], [0.25, 0.50]],
+                uv2: [[0.916, 0.30], [0.905, 0.30], [0.905, 0.10]],
+            },
+            // Second half covering v2 = 0.60..0.90 (open-zipper cutout gap)
+            StitchTri {
+                uv0: [[0.25, 0.55], [0.75, 0.55], [0.25, 0.80]],
+                uv2: [[0.916, 0.60], [0.916, 0.80], [0.905, 0.60]],
+            },
+            StitchTri {
+                uv0: [[0.75, 0.55], [0.75, 0.80], [0.25, 0.80]],
+                uv2: [[0.916, 0.80], [0.905, 0.80], [0.905, 0.60]],
+            },
+        ];
+        let (w, h) = (32u32, 32u32);
+        let mut dst_diff = [150u8, 15, 60, 255].repeat((w * h) as usize);
+        let mut dst_mr = [255u8, 180, 0, 255].repeat((w * h) as usize);
+        let mut dst_nrm = [60u8, 128, 230, 255].repeat((w * h) as usize);
+
+        let res = bake_stitches_ex(w, h, &mut dst_diff, Some(&mut dst_mr), Some((&mut dst_nrm, w, h)), &tris, &atlas, &params);
+        assert!(res.painted > 0, "zipper strip with e2 < 0.5*e0 must not be dropped");
+        assert!(res.cutout_pixels > 0, "open-zipper gaps must report cutout pixels");
+
+        let tooth = ((12 * w + 16) * 4) as usize;
+        assert_eq!(dst_diff[tooth + 3], 255, "tooth pixel must remain opaque");
+        assert!(dst_diff[tooth + 2] > dst_diff[tooth], "tooth pixel must be purple-tinted, got {:?}", &dst_diff[tooth..tooth + 4]);
+        assert!(dst_mr[tooth + 2] > 180, "tooth pixel must pick up metallic, got {}", dst_mr[tooth + 2]);
+
+        let gap = ((22 * w + 16) * 4) as usize;
+        assert!(dst_diff[gap + 3] < 64, "open-zipper gap must write transparent alpha, got {}", dst_diff[gap + 3]);
+
+        // Rotated normal check: (+1, 0) in UV2 rotated 90 deg (-U2 along +V0) -> (0, -1) in UV0.
+        assert!((dst_nrm[tooth] as i32 - 128).abs() <= 20, "rotated zipper normal R should replace base leather X=60, got {:?}", &dst_nrm[tooth..tooth + 4]);
+        assert!(dst_nrm[tooth + 1] < 80, "90-deg rotated +X UV2 normal must map into -Y UV0, got {:?}", &dst_nrm[tooth..tooth + 4]);
+    }
+
+    #[test]
+    fn preset_recipe_json_emits_decoded_subs_and_stitches() {
+        let j = crate::meta7a::joaat;
+        let mut lib = Library::default();
+        let mut tile = matlib::Record::default();
+        tile.textures.push((j("tilematerialmap"), 0, 0, 0x1111));
+        tile.textures.push((j("tilenormalmap"), 0, 0, 0x2222));
+        lib.tiles.insert(0x77, tile);
+        let mut base = matlib::Record::default();
+        base.tiles[0] = 0x77;
+        lib.base.insert(0x55, base);
+        let mut preset = matlib::Record::default();
+        preset.bases[0] = 0x55;
+        preset.colours.push((j("tiletint"), 0, 0, 0xffff_8040));
+        preset.floats.push((j("stitchesblendamount"), 0, 255, 0.9));
+        preset.colours.push((j("stitchtint"), 0, 255, 0xff20_2020));
+        preset.colours.push((j("stitchtint"), 2, 255, 0xffc8_b478));
+        lib.presets.insert(0x9999, preset);
+
+        let rec = preset_recipe_json_with(&lib, 0x9999, true).expect("recipe");
+        assert_eq!(rec["preset"], "00009999");
+        assert_eq!(rec["subs"].as_array().unwrap().len(), 1);
+        assert_eq!(rec["subs"][0]["tile"]["material_map"], "fabric/0000000000001111.png");
+        assert_eq!(rec["stitches"]["active"], true);
+        assert_eq!(rec["stitches"]["uv_channel"], 2);
+        assert_eq!(rec["stitches"]["diffuse"], "fabric/stitch_atlas_diffuse.png");
     }
 }

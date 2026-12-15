@@ -165,6 +165,11 @@ struct OutArgs {
     /// raw unbaked textures and lossless `.dds` exports untouched.
     #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
     bake_res: u32,
+    /// Optional directory of externally cleaned/upscaled `<hash16>.png` source
+    /// textures (flat or under `base/`, `fabric/`, `tattoos/`, `overlays/`) to
+    /// substitute before skin-detail, fabric, decal, and overlay baking.
+    #[arg(long, value_name = "DIR")]
+    tex_override: Option<PathBuf>,
     /// Skeleton rig mode for standalone ped drawables (clothing, heads, body parts):
     /// `native` (default: full retail skeleton), `clean` (prunes zero-weight clutter
     /// bones), `helpers` (bakes active body-shape offsets into rest pose while keeping
@@ -226,6 +231,7 @@ struct OutArgs {
 impl OutArgs {
     fn opts(&self) -> ExportOptions {
         export::set_bake_res(self.bake_res);
+        export::set_tex_override_dir(self.tex_override.clone());
         let tex = self.tex.trim().to_ascii_lowercase();
         ExportOptions {
             out: self.out.clone(),
@@ -980,6 +986,10 @@ enum Cmd {
         /// `1024`/`2048`/`4096`/`8192`).
         #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
         bake_res: u32,
+        /// Optional directory of externally cleaned/upscaled `<hash16>.png`
+        /// source textures to substitute before baking.
+        #[arg(long, value_name = "DIR")]
+        tex_override: Option<PathBuf>,
     },
     /// Assemble and export a complete modular weapon as ONE GLB (and optional
     /// OBJ+MTL): base weapon skeleton with all fitted parts (receiver, barrel,
@@ -1039,6 +1049,10 @@ enum Cmd {
         /// `1024`/`2048`/`4096`/`8192`).
         #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
         bake_res: u32,
+        /// Optional directory of externally cleaned/upscaled `<hash16>.png`
+        /// source textures to substitute before baking.
+        #[arg(long, value_name = "DIR")]
+        tex_override: Option<PathBuf>,
     },
     /// Retail license plate designs (95 plates) and window tints (5 tints):
     /// writes <out>/vehicles/plates.json, and with --plate or --all composites
@@ -1905,6 +1919,11 @@ enum Cmd {
         /// `1k`, `2k`, `4k`, or `8k` (also accepts `1024`/`2048`/`4096`/`8192`).
         #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
         bake_res: u32,
+        /// Optional directory of externally cleaned/upscaled `<hash16>.png`
+        /// source textures to substitute before skin-detail, fabric, decal, and
+        /// overlay baking.
+        #[arg(long, value_name = "DIR")]
+        tex_override: Option<PathBuf>,
     },
     /// The outfits of a character model, from the game's outfit list and the
     /// model's wardrobe resource (needs the `texture-users` index): per
@@ -2666,8 +2685,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, tex_override } => {
             export::set_bake_res(*bake_res);
+            export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2922,7 +2942,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
@@ -5196,8 +5216,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps, raw_textures, bake_res } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps, raw_textures, bake_res, tex_override } => {
             export::set_bake_res(*bake_res);
+            export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             let t = Instant::now();
             let dir = glb.as_ref().and_then(|g| g.parent().map(|p| p.to_path_buf())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."));
@@ -5260,7 +5281,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left, livery_active) = match livery {
                 Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
@@ -5377,8 +5398,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&resp);
             }
         }
-        Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj, raw_textures, bake_res } => {
+        Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj, raw_textures, bake_res, tex_override } => {
             export::set_bake_res(*bake_res);
+            export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             let t = Instant::now();
             let a = ws.resolve(archive)?;
@@ -5429,6 +5451,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 obj: *obj,
                 raw_textures: *raw_textures,
                 bake_res: *bake_res,
+                tex_override: tex_override.clone(),
                 rig: sixng_core::outfit::RigMode::Native,
                 variant: None,
                 hair: false,
@@ -7188,6 +7211,29 @@ mod tests {
             assert_eq!(got, *expected, "argv={argv:?}");
         }
         assert!(Cli::try_parse_from(["sixng", "outfit", "demo", "-o", "out/demo.glb", "--bake-res", "16k"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_tex_override_across_export_subcommands() {
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (&["sixng", "extract", "packs", "-o", "out"], None),
+            (&["sixng", "extract", "packs", "-o", "out", "--tex-override", "cleaned"], Some("cleaned")),
+            (&["sixng", "extract-category", "people", "-o", "out", "--tex-override", "upscaled"], Some("upscaled")),
+            (&["sixng", "outfit", "demo", "-o", "out/demo.glb", "--tex-override", "raw_up"], Some("raw_up")),
+            (&["sixng", "vehicle", "demo", "-o", "out/demo.glb", "--tex-override", "veh_up"], Some("veh_up")),
+            (&["sixng", "weapon", "demo", "-o", "out/demo.glb", "--tex-override", "wpn_up"], Some("wpn_up")),
+        ];
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed for {argv:?}: {e}"));
+            let got = match cli.cmd.expect("parsed command") {
+                Cmd::Extract { out, .. } | Cmd::ExtractCategory { out, .. } => out.tex_override,
+                Cmd::Outfit { tex_override, .. }
+                | Cmd::Vehicle { tex_override, .. }
+                | Cmd::Weapon { tex_override, .. } => tex_override,
+                _ => panic!("unexpected command variant"),
+            };
+            assert_eq!(got.as_deref(), expected.map(std::path::Path::new), "argv={argv:?}");
+        }
     }
 
     #[test]

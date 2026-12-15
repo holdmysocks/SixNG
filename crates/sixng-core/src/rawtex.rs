@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -45,6 +45,7 @@ struct State {
     written_files: HashSet<String>,
     seen_entries: HashSet<(String, String, Option<String>, Option<String>, Option<String>, Option<String>)>,
     entries: Vec<ManifestEntry>,
+    materials: BTreeMap<String, serde_json::Value>,
 }
 
 /// Thread-safe collector writing deduplicated raw PNGs into `<root>/<category>/`
@@ -215,23 +216,52 @@ impl RawTexSink {
         self.state.lock().unwrap().entries.len()
     }
 
-    /// Write sorted `raw_textures/manifest.json` when at least one texture was recorded.
+    /// Record or merge structured per-material recipe metadata (fabric preset
+    /// sub-materials, stitch parameters, active decal layers) keyed by a stable
+    /// material identifier (`"<part>/<material>"` or `"<material>"`) for
+    /// `raw_textures/manifest.json["materials"]`.
+    pub fn record_material_recipe(&self, key: impl Into<String>, recipe: serde_json::Value) {
+        let key = key.into();
+        let mut st = self.state.lock().unwrap();
+        match (st.materials.get_mut(&key), recipe) {
+            (Some(serde_json::Value::Object(dst)), serde_json::Value::Object(src)) => {
+                for (k, v) in src {
+                    dst.insert(k, v);
+                }
+            }
+            (_, val) => {
+                st.materials.insert(key, val);
+            }
+        }
+    }
+
+    /// Number of per-material recipe records collected.
+    pub fn material_count(&self) -> usize {
+        self.state.lock().unwrap().materials.len()
+    }
+
+    /// Write sorted `raw_textures/manifest.json` when at least one texture or
+    /// material recipe was recorded.
     pub fn write_manifest(&self) -> Result<Option<PathBuf>> {
-        let (files, mut entries) = {
+        let (files, mut entries, materials) = {
             let st = self.state.lock().unwrap();
-            if st.entries.is_empty() {
+            if st.entries.is_empty() && st.materials.is_empty() {
                 return Ok(None);
             }
-            (st.written_files.len(), st.entries.clone())
+            let mats: Vec<serde_json::Value> = st.materials.values().cloned().collect();
+            (st.written_files.len(), st.entries.clone(), mats)
         };
         entries.sort();
         std::fs::create_dir_all(&self.root)?;
         let path = self.root.join("manifest.json");
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "version": 1,
             "files": files,
             "entries": entries,
         });
+        if !materials.is_empty() {
+            body["materials"] = serde_json::Value::Array(materials);
+        }
         crate::atomic::write(&path, serde_json::to_vec_pretty(&body)?)?;
         Ok(Some(path))
     }
@@ -407,6 +437,36 @@ mod tests {
             assert!(!root.join("empty_raw").exists());
         }
         assert!(current().is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn material_recipes_merge_and_serialize_into_manifest() {
+        let root = temp_dir("recipes");
+        let sink = RawTexSink::new(root.join("raw_textures"));
+        sink.record_material_recipe(
+            "jacket_test/shader_0_39ddb9ca",
+            serde_json::json!({
+                "part": "jacket_test",
+                "material": "shader_0_39ddb9ca",
+                "shader_hash": "39ddb9ca",
+                "fabric": { "preset": "12345678" }
+            }),
+        );
+        sink.record_material_recipe(
+            "jacket_test/shader_0_39ddb9ca",
+            serde_json::json!({
+                "decals": { "layers": [{ "texture": "aabbccdd00112233" }] }
+            }),
+        );
+        assert_eq!(sink.material_count(), 1);
+        let manifest = sink.write_manifest().unwrap().expect("manifest");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let mats = doc["materials"].as_array().unwrap();
+        assert_eq!(mats.len(), 1);
+        assert_eq!(mats[0]["fabric"]["preset"], "12345678");
+        assert_eq!(mats[0]["decals"]["layers"][0]["texture"], "aabbccdd00112233");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

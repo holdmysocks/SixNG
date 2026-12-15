@@ -50,6 +50,7 @@ in the open scene, or set `ARGS` below (e.g. `["character.glb"]`).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import struct
@@ -69,6 +70,9 @@ GROUP_STANDARD_PBR = "SixNG_Raw_StandardPBR"
 GROUP_MUV = "SixNG_Raw_MUV"
 GROUP_PED_SKIN = "SixNG_Raw_PedSkin"
 GROUP_PED_EYE = "SixNG_Raw_PedEye"
+GROUP_GRADIENT3 = "SixNG_Raw_Gradient3"
+GROUP_STITCH_OVERLAY = "SixNG_Raw_StitchOverlay"
+GROUP_DECAL_OVERLAY = "SixNG_Raw_DecalOverlay"
 
 # Verified shader-name hashes from SixNG (`material.rs`, `skinspec.rs`, `fabric.rs`).
 SKIN_SHADER_HASHES: frozenset[str] = frozenset(
@@ -98,7 +102,7 @@ EYE_CAP_SHADER_HASHES: frozenset[str] = frozenset(
 MUV_SHADER_HASHES: frozenset[str] = frozenset(
     {
         "d5ed50f4",  # ped_standard_muv
-        "dd5f5fb4",  # ped_standard_muv_secmo
+        "39ddb9ca",  # ped_standard_muv_secmo
         "73055d06",  # ped_standard_muv_blendshape
         "ea8d09d0",  # ped_standard_lod_muv
         "c78a3e26",  # ped_standard_muv_cutout
@@ -133,6 +137,7 @@ PARAM_HASH_TO_SLOT: dict[str, str] = {
     "1e77bf4c": "bumptex",
     "2bb2ede8": "lyr0materialatex",
     "9a0a8286": "emissivetex",
+    "8adb8480": "materialid",
 }
 
 # Known engine-default placeholder / stub hashes never usable as real detail maps.
@@ -262,6 +267,8 @@ def normalize_slot_name(slot: str | None, note: str | None = None) -> str | None
             return "bumptex"
         if low in ("emissivetex", "emissive"):
             return "emissivetex"
+        if low in ("materialid", "materialidtex"):
+            return "materialid"
     if note:
         nlow = note.lower()
         if "muv_pbr_spec" in nlow or "asset.material" in nlow:
@@ -365,12 +372,114 @@ def load_manifest(manifest_path: str | Path) -> dict[str, Any]:
         if rec["hash"]:
             by_hash.setdefault(rec["hash"], []).append(rec)
 
+    by_recipe: dict[tuple[str | None, int | None, str | None], dict[str, Any]] = {}
+    for mat_rec in data.get("materials", []):
+        if not isinstance(mat_rec, dict):
+            continue
+        part = mat_rec.get("part")
+        part_norm = part.strip().lower() if isinstance(part, str) and part.strip() else None
+        mat_raw = mat_rec.get("material")
+        _, idx, h8 = parse_material_key(mat_raw) if isinstance(mat_raw, str) else (None, None, None)
+        if h8 is None and isinstance(mat_rec.get("shader_hash"), str):
+            h8 = mat_rec["shader_hash"].strip().lower()
+        by_recipe[(part_norm, idx, h8)] = mat_rec
+
     return {
         "raw_dir": raw_dir,
         "entries": data.get("entries", []),
+        "materials": data.get("materials", []),
         "by_part_mat": by_part_mat,
         "by_hash": by_hash,
+        "by_recipe": by_recipe,
     }
+
+
+def resolve_material_recipe(
+    material_name: str,
+    extras: dict[str, Any] | None,
+    manifest_idx: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Resolve per-material fabric/stitch/decal recipe from `raw_textures/manifest.json`."""
+    if not manifest_idx:
+        return None
+    by_recipe = manifest_idx.get("by_recipe") or {}
+    if not by_recipe:
+        return None
+    ex = extras or {}
+    part, idx, h8 = parse_material_key(material_name)
+    if h8 is None:
+        eh = ex.get("shader_name_hash")
+        if isinstance(eh, str) and len(eh.strip()) == 8:
+            h8 = eh.strip().lower()
+    rec = by_recipe.get((part, idx, h8))
+    if rec is not None:
+        return rec
+    if part is None:
+        for (_, ridx, rh8), r in by_recipe.items():
+            if ridx == idx and rh8 == h8:
+                return r
+    for (rpart, ridx, rh8), r in by_recipe.items():
+        if (rpart is None or rpart == part) and rh8 == h8 and (idx is None or ridx == idx):
+            return r
+    return None
+
+
+def evaluate_gradient3(stops: list[list[float]], g: float) -> tuple[float, float, float]:
+    """Evaluate a 3-stop linear colour gradient at greyscale position `g` in `[0, 1]`."""
+    gc = max(0.0, min(1.0, float(g)))
+    s0, s1, s2 = stops[0], stops[1], stops[2]
+    if gc < 0.5:
+        t = gc * 2.0
+        return (
+            s0[0] + (s1[0] - s0[0]) * t,
+            s0[1] + (s1[1] - s0[1]) * t,
+            s0[2] + (s1[2] - s0[2]) * t,
+        )
+    t = (gc - 0.5) * 2.0
+    return (
+        s1[0] + (s2[0] - s1[0]) * t,
+        s1[1] + (s2[1] - s1[1]) * t,
+        s1[2] + (s2[2] - s1[2]) * t,
+    )
+
+
+def hsv_ink_word_to_rgb(word_hex: str) -> tuple[float, float, float, float]:
+    """Decode a decoration HSV+alpha ink word (`0xAAVVSSHH`) to linear `(r, g, b, alpha)`."""
+    try:
+        w = int(str(word_hex).strip(), 16)
+    except ValueError:
+        return (0.0, 0.0, 0.0, 0.0)
+    h = ((w & 0xFF) / 255.0) * 6.0
+    s = ((w >> 8) & 0xFF) / 255.0
+    v = ((w >> 16) & 0xFF) / 255.0
+    a = ((w >> 24) & 0xFF) / 255.0
+    if a <= 0.0:
+        return (0.0, 0.0, 0.0, 0.0)
+    hi = int(math.floor(h)) % 6
+    f = h - math.floor(h)
+    p = v * (1.0 - s)
+    q = v * (1.0 - s * f)
+    t = v * (1.0 - s * (1.0 - f))
+    r, g, b = [
+        (v, t, p),
+        (q, v, p),
+        (p, v, t),
+        (p, q, v),
+        (t, p, v),
+        (v, p, q),
+    ][hi]
+
+    def to_lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return (to_lin(r), to_lin(g), to_lin(b), a)
+
+
+def uv_map_name_for_index(uv_names: list[str], index: int) -> str:
+    """Resolve a Blender mesh UV layer name for glTF `TEXCOORD_<index>`."""
+    if 0 <= index < len(uv_names):
+        return uv_names[index]
+    return "UVMap" if index == 0 else f"UVMap.{index:03d}"
 
 
 def _pick_best_file(candidates: list[dict[str, Any]], require_exists: bool) -> Path | None:
@@ -1103,13 +1212,382 @@ def ensure_group_ped_eye() -> Any:
     return ng
 
 
+def ensure_group_gradient3() -> Any:
+    """Create (or return existing) `SixNG_Raw_Gradient3` 3-stop linear gradient node group."""
+    existing = bpy.data.node_groups.get(GROUP_GRADIENT3)
+    if existing is not None:
+        return existing
+
+    ng = bpy.data.node_groups.new(GROUP_GRADIENT3, "ShaderNodeTree")
+    _add_socket(ng, "Color", "OUTPUT", "NodeSocketColor")
+    _add_socket(ng, "Value", "INPUT", "NodeSocketFloat", 0.5, 0.0, 1.0)
+    _add_socket(ng, "Stop 0", "INPUT", "NodeSocketColor", (0.05, 0.05, 0.05, 1.0))
+    _add_socket(ng, "Stop 1", "INPUT", "NodeSocketColor", (0.5, 0.5, 0.5, 1.0))
+    _add_socket(ng, "Stop 2", "INPUT", "NodeSocketColor", (0.95, 0.95, 0.95, 1.0))
+
+    gi = ng.nodes.new("NodeGroupInput")
+    gi.location = (-720, 0)
+    go = ng.nodes.new("NodeGroupOutput")
+    go.location = (540, 0)
+
+    # Low segment: t_lo = clamp(2 * g, 0, 1)
+    mul2 = ng.nodes.new("ShaderNodeMath")
+    mul2.operation = "MULTIPLY"
+    mul2.use_clamp = True
+    mul2.inputs[1].default_value = 2.0
+    mul2.location = (-440, 200)
+    ng.links.new(gi.outputs["Value"], mul2.inputs[0])
+
+    mix_lo = ng.nodes.new("ShaderNodeMix")
+    mix_lo.data_type = "RGBA"
+    mix_lo.location = (-160, 160)
+    ng.links.new(mul2.outputs["Value"], mix_lo.inputs[0])
+    ng.links.new(gi.outputs["Stop 0"], mix_lo.inputs[6])
+    ng.links.new(gi.outputs["Stop 1"], mix_lo.inputs[7])
+
+    # High segment: t_hi = clamp(2 * g - 1, 0, 1)
+    sub_half = ng.nodes.new("ShaderNodeMath")
+    sub_half.operation = "SUBTRACT"
+    sub_half.inputs[1].default_value = 0.5
+    sub_half.location = (-440, -60)
+    ng.links.new(gi.outputs["Value"], sub_half.inputs[0])
+
+    mul2_hi = ng.nodes.new("ShaderNodeMath")
+    mul2_hi.operation = "MULTIPLY"
+    mul2_hi.use_clamp = True
+    mul2_hi.inputs[1].default_value = 2.0
+    mul2_hi.location = (-260, -60)
+    ng.links.new(sub_half.outputs["Value"], mul2_hi.inputs[0])
+
+    mix_hi = ng.nodes.new("ShaderNodeMix")
+    mix_hi.data_type = "RGBA"
+    mix_hi.location = (-40, -100)
+    ng.links.new(mul2_hi.outputs["Value"], mix_hi.inputs[0])
+    ng.links.new(gi.outputs["Stop 1"], mix_hi.inputs[6])
+    ng.links.new(gi.outputs["Stop 2"], mix_hi.inputs[7])
+
+    # Select low vs high at g >= 0.5
+    gt = ng.nodes.new("ShaderNodeMath")
+    gt.operation = "GREATER_THAN"
+    gt.inputs[1].default_value = 0.5
+    gt.location = (-40, 280)
+    ng.links.new(gi.outputs["Value"], gt.inputs[0])
+
+    mix_out = ng.nodes.new("ShaderNodeMix")
+    mix_out.data_type = "RGBA"
+    mix_out.location = (240, 60)
+    ng.links.new(gt.outputs["Value"], mix_out.inputs[0])
+    ng.links.new(mix_lo.outputs[2], mix_out.inputs[6])
+    ng.links.new(mix_hi.outputs[2], mix_out.inputs[7])
+    ng.links.new(mix_out.outputs[2], go.inputs["Color"])
+    return ng
+
+
+def ensure_group_stitch_overlay() -> Any:
+    """Create (or return existing) `SixNG_Raw_StitchOverlay` native `TEXCOORD_2` stitch & zipper group."""
+    existing = bpy.data.node_groups.get(GROUP_STITCH_OVERLAY)
+    if existing is not None:
+        return existing
+
+    grad_grp = ensure_group_gradient3()
+    ng = bpy.data.node_groups.new(GROUP_STITCH_OVERLAY, "ShaderNodeTree")
+    _add_socket(ng, "Base Color", "OUTPUT", "NodeSocketColor")
+    _add_socket(ng, "Metallic", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "Roughness", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "Normal Map", "OUTPUT", "NodeSocketColor")
+    _add_socket(ng, "Alpha", "OUTPUT", "NodeSocketFloat")
+
+    _add_socket(ng, "Base Color", "INPUT", "NodeSocketColor", (0.5, 0.5, 0.5, 1.0))
+    _add_socket(ng, "Base Metallic", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+    _add_socket(ng, "Base Roughness", "INPUT", "NodeSocketFloat", 0.7, 0.0, 1.0)
+    _add_socket(ng, "Base Normal Map", "INPUT", "NodeSocketColor", (0.5, 0.5, 1.0, 1.0))
+    _add_socket(ng, "Base Alpha", "INPUT", "NodeSocketFloat", 1.0, 0.0, 1.0)
+    _add_socket(ng, "UV2", "INPUT", "NodeSocketVector", (0.0, 0.0, 0.0))
+    _add_socket(ng, "Stitch Diffuse", "INPUT", "NodeSocketColor", (0.0, 0.5, 0.0, 1.0))
+    _add_socket(ng, "Stitch Alpha", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+    _add_socket(ng, "Stitch MA", "INPUT", "NodeSocketColor", (0.0, 0.8, 0.0, 1.0))
+    _add_socket(ng, "Stitch Normal", "INPUT", "NodeSocketColor", (0.5, 0.5, 1.0, 1.0))
+    _add_socket(ng, "Blend", "INPUT", "NodeSocketFloat", 1.0, 0.0, 1.0)
+    _add_socket(ng, "Tint0 Alpha", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+    _add_socket(ng, "Tint0 Stop0", "INPUT", "NodeSocketColor", (0.05, 0.05, 0.05, 1.0))
+    _add_socket(ng, "Tint0 Stop1", "INPUT", "NodeSocketColor", (0.3, 0.3, 0.3, 1.0))
+    _add_socket(ng, "Tint0 Stop2", "INPUT", "NodeSocketColor", (0.7, 0.7, 0.7, 1.0))
+    _add_socket(ng, "Tint1 Alpha", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+    _add_socket(ng, "Tint1 Stop0", "INPUT", "NodeSocketColor", (0.05, 0.05, 0.05, 1.0))
+    _add_socket(ng, "Tint1 Stop1", "INPUT", "NodeSocketColor", (0.2, 0.2, 0.2, 1.0))
+    _add_socket(ng, "Tint1 Stop2", "INPUT", "NodeSocketColor", (0.5, 0.5, 0.5, 1.0))
+    _add_socket(ng, "Tint2 Alpha", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+    _add_socket(ng, "Tint2 Stop0", "INPUT", "NodeSocketColor", (0.1, 0.1, 0.1, 1.0))
+    _add_socket(ng, "Tint2 Stop1", "INPUT", "NodeSocketColor", (0.6, 0.6, 0.6, 1.0))
+    _add_socket(ng, "Tint2 Stop2", "INPUT", "NodeSocketColor", (0.95, 0.95, 0.95, 1.0))
+    _add_socket(ng, "Enable Open Zipper Cutout", "INPUT", "NodeSocketFloat", 1.0, 0.0, 1.0)
+
+    gi = ng.nodes.new("NodeGroupInput")
+    gi.location = (-1300, 0)
+    go = ng.nodes.new("NodeGroupOutput")
+    go.location = (900, 0)
+
+    sep_d = ng.nodes.new("ShaderNodeSeparateColor")
+    sep_d.location = (-960, 240)
+    ng.links.new(gi.outputs["Stitch Diffuse"], sep_d.inputs["Color"])
+
+    sep_ma = ng.nodes.new("ShaderNodeSeparateColor")
+    sep_ma.location = (-960, -160)
+    ng.links.new(gi.outputs["Stitch MA"], sep_ma.inputs["Color"])
+
+    # weight = clamp(Blend * Stitch Alpha, 0, 1)
+    weight = ng.nodes.new("ShaderNodeMath")
+    weight.operation = "MULTIPLY"
+    weight.use_clamp = True
+    weight.location = (-680, 420)
+    ng.links.new(gi.outputs["Blend"], weight.inputs[0])
+    ng.links.new(gi.outputs["Stitch Alpha"], weight.inputs[1])
+
+    # Evaluate tint0 / tint1 / tint2 3-stop gradients at g = Stitch Diffuse.G
+    g0 = ng.nodes.new("ShaderNodeGroup")
+    g0.node_tree = grad_grp
+    g0.location = (-660, 220)
+    ng.links.new(sep_d.outputs["Green"], g0.inputs["Value"])
+    ng.links.new(gi.outputs["Tint0 Stop0"], g0.inputs["Stop 0"])
+    ng.links.new(gi.outputs["Tint0 Stop1"], g0.inputs["Stop 1"])
+    ng.links.new(gi.outputs["Tint0 Stop2"], g0.inputs["Stop 2"])
+
+    g1 = ng.nodes.new("ShaderNodeGroup")
+    g1.node_tree = grad_grp
+    g1.location = (-660, 20)
+    ng.links.new(sep_d.outputs["Green"], g1.inputs["Value"])
+    ng.links.new(gi.outputs["Tint1 Stop0"], g1.inputs["Stop 0"])
+    ng.links.new(gi.outputs["Tint1 Stop1"], g1.inputs["Stop 1"])
+    ng.links.new(gi.outputs["Tint1 Stop2"], g1.inputs["Stop 2"])
+
+    g2 = ng.nodes.new("ShaderNodeGroup")
+    g2.node_tree = grad_grp
+    g2.location = (-660, -180)
+    ng.links.new(sep_d.outputs["Green"], g2.inputs["Value"])
+    ng.links.new(gi.outputs["Tint2 Stop0"], g2.inputs["Stop 0"])
+    ng.links.new(gi.outputs["Tint2 Stop1"], g2.inputs["Stop 1"])
+    ng.links.new(gi.outputs["Tint2 Stop2"], g2.inputs["Stop 2"])
+
+    # S = mix(grey, g0, Tint0 Alpha)
+    grey_col = ng.nodes.new("ShaderNodeCombineColor")
+    grey_col.location = (-660, 340)
+    for ch in ("Red", "Green", "Blue"):
+        ng.links.new(sep_d.outputs["Green"], grey_col.inputs[ch])
+
+    m0 = ng.nodes.new("ShaderNodeMix")
+    m0.data_type = "RGBA"
+    m0.location = (-340, 260)
+    ng.links.new(gi.outputs["Tint0 Alpha"], m0.inputs[0])
+    ng.links.new(grey_col.outputs["Color"], m0.inputs[6])
+    ng.links.new(g0.outputs["Color"], m0.inputs[7])
+
+    # S = mix(S, g1, Tint1 Alpha * R)
+    t1 = ng.nodes.new("ShaderNodeMath")
+    t1.operation = "MULTIPLY"
+    t1.use_clamp = True
+    t1.location = (-340, 60)
+    ng.links.new(gi.outputs["Tint1 Alpha"], t1.inputs[0])
+    ng.links.new(sep_d.outputs["Red"], t1.inputs[1])
+
+    m1 = ng.nodes.new("ShaderNodeMix")
+    m1.data_type = "RGBA"
+    m1.location = (-100, 220)
+    ng.links.new(t1.outputs["Value"], m1.inputs[0])
+    ng.links.new(m0.outputs[2], m1.inputs[6])
+    ng.links.new(g1.outputs["Color"], m1.inputs[7])
+
+    # S = mix(S, g2, Tint2 Alpha * B)
+    t2 = ng.nodes.new("ShaderNodeMath")
+    t2.operation = "MULTIPLY"
+    t2.use_clamp = True
+    t2.location = (-100, 0)
+    ng.links.new(gi.outputs["Tint2 Alpha"], t2.inputs[0])
+    ng.links.new(sep_d.outputs["Blue"], t2.inputs[1])
+
+    m2 = ng.nodes.new("ShaderNodeMix")
+    m2.data_type = "RGBA"
+    m2.location = (140, 220)
+    ng.links.new(t2.outputs["Value"], m2.inputs[0])
+    ng.links.new(m1.outputs[2], m2.inputs[6])
+    ng.links.new(g2.outputs["Color"], m2.inputs[7])
+
+    # Gate albedo blend on Tint0 Alpha > 0
+    has_t0 = ng.nodes.new("ShaderNodeMath")
+    has_t0.operation = "GREATER_THAN"
+    has_t0.inputs[1].default_value = 0.001
+    has_t0.location = (140, 420)
+    ng.links.new(gi.outputs["Tint0 Alpha"], has_t0.inputs[0])
+
+    col_w = ng.nodes.new("ShaderNodeMath")
+    col_w.operation = "MULTIPLY"
+    col_w.use_clamp = True
+    col_w.location = (360, 400)
+    ng.links.new(weight.outputs["Value"], col_w.inputs[0])
+    ng.links.new(has_t0.outputs["Value"], col_w.inputs[1])
+
+    out_col = ng.nodes.new("ShaderNodeMix")
+    out_col.data_type = "RGBA"
+    out_col.location = (580, 280)
+    ng.links.new(col_w.outputs["Value"], out_col.inputs[0])
+    ng.links.new(gi.outputs["Base Color"], out_col.inputs[6])
+    ng.links.new(m2.outputs[2], out_col.inputs[7])
+
+    # Metallic (ma.R), Roughness (ma.G), Normal map lerp
+    out_metal = ng.nodes.new("ShaderNodeMix")
+    out_metal.data_type = "FLOAT"
+    out_metal.location = (580, 60)
+    ng.links.new(weight.outputs["Value"], out_metal.inputs[0])
+    ng.links.new(gi.outputs["Base Metallic"], out_metal.inputs[2])
+    ng.links.new(sep_ma.outputs["Red"], out_metal.inputs[3])
+
+    out_rough = ng.nodes.new("ShaderNodeMix")
+    out_rough.data_type = "FLOAT"
+    out_rough.location = (580, -100)
+    ng.links.new(weight.outputs["Value"], out_rough.inputs[0])
+    ng.links.new(gi.outputs["Base Roughness"], out_rough.inputs[2])
+    ng.links.new(sep_ma.outputs["Green"], out_rough.inputs[3])
+
+    out_nrm = ng.nodes.new("ShaderNodeMix")
+    out_nrm.data_type = "RGBA"
+    out_nrm.location = (580, -280)
+    ng.links.new(weight.outputs["Value"], out_nrm.inputs[0])
+    ng.links.new(gi.outputs["Base Normal Map"], out_nrm.inputs[6])
+    ng.links.new(gi.outputs["Stitch Normal"], out_nrm.inputs[7])
+
+    # Open-zipper cutout alpha: when fract(UV2.x) lies in one of the 3 open-zipper
+    # strips ([0.904..0.918], [0.935..0.949], [0.966..0.976]), drive Alpha from Stitch Alpha.
+    sep_uv2 = ng.nodes.new("ShaderNodeSeparateXYZ")
+    sep_uv2.location = (-960, -480)
+    ng.links.new(gi.outputs["UV2"], sep_uv2.inputs["Vector"])
+
+    u2_frac = ng.nodes.new("ShaderNodeMath")
+    u2_frac.operation = "FRACT"
+    u2_frac.location = (-740, -480)
+    ng.links.new(sep_uv2.outputs["X"], u2_frac.inputs[0])
+
+    def _band_mask(lo: float, hi: float, y_pos: float) -> Any:
+        gt_lo = ng.nodes.new("ShaderNodeMath")
+        gt_lo.operation = "GREATER_THAN"
+        gt_lo.inputs[1].default_value = lo
+        gt_lo.location = (-500, y_pos)
+        ng.links.new(u2_frac.outputs["Value"], gt_lo.inputs[0])
+
+        lt_hi = ng.nodes.new("ShaderNodeMath")
+        lt_hi.operation = "LESS_THAN"
+        lt_hi.inputs[1].default_value = hi
+        lt_hi.location = (-500, y_pos - 120)
+        ng.links.new(u2_frac.outputs["Value"], lt_hi.inputs[0])
+
+        prod = ng.nodes.new("ShaderNodeMath")
+        prod.operation = "MULTIPLY"
+        prod.location = (-280, y_pos - 60)
+        ng.links.new(gt_lo.outputs["Value"], prod.inputs[0])
+        ng.links.new(lt_hi.outputs["Value"], prod.inputs[1])
+        return prod
+
+    b0 = _band_mask(0.904, 0.918, -420)
+    b1 = _band_mask(0.935, 0.949, -680)
+    b2 = _band_mask(0.966, 0.976, -940)
+
+    or01 = ng.nodes.new("ShaderNodeMath")
+    or01.operation = "MAXIMUM"
+    or01.location = (-40, -560)
+    ng.links.new(b0.outputs["Value"], or01.inputs[0])
+    ng.links.new(b1.outputs["Value"], or01.inputs[1])
+
+    or_all = ng.nodes.new("ShaderNodeMath")
+    or_all.operation = "MAXIMUM"
+    or_all.location = (160, -640)
+    ng.links.new(or01.outputs["Value"], or_all.inputs[0])
+    ng.links.new(b2.outputs["Value"], or_all.inputs[1])
+
+    cut_en = ng.nodes.new("ShaderNodeMath")
+    cut_en.operation = "MULTIPLY"
+    cut_en.use_clamp = True
+    cut_en.location = (360, -600)
+    ng.links.new(or_all.outputs["Value"], cut_en.inputs[0])
+    ng.links.new(gi.outputs["Enable Open Zipper Cutout"], cut_en.inputs[1])
+
+    out_alpha = ng.nodes.new("ShaderNodeMix")
+    out_alpha.data_type = "FLOAT"
+    out_alpha.location = (580, -520)
+    ng.links.new(cut_en.outputs["Value"], out_alpha.inputs[0])
+    ng.links.new(gi.outputs["Base Alpha"], out_alpha.inputs[2])
+    ng.links.new(gi.outputs["Stitch Alpha"], out_alpha.inputs[3])
+
+    ng.links.new(out_col.outputs[2], go.inputs["Base Color"])
+    ng.links.new(out_metal.outputs[0], go.inputs["Metallic"])
+    ng.links.new(out_rough.outputs[0], go.inputs["Roughness"])
+    ng.links.new(out_nrm.outputs[2], go.inputs["Normal Map"])
+    ng.links.new(out_alpha.outputs[0], go.inputs["Alpha"])
+    return ng
+
+
+def ensure_group_decal_overlay() -> Any:
+    """Create (or return existing) `SixNG_Raw_DecalOverlay` decal & melanin-blended tattoo node group."""
+    existing = bpy.data.node_groups.get(GROUP_DECAL_OVERLAY)
+    if existing is not None:
+        return existing
+
+    ng = bpy.data.node_groups.new(GROUP_DECAL_OVERLAY, "ShaderNodeTree")
+    _add_socket(ng, "Color", "OUTPUT", "NodeSocketColor")
+    _add_socket(ng, "Base Color", "INPUT", "NodeSocketColor", (0.5, 0.5, 0.5, 1.0))
+    _add_socket(ng, "Decal Color", "INPUT", "NodeSocketColor", (0.0, 0.0, 0.0, 1.0))
+    _add_socket(ng, "Decal Alpha", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+    _add_socket(ng, "Opacity", "INPUT", "NodeSocketFloat", 1.0, 0.0, 1.0)
+    _add_socket(ng, "Skin Blend", "INPUT", "NodeSocketFloat", 0.0, 0.0, 1.0)
+
+    gi = ng.nodes.new("NodeGroupInput")
+    gi.location = (-760, 0)
+    go = ng.nodes.new("NodeGroupOutput")
+    go.location = (600, 0)
+
+    # skin_mod = lerp(1.0, Base Color, Skin Blend)
+    skin_mod = ng.nodes.new("ShaderNodeMix")
+    skin_mod.data_type = "RGBA"
+    skin_mod.inputs[6].default_value = (1.0, 1.0, 1.0, 1.0)
+    skin_mod.location = (-400, 160)
+    ng.links.new(gi.outputs["Skin Blend"], skin_mod.inputs[0])
+    ng.links.new(gi.outputs["Base Color"], skin_mod.inputs[7])
+
+    # ink_filtered = Decal Color * skin_mod
+    ink_mul = ng.nodes.new("ShaderNodeMix")
+    ink_mul.data_type = "RGBA"
+    ink_mul.blend_type = "MULTIPLY"
+    ink_mul.inputs[0].default_value = 1.0
+    ink_mul.location = (-120, 120)
+    ng.links.new(gi.outputs["Decal Color"], ink_mul.inputs[6])
+    ng.links.new(skin_mod.outputs[2], ink_mul.inputs[7])
+
+    # eff_alpha = clamp(Decal Alpha * Opacity, 0, 1)
+    eff_a = ng.nodes.new("ShaderNodeMath")
+    eff_a.operation = "MULTIPLY"
+    eff_a.use_clamp = True
+    eff_a.location = (-120, -140)
+    ng.links.new(gi.outputs["Decal Alpha"], eff_a.inputs[0])
+    ng.links.new(gi.outputs["Opacity"], eff_a.inputs[1])
+
+    out_mix = ng.nodes.new("ShaderNodeMix")
+    out_mix.data_type = "RGBA"
+    out_mix.location = (240, 40)
+    ng.links.new(eff_a.outputs["Value"], out_mix.inputs[0])
+    ng.links.new(gi.outputs["Base Color"], out_mix.inputs[6])
+    ng.links.new(ink_mul.outputs[2], out_mix.inputs[7])
+
+    ng.links.new(out_mix.outputs[2], go.inputs["Color"])
+    return ng
+
+
 def ensure_all_groups() -> dict[str, Any]:
-    """Create or fetch all 4 reusable SixNG raw shader node groups."""
+    """Create or fetch all reusable SixNG raw shader node groups."""
     return {
         "standard_pbr": ensure_group_standard_pbr(),
         "muv": ensure_group_muv(),
         "ped_skin": ensure_group_ped_skin(),
         "ped_eye": ensure_group_ped_eye(),
+        "gradient3": ensure_group_gradient3(),
+        "stitch_overlay": ensure_group_stitch_overlay(),
+        "decal_overlay": ensure_group_decal_overlay(),
     }
 
 
@@ -1177,6 +1655,390 @@ def _add_tex_node(nt: Any, img: Any, label: str, x: float, y: float) -> Any:
     return node
 
 
+def _mesh_uv_names_for_material(mat: Any) -> list[str]:
+    if bpy is None:
+        return []
+    for obj in bpy.data.objects:
+        if obj.type == "MESH" and obj.data is not None:
+            if any(m is mat for m in obj.data.materials):
+                return [uv.name for uv in obj.data.uv_layers]
+    return []
+
+
+def _wire_procedural_fabric_recipe(
+    nt: Any,
+    fabric_rec: dict[str, Any],
+    raw_dir: Path,
+    groups: dict[str, Any],
+    resolved: dict[str, Path],
+    uv_names: list[str],
+    spec_node: Any | None,
+) -> tuple[Any | None, Any | None, Any | None]:
+    """Build procedural multi-sub-material fabric tinting on `TEXCOORD_1` from manifest recipe.
+
+    Returns `(color_socket, roughness_socket, metallic_socket)`.
+    """
+    subs = [s for s in (fabric_rec.get("subs") or []) if isinstance(s, dict) and s.get("stops_a")]
+    if not subs:
+        return (None, None, None)
+
+    grad_grp = groups["gradient3"]
+    uv1_node = nt.nodes.new("ShaderNodeUVMap")
+    uv1_node.uv_map = uv_map_name_for_index(uv_names, 1)
+    uv1_node.label = "Fabric UV1"
+    uv1_node.location = (-2200, 400)
+
+    # Sub-material index selector: `materialid.R * 63` when available, else sub 0.
+    sub_id_sock = None
+    if "materialid" in resolved and resolved["materialid"].is_file():
+        mid_img = _load_image(resolved["materialid"], "Non-Color")
+        mid_tex = _add_tex_node(nt, mid_img, "Raw materialid", -1960, 760)
+        mid_tex.interpolation = "Closest"
+        sep_mid = nt.nodes.new("ShaderNodeSeparateColor")
+        sep_mid.location = (-1660, 760)
+        nt.links.new(mid_tex.outputs["Color"], sep_mid.inputs["Color"])
+        mul63 = nt.nodes.new("ShaderNodeMath")
+        mul63.operation = "MULTIPLY"
+        mul63.inputs[1].default_value = 63.0
+        mul63.location = (-1460, 760)
+        nt.links.new(sep_mid.outputs["Red"], mul63.inputs[0])
+        sub_id_sock = mul63.outputs["Value"]
+
+    spec_r_sock = None
+    albedo_var = float(fabric_rec.get("albedo_variation_blend") or 0.0)
+    if spec_node is not None and albedo_var > 1e-4:
+        sep_sp = nt.nodes.new("ShaderNodeSeparateColor")
+        sep_sp.location = (-1660, 560)
+        nt.links.new(spec_node.outputs["Color"], sep_sp.inputs["Color"])
+        var_mul = nt.nodes.new("ShaderNodeMath")
+        var_mul.operation = "MULTIPLY"
+        var_mul.use_clamp = True
+        var_mul.inputs[1].default_value = albedo_var
+        var_mul.location = (-1460, 560)
+        nt.links.new(sep_sp.outputs["Red"], var_mul.inputs[0])
+        spec_r_sock = var_mul.outputs["Value"]
+
+    cur_col = None
+    cur_rough = None
+    cur_metal = None
+
+    for idx_pos, sub in enumerate(subs):
+        s_idx = int(sub.get("index", idx_pos))
+        y_off = 520 - idx_pos * 340
+        stops_a = sub["stops_a"]
+        tile = sub.get("tile") or {}
+        surf = sub.get("surface") or {}
+
+        # Scale & rotate UV1 for this sub-material's tile.
+        scale = float(tile.get("scale") or 1.0)
+        rot_deg = float(tile.get("rotation_deg") or 0.0)
+        mapping = nt.nodes.new("ShaderNodeMapping")
+        mapping.location = (-1920, y_off)
+        mapping.inputs["Scale"].default_value = (scale, scale, 1.0)
+        mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot_deg))
+        nt.links.new(uv1_node.outputs["UV"], mapping.inputs["Vector"])
+
+        g_sock = None
+        tile_r_sock = None
+        tile_b_sock = None
+        rel_mat = tile.get("material_map")
+        if isinstance(rel_mat, str) and (raw_dir / rel_mat).is_file():
+            t_img = _load_image(raw_dir / rel_mat, "Non-Color")
+            t_node = _add_tex_node(nt, t_img, f"Sub{s_idx} tilematerialmap", -1660, y_off)
+            nt.links.new(mapping.outputs["Vector"], t_node.inputs["Vector"])
+            sep_t = nt.nodes.new("ShaderNodeSeparateColor")
+            sep_t.location = (-1380, y_off)
+            nt.links.new(t_node.outputs["Color"], sep_t.inputs["Color"])
+            tile_r_sock = sep_t.outputs["Red"]
+            g_sock = sep_t.outputs["Green"]
+            tile_b_sock = sep_t.outputs["Blue"]
+
+        grad_a = nt.nodes.new("ShaderNodeGroup")
+        grad_a.node_tree = grad_grp
+        grad_a.label = f"Sub{s_idx} Tint A"
+        grad_a.location = (-1140, y_off + 60)
+        grad_a.inputs["Stop 0"].default_value = (*stops_a[0], 1.0)
+        grad_a.inputs["Stop 1"].default_value = (*stops_a[1], 1.0)
+        grad_a.inputs["Stop 2"].default_value = (*stops_a[2], 1.0)
+        if g_sock is not None:
+            nt.links.new(g_sock, grad_a.inputs["Value"])
+        else:
+            grad_a.inputs["Value"].default_value = 0.5
+        sub_col = grad_a.outputs["Color"]
+
+        # Optional Colour Set B wear blend
+        stops_b = sub.get("stops_b")
+        if stops_b and spec_r_sock is not None:
+            grad_b = nt.nodes.new("ShaderNodeGroup")
+            grad_b.node_tree = grad_grp
+            grad_b.label = f"Sub{s_idx} Tint B"
+            grad_b.location = (-1140, y_off - 100)
+            grad_b.inputs["Stop 0"].default_value = (*stops_b[0], 1.0)
+            grad_b.inputs["Stop 1"].default_value = (*stops_b[1], 1.0)
+            grad_b.inputs["Stop 2"].default_value = (*stops_b[2], 1.0)
+            if g_sock is not None:
+                nt.links.new(g_sock, grad_b.inputs["Value"])
+            mix_ab = nt.nodes.new("ShaderNodeMix")
+            mix_ab.data_type = "RGBA"
+            mix_ab.location = (-900, y_off + 40)
+            nt.links.new(spec_r_sock, mix_ab.inputs[0])
+            nt.links.new(sub_col, mix_ab.inputs[6])
+            nt.links.new(grad_b.outputs["Color"], mix_ab.inputs[7])
+            sub_col = mix_ab.outputs[2]
+
+        # Optional tint-mask layers (`tintmaskmap_*`)
+        for l_idx, layer in enumerate(sub.get("tint_masks") or []):
+            rel_mask = layer.get("mask_map")
+            l_stops = layer.get("stops_a")
+            l_w = float(layer.get("weight_a") or 0.0)
+            if not (isinstance(rel_mask, str) and l_stops and l_w > 1e-4 and (raw_dir / rel_mask).is_file()):
+                continue
+            l_scale = layer.get("scale") or [1.0, 1.0]
+            l_shift = layer.get("shift") or [0.0, 0.0]
+            l_rot = float(layer.get("rotation_deg") or 0.0)
+            l_map = nt.nodes.new("ShaderNodeMapping")
+            l_map.location = (-1920, y_off - 140 - l_idx * 80)
+            l_map.inputs["Scale"].default_value = (float(l_scale[0]), float(l_scale[1]), 1.0)
+            l_map.inputs["Location"].default_value = (float(l_shift[0]), float(l_shift[1]), 0.0)
+            l_map.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(l_rot))
+            nt.links.new(uv1_node.outputs["UV"], l_map.inputs["Vector"])
+
+            m_img = _load_image(raw_dir / rel_mask, "Non-Color")
+            m_node = _add_tex_node(nt, m_img, f"Sub{s_idx} TintMask{l_idx}", -1660, y_off - 140 - l_idx * 80)
+            nt.links.new(l_map.outputs["Vector"], m_node.inputs["Vector"])
+            mask_val = m_node.outputs["Color"]
+            sep_m = nt.nodes.new("ShaderNodeSeparateColor")
+            sep_m.location = (-1380, y_off - 140 - l_idx * 80)
+            nt.links.new(mask_val, sep_m.inputs["Color"])
+            m_sock = sep_m.outputs["Red"]
+            if layer.get("invert"):
+                inv = nt.nodes.new("ShaderNodeMath")
+                inv.operation = "SUBTRACT"
+                inv.inputs[0].default_value = 1.0
+                inv.location = (-1220, y_off - 140 - l_idx * 80)
+                nt.links.new(m_sock, inv.inputs[1])
+                m_sock = inv.outputs["Value"]
+            mw = nt.nodes.new("ShaderNodeMath")
+            mw.operation = "MULTIPLY"
+            mw.use_clamp = True
+            mw.inputs[1].default_value = l_w
+            mw.location = (-1040, y_off - 140 - l_idx * 80)
+            nt.links.new(m_sock, mw.inputs[0])
+
+            lg = nt.nodes.new("ShaderNodeGroup")
+            lg.node_tree = grad_grp
+            lg.location = (-1040, y_off - 240 - l_idx * 80)
+            lg.inputs["Stop 0"].default_value = (*l_stops[0], 1.0)
+            lg.inputs["Stop 1"].default_value = (*l_stops[1], 1.0)
+            lg.inputs["Stop 2"].default_value = (*l_stops[2], 1.0)
+            if g_sock is not None:
+                nt.links.new(g_sock, lg.inputs["Value"])
+
+            lmix = nt.nodes.new("ShaderNodeMix")
+            lmix.data_type = "RGBA"
+            lmix.location = (-780, y_off + 20)
+            nt.links.new(mw.outputs["Value"], lmix.inputs[0])
+            nt.links.new(sub_col, lmix.inputs[6])
+            nt.links.new(lg.outputs["Color"], lmix.inputs[7])
+            sub_col = lmix.outputs[2]
+
+        # Roughness & Metallic for this sub-material
+        r_mult = float(surf.get("roughness_mult") or 0.7)
+        if tile_r_sock is not None:
+            rm = nt.nodes.new("ShaderNodeMath")
+            rm.operation = "MULTIPLY"
+            rm.use_clamp = True
+            rm.inputs[1].default_value = r_mult
+            rm.location = (-900, y_off - 120)
+            nt.links.new(tile_r_sock, rm.inputs[0])
+            sub_rough = rm.outputs["Value"]
+        else:
+            rv = nt.nodes.new("ShaderNodeValue")
+            rv.outputs[0].default_value = r_mult
+            rv.location = (-900, y_off - 120)
+            sub_rough = rv.outputs[0]
+
+        if surf.get("metal_from_tile_b") and tile_b_sock is not None:
+            sub_metal = tile_b_sock
+        else:
+            mv = nt.nodes.new("ShaderNodeValue")
+            mv.outputs[0].default_value = float(surf.get("metallic") or 0.0)
+            mv.location = (-900, y_off - 200)
+            sub_metal = mv.outputs[0]
+
+        if cur_col is None or sub_id_sock is None:
+            cur_col = sub_col
+            cur_rough = sub_rough
+            cur_metal = sub_metal
+            if sub_id_sock is None:
+                break
+        else:
+            cmp = nt.nodes.new("ShaderNodeMath")
+            cmp.operation = "COMPARE"
+            cmp.inputs[1].default_value = float(s_idx)
+            cmp.inputs[2].default_value = 0.49
+            cmp.location = (-680, y_off + 120)
+            nt.links.new(sub_id_sock, cmp.inputs[0])
+
+            mc = nt.nodes.new("ShaderNodeMix")
+            mc.data_type = "RGBA"
+            mc.location = (-520, y_off + 60)
+            nt.links.new(cmp.outputs["Value"], mc.inputs[0])
+            nt.links.new(cur_col, mc.inputs[6])
+            nt.links.new(sub_col, mc.inputs[7])
+            cur_col = mc.outputs[2]
+
+            mr = nt.nodes.new("ShaderNodeMix")
+            mr.data_type = "FLOAT"
+            mr.location = (-520, y_off - 80)
+            nt.links.new(cmp.outputs["Value"], mr.inputs[0])
+            nt.links.new(cur_rough, mr.inputs[2])
+            nt.links.new(sub_rough, mr.inputs[3])
+            cur_rough = mr.outputs[0]
+
+            mm = nt.nodes.new("ShaderNodeMix")
+            mm.data_type = "FLOAT"
+            mm.location = (-520, y_off - 180)
+            nt.links.new(cmp.outputs["Value"], mm.inputs[0])
+            nt.links.new(cur_metal, mm.inputs[2])
+            nt.links.new(sub_metal, mm.inputs[3])
+            cur_metal = mm.outputs[0]
+
+    return (cur_col, cur_rough, cur_metal)
+
+
+def _wire_stitch_overlay_recipe(
+    nt: Any,
+    mat: Any,
+    stitches_rec: dict[str, Any],
+    raw_dir: Path,
+    groups: dict[str, Any],
+    uv_names: list[str],
+    grp_node: Any,
+    base_col_sock: Any | None,
+    base_rough_sock: Any | None,
+    base_metal_sock: Any | None,
+    base_nrm_sock: Any | None,
+) -> bool:
+    """Wire native `TEXCOORD_2` `SixNG_Raw_StitchOverlay` onto a garment material."""
+    if not stitches_rec.get("active"):
+        return False
+    d_rel = stitches_rec.get("diffuse")
+    ma_rel = stitches_rec.get("ma")
+    n_rel = stitches_rec.get("normal")
+    if not (isinstance(d_rel, str) and (raw_dir / d_rel).is_file()):
+        return False
+
+    st_node = nt.nodes.new("ShaderNodeGroup")
+    st_node.node_tree = groups["stitch_overlay"]
+    st_node.label = GROUP_STITCH_OVERLAY
+    st_node.location = (-120, 260)
+
+    uv2_node = nt.nodes.new("ShaderNodeUVMap")
+    uv2_node.uv_map = uv_map_name_for_index(uv_names, int(stitches_rec.get("uv_channel", 2)))
+    uv2_node.label = "Stitch UV2"
+    uv2_node.location = (-740, 620)
+    nt.links.new(uv2_node.outputs["UV"], st_node.inputs["UV2"])
+
+    sd_img = _load_image(raw_dir / d_rel, "Non-Color")
+    sd_tex = _add_tex_node(nt, sd_img, "Stitch Diffuse (UV2)", -460, 660)
+    nt.links.new(uv2_node.outputs["UV"], sd_tex.inputs["Vector"])
+    nt.links.new(sd_tex.outputs["Color"], st_node.inputs["Stitch Diffuse"])
+    nt.links.new(sd_tex.outputs["Alpha"], st_node.inputs["Stitch Alpha"])
+
+    if isinstance(ma_rel, str) and (raw_dir / ma_rel).is_file():
+        sma_img = _load_image(raw_dir / ma_rel, "Non-Color")
+        sma_tex = _add_tex_node(nt, sma_img, "Stitch MA (UV2)", -460, 440)
+        nt.links.new(uv2_node.outputs["UV"], sma_tex.inputs["Vector"])
+        nt.links.new(sma_tex.outputs["Color"], st_node.inputs["Stitch MA"])
+
+    if isinstance(n_rel, str) and (raw_dir / n_rel).is_file():
+        sn_img = _load_image(raw_dir / n_rel, "Non-Color")
+        sn_tex = _add_tex_node(nt, sn_img, "Stitch Normal (UV2)", -460, 220)
+        nt.links.new(uv2_node.outputs["UV"], sn_tex.inputs["Vector"])
+        nt.links.new(sn_tex.outputs["Color"], st_node.inputs["Stitch Normal"])
+
+    st_node.inputs["Blend"].default_value = float(stitches_rec.get("blend") or 1.0)
+    tints = stitches_rec.get("tints") or []
+    for ti in range(3):
+        t = tints[ti] if ti < len(tints) else None
+        if isinstance(t, dict) and t.get("stops_linear"):
+            st_node.inputs[f"Tint{ti} Alpha"].default_value = float(t.get("alpha") or 0.0)
+            stops = t["stops_linear"]
+            for si in range(3):
+                st_node.inputs[f"Tint{ti} Stop{si}"].default_value = (*stops[si], 1.0)
+
+    if base_col_sock is not None:
+        nt.links.new(base_col_sock, st_node.inputs["Base Color"])
+    if base_metal_sock is not None:
+        nt.links.new(base_metal_sock, st_node.inputs["Base Metallic"])
+    if base_rough_sock is not None:
+        nt.links.new(base_rough_sock, st_node.inputs["Base Roughness"])
+    if base_nrm_sock is not None:
+        nt.links.new(base_nrm_sock, st_node.inputs["Base Normal Map"])
+
+    nt.links.new(st_node.outputs["Base Color"], grp_node.inputs["Base Color"])
+    if "Base Metallic" in grp_node.inputs:
+        nt.links.new(st_node.outputs["Metallic"], grp_node.inputs["Base Metallic"])
+    if "Base Roughness" in grp_node.inputs:
+        nt.links.new(st_node.outputs["Roughness"], grp_node.inputs["Base Roughness"])
+    if "Normal Map" in grp_node.inputs:
+        nt.links.new(st_node.outputs["Normal Map"], grp_node.inputs["Normal Map"])
+        if "Normal Strength" in grp_node.inputs:
+            grp_node.inputs["Normal Strength"].default_value = 1.0
+    if "Alpha" in grp_node.inputs:
+        nt.links.new(st_node.outputs["Alpha"], grp_node.inputs["Alpha"])
+    # Enable alpha-clip cutoff in Blender EEVEE/Viewport for crisp open zippers.
+    if hasattr(mat, "blend_method"):
+        try:
+            mat.blend_method = "CLIP"
+            mat.alpha_threshold = 0.5
+        except Exception:
+            pass
+    return True
+
+
+def _wire_decal_layers_recipe(
+    nt: Any,
+    decals_rec: dict[str, Any],
+    raw_dir: Path,
+    groups: dict[str, Any],
+    uv_names: list[str],
+    base_col_sock: Any | None,
+) -> tuple[Any | None, int]:
+    """Chain `SixNG_Raw_DecalOverlay` nodes for active projected decal layers."""
+    layers = [l for l in (decals_rec.get("layers") or []) if isinstance(l, dict) and not l.get("is_mask")]
+    if not layers or base_col_sock is None:
+        return (base_col_sock, 0)
+
+    cur_sock = base_col_sock
+    wired = 0
+    for idx, layer in enumerate(layers):
+        rel = layer.get("file")
+        if not (isinstance(rel, str) and (raw_dir / rel).is_file()):
+            continue
+        d_img = _load_image(raw_dir / rel, "sRGB")
+        uv_node = nt.nodes.new("ShaderNodeUVMap")
+        uv_node.uv_map = uv_map_name_for_index(uv_names, int(layer.get("uv_set", decals_rec.get("uv_channel", 0))))
+        uv_node.location = (-860, -560 - idx * 240)
+        d_tex = _add_tex_node(nt, d_img, f"Decal {idx}", -600, -560 - idx * 240)
+        d_tex.extension = "CLIP"
+        nt.links.new(uv_node.outputs["UV"], d_tex.inputs["Vector"])
+
+        ov = nt.nodes.new("ShaderNodeGroup")
+        ov.node_tree = groups["decal_overlay"]
+        ov.label = f"{GROUP_DECAL_OVERLAY}_{idx}"
+        ov.location = (-260 + idx * 140, -520)
+        ov.inputs["Opacity"].default_value = float(layer.get("opacity") or 1.0)
+        ov.inputs["Skin Blend"].default_value = float(layer.get("skin_blend") or 0.0)
+        nt.links.new(cur_sock, ov.inputs["Base Color"])
+        nt.links.new(d_tex.outputs["Color"], ov.inputs["Decal Color"])
+        nt.links.new(d_tex.outputs["Alpha"], ov.inputs["Decal Alpha"])
+        cur_sock = ov.outputs["Color"]
+        wired += 1
+    return (cur_sock, wired)
+
+
 def rewire_material(
     mat: Any,
     extras: dict[str, Any],
@@ -1197,6 +2059,9 @@ def rewire_material(
     resolved = resolve_material_textures(
         mat.name, extras, gltf_mat, manifest_idx, glb_dir, require_exists=True
     )
+    recipe = resolve_material_recipe(mat.name, extras, manifest_idx)
+    raw_dir = manifest_idx["raw_dir"] if isinstance(manifest_idx, dict) else None
+    uv_names = _mesh_uv_names_for_material(mat)
 
     existing_bc_img = _find_existing_base_color_image(mat)
     if mat.node_tree is None:
@@ -1238,6 +2103,7 @@ def rewire_material(
             grp_node.inputs["Base Color"].default_value = tuple(float(c) for c in bcf)
 
     # Normal map (`bumptex`)
+    n_node = None
     if "bumptex" in resolved:
         n_img = _load_image(resolved["bumptex"], "Non-Color")
         n_node = _add_tex_node(nt, n_img, "Raw bumptex", -340, -340)
@@ -1255,6 +2121,9 @@ def rewire_material(
         if "Has Specular Map" in grp_node.inputs:
             grp_node.inputs["Has Specular Map"].default_value = 1.0
 
+    procedural_fabric = False
+    procedural_stitches = False
+    procedural_decals = 0
     if family == "muv":
         if "speculartex2" in resolved:
             sp2_img = _load_image(resolved["speculartex2"], "Non-Color")
@@ -1268,8 +2137,65 @@ def rewire_material(
             grp_node.inputs["Use Asset Material"].default_value = 1.0
         else:
             grp_node.inputs["Use Asset Material"].default_value = 0.0
+            fabric_rec = recipe.get("fabric") if isinstance(recipe, dict) else None
+            p_col = bc_tex_node.outputs["Color"] if bc_tex_node is not None else None
+            p_rough = None
+            p_metal = None
+            if (
+                not keep_baked_albedo
+                and isinstance(fabric_rec, dict)
+                and raw_dir is not None
+            ):
+                fc, fr, fm = _wire_procedural_fabric_recipe(
+                    nt, fabric_rec, raw_dir, groups, resolved, uv_names, spec_node
+                )
+                if fc is not None:
+                    p_col, p_rough, p_metal = fc, fr, fm
+                    nt.links.new(p_col, grp_node.inputs["Base Color"])
+                    if p_rough is not None:
+                        nt.links.new(p_rough, grp_node.inputs["Base Roughness"])
+                    if p_metal is not None:
+                        nt.links.new(p_metal, grp_node.inputs["Base Metallic"])
+                    procedural_fabric = True
+                    using_raw_albedo = True
+            if (
+                not keep_baked_albedo
+                and isinstance(fabric_rec, dict)
+                and isinstance(fabric_rec.get("stitches"), dict)
+                and raw_dir is not None
+            ):
+                procedural_stitches = _wire_stitch_overlay_recipe(
+                    nt,
+                    mat,
+                    fabric_rec["stitches"],
+                    raw_dir,
+                    groups,
+                    uv_names,
+                    grp_node,
+                    p_col,
+                    p_rough,
+                    p_metal,
+                    n_node.outputs["Color"] if n_node is not None else None,
+                )
             # Avoid double-applying curvature over an already-baked fabric texture.
-            grp_node.inputs["Curvature Strength"].default_value = 1.0 if using_raw_albedo else 0.0
+            grp_node.inputs["Curvature Strength"].default_value = (
+                1.0 if (using_raw_albedo or procedural_fabric) else 0.0
+            )
+
+    if (
+        not keep_baked_albedo
+        and isinstance(recipe, dict)
+        and isinstance(recipe.get("decals"), dict)
+        and raw_dir is not None
+    ):
+        bc_in = grp_node.inputs.get("Base Color")
+        if bc_in is not None and bc_in.is_linked:
+            src_col = bc_in.links[0].from_socket
+            new_col, procedural_decals = _wire_decal_layers_recipe(
+                nt, recipe["decals"], raw_dir, groups, uv_names, src_col
+            )
+            if procedural_decals > 0 and new_col is not None:
+                nt.links.new(new_col, bc_in)
 
     elif family == "ped_skin":
         if "speculartex2" in resolved:
@@ -1307,6 +2233,9 @@ def rewire_material(
         "group": group_name_for_family(family),
         "is_eye_cap": is_eye_cap,
         "using_raw_albedo": using_raw_albedo,
+        "procedural_fabric": procedural_fabric,
+        "procedural_stitches": procedural_stitches,
+        "procedural_decals": procedural_decals,
         "slots": sorted(resolved.keys()),
     }
 

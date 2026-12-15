@@ -318,6 +318,60 @@ class TestBlenderRawMaterials(unittest.TestCase):
         self.assertIsNone(brm._armature_of_object(loose))
         self.assertIsNone(brm._armature_of_object(None))
 
+    def test_muv_secmo_hash_and_material_recipe_resolution(self):
+        # Verified joaat("ped_standard_muv_secmo") == "39ddb9ca"
+        self.assertIn("39ddb9ca", brm.MUV_SHADER_HASHES)
+        self.assertNotIn("dd5f5fb4", brm.MUV_SHADER_HASHES)
+        self.assertEqual(brm.classify_shader_family(None, "39ddb9ca"), ("muv", False))
+        self.assertEqual(brm.classify_shader_family("ped_standard_muv_secmo", "39ddb9ca"), ("muv", False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_dir = root / "raw_textures"
+            raw_dir.mkdir(parents=True)
+            manifest = {
+                "version": 1,
+                "files": 1,
+                "entries": [],
+                "materials": [
+                    {
+                        "part": "sample_jacket",
+                        "material": "shader_0_39ddb9ca",
+                        "shader": "ped_standard_muv_secmo",
+                        "shader_hash": "39ddb9ca",
+                        "fabric": {
+                            "preset": "12345678",
+                            "subs": [{"index": 0, "stops_a": [[0.1, 0.0, 0.0], [0.5, 0.1, 0.1], [0.9, 0.3, 0.3]]}],
+                            "stitches": {"active": True, "blend": 1.0, "uv_channel": 2},
+                        },
+                    }
+                ],
+            }
+            mf_path = raw_dir / "manifest.json"
+            mf_path.write_text(json.dumps(manifest), encoding="utf-8")
+            mf_idx = brm.load_manifest(mf_path)
+            rec = brm.resolve_material_recipe("sample_jacket/shader00_39ddb9ca", {"shader_name_hash": "39ddb9ca"}, mf_idx)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["fabric"]["preset"], "12345678")
+            # Standalone GLB without part prefix still resolves by (shader_index, shader_hash)
+            rec2 = brm.resolve_material_recipe("shader00_39ddb9ca", {}, mf_idx)
+            self.assertIsNotNone(rec2)
+            self.assertEqual(rec2["fabric"]["stitches"]["uv_channel"], 2)
+
+    def test_gradient3_ink_decoder_and_uv_name_helpers(self):
+        stops = [[0.0, 0.0, 0.0], [0.5, 0.25, 0.0], [1.0, 1.0, 0.5]]
+        self.assertEqual(brm.evaluate_gradient3(stops, 0.0), (0.0, 0.0, 0.0))
+        self.assertEqual(brm.evaluate_gradient3(stops, 0.5), (0.5, 0.25, 0.0))
+        self.assertEqual(brm.evaluate_gradient3(stops, 1.0), (1.0, 1.0, 0.5))
+        r, g, b, a = brm.hsv_ink_word_to_rgb("ffff0000")
+        self.assertGreater(r, 0.99)
+        self.assertGreater(g, 0.99)
+        self.assertGreater(b, 0.99)
+        self.assertAlmostEqual(a, 1.0, places=3)
+        self.assertEqual(brm.uv_map_name_for_index(["UVMap", "UVMap.001", "UVMap.002"], 2), "UVMap.002")
+        self.assertEqual(brm.uv_map_name_for_index([], 2), "UVMap.002")
+        self.assertEqual(brm.normalize_slot_name("materialid"), "materialid")
+
 
 if __name__ == "__main__":
     unittest.main()

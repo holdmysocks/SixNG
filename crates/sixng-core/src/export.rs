@@ -305,6 +305,134 @@ pub fn enter_bake_res(res: u32) -> BakeResGuard {
     BakeResGuard { prev }
 }
 
+fn tex_override_slot() -> &'static std::sync::RwLock<Option<PathBuf>> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<PathBuf>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+thread_local! {
+    static TEX_OVERRIDE_LOCAL: std::cell::RefCell<Option<Option<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Set the process-wide pre-bake texture override directory (`--tex-override <dir>`).
+/// When set, any `<hash16>.png` found directly inside `<dir>` or its standard
+/// `raw_textures/` subdirectories (`base/`, `fabric/`, `tattoos/`, `overlays/`)
+/// replaces the decoded `.ttpf` source map before downstream baking (skin detail,
+/// fabric presets, decals, overlays) without altering [`ExportOptions`]'s layout.
+pub fn set_tex_override_dir(dir: Option<PathBuf>) {
+    *tex_override_slot().write().unwrap() = dir;
+}
+
+/// Active pre-bake texture override directory, honoring any thread-local
+/// [`enter_tex_override_dir`] override before the process-wide setting.
+pub fn tex_override_dir() -> Option<PathBuf> {
+    TEX_OVERRIDE_LOCAL.with(|c| match c.borrow().as_ref() {
+        Some(local) => local.clone(),
+        None => tex_override_slot().read().unwrap().clone(),
+    })
+}
+
+/// RAII guard for a thread-local [`tex_override_dir`] override (test-safe).
+pub struct TexOverrideGuard {
+    prev: Option<Option<PathBuf>>,
+}
+
+impl Drop for TexOverrideGuard {
+    fn drop(&mut self) {
+        TEX_OVERRIDE_LOCAL.with(|c| *c.borrow_mut() = self.prev.take());
+    }
+}
+
+/// Temporarily override [`tex_override_dir`] on the current thread.
+pub fn enter_tex_override_dir(dir: Option<PathBuf>) -> TexOverrideGuard {
+    let prev = TEX_OVERRIDE_LOCAL.with(|c| c.borrow_mut().replace(dir));
+    TexOverrideGuard { prev }
+}
+
+/// Look up an external override PNG for a 64-bit texture hash inside the active
+/// `--tex-override <dir>` directory (checking flat `<hash>.png` first, then
+/// `base/`, `fabric/`, `tattoos/`, and `overlays/`).
+pub fn find_tex_override(hash: u64) -> Option<PathBuf> {
+    if hash == 0 {
+        return None;
+    }
+    let root = tex_override_dir()?;
+    let fname = format!("{hash:016x}.png");
+    for sub in ["", "base", "fabric", "tattoos", "overlays"] {
+        let cand = if sub.is_empty() { root.join(&fname) } else { root.join(sub).join(&fname) };
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Load RGBA8 pixels + dimensions from an active `--tex-override <dir>` PNG for `hash`.
+pub fn load_tex_override_rgba(hash: u64) -> Option<(Vec<u8>, u32, u32)> {
+    let path = find_tex_override(hash)?;
+    let img = image::open(&path).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    (w > 0 && h > 0).then(|| (img.into_raw(), w, h))
+}
+
+/// Materialize an override PNG into `tdir/<target_hash:016x>.png` and compute
+/// matching [`crate::ttpf::PngStats`] so downstream bakers consume the user's
+/// cleaned/upscaled base map transparently.
+fn write_tex_override_png(ov_path: &Path, target_hash: u64, tdir: &Path) -> Result<(PathBuf, crate::ttpf::PngStats)> {
+    let img = image::open(ov_path)
+        .with_context(|| format!("opening texture override {}", ov_path.display()))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let rgba = img.into_raw();
+    fs::create_dir_all(tdir)?;
+    let dst = tdir.join(format!("{target_hash:016x}.png"));
+    texture::save_png(&dst, &rgba, w, h)?;
+    let n = ((w as u64) * (h as u64)).max(1) as f64;
+    let mut sum = [0.0f64; 4];
+    let mut a_min = 255u8;
+    let mut a_max = 0u8;
+    for px in rgba.chunks_exact(4) {
+        sum[0] += px[0] as f64;
+        sum[1] += px[1] as f64;
+        sum[2] += px[2] as f64;
+        sum[3] += px[3] as f64;
+        a_min = a_min.min(px[3]);
+        a_max = a_max.max(px[3]);
+    }
+    let mean_rgba = [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32, (sum[3] / n) as f32];
+    let normal_like = mean_rgba[2] > 180.0
+        && (mean_rgba[0] - 128.0).abs() < 35.0
+        && (mean_rgba[1] - 128.0).abs() < 35.0;
+    Ok((
+        dst,
+        crate::ttpf::PngStats {
+            width: w,
+            height: h,
+            mean_rgba,
+            normal_like,
+            mip: 0,
+            alpha_range: Some([a_min, a_max]),
+            mips: Some(1),
+        },
+    ))
+}
+
+/// True when an existing baked PNG on disk must be regenerated because
+/// `--tex-override` is active or its resolution is below the requested `bake_res`.
+fn baked_png_cache_stale(path: &Path, target_bake_res: u32) -> bool {
+    if tex_override_dir().is_some() {
+        return true;
+    }
+    if target_bake_res > 0 {
+        if let Ok((w, h)) = image::image_dimensions(path) {
+            if w.max(h) < target_bake_res {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn rig_mode_to_u8(mode: crate::outfit::RigMode) -> u8 {
     match mode {
         crate::outfit::RigMode::Native => 0,
@@ -1469,6 +1597,10 @@ struct ShaderTextures {
     /// Garment preset dielectric `KHR_materials_specular.specularFactor`
     /// (`clamp(1.0 + specularfresnel, 0.0, 2.0)` when != 1.0).
     muv_specular_factor: Option<f32>,
+    /// True when `fabric::bake_stitches_ex` wrote open-zipper cutout pixels
+    /// (`alpha < 0.5`), signalling glTF `MASK` cutout alpha on an otherwise
+    /// opaque garment material.
+    stitch_cutout: bool,
 }
 
 /// Shader slot of the per-model tint palette.
@@ -1582,6 +1714,10 @@ fn classify_shader(s: &crate::drawable::Shader, st: &ShaderTextures) -> serde_js
             c["alpha_mode"] = "OPAQUE".into();
             c["alpha_note"] = format!("colour texture alpha is constant ({lo}-{hi}), not opacity: drawn opaque").into();
         }
+    }
+    if st.stitch_cutout && c["alpha_mode"] == "OPAQUE" {
+        c["alpha_mode"] = "MASK".into();
+        c["alpha_cutoff"] = serde_json::json!(0.5);
     }
     // Animal coats (`ped_standard_animal`, `ped_standard_iridescence`) whose
     // colour texture is in a linear format hold a tint mask, not a colour:
@@ -1932,8 +2068,19 @@ fn link_textures(
                 // never a usable base colour.
                 let first_srgb = role == "colour (sRGB)" && srgb_fallback.is_none() && tx.width >= 32 && tx.height >= 32;
                 if o.png {
-                    match crate::ttpf::write_png(store, tx, &tdir, o.force) {
+                    let ov_match = find_tex_override(h).or_else(|| find_tex_override(tx.hash));
+                    let png_res = if let Some(ref ov_path) = ov_match {
+                        write_tex_override_png(ov_path, tx.hash, &tdir)
+                    } else {
+                        crate::ttpf::write_png(store, tx, &tdir, o.force)
+                    };
+                    match png_res {
                         Ok((p, stt)) => {
+                            if let Some(ref ov_path) = ov_match {
+                                e["overridden_from"] = ov_path.to_string_lossy().into_owned().into();
+                                e["width"] = stt.width.into();
+                                e["height"] = stt.height.into();
+                            }
                             let u = uri_of(&p);
                             e["png"] = rel(&o.out, &p).into();
                             if let Some(sink) = crate::rawtex::current() {
@@ -3388,6 +3535,7 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                 j["requested_lods"] = o.lod.requested_json();
                 j["available_lods"] = serde_json::json!(available_lods);
             }
+            j["bake_res"] = serde_json::json!(bake_res());
             if o.obj {
                 j["obj"] = serde_json::json!(obj_file);
                 j["lod_objs"] = serde_json::json!(lod_objs);
@@ -3799,7 +3947,10 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             );
             if o.png {
                 let mip = store.best_mip(t).unwrap_or(0);
-                if let Ok((raw, sw, sh)) = store.data(t).and_then(|d| crate::ttpf::decode_rgba(t, &d, mip)) {
+                let decoded = load_tex_override_rgba(spec_h).or_else(|| {
+                    store.data(t).and_then(|d| crate::ttpf::decode_rgba(t, &d, mip)).ok()
+                });
+                if let Some((raw, sw, sh)) = decoded {
                     if let Some(sink) = crate::rawtex::current() {
                         let _ = sink.save_rgba(
                             "base",
@@ -3903,6 +4054,33 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         for mm in mesh_meta.iter_mut() {
             if mm["shader_index"].as_u64().is_some_and(|s| baked.contains(&(s as usize))) {
                 mm["tint_applied"] = false.into();
+            }
+        }
+    } else if let Some(preset) = part_preset.filter(|&p| p != 0) {
+        if let Some(sink) = crate::rawtex::current() {
+            let root = game_root(a);
+            let fab = crate::fabric::fabric(&root, preset);
+            let has_st = fab.as_deref().is_some_and(|f| f.stitches.blend > 0.0);
+            let atlas = has_st.then(|| crate::fabric::stitch_atlas(&root).ok()).flatten();
+            let part_name = e.name.as_deref().unwrap_or("");
+            crate::fabric::export_preset_raw_textures(&sink, &root, preset, part_name, atlas);
+            if let Some(frec) = crate::fabric::preset_recipe_json(&root, preset, atlas.is_some()) {
+                for (si, s) in info.shaders.iter().enumerate() {
+                    if crate::fabric::is_muv_shader(&s.name_hash) {
+                        let mat_name = format!("shader_{si}_{}", s.name_hash);
+                        let key = if part_name.is_empty() { mat_name.clone() } else { format!("{part_name}/{mat_name}") };
+                        sink.record_material_recipe(
+                            key,
+                            serde_json::json!({
+                                "part": (!part_name.is_empty()).then_some(part_name),
+                                "material": mat_name,
+                                "shader": crate::names::shader(&s.name_hash),
+                                "shader_hash": s.name_hash,
+                                "fabric": frec,
+                            }),
+                        );
+                    }
+                }
             }
         }
     }
@@ -4507,7 +4685,7 @@ fn bake_fabric(
             None => String::new(),
         };
         let key = crate::meta7a::joaat(&format!(
-            "v11:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}/{udim_tag}{res_tag}",
+            "v12:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}/{udim_tag}{res_tag}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
@@ -4532,13 +4710,14 @@ fn bake_fabric(
             if let Some(tile) = fab.bake_cutout_tile(&tris, spec_arg, spec2_arg, &ids, true) {
                 let p_tile = tdir.join(format!("fabric_{preset:08x}_{key:08x}_tileuv1.png"));
                 let p_tile_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_tileuv1_mr.png"));
-                if o.force || !p_tile.exists() {
+                let stale_tile = !p_tile.exists() || baked_png_cache_stale(&p_tile, bake_res);
+                if o.force || stale_tile {
                     if texture::save_png(&p_tile, &tile.px, tile.w, tile.h).is_err() {
                         continue;
                     }
                 }
                 if let Some((mw, mh, ref mr)) = tile.mr_px {
-                    if o.force || !p_tile_mr.exists() {
+                    if o.force || stale_tile || !p_tile_mr.exists() {
                         let _ = texture::save_png(&p_tile_mr, mr, mw, mh);
                     }
                 }
@@ -4565,7 +4744,8 @@ fn bake_fabric(
         }
         let mut main_sub: Option<usize> = None;
         let need_nrm = want_tile_nrm && !p_nrm.exists();
-        if o.force || !p.exists() || !p_mr.exists() || need_nrm {
+        let stale_fabric = !p.exists() || !p_mr.exists() || need_nrm || baked_png_cache_stale(&p, bake_res);
+        if o.force || stale_fabric {
             let (w, h) = shade.dimensions();
             let base_nrm_img = want_tile_nrm
                 .then(|| st.normal.as_ref().and_then(|uri| image::open(dir.join(uri)).ok()).map(|im| im.to_rgba8()))
@@ -4662,7 +4842,7 @@ fn bake_fabric(
                         })
                 });
                 let had_tile_nrm = want_tile_nrm && fab.has_tile_normal();
-                let painted = crate::fabric::bake_stitches(
+                let st_res = crate::fabric::bake_stitches_ex(
                     b.w,
                     b.h,
                     &mut b.px,
@@ -4672,7 +4852,11 @@ fn bake_fabric(
                     atlas,
                     &fab.stitches,
                 );
-                if painted > 0 || had_tile_nrm {
+                if st_res.cutout_pixels > 0 {
+                    st.stitch_cutout = true;
+                    st.base_alpha = Some([0, 255]);
+                }
+                if st_res.painted > 0 || had_tile_nrm {
                     nrm_to_save = Some(nrm_buf);
                 }
             }
@@ -4741,6 +4925,24 @@ fn bake_fabric(
                 part,
                 if any_stitches { stitch_atlas } else { None },
             );
+            if let Some(frec) = crate::fabric::preset_recipe_json(&root, preset, any_stitches && stitch_atlas.is_some()) {
+                for &si in &done {
+                    if let Some(s) = shaders.get(si) {
+                        let mat_name = format!("shader_{si}_{}", s.name_hash);
+                        let key = if part.is_empty() { mat_name.clone() } else { format!("{part}/{mat_name}") };
+                        sink.record_material_recipe(
+                            key,
+                            serde_json::json!({
+                                "part": (!part.is_empty()).then_some(part),
+                                "material": mat_name,
+                                "shader": crate::names::shader(&s.name_hash),
+                                "shader_hash": s.name_hash,
+                                "fabric": frec,
+                            }),
+                        );
+                    }
+                }
+            }
         }
     }
     (done, tiled_uv1, udim2_unfolded)
@@ -4878,10 +5080,14 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             return x.clone();
         }
         let img = set.get(h).and_then(|(store, tx)| {
+            let srgb = crate::peddeco::dxgi_is_srgb(tx.dxgi_format);
+            if let Some((rgba, w, h)) = load_tex_override_rgba(h).or_else(|| load_tex_override_rgba(tx.hash)) {
+                return Some(Arc::new(crate::peddeco::Image { w, h, rgba, srgb }));
+            }
             let (data, skipped) = store.data_ex(tx).ok()?;
             let mip = if skipped == 0 { 0 } else { store.best_mip(tx)? };
             let (rgba, w, h) = crate::ttpf::decode_rgba(tx, &data, mip).ok()?;
-            Some(Arc::new(crate::peddeco::Image { w, h, rgba, srgb: crate::peddeco::dxgi_is_srgb(tx.dxgi_format) }))
+            Some(Arc::new(crate::peddeco::Image { w, h, rgba, srgb }))
         });
         cache.lock().unwrap().insert(h, img.clone());
         img
@@ -5078,7 +5284,9 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             st.decorations = Some(rec);
             continue;
         }
-        let cached = out.exists() && !(o.force && crate::ttpf::first_write_this_run(&out));
+        let cached = out.exists()
+            && !baked_png_cache_stale(&out, bake_res)
+            && !(o.force && crate::ttpf::first_write_this_run(&out));
         let made = if cached {
             Ok(crate::peddeco::PbrStats::default())
         } else {
@@ -5397,6 +5605,55 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             if udim_unfold {
                 udim_unfolded.push(si);
                 rec["udim_unfolded"] = true.into();
+            }
+            if let Some(sink) = crate::rawtex::current() {
+                if let Some(s) = shaders.get(si) {
+                    let part_s = part.unwrap_or("");
+                    let mat_name = format!("shader_{si}_{}", s.name_hash);
+                    let rkey = if part_s.is_empty() { mat_name.clone() } else { format!("{part_s}/{mat_name}") };
+                    let layer_recipes: Vec<serde_json::Value> = layers
+                        .iter()
+                        .map(|(l, m)| {
+                            let tex0 = l.textures.first().copied().filter(|&h| h != 0);
+                            let blend_mode = match l.flags & 0x1c00_0000 {
+                                0x0400_0000 => "multiply",
+                                0x0800_0000 => "screen",
+                                0x1000_0000 => "overlay",
+                                _ => "normal",
+                            };
+                            serde_json::json!({
+                                "record_name": format!("{:08x}", l.record_name),
+                                "texture": tex0.map(|h| format!("{h:016x}")),
+                                "file": tex0.map(|h| format!("tattoos/{h:016x}.png")),
+                                "uv_set": l.record_uv,
+                                "matrix": l.uv,
+                                "zone": l.zone,
+                                "opacity": l.opacity,
+                                "saturation": l.saturation,
+                                "blend_mode": blend_mode,
+                                "skin_blend": l.skin_blend,
+                                "flags": l.flags,
+                                "inks": l.colours.map(|w| format!("{w:08x}")),
+                                "is_mask": (l.flags & crate::peddeco::MASK) != 0,
+                                "has_mask_layer": m.is_some(),
+                            })
+                        })
+                        .collect();
+                    sink.record_material_recipe(
+                        rkey,
+                        serde_json::json!({
+                            "part": part,
+                            "material": mat_name,
+                            "shader": crate::names::shader(&s.name_hash),
+                            "shader_hash": s.name_hash,
+                            "decals": {
+                                "uv_channel": if second { 1 } else { 0 },
+                                "skin_tone": format!("{:08x}", if o.skin_tone == 0 { crate::peddeco::DEFAULT_SKIN_TONE } else { o.skin_tone }),
+                                "layers": layer_recipes,
+                            }
+                        }),
+                    );
+                }
             }
         }
         st.decorations = Some(rec);
@@ -6696,6 +6953,7 @@ fn export_entry_in_siblings(a: &ArchiveInfo, sibs: &SiblingIndex<'_>, e: &Entry,
         "obj": obj_file, "lod_objs": lod_objs,
         "requested_lods": o.lod.requested_json(),
         "available_lods": (0..chain.len()).collect::<Vec<_>>(),
+        "bake_res": bake_res(),
         "lod_sources": lod_sources,
         "vertex_count": total_verts, "triangle_count": total_tris,
         "coordinate_system": COORDS,
@@ -8295,11 +8553,18 @@ fn gap_candidates(draws: &[(u64, usize)], lo: u64, hi: u64) -> Option<&[(u64, us
 }
 
 fn model_cache_ok(dir: &Path, marker: &Path, lod: &LodSelection, want_obj: bool, requested_member: bool) -> bool {
+    if tex_override_dir().is_some() {
+        return false;
+    }
     if !crate::atomic::json_ok(marker) {
         return false;
     }
     let Ok(bytes) = fs::read(marker) else { return false };
     let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    let cached_bake_res = meta["bake_res"].as_u64().unwrap_or(0) as u32;
+    if cached_bake_res != bake_res() {
+        return false;
+    }
     let objs_ok = |glbs: &[&str]| -> bool {
         if !want_obj {
             return true;
@@ -8967,6 +9232,78 @@ mod dictionary_tests {
         fs::remove_file(dir.join("model_lod2.glb")).unwrap();
         assert!(!model_cache_ok(&dir, &marker, &LodSelection::Only(vec![2]), false, false));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_cache_invalidates_on_bake_res_change_and_tex_override() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sixng-bakeres-cache-test-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("model.json");
+        crate::atomic::write(&marker, br#"{"meshes":[{"lod":0}],"glb":"model.glb","lod_glbs":["model.glb"],"requested_lods":null,"bake_res":0}"#).unwrap();
+        crate::atomic::write(dir.join("model.glb"), b"glTF").unwrap();
+        {
+            let _br = enter_bake_res(0);
+            let _ov = enter_tex_override_dir(None);
+            assert!(model_cache_ok(&dir, &marker, &LodSelection::Default, false, false));
+        }
+        // Switching bake_res from Auto (0) to 4K (4096) invalidates the cache.
+        {
+            let _br = enter_bake_res(4096);
+            let _ov = enter_tex_override_dir(None);
+            assert!(!model_cache_ok(&dir, &marker, &LodSelection::Default, false, false));
+        }
+        // Active --tex-override always invalidates the cache so overridden base maps re-bake fresh.
+        {
+            let _br = enter_bake_res(0);
+            let _ov = enter_tex_override_dir(Some(dir.clone()));
+            assert!(!model_cache_ok(&dir, &marker, &LodSelection::Default, false, false));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tex_override_resolves_flat_and_subdir_pngs() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sixng-tex-override-test-{stamp}"));
+        let base_dir = dir.join("base");
+        fs::create_dir_all(&base_dir).unwrap();
+        let px = [10u8, 20, 30, 255].repeat(4);
+        let flat_p = dir.join("0000000000001234.png");
+        let sub_p = base_dir.join("0000000000005678.png");
+        texture::save_png(&flat_p, &px, 2, 2).unwrap();
+        texture::save_png(&sub_p, &px, 2, 2).unwrap();
+        {
+            let _g = enter_tex_override_dir(Some(dir.clone()));
+            assert_eq!(find_tex_override(0x1234).as_deref(), Some(flat_p.as_path()));
+            assert_eq!(find_tex_override(0x5678).as_deref(), Some(sub_p.as_path()));
+            assert!(find_tex_override(0x9999).is_none());
+            let (rgba, w, h) = load_tex_override_rgba(0x5678).expect("load override");
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(&rgba[..4], &[10, 20, 30, 255]);
+        }
+        assert!(find_tex_override(0x1234).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn classify_shader_enables_mask_cutoff_for_open_zipper_stitch_cutout() {
+        let s = crate::drawable::Shader {
+            index: 0,
+            record_off: 0,
+            name_hash: "39ddb9ca".into(),
+            param_hashes: vec![],
+            flags: vec![],
+            textures: vec![],
+            constants: vec![],
+        };
+        let st_opaque = ShaderTextures::default();
+        let c0 = classify_shader(&s, &st_opaque);
+        assert_eq!(c0["alpha_mode"], "OPAQUE");
+        let st_cut = ShaderTextures { stitch_cutout: true, base_alpha: Some([0, 255]), ..Default::default() };
+        let c1 = classify_shader(&s, &st_cut);
+        assert_eq!(c1["alpha_mode"], "MASK");
+        assert_eq!(c1["alpha_cutoff"], 0.5);
     }
 
     #[test]
