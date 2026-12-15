@@ -27,16 +27,19 @@ Why this script exists:
      re-oriented (`TEMPERANCE` / `FORTUNE`) armatures.
   2. **Surface-offset body & garment helpers** (`MH_*` elbow, knee-rear, and
      humerus-head helpers plus `GM_*` garment-surface helpers across elbows,
-     wrists/forearms, knees, calves/ankles, shoulders/armpits, trapezius, and
-     hips/pelvis — enabled by default; pass `--no-gm-orbits` to opt out):
+     wrists/forearms, knees, calves/ankles, shoulders/deltoids, armpits,
+     clavicle/upper-chest/trapezius, and hips/pelvis — enabled by default;
+     pass `--no-gm-orbits` to opt out):
      driven by hidden non-deform mechanism pivots (`use_deform = False`,
      prefixed `SixNG_`, placed in a hidden `SixNG_Mechanisms` bone collection)
-     centered at each joint pivot doing exact quaternion half-angle slerp
-     (`LOCAL_OWNER_ORIENT -> LOCAL`), or parented directly to the underlying
-     constrained `RB_*`/`MH_*`/`BM_*` body helper (`RB_*_Wrist03`,
-     `MH_*_WristVolumeTop`, `MH_*_Calf`, `MH_*_ArmPit`, `BM_*_Trapezius`,
-     `MH_*_HipSide`/`HipFront`/`Butt`), with rest-offset `SixNG_TGT_*` children
-     copied onto each helper via `COPY_TRANSFORMS (REPLACE, WORLD -> WORLD)`.
+     centered at each anatomical joint pivot doing exact quaternion fractional
+     slerp (`LOCAL_OWNER_ORIENT -> LOCAL`, including dedicated clavicle,
+     true hip-joint, front-knee, and crease-compressed rear-knee pivots), or
+     parented directly to the underlying constrained `RB_*`/`MH_*`/`BM_*`
+     body helper (`RB_*_Wrist03`, `MH_*_WristVolumeTop`, `MH_*_Calf`,
+     `MH_*_ArmPit`, `BM_*_Trapezius`, `BM_*_Deltoid*`, `MH_*_Knee`,
+     `MH_*_Butt`), with rest-offset `SixNG_TGT_*` children copied onto each
+     helper via `COPY_TRANSFORMS (REPLACE, WORLD -> WORLD)`.
   3. **Joint-centered `MH_*` helpers** (wrist volume swing on non-twist axes,
      buttock follow, finger knuckles, and 1:1 `MH_*_Toe` follow on `SKEL_*_Toe0`):
      direct quaternion `COPY_ROTATION` without extra mechanism bones.
@@ -490,6 +493,7 @@ CORRECTIVE_MUSCLE_RECIPES: tuple[_CorrectiveRecipe, ...] = (
 _FINGER_RE = re.compile(r"^MH_([LR])_Finger([0-4])([012])(.*)$")
 _GM_SIDE_RE = re.compile(r"^GM_[A-Za-z0-9]+_([LR])_(.+)$")
 _GM_CENTER_PELVIS_RE = re.compile(r"^GM_[A-Za-z0-9]+_C_Pelvis_([LR])(F|B)?$")
+_GM_CENTER_UPPER_SPINE_RE = re.compile(r"^GM_[A-Za-z0-9]+_C_(Spine[45])_([LR])(F|B)$")
 
 
 def strip_duplicate_suffix(name: str) -> str:
@@ -811,6 +815,8 @@ def _match_gm_helper_follow(
     base: str,
     bone_name: str,
     bone_parents: dict[str, str | None],
+    *,
+    corrective_bones: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[str, str, str, str] | None:
     """Return `(helper_bone, driver, constraint_name, inherit_scale)` for a `GM_*` bone
     that should track an existing constrained `RB_*`/`MH_*`/`BM_*` body helper via a
@@ -823,7 +829,11 @@ def _match_gm_helper_follow(
         return None
     cur_parent = bone_parents.get(bone_name)
     if cur_parent is not None and cur_parent.startswith("RB_"):
-        return None
+        # Allow `GM_*_Knee_*` (which some garments parent to `RB_*_Thigh03` instead of
+        # `SKEL_*_Calf`) to track patella/knee helpers cleanly.
+        m_rb_side = _GM_SIDE_RE.match(base)
+        if not (m_rb_side and m_rb_side.group(2).startswith("Knee")):
+            return None
 
     def _pick(cands: tuple[str, ...]) -> str | None:
         for h in cands:
@@ -836,30 +846,50 @@ def _match_gm_helper_follow(
                 return h
         return None
 
-    # Lateral pelvis/hip garment ring (`GM_*_C_Pelvis_{L,LF,LB,R,RF,RB}`): track
-    # constrained hip/butt helpers while leaving center `_CB`/`_CF`/`_CM` on SKEL_Pelvis.
+    # Rear buttock pelvis ring (`GM_*_C_Pelvis_{LB,RB}`): track `MH_*_Butt` (which sits
+    # right at the hip joint center `SKEL_*_Thigh` with 40% bend_follow). Lateral & anterior
+    # pelvis (`_L`, `_R`, `_LF`, `_RF`) fall through to the true hip-joint pivot
+    # `SixNG_PIVOT_{L,R}_Hip` instead of the waist-height `MH_*_HipFront`/`HipSide` bones
+    # (which sit 12-18 cm above the hip joint and cause large lever-arm fling on hip flexion).
     m_pelvis = _GM_CENTER_PELVIS_RE.match(base)
     if m_pelvis:
         side, dir_tag = m_pelvis.group(1), m_pelvis.group(2)
-        driver = f"SKEL_{side}_Thigh"
-        if dir_tag == "F":
-            h = _pick((f"MH_{side}_HipFront",))
-            if h is not None:
-                return (h, driver, f"{CONSTRAINT_PREFIX}GM_HipFollow", "NONE")
-        elif dir_tag == "B":
+        if dir_tag == "B":
             h = _pick((f"MH_{side}_Butt",))
             if h is not None:
-                return (h, driver, f"{CONSTRAINT_PREFIX}GM_HipFollow", "FULL")
-        else:
-            h = _pick((f"MH_{side}_HipSide",))
-            if h is not None:
-                return (h, driver, f"{CONSTRAINT_PREFIX}GM_HipFollow", "NONE")
+                return (h, f"SKEL_{side}_Thigh", f"{CONSTRAINT_PREFIX}GM_HipFollow", "FULL")
         return None
 
     m_side = _GM_SIDE_RE.match(base)
     if not m_side:
         return None
     side, rest = m_side.group(1), m_side.group(2)
+
+    # Front kneecap garment helper -> underlying patella corrective `MH_*_Knee` when active;
+    # falls through to patella-matched `SixNG_PIVOT_*_KneeFront` otherwise.
+    if rest == "Knee_CF":
+        patella = f"MH_{side}_Knee"
+        if patella in corrective_bones:
+            h = _pick((patella,))
+            if h is not None:
+                return (h, f"SKEL_{side}_Calf", f"{CONSTRAINT_PREFIX}GM_KneeFrontFollow", "FULL")
+        return None
+
+    # Shoulder deltoid cap helpers -> matching active `BM_*_Deltoid{Mid,Front,Back}` corrective
+    # muscles so sleeves/shoulders deform in lockstep with the underlying deltoid silhouette;
+    # falls through to `SixNG_PIVOT_*_Shoulder` when correctives are disabled or BM_* is absent.
+    if rest.startswith("Delt"):
+        delt_map = {
+            "Delt_O": f"BM_{side}_DeltoidMid",
+            "Delt_F": f"BM_{side}_DeltoidFront",
+            "Delt_B": f"BM_{side}_DeltoidBack",
+        }
+        cand = delt_map.get(rest)
+        if cand is not None and cand in corrective_bones:
+            h = _pick((cand,))
+            if h is not None:
+                return (h, f"SKEL_{side}_UpperArm", f"{CONSTRAINT_PREFIX}GM_DeltFollow", "FULL")
+        return None
 
     # Mid-forearm sleeve ring -> proximal/mid forearm roll bone (`RB_*_Wrist03`/`Wrist02`)
     if rest.startswith("Forearm01"):
@@ -890,30 +920,51 @@ def _match_gm_helper_follow(
             return (h, f"SKEL_{side}_UpperArm", f"{CONSTRAINT_PREFIX}GM_ArmpitFollow", "FULL")
         return None
 
-    # Lateral neck/shoulder trapezius -> `BM_*_Trapezius` corrective (NONE inherit_scale avoids shrink pinch)
+    # Lateral neck/shoulder trapezius -> `BM_*_Trapezius` corrective when active (NONE
+    # inherit_scale avoids shrink pinch while matching the full clavicular lift of the
+    # trapezius ridge); falls through to `SixNG_PIVOT_*_Clavicle` when absent or disabled.
     if rest.startswith("Trap"):
-        h = _pick((f"BM_{side}_Trapezius",))
-        if h is not None:
-            return (h, f"SKEL_{side}_Clavicle", f"{CONSTRAINT_PREFIX}GM_TrapFollow", "NONE")
+        trap = f"BM_{side}_Trapezius"
+        if trap in corrective_bones:
+            h = _pick((trap,))
+            if h is not None:
+                return (h, f"SKEL_{side}_Clavicle", f"{CONSTRAINT_PREFIX}GM_TrapFollow", "NONE")
         return None
 
     return None
 
 
 def _match_orbit_joint(base: str, *, include_gm: bool = True) -> tuple[str, str] | None:
-    """Return `(side, joint_kind)` (`'Elbow'|'Knee'|'Shoulder'|'Wrist'|'Ankle'`) for surface-offset helpers."""
+    """Return `(side, joint_kind)` for surface-offset body and garment helpers."""
     if base.startswith("GM_CULL_"):
         return None
 
     if base.startswith("GM_"):
         if not include_gm:
             return None
+        # Lateral/anterior/rear pelvis ring -> true hip-joint pivots (`SixNG_PIVOT_{L,R}_Hip*`)
+        m_pelvis = _GM_CENTER_PELVIS_RE.match(base)
+        if m_pelvis:
+            side, dir_tag = m_pelvis.group(1), m_pelvis.group(2)
+            return (side, "HipFront" if dir_tag == "F" else "Hip")
+        # Upper-chest/clavicle/scapula ring (`GM_*_C_Spine5_{LF,RF,LB,RB}`,
+        # `GM_Hood_C_Spine5_{LB,RB}`, `GM_*_C_Spine4_{LF,RF,LB,RB}`) -> clavicle pivots
+        m_usp = _GM_CENTER_UPPER_SPINE_RE.match(base)
+        if m_usp:
+            spine_lvl, side = m_usp.group(1), m_usp.group(2)
+            return (side, "Clavicle" if spine_lvl == "Spine5" else "ClavicleLower")
         m_side = _GM_SIDE_RE.match(base)
         if not m_side:
             return None
         side, rest = m_side.group(1), m_side.group(2)
+        if rest.startswith("Trap"):
+            return (side, "Clavicle")
         if rest.startswith("Elbow"):
             return (side, "Elbow")
+        if rest == "Knee_CF":
+            return (side, "KneeFront")
+        if rest == "Knee_CB":
+            return (side, "KneeBack")
         if rest.startswith("Knee"):
             return (side, "Knee")
         if rest.startswith("Delt"):
@@ -952,9 +1003,33 @@ def _pivot_def_for_joint(
     elif joint_kind == "Knee":
         driver = f"SKEL_{side}_Calf"
         preferred_parents = (f"RB_{side}_Thigh03", f"SKEL_{side}_Thigh")
+    elif joint_kind == "KneeFront":
+        driver = f"SKEL_{side}_Calf"
+        preferred_parents = (f"RB_{side}_Thigh03", f"SKEL_{side}_Thigh")
+        influence = 0.40
+    elif joint_kind == "KneeBack":
+        driver = f"SKEL_{side}_Calf"
+        preferred_parents = (f"RB_{side}_Thigh03", f"SKEL_{side}_Thigh")
+        influence = 0.50
     elif joint_kind == "Shoulder":
         driver = f"SKEL_{side}_UpperArm"
         preferred_parents = (f"SKEL_{side}_Clavicle",)
+    elif joint_kind == "Clavicle":
+        driver = f"SKEL_{side}_Clavicle"
+        preferred_parents = ("SKEL_Spine5", "SKEL_Spine4")
+        influence = 0.85
+    elif joint_kind == "ClavicleLower":
+        driver = f"SKEL_{side}_Clavicle"
+        preferred_parents = ("SKEL_Spine4", "SKEL_Spine5")
+        influence = 0.60
+    elif joint_kind == "Hip":
+        driver = f"SKEL_{side}_Thigh"
+        preferred_parents = ("SKEL_Pelvis",)
+        influence = 0.35
+    elif joint_kind == "HipFront":
+        driver = f"SKEL_{side}_Thigh"
+        preferred_parents = ("SKEL_Pelvis",)
+        influence = 0.30
     elif joint_kind == "Wrist":
         driver = f"SKEL_{side}_Hand"
         preferred_parents = (f"SKEL_{side}_Forearm",)
@@ -1237,9 +1312,11 @@ def plan_helper_rig(
             continue
 
         # 2a. GM_* garment helpers that directly track an underlying constrained RB_*/MH_*/BM_*
-        # body helper (forearm/wrist roll+swing, posterior calf bulge, armpit, trapezius, hip/pelvis).
+        # body helper (forearm/wrist roll+swing, posterior calf bulge, armpit, patella, deltoid, butt).
         if enable_gm_orbits and base.startswith("GM_"):
-            gm_follow = _match_gm_helper_follow(base, bone_name, bone_parents)
+            gm_follow = _match_gm_helper_follow(
+                base, bone_name, bone_parents, corrective_bones=corrective_bones
+            )
             if gm_follow is not None:
                 helper_bone, driver, cname, inherit_scale = gm_follow
                 if (
@@ -1328,6 +1405,82 @@ def plan_helper_rig(
                     driver_axis=drv_axis,
                 )
             )
+
+    # Attach gentle crease/cushion correctives to `SixNG_PIVOT_{L,R}_KneeBack` (popliteal
+    # compression so rear knee helpers tuck cleanly instead of swinging up into the thigh)
+    # and `SixNG_PIVOT_{L,R}_HipFront` (anterior hip-flex cushion so front pelvis helpers
+    # sitting above the hip joint clear the rising thigh instead of swinging backward into it).
+    if enable_correctives:
+        calf_frame_l = compute_driver_anatomical_frame("SKEL_L_Calf", bone_heads)
+        thigh_frame_l = compute_driver_anatomical_frame("SKEL_L_Thigh", bone_heads)
+        for side in ("L", "R"):
+            piv = pivots_by_key.get((side, "KneeBack"))
+            if piv is not None:
+                driver = piv.driver
+                drv_axes = bone_axes.get(driver) if bone_axes else None
+                in_vec_l = _anatomical_dir_vector("flex", calf_frame_l)
+                if drv_axes is not None and in_vec_l is not None:
+                    in_vec = in_vec_l if side == "L" else mirror_sagittal_rot_axis(in_vec_l)
+                    from_axis, s_in = detect_twist_axis(drv_axes, in_vec, default_axis="Y")
+                else:
+                    from_axis = "Y"
+                    s_in = 1 if side == "L" else _canon_mirror_sign("Y", "ROTATION")
+                fmin, fmax, sc_a, sc_b = _remap_range_for_signs(
+                    math.radians(-130.0), math.radians(0.0), 0.58, 1.0, s_in, 1, is_scale=True
+                )
+                correctives.append(
+                    CorrectiveTransformSpec(
+                        bone=piv.name,
+                        target=driver,
+                        map_to="SCALE",
+                        from_axis=from_axis,
+                        from_min_rad=fmin,
+                        from_max_rad=fmax,
+                        outputs=(("X", sc_a, sc_b), ("Y", sc_a, sc_b), ("Z", sc_a, sc_b)),
+                        name=f"{CORR_PREFIX}KneeCrease",
+                    )
+                )
+
+            hip_piv = pivots_by_key.get((side, "HipFront"))
+            if hip_piv is not None:
+                # `SixNG_PIVOT_{L,R}_HipFront` is initialized with `SKEL_{L,R}_Thigh`'s rest basis.
+                driver = hip_piv.driver
+                drv_axes = bone_axes.get(driver) if bone_axes else None
+                in_vec_l = _anatomical_dir_vector("flex", thigh_frame_l)
+                if drv_axes is not None and in_vec_l is not None:
+                    in_vec = in_vec_l if side == "L" else mirror_sagittal_rot_axis(in_vec_l)
+                    from_axis, s_in = detect_twist_axis(drv_axes, in_vec, default_axis="Y")
+                else:
+                    from_axis = "Y"
+                    s_in = 1 if side == "L" else _canon_mirror_sign("Y", "ROTATION")
+                # Cushion forward (-back) by 3.0 cm and upward (-along) by 1.5 cm at +100 deg flex
+                out_specs: list[tuple[str, float, float]] = []
+                fmin_h = math.radians(0.0)
+                fmax_h = math.radians(100.0)
+                for dir_key, canon_ax, mag in (("back", "Z", -0.030), ("along", "X", -0.015)):
+                    vec_l = _anatomical_dir_vector(dir_key, thigh_frame_l)
+                    if drv_axes is not None and vec_l is not None:
+                        vec = vec_l if side == "L" else mirror_sagittal_vec(vec_l)
+                        out_ax, s_out = detect_twist_axis(drv_axes, vec, default_axis=canon_ax)
+                    else:
+                        out_ax = canon_ax
+                        s_out = 1 if side == "L" else _canon_mirror_sign(canon_ax, "LOCATION")
+                    fmin_h, fmax_h, lo, hi = _remap_range_for_signs(
+                        math.radians(0.0), math.radians(100.0), 0.0, mag, s_in, s_out
+                    )
+                    out_specs.append((out_ax, lo, hi))
+                correctives.append(
+                    CorrectiveTransformSpec(
+                        bone=hip_piv.name,
+                        target=driver,
+                        map_to="LOCATION",
+                        from_axis=from_axis,
+                        from_min_rad=fmin_h,
+                        from_max_rad=fmax_h,
+                        outputs=tuple(out_specs),
+                        name=f"{CORR_PREFIX}HipFrontCushion",
+                    )
+                )
 
     return HelperRigPlan(
         constraints=tuple(constraints),
@@ -1871,7 +2024,11 @@ def apply_helper_constraints(
             direct_bend_count += 1
 
     corrective_count = 0
+    mech_correctives: list[CorrectiveTransformSpec] = []
     for cspec in plan.correctives:
+        if cspec.bone.startswith(CONSTRAINT_PREFIX):
+            mech_correctives.append(cspec)
+            continue
         pb = target_arm.pose.bones.get(cspec.bone)
         if pb is None or cspec.target not in target_arm.pose.bones:
             continue
@@ -1879,6 +2036,12 @@ def apply_helper_constraints(
         corrective_count += 1
 
     mech_bones, orbit_count = _build_orbit_mechanisms(target_arm, plan.pivots, plan.orbits)
+    for cspec in mech_correctives:
+        pb = target_arm.pose.bones.get(cspec.bone)
+        if pb is None or cspec.target not in target_arm.pose.bones:
+            continue
+        _create_corrective_transform(target_arm, pb, cspec)
+        corrective_count += 1
     bpy.context.view_layer.update()
 
     bend_total = direct_bend_count + orbit_count

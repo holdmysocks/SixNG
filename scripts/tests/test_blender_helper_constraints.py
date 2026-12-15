@@ -105,12 +105,25 @@ def _sample_ped_hierarchy() -> dict[str, str | None]:
         "GM_L01_L_Calf02_CF": "SKEL_L_Calf",
         "GM_L01_L_Ankle_O": "SKEL_L_Calf",
         "GM_L01_L_Knee_CF": "RB_L_Thigh03",
+        "GM_L01_L_Knee_CB": "RB_L_Thigh03",
+        "GM_L01_L_Knee_O": "RB_L_Thigh03",
+        "GM_L01_R_Knee_CB": "SKEL_R_Thigh",
         "GM_U01_L_Delt_O": "SKEL_L_Clavicle",
+        "GM_U01_L_Delt_F": "SKEL_L_Clavicle",
+        "GM_U01_L_Delt_B": "SKEL_L_Clavicle",
         "GM_U01_L_Armpit": "SKEL_Spine4",
         "GM_U01_L_Trap": "SKEL_Spine5",
         "GM_U01_C_Trap": "SKEL_Spine5",
+        "GM_U01_C_Spine5_LF": "SKEL_Spine5",
+        "GM_U01_C_Spine5_LB": "SKEL_Spine5",
+        "GM_U01_C_Spine5_CF": "SKEL_Spine5",
+        "GM_Hood_C_Spine5_LB": "SKEL_Spine5",
+        "GM_U01_C_Spine4_LF": "SKEL_Spine4",
+        "GM_U01_C_Spine4_RB": "SKEL_Spine4",
+        "GM_U01_C_Spine4_CF": "SKEL_Spine4",
         "GM_L01_C_Pelvis_L": "SKEL_Pelvis",
         "GM_L01_C_Pelvis_LF": "SKEL_Pelvis",
+        "GM_L01_C_Pelvis_RF": "SKEL_Pelvis",
         "GM_L01_C_Pelvis_LB": "SKEL_Pelvis",
         "GM_L01_C_Pelvis_CF": "SKEL_Pelvis",
         # Already driven via RB_L_Thigh01 / RB_L_Shoulder01 parenting -> must NOT be double-constrained
@@ -305,10 +318,16 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             "GM_L01_L_Calf01_CB",
             "GM_L01_L_Calf02_CF",
             "GM_L01_L_Knee_CF",
+            "GM_L01_L_Knee_CB",
+            "GM_L01_L_Knee_O",
             "GM_U01_L_Delt_O",
             "GM_U01_L_Armpit",
             "GM_U01_L_Trap",
+            "GM_U01_C_Spine5_LF",
+            "GM_Hood_C_Spine5_LB",
+            "GM_U01_C_Spine4_LF",
             "GM_L01_C_Pelvis_LF",
+            "GM_L01_C_Pelvis_L",
         ):
             self.assertNotIn(gm_bone, orbits_no_gm)
         # MH_* body orbits still active when GM orbits disabled
@@ -344,13 +363,23 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         self.assertEqual(pivots["SixNG_PIVOT_L_Elbow"].driver, "SKEL_L_Forearm")
         self.assertEqual(pivots["SixNG_PIVOT_L_Knee"].parent, "RB_L_Thigh03")
         self.assertEqual(pivots["SixNG_PIVOT_L_Knee"].driver, "SKEL_L_Calf")
+        self.assertEqual(pivots["SixNG_PIVOT_L_KneeFront"].parent, "RB_L_Thigh03")
+        self.assertAlmostEqual(pivots["SixNG_PIVOT_L_KneeFront"].influence, 0.40)
+        self.assertEqual(pivots["SixNG_PIVOT_L_KneeBack"].parent, "RB_L_Thigh03")
         self.assertEqual(pivots["SixNG_PIVOT_R_Knee"].parent, "SKEL_R_Thigh")  # fallback when RB_R_Thigh03 absent
         self.assertEqual(pivots["SixNG_PIVOT_L_Shoulder"].parent, "SKEL_L_Clavicle")
         self.assertEqual(pivots["SixNG_PIVOT_L_Shoulder"].driver, "SKEL_L_UpperArm")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Clavicle"].parent, "SKEL_Spine5")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Clavicle"].driver, "SKEL_L_Clavicle")
+        self.assertEqual(pivots["SixNG_PIVOT_L_ClavicleLower"].parent, "SKEL_Spine4")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Hip"].parent, "SKEL_Pelvis")
+        self.assertEqual(pivots["SixNG_PIVOT_L_Hip"].driver, "SKEL_L_Thigh")
+        self.assertEqual(pivots["SixNG_PIVOT_L_HipFront"].parent, "SKEL_Pelvis")
+        self.assertEqual(pivots["SixNG_PIVOT_L_HipFront"].driver, "SKEL_L_Thigh")
         self.assertEqual(pivots["SixNG_PIVOT_L_Ankle"].parent, "SKEL_L_Calf")
         self.assertEqual(pivots["SixNG_PIVOT_L_Ankle"].driver, "SKEL_L_Foot")
 
-        # Surface-offset elbow, knee, shoulder, and ankle helpers route to orbit pivots (NOT in-place rotation)
+        # Surface-offset elbow, knee, shoulder, clavicle, hip, and ankle helpers route to orbit pivots
         for bone, exp_pivot in (
             ("GM_U01_L_Elbow_CF", "SixNG_PIVOT_L_Elbow"),
             ("GM_U01_L_Elbow_O", "SixNG_PIVOT_L_Elbow"),
@@ -358,12 +387,25 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             ("MH_L_ElbowUpper", "SixNG_PIVOT_L_Elbow"),
             ("MH_L_ElbowLower", "SixNG_PIVOT_L_Elbow"),
             ("MH_L_OuterElbow", "SixNG_PIVOT_L_Elbow"),
-            ("GM_L01_L_Knee_CF", "SixNG_PIVOT_L_Knee"),
+            ("GM_L01_L_Knee_CF", "SixNG_PIVOT_L_KneeFront"),
+            ("GM_L01_L_Knee_CB", "SixNG_PIVOT_L_KneeBack"),
+            ("GM_L01_L_Knee_O", "SixNG_PIVOT_L_Knee"),
             ("MH_L_KneeRear", "SixNG_PIVOT_L_Knee"),
             ("MH_L_Knee", "SixNG_PIVOT_L_Knee"),
             ("MH_L_KneeCrease", "SixNG_PIVOT_L_Knee"),
             ("MH_R_Knee", "SixNG_PIVOT_R_Knee"),
             ("GM_U01_L_Delt_O", "SixNG_PIVOT_L_Shoulder"),
+            ("GM_U01_L_Delt_F", "SixNG_PIVOT_L_Shoulder"),
+            ("GM_U01_L_Delt_B", "SixNG_PIVOT_L_Shoulder"),
+            ("GM_U01_L_Trap", "SixNG_PIVOT_L_Clavicle"),
+            ("GM_U01_C_Spine5_LF", "SixNG_PIVOT_L_Clavicle"),
+            ("GM_U01_C_Spine5_LB", "SixNG_PIVOT_L_Clavicle"),
+            ("GM_Hood_C_Spine5_LB", "SixNG_PIVOT_L_Clavicle"),
+            ("GM_U01_C_Spine4_LF", "SixNG_PIVOT_L_ClavicleLower"),
+            ("GM_U01_C_Spine4_RB", "SixNG_PIVOT_R_ClavicleLower"),
+            ("GM_L01_C_Pelvis_L", "SixNG_PIVOT_L_Hip"),
+            ("GM_L01_C_Pelvis_LF", "SixNG_PIVOT_L_HipFront"),
+            ("GM_L01_C_Pelvis_RF", "SixNG_PIVOT_R_HipFront"),
             ("MH_L_HumerusHead", "SixNG_PIVOT_L_Shoulder"),
             ("GM_L01_L_Calf02_CF", "SixNG_PIVOT_L_Ankle"),
             ("GM_L01_L_Ankle_O", "SixNG_PIVOT_L_Ankle"),
@@ -373,16 +415,14 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             self.assertEqual(orbits[bone].pivot_name, exp_pivot)
             self.assertTrue(orbits[bone].target_name.startswith("SixNG_TGT_"))
 
-        # Helper-following GM_* garment bones track their underlying constrained RB_*/MH_*/BM_* body helpers
+        # Helper-following GM_* garment bones track their underlying constrained RB_*/MH_* body helpers
+        # (with correctives disabled, Delt/Trap/Knee_CF cleanly fall back to their dedicated pivots above)
         for bone, exp_helper, exp_scale in (
             ("GM_U01_L_Forearm01_O", "RB_L_Wrist03", "FULL"),
             ("GM_U01_L_Forearm02_CB", "MH_L_WristVolumeTop", "FULL"),
             ("GM_U01_L_Wrist_I", "MH_L_WristVolumeTop", "FULL"),
             ("GM_L01_L_Calf01_CB", "MH_L_Calf", "FULL"),
             ("GM_U01_L_Armpit", "MH_L_ArmPit", "FULL"),
-            ("GM_U01_L_Trap", "BM_L_Trapezius", "NONE"),
-            ("GM_L01_C_Pelvis_L", "MH_L_HipSide", "NONE"),
-            ("GM_L01_C_Pelvis_LF", "MH_L_HipFront", "NONE"),
             ("GM_L01_C_Pelvis_LB", "MH_L_Butt", "FULL"),
         ):
             self.assertIn(bone, orbits, f"missing default GM helper follow for {bone}")
@@ -421,6 +461,8 @@ class TestBlenderHelperConstraints(unittest.TestCase):
             "GM_CULL_L_Elbow_CF",
             "GM_L01_L_Calf01_CF",
             "GM_L01_C_Pelvis_CF",
+            "GM_U01_C_Spine5_CF",
+            "GM_U01_C_Spine4_CF",
             "GM_U01_C_Trap",
             "MH_L_ArmPit",
             "MH_L_HipFront",
@@ -452,11 +494,48 @@ class TestBlenderHelperConstraints(unittest.TestCase):
         # MH_*_Knee and MH_*_KneeCrease are superseded by SixNG_Corr_* -> zero orphaned orbit targets!
         for superseded in ("MH_L_Knee", "MH_L_KneeCrease", "MH_R_Knee"):
             self.assertNotIn(superseded, orbits)
-        # MH_L_KneeRear and GM_L01_L_Knee_CF remain on SixNG_PIVOT_L_Knee by default
-        self.assertIn("MH_L_KneeRear", orbits)
-        self.assertIn("GM_L01_L_Knee_CF", orbits)
+        # MH_L_KneeRear and GM_L01_L_Knee_O remain on SixNG_PIVOT_L_Knee;
+        # GM_L01_L_Knee_CF tracks the active MH_L_Knee patella corrective;
+        # GM_L01_L_Knee_CB routes to crease-compressed SixNG_PIVOT_L_KneeBack.
+        self.assertEqual(orbits["MH_L_KneeRear"].pivot_name, "SixNG_PIVOT_L_Knee")
+        self.assertEqual(orbits["GM_L01_L_Knee_O"].pivot_name, "SixNG_PIVOT_L_Knee")
+        self.assertEqual(orbits["GM_L01_L_Knee_CF"].pivot_name, "MH_L_Knee")
+        self.assertEqual(orbits["GM_L01_L_Knee_CB"].pivot_name, "SixNG_PIVOT_L_KneeBack")
+        # Active BM_*_Deltoid* and BM_*_Trapezius correctives are tracked by GM_*_Delt_* / GM_*_Trap
+        self.assertEqual(orbits["GM_U01_L_Delt_O"].pivot_name, "BM_L_DeltoidMid")
+        self.assertEqual(orbits["GM_U01_L_Delt_F"].pivot_name, "BM_L_DeltoidFront")
+        self.assertEqual(orbits["GM_U01_L_Delt_B"].pivot_name, "BM_L_DeltoidBack")
+        self.assertEqual(orbits["GM_U01_L_Trap"].pivot_name, "BM_L_Trapezius")
+        self.assertEqual(orbits["GM_U01_L_Trap"].inherit_scale, "NONE")
+        # Pelvis front/side stay on true hip-joint pivots (never waist-height MH_*_HipFront/HipSide)
+        self.assertEqual(orbits["GM_L01_C_Pelvis_LF"].pivot_name, "SixNG_PIVOT_L_HipFront")
+        self.assertEqual(orbits["GM_L01_C_Pelvis_L"].pivot_name, "SixNG_PIVOT_L_Hip")
+        # Mechanism correctives exist and mirror cleanly across L/R for KneeBack & HipFront
+        kc_l = [c for c in corrs if c.bone == "SixNG_PIVOT_L_KneeBack"]
+        kc_r = [c for c in corrs if c.bone == "SixNG_PIVOT_R_KneeBack"]
+        self.assertEqual(len(kc_l), 1)
+        self.assertEqual(len(kc_r), 1)
+        self.assertEqual(kc_l[0].map_to, "SCALE")
+        self.assertAlmostEqual(kc_l[0].from_min_rad, kc_r[0].from_min_rad, places=4)
+        hf_l = [c for c in corrs if c.bone == "SixNG_PIVOT_L_HipFront"]
+        hf_r = [c for c in corrs if c.bone == "SixNG_PIVOT_R_HipFront"]
+        self.assertEqual(len(hf_l), 1)
+        self.assertEqual(len(hf_r), 1)
+        self.assertEqual(hf_l[0].map_to, "LOCATION")
+        self.assertAlmostEqual(hf_l[0].from_max_rad, hf_r[0].from_max_rad, places=4)
         # Right knee pivot is NOT created when no active orbits remain on it
         self.assertNotIn("SixNG_PIVOT_R_Knee", {p.name for p in plan.pivots})
+        # Disabling GM orbits leaves zero orphaned GM-only pivots or mechanism correctives
+        plan_no_gm = bhc.plan_helper_rig(
+            hier, enable_roll=False, enable_bend=True, enable_gm_orbits=False, enable_correctives=True
+        )
+        for p in plan_no_gm.pivots:
+            self.assertNotIn("Hip", p.name)
+            self.assertNotIn("Clavicle", p.name)
+            self.assertNotIn("KneeBack", p.name)
+            self.assertNotIn("KneeFront", p.name)
+        for c in plan_no_gm.correctives:
+            self.assertFalse(c.bone.startswith("SixNG_PIVOT_"))
 
         # Verify exact L/R mirror symmetry on canonical fallback:
         # MH_L_HipSide abduction is Z in [-180, 0] -> MH_R_HipSide MUST mirror to Z in [0, +180]!
