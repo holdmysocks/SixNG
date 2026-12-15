@@ -14,7 +14,7 @@
 //!   those remain in `.glb`.
 use crate::gltf::{Material, NodeGroup};
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,34 @@ fn clean(x: f32) -> f32 {
 #[inline]
 fn yup(v: [f32; 3]) -> [f32; 3] {
     [clean(v[0]), clean(v[2]), clean(-v[1])]
+}
+
+/// Quantize a Y-up position to 0.01 mm (10 um) so coincident UV-seam, meshlet,
+/// and sub-mesh boundary vertices weld into continuous topology without
+/// collapsing tight anatomical geometry (matching `drawable.rs`).
+#[inline]
+fn pos_key(v: [f32; 3]) -> [i64; 3] {
+    [
+        (v[0] as f64 * 1e5).round() as i64,
+        (v[1] as f64 * 1e5).round() as i64,
+        (v[2] as f64 * 1e5).round() as i64,
+    ]
+}
+
+/// Quantize UV coordinates to printed 6-decimal OBJ precision (`1e-6`).
+#[inline]
+fn uv_key(u: f32, v: f32) -> [i64; 2] {
+    [(u as f64 * 1e6).round() as i64, (v as f64 * 1e6).round() as i64]
+}
+
+/// Quantize Y-up normal components to printed 6-decimal OBJ precision (`1e-6`).
+#[inline]
+fn nrm_key(n: [f32; 3]) -> [i64; 3] {
+    [
+        (n[0] as f64 * 1e6).round() as i64,
+        (n[1] as f64 * 1e6).round() as i64,
+        (n[2] as f64 * 1e6).round() as i64,
+    ]
 }
 
 /// Sanitize an object, group, or material identifier for Wavefront OBJ/MTL
@@ -206,94 +234,163 @@ pub fn mesh_obj_mtl(name: &str, mtl_filename: &str, groups: &[NodeGroup], materi
         let _ = writeln!(obj);
         let _ = writeln!(obj, "o {gname}");
 
-        for (pi, p) in non_empty.iter().enumerate() {
+        // Deduplicate `v`, `vt`, and `vn` independently per Wavefront object (`o`)
+        // so UV-seam, meshlet, and multi-material boundary vertices share a single
+        // welded `v` index while preserving exact per-face-corner `vt` and `vn`.
+        let cap_v: usize = non_empty.iter().map(|p| p.positions.len()).sum();
+        let mut v_map: HashMap<[i64; 3], usize> = HashMap::with_capacity(cap_v);
+        let mut v_list: Vec<[f32; 3]> = Vec::with_capacity(cap_v);
+        let mut vt_map: HashMap<[i64; 2], usize> = HashMap::with_capacity(cap_v);
+        let mut vt_list: Vec<[f32; 2]> = Vec::with_capacity(cap_v);
+        let mut vn_map: HashMap<[i64; 3], usize> = HashMap::with_capacity(cap_v);
+        let mut vn_list: Vec<[f32; 3]> = Vec::with_capacity(cap_v);
+
+        struct PrimRemap {
+            v: Vec<usize>,
+            vt: Option<Vec<usize>>,
+            vn: Option<Vec<usize>>,
+        }
+        let mut remaps: Vec<PrimRemap> = Vec::with_capacity(non_empty.len());
+
+        for p in &non_empty {
             let nv = p.positions.len();
             let uv0 = p.uvs.first().filter(|u| u.len() == nv);
             let normals = p.normals.as_ref().filter(|n| n.len() == nv);
 
+            let mut v_remap = Vec::with_capacity(nv);
+            for &pos in &p.positions {
+                let y = yup(pos);
+                let idx = *v_map.entry(pos_key(y)).or_insert_with(|| {
+                    let id = v_list.len();
+                    v_list.push(y);
+                    id
+                });
+                v_remap.push(idx);
+            }
+
+            let vt_remap = uv0.map(|uvs| {
+                let mut out = Vec::with_capacity(nv);
+                for &[u, v] in uvs {
+                    let cu = clean(u);
+                    let cv = clean(1.0 - clean(v));
+                    let idx = *vt_map.entry(uv_key(cu, cv)).or_insert_with(|| {
+                        let id = vt_list.len();
+                        vt_list.push([cu, cv]);
+                        id
+                    });
+                    out.push(idx);
+                }
+                out
+            });
+
+            let vn_remap = normals.map(|ns| {
+                let mut out = Vec::with_capacity(nv);
+                for &n in ns {
+                    let yn = yup(n);
+                    let idx = *vn_map.entry(nrm_key(yn)).or_insert_with(|| {
+                        let id = vn_list.len();
+                        vn_list.push(yn);
+                        id
+                    });
+                    out.push(idx);
+                }
+                out
+            });
+
+            remaps.push(PrimRemap { v: v_remap, vt: vt_remap, vn: vn_remap });
+        }
+
+        for &[x, y, z] in &v_list {
+            let _ = writeln!(obj, "v {x:.6} {y:.6} {z:.6}");
+        }
+        for &[u, v] in &vt_list {
+            let _ = writeln!(obj, "vt {u:.6} {v:.6}");
+        }
+        for &[nx, ny, nz] in &vn_list {
+            let _ = writeln!(obj, "vn {nx:.6} {ny:.6} {nz:.6}");
+        }
+
+        for (pi, (p, rm)) in non_empty.iter().zip(remaps.iter()).enumerate() {
+            let nv = p.positions.len();
             let pname = sanitize_token(&p.name, &format!("{gname}_prim_{pi}"));
             let _ = writeln!(obj, "g {pname}");
             if let Some(mi) = p.material.and_then(|i| mat_names.get(i)) {
                 let _ = writeln!(obj, "usemtl {mi}");
             }
 
-            for &pos in &p.positions {
-                let [x, y, z] = yup(pos);
-                let _ = writeln!(obj, "v {x:.6} {y:.6} {z:.6}");
-            }
-            if let Some(uvs) = uv0 {
-                for &[u, v] in uvs {
-                    let _ = writeln!(obj, "vt {:.6} {:.6}", clean(u), 1.0 - clean(v));
-                }
-            }
-            if let Some(ns) = normals {
-                for &n in ns {
-                    let [nx, ny, nz] = yup(n);
-                    let _ = writeln!(obj, "vn {nx:.6} {ny:.6} {nz:.6}");
-                }
-            }
-
-            match (uv0.is_some(), normals.is_some()) {
-                (true, true) => {
+            match (&rm.vt, &rm.vn) {
+                (Some(vt), Some(vn)) => {
                     for tri in p.indices.chunks_exact(3) {
                         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                         if a < nv && b < nv && c < nv {
+                            let (va, vb, vc) = (rm.v[a], rm.v[b], rm.v[c]);
+                            if va == vb || vb == vc || vc == va {
+                                continue;
+                            }
                             let _ = writeln!(
                                 obj,
                                 "f {}/{}/{} {}/{}/{} {}/{}/{}",
-                                v_off + a + 1, vt_off + a + 1, vn_off + a + 1,
-                                v_off + b + 1, vt_off + b + 1, vn_off + b + 1,
-                                v_off + c + 1, vt_off + c + 1, vn_off + c + 1,
+                                v_off + va + 1, vt_off + vt[a] + 1, vn_off + vn[a] + 1,
+                                v_off + vb + 1, vt_off + vt[b] + 1, vn_off + vn[b] + 1,
+                                v_off + vc + 1, vt_off + vt[c] + 1, vn_off + vn[c] + 1,
                             );
                         }
                     }
                 }
-                (true, false) => {
+                (Some(vt), None) => {
                     for tri in p.indices.chunks_exact(3) {
                         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                         if a < nv && b < nv && c < nv {
+                            let (va, vb, vc) = (rm.v[a], rm.v[b], rm.v[c]);
+                            if va == vb || vb == vc || vc == va {
+                                continue;
+                            }
                             let _ = writeln!(
                                 obj,
                                 "f {}/{} {}/{} {}/{}",
-                                v_off + a + 1, vt_off + a + 1,
-                                v_off + b + 1, vt_off + b + 1,
-                                v_off + c + 1, vt_off + c + 1,
+                                v_off + va + 1, vt_off + vt[a] + 1,
+                                v_off + vb + 1, vt_off + vt[b] + 1,
+                                v_off + vc + 1, vt_off + vt[c] + 1,
                             );
                         }
                     }
                 }
-                (false, true) => {
+                (None, Some(vn)) => {
                     for tri in p.indices.chunks_exact(3) {
                         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                         if a < nv && b < nv && c < nv {
+                            let (va, vb, vc) = (rm.v[a], rm.v[b], rm.v[c]);
+                            if va == vb || vb == vc || vc == va {
+                                continue;
+                            }
                             let _ = writeln!(
                                 obj,
                                 "f {}//{} {}//{} {}//{}",
-                                v_off + a + 1, vn_off + a + 1,
-                                v_off + b + 1, vn_off + b + 1,
-                                v_off + c + 1, vn_off + c + 1,
+                                v_off + va + 1, vn_off + vn[a] + 1,
+                                v_off + vb + 1, vn_off + vn[b] + 1,
+                                v_off + vc + 1, vn_off + vn[c] + 1,
                             );
                         }
                     }
                 }
-                (false, false) => {
+                (None, None) => {
                     for tri in p.indices.chunks_exact(3) {
                         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                         if a < nv && b < nv && c < nv {
-                            let _ = writeln!(obj, "f {} {} {}", v_off + a + 1, v_off + b + 1, v_off + c + 1);
+                            let (va, vb, vc) = (rm.v[a], rm.v[b], rm.v[c]);
+                            if va == vb || vb == vc || vc == va {
+                                continue;
+                            }
+                            let _ = writeln!(obj, "f {} {} {}", v_off + va + 1, v_off + vb + 1, v_off + vc + 1);
                         }
                     }
                 }
             }
-
-            v_off += nv;
-            if uv0.is_some() {
-                vt_off += nv;
-            }
-            if normals.is_some() {
-                vn_off += nv;
-            }
         }
+
+        v_off += v_list.len();
+        vt_off += vt_list.len();
+        vn_off += vn_list.len();
     }
 
     ObjOutput { obj, mtl }
@@ -397,7 +494,8 @@ mod tests {
         assert!(out.obj.contains("vn 0.000000 1.000000 0.000000\n"));
         // UV (0.25, 0.2) -> OBJ (0.25, 0.8)
         assert!(out.obj.contains("vt 0.250000 0.800000\n"));
-        assert!(out.obj.contains("f 1/1/1 2/2/2 3/3/3\n"));
+        // All 3 corners share the identical normal [0, 0, 1] -> deduplicated to vn 1
+        assert!(out.obj.contains("f 1/1/1 2/2/1 3/3/1\n"));
         // Second group continues vertex indices at 4..6 and uses deduplicated material name
         assert!(out.obj.contains("usemtl paint_metal_2\n"));
         assert!(out.obj.contains("f 4 5 6\n"));
@@ -459,5 +557,89 @@ mod tests {
         assert!(out.mtl.contains("map_Pr textures/leaf_mr.png\n"));
         assert!(out.mtl.contains("map_Pm textures/leaf_mr.png\n"));
         assert!(out.mtl.contains("map_Bump textures/leaf_n.png\n"));
+    }
+
+    #[test]
+    fn welds_uv_seams_and_multi_prim_shared_vertices_with_separate_v_vt_vn() {
+        // Two triangles in prim 0 share a UV seam along (1,0,0)-(0,1,0) with distinct UVs
+        // and a hard normal on one corner; prim 1 in the same NodeGroup shares edge (1,0,0)-(1,1,0).
+        // Separate v/vt/vn deduplication must weld the shared positions into 5 unique `v`
+        // while preserving all distinct per-corner `vt` and `vn`, and keep a second NodeGroup isolated.
+        let p0 = prim(
+            "island_seam",
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0], // UV-seam twin of vert 1
+                [0.0, 1.0, 0.0], // UV-seam twin of vert 2
+                [1.0, 1.0, 0.0],
+            ],
+            Some(vec![
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0], // distinct crease normal on seam twin
+                [0.0, 0.0, 1.0],
+            ]),
+            Some(vec![
+                [0.0, 0.0],
+                [0.4, 0.0],
+                [0.0, 0.4],
+                [0.6, 0.0], // second UV island
+                [0.6, 0.4], // second UV island
+                [1.0, 0.4],
+            ]),
+            vec![0, 1, 2, 3, 5, 4],
+            Some(0),
+        );
+        let p1 = prim(
+            "adjacent_mat",
+            vec![[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            Some(vec![[0.0, 0.0, 1.0]; 3]),
+            Some(vec![[0.6, 0.0], [1.0, 0.0], [1.0, 0.4]]),
+            vec![0, 1, 2],
+            Some(0),
+        );
+        let g1 = NodeGroup { name: "head".into(), prims: vec![p0, p1] };
+        let g2 = NodeGroup {
+            name: "separate_prop".into(),
+            prims: vec![prim(
+                "prop_tri",
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                None,
+                None,
+                vec![0, 1, 2],
+                None,
+            )],
+        };
+        let mats = vec![Material {
+            name: "skin".into(),
+            base_color_uri: None,
+            normal_uri: None,
+            gltf: json!({}),
+            extras: json!({}),
+        }];
+
+        let out = mesh_obj_mtl("weld_test", "weld_test.mtl", &[g1, g2], &mats);
+        let v_lines: Vec<&str> = out.obj.lines().filter(|l| l.starts_with("v ")).collect();
+        let vt_lines: Vec<&str> = out.obj.lines().filter(|l| l.starts_with("vt ")).collect();
+        let vn_lines: Vec<&str> = out.obj.lines().filter(|l| l.starts_with("vn ")).collect();
+        let f_lines: Vec<&str> = out.obj.lines().filter(|l| l.starts_with("f ")).collect();
+
+        // g1 has 5 unique positions (6 + 3 = 9 raw -> 5 welded); g2 adds 3 isolated positions -> 8 total.
+        assert_eq!(v_lines.len(), 8, "expected 5 welded verts in g1 + 3 isolated verts in g2");
+        // g1 has 7 unique UVs (p1 reuses [0.6,0.0] and [1.0,0.4] from p0, adding only [1.0,0.0]).
+        assert_eq!(vt_lines.len(), 7);
+        // g1 has 2 unique normals: [0,0,1] and [0,1,0].
+        assert_eq!(vn_lines.len(), 2);
+        // Verify seam vertices share v indices (2 and 3) while keeping distinct vt (4 and 5) and vn (2)!
+        assert_eq!(f_lines[0], "f 1/1/1 2/2/1 3/3/1");
+        assert_eq!(f_lines[1], "f 2/4/1 4/6/1 3/5/2");
+        // Adjacent prim in same NodeGroup shares v indices 2 and 4 cleanly across material boundary!
+        assert_eq!(f_lines[2], "f 2/4/1 5/7/1 4/6/1");
+        // Second NodeGroup starts cleanly at v_off + 1 = 6 without sharing g1's vertices!
+        assert_eq!(f_lines[3], "f 6 7 8");
     }
 }

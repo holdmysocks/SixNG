@@ -109,12 +109,16 @@ fn f32_bits_canon(x: f32) -> u32 {
 }
 
 /// Losslessly weld exact-attribute duplicate vertices (e.g., RAGE 64-vertex GPU
-/// meshlet boundary copies that share identical position, normal, tangent, all
-/// UV sets, colours, regions, skin influences, and every morph-target delta).
+/// meshlet boundary copies and internal cull-patch `_REGION` splits that share
+/// identical position, normal, tangent, all UV sets, colours, skin influences,
+/// and every morph-target delta).
 ///
 /// Returns `Cow::Borrowed(p)` with zero allocation when no exact duplicates
-/// exist. True UV, normal, tangent, skin, region, or morph-target seams are
-/// preserved bit-for-bit.
+/// exist. True UV, normal, tangent, skin, colour, or morph-target seams are
+/// preserved bit-for-bit; internal `_REGION` patch IDs are intentionally not
+/// treated as topological seam breakers so character heads and body meshes do
+/// not stay shattered into hundreds of disconnected islands inside continuous
+/// UV regions.
 pub fn weld_exact_duplicates(p: &TriPrim) -> std::borrow::Cow<'_, TriPrim> {
     let n = p.positions.len();
     if n < 2 || p.indices.is_empty() {
@@ -157,7 +161,6 @@ pub fn weld_exact_duplicates(p: &TriPrim) -> std::borrow::Cow<'_, TriPrim> {
         }
         if colors.is_some_and(|c| c[a] != c[b])
             || colors1.is_some_and(|c| c[a] != c[b])
-            || regions.is_some_and(|c| c[a] != c[b])
             || tint.is_some_and(|c| c[a] != c[b])
             || joints.is_some_and(|j| j[a] != j[b])
             || weights.is_some_and(|w| w[a] != w[b])
@@ -1728,5 +1731,56 @@ mod tests {
         assert_eq!(w.weights.as_ref().unwrap()[3], [200, 55, 0, 0]);
         // Re-running on an already-welded primitive must be zero-copy Cow::Borrowed.
         assert!(matches!(weld_exact_duplicates(w.as_ref()), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn weld_exact_duplicates_merges_across_internal_region_patch_boundaries() {
+        // Two triangles sharing an edge whose only differing attribute is internal `_REGION`
+        // (cull-patch IDs) must weld into one connected quad while preserving UV/normal/morph seams.
+        let p = TriPrim {
+            name: "head_patches".into(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0], // same as vert 1, different _REGION
+                [0.0, 1.0, 0.0], // same as vert 2, different _REGION
+                [1.0, 1.0, 0.0],
+            ],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 6]),
+            tangents: None,
+            uvs: vec![vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [0.0, 1.0],
+                [1.0, 0.0],
+                [0.0, 1.0],
+                [1.0, 1.0],
+            ]],
+            colors: None,
+            colors1: None,
+            regions: Some(vec![
+                [124, 0, 0, 0],
+                [124, 0, 0, 0],
+                [124, 0, 0, 0],
+                [125, 0, 0, 0],
+                [125, 0, 0, 0],
+                [125, 0, 0, 0],
+            ]),
+            tint: None,
+            indices: vec![0, 1, 2, 3, 5, 4],
+            material: None,
+            joints: Some(vec![[1, 0, 0, 0]; 6]),
+            weights: Some(vec![[255, 0, 0, 0]; 6]),
+            joints1: None,
+            weights1: None,
+            morphs: vec![("expr_00".into(), vec![[0.0, 0.01, 0.0]; 6])],
+        };
+        let w = weld_exact_duplicates(&p);
+        assert!(matches!(w, std::borrow::Cow::Owned(_)));
+        assert_eq!(w.positions.len(), 4, "_REGION-only splits must weld into 4 unique vertices");
+        assert_eq!(w.indices, vec![0, 1, 2, 1, 3, 2]);
+        assert_eq!(w.regions.as_ref().unwrap().len(), 4);
+        assert_eq!(w.morphs[0].1.len(), 4);
     }
 }
