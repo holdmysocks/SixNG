@@ -316,8 +316,7 @@ impl ModelPicker {
                     match crate::model_view::index_for(&ws, a, &idx) {
                         Ok((archive_info, ix)) => {
                             log(&format!("index {a}: {} entries", ix.entries.len()));
-                            let mut ped_dup_entries: HashMap<String, Vec<usize>> = HashMap::new();
-                            for (ei, e) in ix.entries.iter().enumerate() {
+                            for e in &ix.entries {
                                 let rtype: &'static str = match e.rtype.as_deref() {
                                     Some("dr" | "dd") => "dr",
                                     Some("ft") => "ft",
@@ -353,14 +352,6 @@ impl ModelPicker {
                                         }
                                         _ => source_name.is_some() && is_variant(&lname),
                                     };
-                                    if *a == "packs"
-                                        && cat == Cat::People
-                                        && !variant
-                                        && e.members.is_empty()
-                                        && e.rtype.as_deref() == Some("dr")
-                                    {
-                                        ped_dup_entries.entry(lname.clone()).or_default().push(ei);
-                                    }
                                     if let Some(p) = crate::assemble::outfit_prefix(&lname) {
                                         *outfits.entry(p).or_insert(0) += e.usize;
                                     }
@@ -376,11 +367,10 @@ impl ModelPicker {
                                 }
                             }
                             if *a == "packs" {
-                                ped_lod0_winners = load_or_build_ped_lod0_winners(
+                                ped_lod0_winners = load_ped_lod0_winners_if_cached(
                                     &ws,
                                     &archive_info,
                                     &ix,
-                                    &ped_dup_entries,
                                     &log,
                                 );
                             }
@@ -1004,14 +994,18 @@ struct PedLod0Cache {
     winners: HashMap<String, String>,
 }
 
-/// Rank duplicate-name generic ped drawables in `archive` by true highest-detail
-/// LOD0 geometry (`sixng_core::outfit::dedupe_lod0`) and cache the winning entry
-/// IDs under `<work>/index/ped_lod0_v1.json` so subsequent launches load in <5 ms.
-fn load_or_build_ped_lod0_winners(
+/// Read precomputed duplicate-ped LOD0 winners from
+/// `<work>/index/ped_lod0_v1.json` if already present on disk.
+///
+/// Strictly read-only: startup must never scan or decompress thousands of
+/// `packs.rpf` entries on the Rayon pool. When no cache exists on disk, the
+/// list starts immediately using raw byte size and `model_view` upgrades the
+/// single duplicate-name ped drawable to its true LOD0 copy on demand when
+/// opened or exported.
+fn load_ped_lod0_winners_if_cached(
     ws: &Workspace,
     archive: &sixng_core::game::ArchiveInfo,
     ix: &ArchiveIndex,
-    dup_entries: &HashMap<String, Vec<usize>>,
     log: &dyn Fn(&str),
 ) -> HashMap<String, String> {
     let cache_path = ws.index_dir().join("ped_lod0_v1.json");
@@ -1026,63 +1020,7 @@ fn load_or_build_ped_lod0_winners(
             }
         }
     }
-    if !archive.path.is_file() {
-        return HashMap::new();
-    }
-    let groups: Vec<(&String, Vec<&sixng_core::scan::Entry>)> = dup_entries
-        .iter()
-        .filter(|(_, idxs)| idxs.len() > 1)
-        .filter_map(|(lname, idxs)| {
-            let mut copies: Vec<&sixng_core::scan::Entry> = idxs
-                .iter()
-                .filter_map(|&ei| ix.entries.get(ei))
-                .collect();
-            if copies.len() < 2 {
-                return None;
-            }
-            copies.sort_by_key(|e| (std::cmp::Reverse(e.usize), e.off));
-            let max_u = copies[0].usize;
-            // Always keep at least the top 2 copies plus any copy >= 25% of largest,
-            // skipping tiny LOD3 entries to keep the one-time scan fast.
-            let mut trimmed: Vec<&sixng_core::scan::Entry> = copies
-                .iter()
-                .enumerate()
-                .filter(|&(rank, e)| rank < 2 || e.usize.saturating_mul(4) >= max_u)
-                .map(|(_, &e)| e)
-                .collect();
-            if trimmed.len() < 2 {
-                trimmed = copies;
-            }
-            Some((lname, trimmed))
-        })
-        .collect();
-    if groups.is_empty() {
-        return HashMap::new();
-    }
-    use rayon::prelude::*;
-    log(&format!("ranking {} duplicate ped drawable groups by LOD0 detail", groups.len()));
-    let winners: HashMap<String, String> = groups
-        .par_iter()
-        .filter_map(|(lname, copies)| {
-            let ranked = sixng_core::outfit::dedupe_lod0(
-                archive,
-                copies.iter().map(|&e| ((*lname).clone(), e)),
-            );
-            ranked.get(*lname).map(|best| ((*lname).clone(), best.id.clone()))
-        })
-        .collect();
-    let payload = PedLod0Cache {
-        version: PED_LOD0_CACHE_VERSION,
-        archive: archive.id.clone(),
-        entries: ix.entries.len(),
-        winners: winners.clone(),
-    };
-    if let Ok(json) = serde_json::to_vec(&payload) {
-        let _ = std::fs::create_dir_all(ws.index_dir());
-        let _ = sixng_core::atomic::write(&cache_path, json);
-    }
-    log(&format!("ped LOD0 cache built: {} ranked names", winners.len()));
-    winners
+    HashMap::new()
 }
 
 /// Deduplicate duplicate-name `Cat::People` non-outfit items by marking every
@@ -1284,5 +1222,66 @@ mod name_tests {
         assert!(items[2].variant, "LOD3 copy must be demoted to variant");
         assert!(items[3].variant, "smaller unranked copy must be demoted");
         assert!(!items[4].variant, "largest unranked copy stays primary fallback");
+    }
+
+    #[test]
+    fn load_ped_lod0_winners_if_cached_is_read_only_and_validates_header() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sixng_ped_lod0_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = Workspace::new(&tmp, &tmp);
+        let archive = sixng_core::game::ArchiveInfo {
+            id: "packs.rpf".into(),
+            path: tmp.join("nonexistent_packs.rpf"),
+            size: 0,
+            container: "rpf9".into(),
+        };
+        let ix = ArchiveIndex {
+            tool_version: "test".into(),
+            archive: "packs.rpf".into(),
+            path: "packs.rpf".into(),
+            size: 0,
+            mtime: 0,
+            header: None,
+            container: "rpf9".into(),
+            entries: Vec::new(),
+            stats: Default::default(),
+            names_done: true,
+        };
+        let log = |_: &str| {};
+
+        // Absent cache: returns empty immediately without creating files.
+        let empty = load_ped_lod0_winners_if_cached(&ws, &archive, &ix, &log);
+        assert!(empty.is_empty());
+        let cache_path = ws.index_dir().join("ped_lod0_v1.json");
+        assert!(!cache_path.exists(), "read-only lookup must never create cache");
+
+        // Matching cache: returns precomputed winners immediately.
+        std::fs::create_dir_all(ws.index_dir()).unwrap();
+        let mut w = HashMap::new();
+        w.insert("sample_jacket_000".into(), "packs.rpf@2000".into());
+        let payload = PedLod0Cache {
+            version: PED_LOD0_CACHE_VERSION,
+            archive: "packs.rpf".into(),
+            entries: 0,
+            winners: w,
+        };
+        std::fs::write(&cache_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let loaded = load_ped_lod0_winners_if_cached(&ws, &archive, &ix, &log);
+        assert_eq!(loaded.get("sample_jacket_000").map(String::as_str), Some("packs.rpf@2000"));
+
+        // Mismatched entry count: safely ignored.
+        let stale = PedLod0Cache {
+            version: PED_LOD0_CACHE_VERSION,
+            archive: "packs.rpf".into(),
+            entries: 99,
+            winners: loaded,
+        };
+        std::fs::write(&cache_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(load_ped_lod0_winners_if_cached(&ws, &archive, &ix, &log).is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

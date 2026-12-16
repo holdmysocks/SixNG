@@ -846,7 +846,7 @@ impl Library {
                     ui.heading("🛍 Shops & Catalog");
                     ui.add_space(4.0);
                     ui.label("Browse Clothing, Barbershop (hairstyles, beards, brows, makeup), and Tattoos with presets, prices, and store inventories.");
-                    ui.weak("Builds <work>/index/shops_v2.json once (takes a few seconds). Requires indexed packs.rpf and data.rpf.");
+                    ui.weak("Builds <work>/index/shops_v1.json once (takes a few seconds). Requires indexed packs.rpf and data.rpf.");
                     ui.add_space(10.0);
                     if ui
                         .add_enabled(!mv.game.trim().is_empty(), egui::Button::new("Build Shops & Catalog Index"))
@@ -892,7 +892,7 @@ impl Library {
             ui.separator();
             if ui
                 .small_button("🔄 Rebuild")
-                .on_hover_text("Rebuild shops_v2.json from the game files")
+                .on_hover_text("Rebuild shops_v1.json from the game files")
                 .clicked()
             {
                 rebuild_clicked = true;
@@ -1600,14 +1600,23 @@ impl Library {
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
+                    let is_standalone_ped = it.is_some_and(|i| i.cat == Cat::People)
+                        || sixng_core::outfit::is_ped_part(&name)
+                        || mv.loaded.as_ref().is_some_and(|l| l.is_ped_piece() && l.source.contains(id));
                     let (ids, hover) = match &parts {
                         Some(p) => (p.join(","), format!("Queues a job: extract the {} parts to {out_root} at the selected LOD level (one glTF each, in the same bind pose, so they line up when imported together)", p.len())),
                         None => (id.to_string(), format!("Queues a job: extract to {out_root} at the selected LOD level")),
                     };
                     if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
-                        let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| id.to_string());
+                        let resolved_ids = if parts.is_none() && is_standalone_ped {
+                            let ws = sixng_core::export::Workspace::new(&mv.game, &mv.work);
+                            crate::model_view::resolve_best_lod0_id(&ws, &mv.indexes, id)
+                        } else {
+                            ids
+                        };
+                        let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| resolved_ids.clone());
                         let tex_arg = crate::model_view::tex_cli_arg(mv.export_tex_png, mv.export_tex_dds);
-                        let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--force".into(), "--tex".into(), tex_arg.into()];
+                        let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), resolved_ids, "-o".into(), out_root.into(), "--force".into(), "--tex".into(), tex_arg.into()];
                         args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
                         args.extend(mv.extract_extra_args(id, &name));
                         if let Some(sh) = &shop_hex {
@@ -1646,9 +1655,6 @@ impl Library {
                     crate::model_view::tex_format_combo_ui(ui, "lib_model_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                     crate::model_view::bake_res_combo_ui(ui, "lib_model_export_bake_res", &mut mv.export_bake_res);
                     crate::model_view::tex_override_button_ui(ui, &mut mv.export_tex_override);
-                    let is_standalone_ped = it.is_some_and(|i| i.cat == Cat::People)
-                        || sixng_core::outfit::is_ped_part(&name)
-                        || mv.loaded.as_ref().is_some_and(|l| l.is_ped_piece() && l.source.contains(id));
                     if is_standalone_ped {
                         crate::model_view::rig_mode_combo_ui(
                             ui,

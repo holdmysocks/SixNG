@@ -2256,7 +2256,6 @@ pub struct ModelView {
     /// Cached `"Sold in N store(s)"` provenance entries for the currently viewed standalone drawable.
     drawable_sold_in_key: Option<String>,
     drawable_sold_in: Vec<sixng_core::shops::SoldInEntry>,
-    drawable_sold_in_slot: AsyncGenSlot<String, Vec<sixng_core::shops::SoldInEntry>>,
     /// Async reverse ped-usage lookup for the currently selected grooms in `hair_ui`.
     groom_ped_users_key: Vec<u64>,
     groom_ped_users: Option<Result<Vec<sixng_core::pedlook::PedUser>, String>>,
@@ -4261,7 +4260,6 @@ impl ModelView {
             standalone_fx: None,
             drawable_sold_in_key: None,
             drawable_sold_in: Vec::new(),
-            drawable_sold_in_slot: AsyncGenSlot::new(),
             groom_ped_users_key: Vec::new(),
             groom_ped_users: None,
             groom_ped_users_slot: AsyncGenSlot::new(),
@@ -5374,35 +5372,14 @@ impl ModelView {
                 .on_hover_text("Opened from Shops & Catalog; GUI Export forwards --shop-item with this styling automatically.");
             drew_any = true;
         }
-        // Compact "Sold in N store(s)" badge from cached shops_v2.json: non-blocking
-        // on the UI thread via `get_if_loaded`, falling back to a generation-guarded
-        // background load when the shop catalog hasn't been built/cached yet.
-        if let Some(Ok(entries)) = self.drawable_sold_in_slot.take_current(&name) {
-            self.drawable_sold_in = entries;
-        }
+        // Compact "Sold in N store(s)" badge from cached shops_v1.json: strictly
+        // non-blocking via `get_if_loaded` so opening a standalone model never
+        // triggers a full Shops & Catalog archive scan.
         if self.drawable_sold_in_key.as_deref() != Some(name.as_str()) {
             self.drawable_sold_in_key = Some(name.clone());
-            let gen = self.drawable_sold_in_slot.begin();
-            if let Some(cat) = sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&self.work)) {
-                self.drawable_sold_in = cat.sold_in_drawable(&name);
-            } else {
-                self.drawable_sold_in.clear();
-                let game = PathBuf::from(&self.game);
-                let slot = self.drawable_sold_in_slot.clone();
-                let ctx = ui.ctx().clone();
-                let req = name.clone();
-                std::thread::spawn(move || {
-                    let req_key = req.clone();
-                    let updated = slot.run_catching(gen, req_key, move || {
-                        Ok(sixng_core::shops::ShopCatalog::get_cached(&game)
-                            .map(|c| c.sold_in_drawable(&req))
-                            .unwrap_or_default())
-                    });
-                    if updated {
-                        ctx.request_repaint();
-                    }
-                });
-            }
+            self.drawable_sold_in = sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&self.work))
+                .map(|cat| cat.sold_in_drawable(&name))
+                .unwrap_or_default();
         }
         if !self.drawable_sold_in.is_empty() {
             if let Some(shop_req) = sold_in_badge_ui(ui, ("mv_sold_in", &name), &self.drawable_sold_in) {
@@ -12431,6 +12408,139 @@ pub(crate) fn model_json_viewer_ui(ui: &mut egui::Ui, pretty_json: &str) {
         });
 }
 
+type HairColourPresetsKey = (u64, bool);
+type HairColourPresetsCell =
+    Mutex<Option<(HairColourPresetsKey, Arc<Vec<sixng_core::hairtone::HairColourPreset>>)>>;
+
+static HAIR_COLOUR_PRESETS_CACHE: std::sync::OnceLock<HairColourPresetsCell> =
+    std::sync::OnceLock::new();
+
+fn cached_hair_colour_presets_in<F>(
+    cell: &HairColourPresetsCell,
+    gen: u64,
+    has_shops: bool,
+    build: F,
+) -> Arc<Vec<sixng_core::hairtone::HairColourPreset>>
+where
+    F: FnOnce() -> Vec<sixng_core::hairtone::HairColourPreset>,
+{
+    let key = (gen, has_shops);
+    {
+        let guard = cell.lock().unwrap();
+        if let Some((cached_key, presets)) = guard.as_ref() {
+            if *cached_key == key {
+                return Arc::clone(presets);
+            }
+        }
+    }
+    let built = Arc::new(build());
+    *cell.lock().unwrap() = Some((key, Arc::clone(&built)));
+    built
+}
+
+/// Process-cached lookup/build of named hair colour presets keyed by
+/// `(work_dir_gen, has_shops)` so opening an outfit never reparses
+/// `hair_tables.json` + `hair_tones.json` on every load.
+fn cached_hair_colour_presets(
+    ws: &Workspace,
+    archive: &sixng_core::game::ArchiveInfo,
+    hair_pal: Option<&sixng_core::pedtint::Palette>,
+    shops_cat: Option<&sixng_core::shops::ShopCatalog>,
+) -> Vec<sixng_core::hairtone::HairColourPreset> {
+    let cell = HAIR_COLOUR_PRESETS_CACHE.get_or_init(|| Mutex::new(None));
+    let gen = sixng_core::names::work_dir_gen();
+    let has_shops = shops_cat.is_some();
+    let presets = cached_hair_colour_presets_in(cell, gen, has_shops, || {
+        let strand_data = sixng_core::hairtables::load_or_build(ws, archive)
+            .ok()
+            .map(|v| sixng_core::hairtone::StrandData::from_json(&v));
+        let htab = sixng_core::hairtone::Table::load_or_build(ws).ok();
+        sixng_core::hairtone::build_colour_presets(
+            strand_data.as_ref(),
+            htab.as_ref(),
+            shops_cat,
+            hair_pal,
+        )
+    });
+    (*presets).clone()
+}
+
+/// True when `e` is the raw-`usize` primary copy of a duplicate-name `packs.rpf`
+/// drawable that should be upgraded lazily on demand to its true LOD0 copy
+/// (preserving unique drawables and explicitly chosen smaller lower-LOD copies).
+fn should_upgrade_ped_lod0(
+    archive_id: &str,
+    ix: &ArchiveIndex,
+    e: &sixng_core::scan::Entry,
+) -> bool {
+    if !archive_id.eq_ignore_ascii_case("packs.rpf") && !archive_id.eq_ignore_ascii_case("packs") {
+        return false;
+    }
+    if e.rtype.as_deref() != Some("dr") || !e.members.is_empty() {
+        return false;
+    }
+    let Some(name) = e.name.as_deref().filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let mut copies = 0usize;
+    let mut max_usize = 0u64;
+    for c in &ix.entries {
+        if c.rtype.as_deref() == Some("dr")
+            && c.members.is_empty()
+            && c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))
+        {
+            copies += 1;
+            if c.usize > max_usize {
+                max_usize = c.usize;
+            }
+        }
+    }
+    copies >= 2 && e.usize == max_usize
+}
+
+/// Lazily rank just the 2–3 duplicate copies of a single opened/exported
+/// `packs.rpf` drawable (~3–5 ms) to select its true LOD0 winner without any
+/// eager startup scan.
+fn upgrade_ped_lod0_entry<'a>(
+    a: &sixng_core::game::ArchiveInfo,
+    ix: &'a ArchiveIndex,
+    e: &'a sixng_core::scan::Entry,
+) -> &'a sixng_core::scan::Entry {
+    if !a.path.is_file() || !should_upgrade_ped_lod0(&a.id, ix, e) {
+        return e;
+    }
+    sixng_core::outfit::part_lod_chain(a, ix, e)
+        .first()
+        .map(|(best, _)| *best)
+        .unwrap_or(e)
+}
+
+/// Resolve a standalone `packs.rpf@<hex>` ped drawable ID to its true LOD0
+/// entry ID on demand (used by direct Library Export when `ped_lod0_v1.json`
+/// was not precomputed).
+pub(crate) fn resolve_best_lod0_id(
+    ws: &Workspace,
+    idx: &Arc<Mutex<HashMap<String, Arc<ArchiveIndex>>>>,
+    id: &str,
+) -> String {
+    if id.contains('#') {
+        return id.to_string();
+    }
+    let Some((arch, off)) = id.split_once('@') else {
+        return id.to_string();
+    };
+    if !arch.eq_ignore_ascii_case("packs.rpf") && !arch.eq_ignore_ascii_case("packs") {
+        return id.to_string();
+    }
+    let Ok((a, ix)) = index_for(ws, arch, idx) else {
+        return id.to_string();
+    };
+    let Ok((e, _)) = export::ModelResolver::new(&ix.entries).resolve(&ix.entries, off) else {
+        return id.to_string();
+    };
+    upgrade_ped_lod0_entry(&a, &ix, e).id.clone()
+}
+
 pub(crate) fn load_query(
     ws: &Workspace,
     cache: &Path,
@@ -15623,17 +15733,12 @@ fn load_query_sel(
                     }
                 }
                 {
-                    let strand_data = sixng_core::hairtables::load_or_build(&ws, &a)
-                        .ok()
-                        .map(|v| sixng_core::hairtone::StrandData::from_json(&v));
-                    let htab = sixng_core::hairtone::Table::load_or_build(&ws).ok();
-                    let shops_cat = sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)
-                        .or_else(|| sixng_core::shops::ShopCatalog::get_cached(&ws.game));
-                    info.hair_colour_presets = sixng_core::hairtone::build_colour_presets(
-                        strand_data.as_ref(),
-                        htab.as_ref(),
-                        shops_cat,
+                    let shops_cat = sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work);
+                    info.hair_colour_presets = cached_hair_colour_presets(
+                        ws,
+                        &a,
                         hair_pal_for_presets.as_ref(),
+                        shops_cat,
                     );
                 }
                 // strand hair: the grooms placed for each hair asset
@@ -15994,7 +16099,10 @@ fn load_query_sel(
     let selected = member
         .map(|name| export::member_entry(e, name))
         .transpose()?;
-    let e = selected.as_ref().unwrap_or(e);
+    let e = match &selected {
+        Some(sel_e) => sel_e,
+        None => upgrade_ped_lod0_entry(&a, &ix, e),
+    };
     let resolved_fx: Option<(String, PartFx)> = if let Some((lbl, f)) = standalone_fx {
         Some((lbl.to_string(), f.clone()))
     } else if let Some(vi) = want_variant {
@@ -22607,5 +22715,97 @@ mod vehicle_lamp_tests {
         let (_, var_args) = mv.current_export("/tmp/out", false).expect("variant current_export args");
         assert!(var_args.windows(2).any(|w| w[0] == "--variant" && w[1] == "2"), "{var_args:?}");
         assert!(!var_args.iter().any(|a| a == "--shop-item"), "{var_args:?}");
+    }
+
+    #[test]
+    fn cached_hair_colour_presets_reuses_and_invalidates_on_key_change() {
+        let cell: std::sync::Mutex<
+            Option<((u64, bool), std::sync::Arc<Vec<sixng_core::hairtone::HairColourPreset>>)>,
+        > = std::sync::Mutex::new(None);
+        let mut builds = 0usize;
+        let mk = |name: &str| sixng_core::hairtone::HairColourPreset {
+            id: name.to_ascii_lowercase(),
+            hash: 0x1111_2222,
+            name: name.into(),
+            raw_name: name.to_ascii_lowercase(),
+            source: "barbershop".into(),
+            palette_index: None,
+            swatch_srgb: [120, 80, 40],
+            root_linear: [0.18, 0.08, 0.02],
+            tip_linear: [0.22, 0.10, 0.03],
+            colour_set: Some("11112222".into()),
+            hair_preset: None,
+            human: true,
+        };
+
+        let a = super::cached_hair_colour_presets_in(&cell, 1, false, || {
+            builds += 1;
+            vec![mk("Warm Brown")]
+        });
+        let b = super::cached_hair_colour_presets_in(&cell, 1, false, || {
+            builds += 1;
+            vec![mk("Should Not Rebuild")]
+        });
+        assert_eq!(builds, 1, "same (gen, has_shops) key must reuse cached presets");
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+
+        // Shops catalog becoming loaded flips `has_shops` and rebuilds once.
+        let c = super::cached_hair_colour_presets_in(&cell, 1, true, || {
+            builds += 1;
+            vec![mk("Chestnut Brown"), mk("Jet Black")]
+        });
+        assert_eq!(builds, 2, "loading shops must invalidate and rebuild");
+        assert_eq!(c.len(), 2);
+
+        // Switching work directory bumps `work_dir_gen` and rebuilds once.
+        let d = super::cached_hair_colour_presets_in(&cell, 2, true, || {
+            builds += 1;
+            vec![mk("Ash Blonde")]
+        });
+        assert_eq!(builds, 3, "work_dir_gen bump must invalidate and rebuild");
+        assert_eq!(d[0].name, "Ash Blonde");
+    }
+
+    #[test]
+    fn should_upgrade_ped_lod0_targets_primary_duplicate_and_preserves_explicit_low_lod() {
+        let mk = |id: &str, name: &str, usize: u64| sixng_core::scan::Entry {
+            id: id.into(),
+            off: usize,
+            csize: usize / 2,
+            usize,
+            streams: Vec::new(),
+            kind: sixng_core::classify::Kind::Resource,
+            sub: String::new(),
+            ext: "ydr".into(),
+            rtype: Some("dr".into()),
+            name: Some(name.into()),
+            members: Vec::new(),
+        };
+        let ix = sixng_core::scan::ArchiveIndex {
+            tool_version: "test".into(),
+            archive: "packs.rpf".into(),
+            path: "packs.rpf".into(),
+            size: 0,
+            mtime: 0,
+            header: None,
+            container: "rpf9".into(),
+            entries: vec![
+                mk("packs.rpf@1000", "jacket_sample_000_full", 1_880_000),
+                mk("packs.rpf@2000", "jacket_sample_000_full", 1_710_000),
+                mk("packs.rpf@3000", "jacket_sample_000_full", 420_000),
+                mk("packs.rpf@4000", "unique_prop_000", 500_000),
+            ],
+            stats: Default::default(),
+            names_done: true,
+        };
+        // Largest-usize copy of a duplicate packs.rpf drawable -> upgrade on demand.
+        assert!(super::should_upgrade_ped_lod0("packs.rpf", &ix, &ix.entries[0]));
+        // Explicitly selected smaller copy (e.g. via "Show LOD copies") -> keep as-is.
+        assert!(!super::should_upgrade_ped_lod0("packs.rpf", &ix, &ix.entries[1]));
+        assert!(!super::should_upgrade_ped_lod0("packs.rpf", &ix, &ix.entries[2]));
+        // Unique drawable -> zero extra work.
+        assert!(!super::should_upgrade_ped_lod0("packs.rpf", &ix, &ix.entries[3]));
+        // Non-packs archive -> never touches split-LOD ped chain.
+        assert!(!super::should_upgrade_ped_lod0("levels.rpf", &ix, &ix.entries[0]));
     }
 }
