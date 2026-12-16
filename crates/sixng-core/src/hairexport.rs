@@ -288,6 +288,266 @@ struct SurfaceUvTex {
     verts: Vec<([f32; 3], [f32; 2])>,
 }
 
+/// Resolved display metadata for one exported hair/fur piece, written
+/// consistently into `.hair.glb` extras (both curves and polygon meshes),
+/// `export.log` / outfit manifests, and Alembic `.hair.abc` metadata.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct HairPieceMeta {
+    /// Localized Barbershop hairstyle display name (when resolved from `shops`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hairstyle_name: Option<String>,
+    /// Resolved hair colour preset display name (Barbershop dye, colour set, or CLI swatch/hex).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour_name: Option<String>,
+    /// `ped_tint_hair` palette row index when selected from the palette.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour_palette_index: Option<u8>,
+    /// Hair preset hash (`08x`) when a hair preset is active or overridden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hair_preset_hash: Option<String>,
+    /// Strand colour-set hash (`08x`) when a colour set is active or overridden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour_set_hash: Option<String>,
+    /// Representative root colour in linear RGB (`[0..1]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_linear: Option<[f32; 3]>,
+    /// Representative tip colour in linear RGB (`[0..1]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tip_linear: Option<[f32; 3]>,
+    /// Representative swatch in sRGB (`[0..255]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swatch_srgb: Option<[u8; 3]>,
+}
+
+fn linear_channel_to_srgb_u8(x: f32) -> u8 {
+    let x = x.clamp(0.0, 1.0);
+    let s = if x < 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Resolve hairstyle display name, colour preset name/index, preset & colour-set
+/// hashes, and representative root/tip linear RGB for one exported hair piece.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_piece_meta(
+    placeholder: &str,
+    item_id: Option<&str>,
+    hair_preset_hex: Option<&str>,
+    colour: Option<(&HairColour, u32)>,
+    colour_override: Option<&crate::hairtone::HairColourOverride>,
+    shops: Option<&crate::shops::ShopCatalog>,
+    tables: Option<&crate::hairtone::StrandData>,
+) -> HairPieceMeta {
+    use crate::hairtone::HairColourOverride;
+
+    let hairstyle_name = shops.and_then(|sc| {
+        item_id
+            .and_then(|id| sc.display_name_for_item(id))
+            .or_else(|| sc.display_name_for_drawable(placeholder))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    });
+
+    let mut colour_palette_index = None;
+    let mut hair_preset_hash = hair_preset_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let mut colour_set_u32 = colour.map(|(_, set)| set).filter(|&h| h != 0);
+    let mut swatch_srgb = None;
+
+    let mut colour_name = match colour_override {
+        Some(HairColourOverride::ColourSet { hash, name }) => {
+            if *hash != 0 {
+                colour_set_u32 = Some(*hash);
+            }
+            Some(name.clone())
+        }
+        Some(HairColourOverride::Preset { hash, name }) => {
+            if *hash != 0 {
+                hair_preset_hash = Some(format!("{hash:08x}"));
+            }
+            Some(name.clone())
+        }
+        Some(HairColourOverride::Rgb { srgb, name, palette_index }) => {
+            colour_palette_index = *palette_index;
+            swatch_srgb = Some(*srgb);
+            colour_set_u32 = None;
+            Some(name.clone())
+        }
+        None => None,
+    };
+
+    if colour_name.is_none() {
+        if let Some(h) = colour_set_u32 {
+            colour_name = shops
+                .and_then(|sc| sc.hair_dye_label_for_colour_set(h))
+                .map(str::to_string)
+                .or_else(|| {
+                    tables
+                        .and_then(|t| t.colour_set_name(h))
+                        .map(crate::hairtone::human_colour_set_name)
+                });
+        }
+    }
+    if colour_name.is_none() {
+        if let Some(hp_hex) = hair_preset_hash.as_deref() {
+            if let Ok(hp_u32) = u32::from_str_radix(hp_hex.trim_start_matches("0x"), 16) {
+                colour_name = shops
+                    .and_then(|sc| sc.hair_dye_label_for_colour_set(hp_u32))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        tables
+                            .and_then(|t| t.colour_set_name(hp_u32))
+                            .map(crate::hairtone::human_colour_set_name)
+                    });
+            }
+        }
+    }
+
+    let (root_linear, tip_linear) = if let Some((c, _)) = colour {
+        let root = c.at(0, 0.0).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        let tip = c.at(0, 1.0).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        if swatch_srgb.is_none() {
+            let mid = c.at(0, 0.35);
+            swatch_srgb = Some(mid.map(linear_channel_to_srgb_u8));
+        }
+        (Some(root), Some(tip))
+    } else {
+        (None, None)
+    };
+
+    HairPieceMeta {
+        hairstyle_name,
+        colour_name,
+        colour_palette_index,
+        hair_preset_hash,
+        colour_set_hash: colour_set_u32.map(|h| format!("{h:08x}")),
+        root_linear,
+        tip_linear,
+        swatch_srgb,
+    }
+}
+
+/// Write populated [`HairPieceMeta`] fields into a glTF `extras` or manifest JSON object.
+pub fn apply_piece_meta_to_json(target: &mut Value, meta: &HairPieceMeta) {
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    if let Some(n) = &meta.hairstyle_name {
+        obj.insert("hairstyle_name".into(), json!(n));
+    }
+    if let Some(n) = &meta.colour_name {
+        obj.insert("colour_name".into(), json!(n));
+    }
+    if let Some(idx) = meta.colour_palette_index {
+        obj.insert("colour_palette_index".into(), json!(idx));
+    }
+    if let Some(h) = &meta.hair_preset_hash {
+        obj.insert("hair_preset".into(), json!(h));
+    }
+    if let Some(h) = &meta.colour_set_hash {
+        obj.entry("colour_set").or_insert_with(|| json!(h));
+    }
+    if let Some(rgb) = meta.root_linear {
+        obj.insert("colour_root_linear".into(), json!(rgb));
+    }
+    if let Some(rgb) = meta.tip_linear {
+        obj.insert("colour_tip_linear".into(), json!(rgb));
+    }
+    if let Some(srgb) = meta.swatch_srgb {
+        obj.insert("colour_swatch_srgb".into(), json!(srgb));
+    }
+}
+
+/// Format a concise, human-readable `export.log` summarizing exported hair
+/// pieces (hairstyle display name, colour preset name/index, preset &
+/// colour-set hashes, and linear RGB).
+pub fn format_hair_export_log(target_name: &str, hair_report: &Value) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("SixNG Hair Export Log: {target_name}"));
+    if let Some(fmt) = hair_report["format"].as_str() {
+        lines.push(format!("format={fmt}"));
+    }
+    if let Some(f) = hair_report["file"].as_str() {
+        if let Some(fname) = std::path::Path::new(f).file_name().and_then(|s| s.to_str()) {
+            lines.push(format!("hair_glb={fname}"));
+        }
+    }
+    if let Some(f) = hair_report["abc_file"].as_str() {
+        if let Some(fname) = std::path::Path::new(f).file_name().and_then(|s| s.to_str()) {
+            lines.push(format!("hair_abc={fname}"));
+        }
+    }
+    if let Some(pieces) = hair_report["pieces"].as_array() {
+        for p in pieces {
+            let name = p["name"].as_str().unwrap_or("piece");
+            let slot = p["slot"].as_str().unwrap_or("");
+            let mut parts = vec![format!("piece={name}"), format!("slot={slot}")];
+            if let Some(hs) = p["hairstyle_name"].as_str() {
+                parts.push(format!("hairstyle=\"{hs}\""));
+            }
+            if let Some(ph) = p["placeholder"].as_str() {
+                parts.push(format!("placeholder={ph}"));
+            }
+            if let Some(cn) = p["colour_name"].as_str() {
+                parts.push(format!("colour=\"{cn}\""));
+            }
+            if let Some(pi) = p["colour_palette_index"].as_u64() {
+                parts.push(format!("palette_index={pi}"));
+            }
+            if let Some(hp) = p["hair_preset"].as_str() {
+                parts.push(format!("hair_preset={hp}"));
+            }
+            if let Some(cs) = p["colour_set"].as_str() {
+                parts.push(format!("colour_set={cs}"));
+            }
+            if let Some(arr) = p["colour_root_linear"].as_array().filter(|a| a.len() == 3) {
+                parts.push(format!(
+                    "root_linear=[{:.4},{:.4},{:.4}]",
+                    arr[0].as_f64().unwrap_or(0.0),
+                    arr[1].as_f64().unwrap_or(0.0),
+                    arr[2].as_f64().unwrap_or(0.0),
+                ));
+            }
+            if let Some(arr) = p["colour_tip_linear"].as_array().filter(|a| a.len() == 3) {
+                parts.push(format!(
+                    "tip_linear=[{:.4},{:.4},{:.4}]",
+                    arr[0].as_f64().unwrap_or(0.0),
+                    arr[1].as_f64().unwrap_or(0.0),
+                    arr[2].as_f64().unwrap_or(0.0),
+                ));
+            }
+            if let Some(arr) = p["colour_swatch_srgb"].as_array().filter(|a| a.len() == 3) {
+                parts.push(format!(
+                    "swatch=#{:02x}{:02x}{:02x}",
+                    arr[0].as_u64().unwrap_or(0),
+                    arr[1].as_u64().unwrap_or(0),
+                    arr[2].as_u64().unwrap_or(0),
+                ));
+            }
+            lines.push(parts.join(" "));
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Write `export.log` beside exported hair files in `dir`.
+pub fn write_hair_export_log(
+    dir: &std::path::Path,
+    target_name: &str,
+    hair_report: &Value,
+) -> std::io::Result<std::path::PathBuf> {
+    let path = dir.join("export.log");
+    let text = format_hair_export_log(target_name, hair_report);
+    crate::atomic::write(&path, text.into_bytes())?;
+    Ok(path)
+}
+
 /// Spatial index of an exported animal/character model's skin or garment linear
 /// RGB colours (RAGE Z-up metres), for per-strand `mix(C, C * T, groom.tint_weight)`
 /// fur tinting matching Model Viewer.
@@ -5133,6 +5393,236 @@ mod tests {
                 "facial groom {piece_name} tip moved unexpectedly: {:?}",
                 prims[0].positions[2]
             );
+        }
+    }
+
+    #[test]
+    fn hair_piece_meta_and_export_log_cover_presets_palette_and_linear_rgb() {
+        use crate::hairtone::{HairColourOverride, StrandData};
+        use crate::shops::ShopCatalog;
+
+        let dye_hash = crate::meta7a::joaat("Blonde_Golden_000");
+        let strand_data = StrandData::from_json(&json!({
+            "colour_ramps": {
+                "Blonde_Golden_000": {
+                    "colours": [[0.40, 0.25, 0.08], [0.55, 0.38, 0.14], [0.65, 0.48, 0.20], [0.75, 0.58, 0.28]],
+                    "curve": [[0.0, 0.0], [1.0, 1.0]]
+                }
+            },
+            "colour_sets": {
+                "Blonde_Golden_000": {
+                    "hash": format!("{dye_hash:08x}"),
+                    "colours": ["Blonde_Golden_000", "Blonde_Golden_000", "Blonde_Golden_000", "Blonde_Golden_000"]
+                }
+            }
+        }));
+        let tmp_work = std::env::temp_dir().join(format!("sixng_test_hair_meta_{}", std::process::id()));
+        let idx_dir = tmp_work.join("index");
+        let _ = std::fs::create_dir_all(&idx_dir);
+        let shop_json = json!({
+            "version": crate::shops::VERSION,
+            "has_stores": true,
+            "items": [{
+                "id": "11223344",
+                "id_hash": 0x1122_3344u32,
+                "kind": "barbershop",
+                "label": "Layered Waves",
+                "label_hash": "a1b2c3d4",
+                "slot": "Hair",
+                "category": "hair",
+                "fit": "female",
+                "drawable": "hairwaves_fr1_001_full",
+                "price": 150
+            }],
+            "hair_dyes": [{
+                "id": "55667788",
+                "id_hash": 0x5566_7788u32,
+                "label": "Golden Blonde",
+                "category": "hair",
+                "colour_set": format!("{dye_hash:08x}"),
+                "price": 50
+            }]
+        });
+        std::fs::write(idx_dir.join("shops_v1.json"), serde_json::to_vec(&shop_json).unwrap()).unwrap();
+        let shops = ShopCatalog::load(&tmp_work).expect("load synthetic ShopCatalog");
+        let _ = std::fs::remove_dir_all(&tmp_work);
+
+        // 1. Default colour set resolved via shops + strand_data
+        let ramps = strand_data.colour_set(dye_hash).unwrap().clone();
+        let hc = HairColour::Set(Box::new(ramps));
+        let meta = resolve_piece_meta(
+            "hairwaves_fr1_001_full",
+            Some("11223344"),
+            Some("aabbccdd"),
+            Some((&hc, dye_hash)),
+            None,
+            Some(&shops),
+            Some(&strand_data),
+        );
+        assert_eq!(meta.hairstyle_name.as_deref(), Some("Layered Waves"));
+        assert_eq!(meta.colour_name.as_deref(), Some("Golden Blonde"));
+        assert_eq!(meta.colour_set_hash.as_deref(), Some(format!("{dye_hash:08x}").as_str()));
+        assert_eq!(meta.hair_preset_hash.as_deref(), Some("aabbccdd"));
+        assert!(meta.colour_palette_index.is_none());
+        let rl = meta.root_linear.unwrap();
+        let tl = meta.tip_linear.unwrap();
+        let exp_rl = hc.at(0, 0.0);
+        let exp_tl = hc.at(0, 1.0);
+        assert!((rl[0] - exp_rl[0]).abs() < 1e-4 && (tl[0] - exp_tl[0]).abs() < 1e-4, "rl={rl:?} tl={tl:?}");
+        assert!(tl[0] > rl[0], "tip should be brighter than root");
+
+        let mut ex = json!({"slot": "hair", "placeholder": "hairwaves_fr1_001_full"});
+        apply_piece_meta_to_json(&mut ex, &meta);
+        assert_eq!(ex["hairstyle_name"], "Layered Waves");
+        assert_eq!(ex["colour_name"], "Golden Blonde");
+        assert_eq!(ex["hair_preset"], "aabbccdd");
+        assert_eq!(ex["colour_set"], format!("{dye_hash:08x}"));
+
+        // 2. Palette RGB override carries palette_index + exact sRGB swatch + linear RGB
+        let ov = HairColourOverride::Rgb {
+            srgb: [220, 40, 80],
+            name: "Palette #12".into(),
+            palette_index: Some(12),
+        };
+        let ov_ramps = crate::hairtone::override_strand_ramps(&ov, Some(&strand_data), None).unwrap();
+        let ov_hc = HairColour::Set(Box::new(ov_ramps));
+        let meta_ov = resolve_piece_meta(
+            "hairwaves_fr1_001_full",
+            None,
+            None,
+            Some((&ov_hc, ov.hash_or_zero())),
+            Some(&ov),
+            Some(&shops),
+            Some(&strand_data),
+        );
+        assert_eq!(meta_ov.hairstyle_name.as_deref(), Some("Layered Waves"));
+        assert_eq!(meta_ov.colour_name.as_deref(), Some("Palette #12"));
+        assert_eq!(meta_ov.colour_palette_index, Some(12));
+        assert_eq!(meta_ov.swatch_srgb, Some([220, 40, 80]));
+        assert!(meta_ov.root_linear.unwrap()[0] > 0.45 && meta_ov.tip_linear.unwrap()[0] > meta_ov.root_linear.unwrap()[0]);
+
+        let mut piece_sum = json!({"name": "hair_1", "slot": "hair", "placeholder": "hairwaves_fr1_001_full"});
+        apply_piece_meta_to_json(&mut piece_sum, &meta_ov);
+        let rep = json!({
+            "format": "curves",
+            "file": "char.hair.glb",
+            "abc_file": "char.hair.abc",
+            "pieces": [piece_sum],
+        });
+        let log = format_hair_export_log("test_char", &rep);
+        assert!(log.contains("hairstyle=\"Layered Waves\""), "{log}");
+        assert!(log.contains("colour=\"Palette #12\""), "{log}");
+        assert!(log.contains("palette_index=12"), "{log}");
+        assert!(log.contains("swatch=#dc2850"), "{log}");
+        assert!(log.contains("root_linear="), "{log}");
+    }
+
+    #[test]
+    fn hair_colour_override_propagates_identically_to_curves_ribbons_tubes_and_alembic() {
+        let g = Groom {
+            strands: 1,
+            points_per_strand: 3,
+            points: vec![[0.0, 0.0, 0.80], [0.0, -0.02, 0.78], [0.0, -0.04, 0.75]],
+            w: vec![0.1; 3],
+            roots: Vec::new(),
+            lengths: vec![0.06],
+            root_uv: vec![[0.5, 0.5]],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.0, 0.0, 0.80]; 2],
+            group_box: None,
+            tri_counts: Vec::new(),
+            width: 0.001,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 0,
+            length_var: [0.0; 2],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0; 2],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: Vec::new(),
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: Vec::new(),
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        let ov = crate::hairtone::HairColourOverride::Rgb {
+            srgb: [200, 64, 32],
+            name: "Crimson Test".into(),
+            palette_index: Some(7),
+        };
+        let ramps = crate::hairtone::override_strand_ramps(&ov, None, None).unwrap();
+        let hc = HairColour::Set(Box::new(ramps));
+        let expected_pts = [hc.at(0, 0.0), hc.at(0, 0.5), hc.at(0, 1.0)];
+        let opts = Options { density: 1.0, max_strands: 0, points: 0, guides: false, settle: false };
+        let meta = resolve_piece_meta("hair_test_001", None, None, Some((&hc, 0)), Some(&ov), None, None);
+
+        for style in [HairMeshStyle::Ribbons, HairMeshStyle::Crossed, HairMeshStyle::Tubes(4)] {
+            let mut ex = json!({"slot": "hair", "placeholder": "hair_test_001"});
+            apply_piece_meta_to_json(&mut ex, &meta);
+            let ro = RibbonOptions {
+                half_width_m: Some(0.001),
+                style,
+                max_triangles: 0,
+                skeleton: &[],
+                fallback_bones: &[],
+                skeleton_has_pose: false,
+            };
+            let (prims, rprim, _) = piece_with_ribbons(
+                &g, "hair_0", &opts, Some(&hc), None, None, None, None, None, None, Some(&ro), ex,
+            );
+            // 1. Curves COLOR_0 matches override linear RGB root-to-tip
+            assert_eq!(prims[0].colour.len(), 3);
+            for (j, c) in prims[0].colour.iter().enumerate() {
+                let exp = expected_pts[j];
+                assert!(
+                    (c[0] - exp[0]).abs() < 1e-4 && (c[1] - exp[1]).abs() < 1e-4 && (c[2] - exp[2]).abs() < 1e-4,
+                    "curve pt {j} mismatch: got {c:?} vs {exp:?}"
+                );
+            }
+            // 2. Ribbons / Crossed / Tubes COLOR_0 (`TriPrim::tint`, u8 normalized) matches override linear RGB root-to-tip
+            let rp = rprim.expect("expected polygon prim");
+            let rc = rp.tint.as_ref().expect("expected ribbon linear COLOR_0 tint");
+            assert!(!rc.is_empty());
+            let min_r = expected_pts.iter().map(|e| e[0]).fold(f32::INFINITY, f32::min);
+            let max_r = expected_pts.iter().map(|e| e[0]).fold(0.0f32, f32::max);
+            for c in rc {
+                let r = c[0] as f32 / 255.0;
+                assert!(
+                    r >= min_r - 0.01 && r <= max_r + 0.01,
+                    "ribbon red {r} out of expected linear range [{min_r}, {max_r}]"
+                );
+            }
+            // First ribbon ring matches root colour closely
+            let r0 = rc[0];
+            assert!(
+                (r0[0] as f32 / 255.0 - expected_pts[0][0]).abs() < 0.01
+                    && (r0[1] as f32 / 255.0 - expected_pts[0][1]).abs() < 0.01
+                    && (r0[2] as f32 / 255.0 - expected_pts[0][2]).abs() < 0.01,
+                "ribbon root color mismatch: got {r0:?} vs {:?}",
+                expected_pts[0]
+            );
+            // 3. Curves & ribbon GLB carry metadata cleanly; Alembic compiles cleanly
+            let curve_glb = crate::gltf::strands_glb("test", &prims, json!({"pieces": [prims[0].extras.clone()]}));
+            let (cdoc, _) = glb_parts(&curve_glb).unwrap();
+            assert_eq!(cdoc["meshes"][0]["extras"]["colour_name"], "Crimson Test");
+            assert_eq!(cdoc["meshes"][0]["extras"]["colour_palette_index"], 7);
+            let mesh_glb = ribbons_glb_with_style("test", vec![rp], &[], style, json!({"pieces": [prims[0].extras.clone()]}));
+            let (mdoc, _) = glb_parts(&mesh_glb).unwrap();
+            assert_eq!(mdoc["scenes"][0]["extras"]["pieces"][0]["colour_name"], "Crimson Test");
+            let abc = crate::alembic::strands_abc("test", &prims);
+            assert_eq!(&abc[..5], b"Ogawa");
         }
     }
 }

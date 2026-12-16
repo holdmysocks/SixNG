@@ -740,6 +740,67 @@ fn write_curves_piece(
         ));
     }
 
+    // 4i. Optional constant-scope hairstyle & hair-colour preset metadata
+    // (preserves UE5 `groom_group_name` and `groom_color` untouched).
+    for (json_key, abc_key) in [
+        ("hairstyle_name", "groom_hairstyle_name"),
+        ("placeholder", "groom_placeholder"),
+        ("colour_name", "groom_colour_name"),
+        ("hair_preset", "groom_hair_preset"),
+        ("colour_set", "groom_colour_set"),
+    ] {
+        if let Some(val) = p.extras[json_key].as_str().filter(|s| !s.is_empty()) {
+            let grp = write_string_array(w, &[val]);
+            arb_props.push((
+                PropHeader::array(
+                    abc_key,
+                    Pod::String,
+                    1,
+                    "arrayExtent=1;geoScope=con;isGeomParam=true;podExtent=1;podName=string",
+                    false,
+                ),
+                grp,
+            ));
+        }
+    }
+    if let Some(idx) = p.extras["colour_palette_index"].as_i64() {
+        let idx_i32 = idx.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let grp = write_array(w, &idx_i32.to_le_bytes());
+        arb_props.push((
+            PropHeader::array(
+                "groom_colour_palette_index",
+                Pod::Int32,
+                1,
+                "arrayExtent=1;geoScope=con;isGeomParam=true;podExtent=1;podName=int32_t",
+                true,
+            ),
+            grp,
+        ));
+    }
+    for (json_key, abc_key) in [
+        ("colour_root_linear", "groom_colour_root_linear"),
+        ("colour_tip_linear", "groom_colour_tip_linear"),
+    ] {
+        if let Some(arr) = p.extras[json_key].as_array().filter(|a| a.len() == 3) {
+            let mut rgb = [0u8; 12];
+            for i in 0..3 {
+                let v = (arr[i].as_f64().unwrap_or(0.0) as f32).clamp(0.0, 1.0);
+                rgb[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let grp = write_array(w, &rgb);
+            arb_props.push((
+                PropHeader::array(
+                    abc_key,
+                    Pod::Float32,
+                    3,
+                    "arrayExtent=1;geoScope=con;interpretation=rgb;isGeomParam=true;podExtent=3;podName=float32_t",
+                    false,
+                ),
+                grp,
+            ));
+        }
+    }
+
     let arb_grp = write_compound(w, &arb_props);
 
     // 5. `.geom` compound (`AbcGeom_Curve_v2`)
@@ -864,16 +925,32 @@ pub fn strands_abc_with(name: &str, prims: &[StrandPrim], opts: AbcOptions) -> V
         total_max = [0.0; 3];
     }
 
-    // Root groom XForm carrying UE5 Groom Spec v1.5 version properties
+    // Root groom XForm carrying UE5 Groom Spec v1.5 version properties + optional primary style/colour summary
     let major_grp = write_scalar(&mut w, &1i32.to_le_bytes());
     let minor_grp = write_scalar(&mut w, &5i32.to_le_bytes());
-    let groom_user_props = write_compound(
-        &mut w,
-        &[
-            (PropHeader::scalar("groom_version_major", Pod::Int32, 1, ""), major_grp),
-            (PropHeader::scalar("groom_version_minor", Pod::Int32, 1, ""), minor_grp),
-        ],
-    );
+    let mut user_prop_list = vec![
+        (PropHeader::scalar("groom_version_major", Pod::Int32, 1, ""), major_grp),
+        (PropHeader::scalar("groom_version_minor", Pod::Int32, 1, ""), minor_grp),
+    ];
+    let primary_piece = valid
+        .iter()
+        .copied()
+        .find(|p| !is_guide_prim(p) && p.extras["slot"].as_str() == Some("hair"))
+        .or_else(|| valid.iter().copied().find(|p| !is_guide_prim(p)));
+    if let Some(pp) = primary_piece {
+        for (json_key, prop_key) in [
+            ("hairstyle_name", "sixng_hairstyle_name"),
+            ("colour_name", "sixng_colour_name"),
+            ("hair_preset", "sixng_hair_preset"),
+            ("colour_set", "sixng_colour_set"),
+        ] {
+            if let Some(val) = pp.extras[json_key].as_str().filter(|s| !s.is_empty()) {
+                let grp = write_string_array(&mut w, &[val]);
+                user_prop_list.push((PropHeader::array(prop_key, Pod::String, 1, "", false), grp));
+            }
+        }
+    }
+    let groom_user_props = write_compound(&mut w, &user_prop_list);
     let root_xform_props = write_identity_xform(&mut w, Some(groom_user_props));
     let root_xform_name = sanitize_abc_name(name, "Groom");
     let root_xform_obj = write_object(&mut w, root_xform_props, &piece_children);
@@ -1172,5 +1249,80 @@ mod tests {
         assert_eq!(AbcSpace::parse("UE").unwrap(), AbcSpace::Ue);
         assert_eq!(AbcSpace::parse("maya").unwrap(), AbcSpace::Maya);
         assert!(AbcSpace::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn strands_abc_preserves_ue5_params_and_writes_style_and_colour_metadata() {
+        let hair = StrandPrim {
+            name: "hair_0".into(),
+            k: 2,
+            positions: vec![[0.0, 0.0, 1.7], [0.0, 0.0, 1.6]],
+            uv: vec![[0.5, 0.5]; 2],
+            colour: vec![[0.42, 0.28, 0.12, 1.0]; 2],
+            attrs: vec![("_WIDTH".into(), vec![0.0002; 2])],
+            transform: None,
+            extras: json!({
+                "slot": "hair",
+                "placeholder": "hair_test_001",
+                "hairstyle_name": "Textured Crop",
+                "colour_name": "Chestnut Brown",
+                "colour_palette_index": 5,
+                "hair_preset": "11223344",
+                "colour_set": "55667788",
+                "colour_root_linear": [0.42, 0.28, 0.12],
+                "colour_tip_linear": [0.58, 0.40, 0.20],
+            }),
+        };
+
+        let bytes = strands_abc("meta_test", &[hair]);
+        assert_eq!(&bytes[..5], b"Ogawa");
+
+        let root = read_group(&bytes, read_u64(&bytes, 8));
+        let top_obj = read_group(&bytes, root[2]);
+        let groom_xform = read_group(&bytes, top_obj[1]);
+        // Root OXForm `.xform` -> `.userProperties`
+        let root_xform_props = read_group(&bytes, groom_xform[0]);
+        let root_xform_compound = read_group(&bytes, root_xform_props[0]);
+        let root_user_props = read_group(&bytes, root_xform_compound[3]);
+        let root_user_hdrs = String::from_utf8_lossy(read_data(&bytes, *root_user_props.last().unwrap()));
+        for key in ["groom_version_major", "groom_version_minor", "sixng_hairstyle_name", "sixng_colour_name", "sixng_hair_preset", "sixng_colour_set"] {
+            assert!(root_user_hdrs.contains(key), "missing root user prop {key}");
+        }
+
+        // Piece `.geom` -> `.arbGeomParams`
+        let hair_xform = read_group(&bytes, groom_xform[1]);
+        let hair_shape = read_group(&bytes, hair_xform[1]);
+        let geom = read_group(&bytes, read_group(&bytes, hair_shape[0])[0]);
+        let arb = read_group(&bytes, geom[5]);
+        let arb_hdrs = String::from_utf8_lossy(read_data(&bytes, *arb.last().unwrap()));
+        for key in [
+            "groom_group_name",
+            "groom_color",
+            "groom_hairstyle_name",
+            "groom_placeholder",
+            "groom_colour_name",
+            "groom_hair_preset",
+            "groom_colour_set",
+            "groom_colour_palette_index",
+            "groom_colour_root_linear",
+            "groom_colour_tip_linear",
+        ] {
+            assert!(arb_hdrs.contains(key), "missing arbGeomParam {key}");
+        }
+
+        // Check `groom_group_name` is preserved as `"hair"` (index 3: width, root_uv, group_id, group_name)
+        let gname_raw = &read_data(&bytes, read_group(&bytes, arb[3])[0])[16..];
+        assert_eq!(gname_raw, b"hair\0");
+        // Check `groom_color` linear RGB is preserved intact (index 5: +groom_id, +groom_color)
+        let gcol_raw = &read_data(&bytes, read_group(&bytes, arb[5])[0])[16..];
+        let r0 = f32::from_le_bytes(gcol_raw[0..4].try_into().unwrap());
+        let g0 = f32::from_le_bytes(gcol_raw[4..8].try_into().unwrap());
+        let b0 = f32::from_le_bytes(gcol_raw[8..12].try_into().unwrap());
+        assert!((r0 - 0.42).abs() < 1e-5 && (g0 - 0.28).abs() < 1e-5 && (b0 - 0.12).abs() < 1e-5);
+        // Check `groom_hairstyle_name` (index 6) and `groom_colour_palette_index` (index 11)
+        let hs_raw = &read_data(&bytes, read_group(&bytes, arb[6])[0])[16..];
+        assert_eq!(hs_raw, b"Textured Crop\0");
+        let pal_raw = &read_data(&bytes, read_group(&bytes, arb[11])[0])[16..];
+        assert_eq!(i32::from_le_bytes(pal_raw[0..4].try_into().unwrap()), 5);
     }
 }

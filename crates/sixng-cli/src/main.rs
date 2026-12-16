@@ -232,6 +232,11 @@ struct OutArgs {
     /// With `--hair`: keep guides as stored without settling.
     #[arg(long)]
     hair_no_settle: bool,
+    /// Override hair/fur strand colour across `.hair.glb`, `.hair.abc`,
+    /// `--hair-mesh`, and `--hair-ribbons` by Barbershop dye name, colour-set
+    /// name/hash, `ped_tint_hair` palette index, or `#RRGGBB`.
+    #[arg(long, alias = "hair-color", value_name = "PRESET")]
+    hair_colour: Option<String>,
 }
 
 impl OutArgs {
@@ -3024,7 +3029,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
@@ -3251,7 +3256,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     eo.skin_tone = t;
                 }
             }
-            let shops_for_hair = if !animal && (!hair_style.is_empty() || hair_colour.is_some()) {
+            let shops_for_hair = if !animal && (!hair_style.is_empty() || hair_colour.is_some() || *hair || *hair_abc || hair_mesh.is_some() || hair_ribbons.is_some()) {
                 sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)
                     .or_else(|| sixng_core::shops::ShopCatalog::get_cached(&ws.game))
             } else {
@@ -3627,7 +3632,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                     .and_then(|p| p.guid.as_deref());
                                 sixng_core::hairexport::garment_fur_sets(asset_sets, guid, placeholder, tables)
                             };
-                            let mut cli_colour_override_label: Option<&str> = None;
+                            let mut cli_colour_override_applied: Option<&sixng_core::hairtone::HairColourOverride> = None;
                             if !animal && !garment_surface_tint && sixng_core::hairtone::is_head_hair_slot(slot) {
                                 if let Some(ov) = resolved_hair_colour.as_ref() {
                                     if let Some(ramps) = sixng_core::hairtone::override_strand_ramps(ov, tables, presets) {
@@ -3635,10 +3640,39 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                             sixng_core::hairexport::HairColour::Set(Box::new(ramps)),
                                             ov.hash_or_zero(),
                                         ));
-                                        cli_colour_override_label = Some(ov.label());
+                                        cli_colour_override_applied = Some(ov);
                                     }
                                 }
                             }
+                            let matched_part = effective_under_parts
+                                .iter()
+                                .find(|p| p.drawable.eq_ignore_ascii_case(placeholder))
+                                .or_else(|| effective_under_parts.iter().find(|p| p.strands && p.slot == *slot))
+                                .or_else(|| {
+                                    outfit_of.and_then(|of| {
+                                        of.parts
+                                            .iter()
+                                            .find(|p| p.drawable.eq_ignore_ascii_case(placeholder) || (p.strands && p.slot == *slot))
+                                    })
+                                });
+                            let matched_barber = resolved_barber_items
+                                .iter()
+                                .find(|b| b.drawable.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(placeholder)));
+                            let piece_item_id = matched_barber
+                                .map(|b| b.id.as_str())
+                                .or_else(|| matched_part.map(|p| p.item.as_str()).filter(|s| !s.is_empty()));
+                            let piece_hair_preset = matched_barber
+                                .and_then(|b| b.styling.as_ref()?.hair_preset.as_deref())
+                                .or_else(|| matched_part.and_then(|p| p.hair_preset.as_deref()));
+                            let piece_meta = sixng_core::hairexport::resolve_piece_meta(
+                                placeholder,
+                                piece_item_id,
+                                piece_hair_preset,
+                                colour.as_ref().map(|(c, set)| (c, *set)),
+                                cli_colour_override_applied,
+                                shops_for_hair,
+                                tables,
+                            );
                             let active_skin_tint: Option<&sixng_core::hairexport::SkinTint> = if animal {
                                 skin_tint.as_ref()
                             } else if garment_surface_tint {
@@ -3657,8 +3691,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             if hat.is_some() && slot == "hair" {
                                 ex["under_hat"] = json!(hats);
                             }
-                            if let Some(ov_lbl) = cli_colour_override_label {
-                                ex["colour_override"] = json!(ov_lbl);
+                            if let Some(ov) = cli_colour_override_applied {
+                                ex["colour_override"] = json!(ov.label());
                                 ex["colour_source"] = json!("cli --hair-colour");
                                 if let Some((_, set)) = &colour {
                                     if *set != 0 {
@@ -3676,6 +3710,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             } else if active_skin_tint.is_some() {
                                 ex["colour_source"] = json!(if animal { "animal skin" } else { "garment albedo" });
                             }
+                            sixng_core::hairexport::apply_piece_meta_to_json(&mut ex, &piece_meta);
                             if animal || active_skin_tint.is_some() {
                                 ex["tint_weight"] = json!(g.tint_weight);
                             }
@@ -3806,7 +3841,12 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 }
                             }
                             sum["head_uv_set"] = json!(uv_set);
-                            sum["colour_set"] = json!(colour.as_ref().map(|c| format!("{:08x}", c.1)));
+                            if let Some((_, set)) = &colour {
+                                if *set != 0 {
+                                    sum["colour_set"] = json!(format!("{set:08x}"));
+                                }
+                            }
+                            sixng_core::hairexport::apply_piece_meta_to_json(&mut sum, &piece_meta);
                             if mat_map.is_some() {
                                 sum["mat_map"] = json!(format!("{mm_hash:016x}"));
                             }
@@ -3838,6 +3878,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 "format": style.as_str(),
                                 "ribbon_width_mm": mm,
                                 "skinned": !ribbon_skeleton.is_empty(),
+                                "pieces": rep["pieces"],
                                 "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"
                             }),
                         );
@@ -3854,7 +3895,15 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         rep["skinned"] = json!(!ribbon_skeleton.is_empty());
                     } else if *hair {
                         let file = glb.with_extension("hair.glb");
-                        let bytes = sixng_core::gltf::strands_glb(&format!("{prefix}_hair"), &prims, json!({"character": prefix, "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"}));
+                        let bytes = sixng_core::gltf::strands_glb(
+                            &format!("{prefix}_hair"),
+                            &prims,
+                            json!({
+                                "character": prefix,
+                                "pieces": rep["pieces"],
+                                "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"
+                            }),
+                        );
                         let size = bytes.len();
                         sixng_core::atomic::write(&file, bytes)?;
                         rep["file"] = json!(file);
@@ -3888,9 +3937,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         rep["abc_space"] = json!(space.as_str());
                         rep["abc_origin"] = json!(abc_origin);
                         rep["abc_offset_cm"] = json!(offset_cm);
-                        if !*hair && hair_ribbons.is_none() {
+                        if !*hair && hair_mesh_req.is_none() {
                             rep["file"] = json!(abc_file);
                             rep["bytes"] = json!(abc_size);
+                        }
+                    }
+                    if let Some(dir) = glb_dir {
+                        if let Ok(log_path) = sixng_core::hairexport::write_hair_export_log(dir, &prefix, &rep) {
+                            rep["export_log"] = json!(log_path);
                         }
                     }
                     hair_report = rep;
@@ -5534,7 +5588,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left, livery_active) = match livery {
                 Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
@@ -5720,6 +5774,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 hair_points: 0,
                 hair_no_guides: false,
                 hair_no_settle: false,
+                hair_colour: None,
             };
             let presets = sixng_core::matlib::Index::load_or_build(&ws).ok();
             let eo = oa.opts();
@@ -7122,6 +7177,36 @@ fn export_standalone_hair(
         .map_err(|e| eprintln!("--hair: strand tables not read: {e:#}"))
         .ok();
     let tables = raw_tables.as_ref().map(sixng_core::hairtone::StrandData::from_json);
+    let shops = sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)
+        .or_else(|| sixng_core::shops::ShopCatalog::get_cached(&ws.game));
+    let hair_table = oa
+        .hair_colour
+        .as_ref()
+        .and_then(|_| sixng_core::hairtone::Table::load_or_build(ws).ok());
+    let resolved_hair_colour: Option<sixng_core::hairtone::HairColourOverride> = match oa.hair_colour.as_deref() {
+        Some(q) => {
+            let hair_pal = sixng_core::pedtint::palettes(&ws.game)
+                .ok()
+                .and_then(|m| m.get(&sixng_core::meta7a::joaat("ped_tint_hair")).cloned());
+            let presets = sixng_core::hairtone::build_colour_presets(
+                tables.as_ref(),
+                hair_table.as_ref(),
+                shops,
+                hair_pal.as_ref(),
+            );
+            Some(
+                sixng_core::hairtone::resolve_colour_override(
+                    q,
+                    &presets,
+                    tables.as_ref(),
+                    hair_table.as_ref(),
+                    hair_pal.as_ref(),
+                )
+                .map_err(|e| anyhow!("--hair-colour: {e}"))?,
+            )
+        }
+        None => None,
+    };
     let asset_sets = sixng_core::hairsets::get(&ws.work, pa, &pix.entries);
     let cat = sixng_core::groom::catalog_cached(&ws.work, pa, &pix.entries)?;
     let o = sixng_core::hairexport::Options {
@@ -7173,8 +7258,28 @@ fn export_standalone_hair(
         let glb_bytes = std::fs::read(&glb_path)?;
         let glb_dir = glb_path.parent();
         let guid = applied_guids.get(&dname_lo).map(String::as_str);
-        let (colour, pset, params, garment_surface_tint) =
+        let (mut colour, pset, params, mut garment_surface_tint) =
             sixng_core::hairexport::garment_fur_sets(asset_sets, guid, &link.placeholder, tables.as_ref());
+        let mut cli_colour_override_applied: Option<&sixng_core::hairtone::HairColourOverride> = None;
+        if let Some(ov) = resolved_hair_colour.as_ref() {
+            if let Some(ramps) = sixng_core::hairtone::override_strand_ramps(ov, tables.as_ref(), hair_table.as_ref()) {
+                colour = Some((
+                    sixng_core::hairexport::HairColour::Set(Box::new(ramps)),
+                    ov.hash_or_zero(),
+                ));
+                garment_surface_tint = false;
+                cli_colour_override_applied = Some(ov);
+            }
+        }
+        let piece_meta = sixng_core::hairexport::resolve_piece_meta(
+            &link.placeholder,
+            oa.shop_item.as_deref(),
+            None,
+            colour.as_ref().map(|(c, set)| (c, *set)),
+            cli_colour_override_applied,
+            shops,
+            tables.as_ref(),
+        );
         let active_skin_tint = garment_surface_tint
             .then(|| sixng_core::hairexport::SkinTint::from_glb_in(&glb_bytes, glb_dir, None))
             .flatten();
@@ -7204,7 +7309,15 @@ fn export_standalone_hair(
                 "garment_fur": true,
                 "surface_mesh": link.placeholder,
             });
-            if let Some((c, set)) = &colour {
+            if let Some(ov) = cli_colour_override_applied {
+                ex["colour_override"] = json!(ov.label());
+                ex["colour_source"] = json!("cli --hair-colour");
+                if let Some((_, set)) = &colour {
+                    if *set != 0 {
+                        ex["colour_set"] = json!(format!("{set:08x}"));
+                    }
+                }
+            } else if let Some((c, set)) = &colour {
                 ex["colour_set"] = json!(format!("{set:08x}"));
                 ex["colour_source"] = json!(match (c, active_skin_tint.is_some()) {
                     (sixng_core::hairexport::HairColour::Set(_), true) => "strand tables + garment albedo",
@@ -7214,6 +7327,7 @@ fn export_standalone_hair(
             } else if active_skin_tint.is_some() {
                 ex["colour_source"] = json!("garment albedo");
             }
+            sixng_core::hairexport::apply_piece_meta_to_json(&mut ex, &piece_meta);
             if active_skin_tint.is_some() {
                 ex["tint_weight"] = json!(g.tint_weight);
             }
@@ -7257,7 +7371,12 @@ fn export_standalone_hair(
                 ribbon_opts.as_ref(),
                 ex,
             );
-            sum["colour_set"] = json!(colour.as_ref().map(|c| format!("{:08x}", c.1)));
+            if let Some((_, set)) = &colour {
+                if *set != 0 {
+                    sum["colour_set"] = json!(format!("{set:08x}"));
+                }
+            }
+            sixng_core::hairexport::apply_piece_meta_to_json(&mut sum, &piece_meta);
             sum["slot"] = json!(slot);
             sum["placeholder"] = json!(link.placeholder);
             sum["confidence"] = json!(link.confidence);
@@ -7288,6 +7407,7 @@ fn export_standalone_hair(
                     "format": style.as_str(),
                     "ribbon_width_mm": mm,
                     "skinned": !ribbon_skeleton.is_empty(),
+                    "pieces": rep["pieces"],
                     "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"
                 }),
             );
@@ -7309,6 +7429,7 @@ fn export_standalone_hair(
                 &prims,
                 json!({
                     "drawable": dname,
+                    "pieces": rep["pieces"],
                     "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y), as the model"
                 }),
             );
@@ -7339,6 +7460,11 @@ fn export_standalone_hair(
             rep["abc_file"] = json!(abc_file);
             rep["abc_bytes"] = json!(abc_size);
             rep["abc_space"] = json!(space.as_str());
+        }
+        if let Some(dir) = glb_dir {
+            if let Ok(log_path) = sixng_core::hairexport::write_hair_export_log(dir, dname, &rep) {
+                rep["export_log"] = json!(log_path);
+            }
         }
         reports.push(rep);
     }
@@ -7718,11 +7844,14 @@ mod tests {
     #[test]
     fn cli_parses_hair_colour_and_shop_item_flags() {
         let cli_ext = Cli::try_parse_from([
-            "sixng", "extract", "packs", "-o", "out", "--shop-item", "0x11223344",
+            "sixng", "extract", "packs", "-o", "out", "--shop-item", "0x11223344", "--hair", "--hair-colour", "#AA4422",
         ])
-        .expect("extract --shop-item parses");
+        .expect("extract --shop-item and --hair-colour parse");
         match cli_ext.cmd.expect("cmd") {
-            Cmd::Extract { out, .. } => assert_eq!(out.shop_item.as_deref(), Some("0x11223344")),
+            Cmd::Extract { out, .. } => {
+                assert_eq!(out.shop_item.as_deref(), Some("0x11223344"));
+                assert_eq!(out.hair_colour.as_deref(), Some("#AA4422"));
+            }
             _ => panic!("unexpected command variant"),
         }
 
