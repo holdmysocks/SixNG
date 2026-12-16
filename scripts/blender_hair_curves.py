@@ -541,10 +541,68 @@ def pair_dense_with_guides(items):
     return pairs
 
 
-def compute_guide_bindings(dense_roots, dense_clumps, guide_roots, k_dense, k_guide):
+def build_sim_guide_ribbon_geometry(guide_strands, width=0.002):
+    """Build thin quad-ribbon geometry `(verts, faces)` from guide strands so
+    Blender's Cloth collision BVH has real faces (edge-only polylines fall
+    straight through Collision meshes).
+
+    Each CV `j` of guide `g` becomes an interleaved vertex pair:
+    - `2 * (g * k + j)`: original guide spine point `p_j`
+    - `2 * (g * k + j) + 1`: transverse extruded twin `p_j + side` (`width` m)
+    and each segment `(j, j + 1)` becomes one quad face."""
+    verts = []
+    faces = []
+    w = max(1e-4, float(width))
+    for strand in guide_strands:
+        k = len(strand)
+        if k < 2:
+            continue
+        p0 = strand[0]
+        p1 = strand[-1]
+        dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        dlen = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dlen < 1e-6:
+            # Fallback to first non-zero segment
+            for j in range(1, k):
+                dx = strand[j][0] - p0[0]
+                dy = strand[j][1] - p0[1]
+                dz = strand[j][2] - p0[2]
+                dlen = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if dlen >= 1e-6:
+                    break
+        if dlen >= 1e-6:
+            tx, ty, tz = dx / dlen, dy / dlen, dz / dlen
+            # Cross tangent with reference axis (Z-up unless nearly vertical)
+            if abs(tz) < 0.9:
+                sx, sy, sz = ty, -tx, 0.0
+            else:
+                sx, sy, sz = 0.0, tz, -ty
+            slen = math.sqrt(sx * sx + sy * sy + sz * sz)
+            if slen >= 1e-6:
+                sx, sy, sz = (sx / slen) * w, (sy / slen) * w, (sz / slen) * w
+            else:
+                sx, sy, sz = w, 0.0, 0.0
+        else:
+            sx, sy, sz = w, 0.0, 0.0
+
+        base = len(verts)
+        for px, py, pz in strand:
+            verts.append((px, py, pz))
+            verts.append((px + sx, py + sy, pz + sz))
+        for j in range(k - 1):
+            a0 = base + 2 * j
+            b0 = a0 + 1
+            a1 = a0 + 2
+            b1 = a0 + 3
+            faces.append((a0, b0, b1, a1))
+    return verts, faces
+
+
+def compute_guide_bindings(dense_roots, dense_clumps, guide_roots, k_dense, k_guide, vert_stride=1):
     """Precompute per-point guide vertex indices (`g0, g1, g2`) and per-curve
-    blend weights `(w0, w1, w2)` mapping dense strands onto a guide mesh laid
-    out as `guide_idx * k_guide + cv_idx`.
+    blend weights `(w0, w1, w2)` mapping dense strands onto a guide mesh whose
+    primary spine CVs sit at `(guide_idx * k_guide + cv_idx) * vert_stride`
+    (`vert_stride = 2` for quad-ribbon sim guides).
 
     - Single-guide clump pieces (e.g. dreadlocks where `clump` in `1..=G` maps
       directly to guide `clump - 1` within 6 cm of the strand root) lock every
@@ -628,12 +686,14 @@ def compute_guide_bindings(dense_roots, dense_clumps, guide_roots, k_dense, k_gu
         weights[3 * s] = w0
         weights[3 * s + 1] = w1
         weights[3 * s + 2] = w2
-        b0, b1, b2 = gi0 * k_guide, gi1 * k_guide, gi2 * k_guide
+        stride = max(1, int(vert_stride))
+        b0, b1, b2 = gi0 * k_guide * stride, gi1 * k_guide * stride, gi2 * k_guide * stride
         base = s * k_dense
         for j, jg in enumerate(cv_map):
-            g0_verts[base + j] = b0 + jg
-            g1_verts[base + j] = b1 + jg
-            g2_verts[base + j] = b2 + jg
+            off = jg * stride
+            g0_verts[base + j] = b0 + off
+            g1_verts[base + j] = b1 + off
+            g2_verts[base + j] = b2 + off
 
     return g0_verts, g1_verts, g2_verts, weights
 
@@ -1238,18 +1298,20 @@ def _ensure_collision_on_character(arm):
         col = getattr(ob, "collision", None) or getattr(mod, "settings", None)
         if col is not None:
             if hasattr(col, "thickness_outer"):
-                col.thickness_outer = 0.008
+                col.thickness_outer = 0.002
             if hasattr(col, "thickness_inner"):
-                col.thickness_inner = 0.005
+                col.thickness_inner = 0.002
             if hasattr(col, "cloth_friction"):
                 col.cloth_friction = 15.0
         added.append(ob)
     return added
 
 
-def _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll):
-    """Create or rebuild `<dense_ob.name>_sim_guides`, a pinned polyline MESH
-    with Cloth physics sharing `dense_ob`'s parent bone/object space."""
+def _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll, ribbon_width=0.002):
+    """Create or rebuild `<dense_ob.name>_sim_guides`, a pinned thin quad-ribbon
+    MESH with Cloth physics sharing `dense_ob`'s parent bone/object space.
+    Thin quad ribbons (2 mm default) give Blender's Cloth collision BVH real
+    faces so simulated guides collide cleanly against head/body meshes."""
     gcv = guide_ob.data
     n_guide = len(gcv.curves)
     if n_guide == 0:
@@ -1266,24 +1328,22 @@ def _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll):
     # Convert guide points into `dense_ob`'s local space if their transforms differ.
     xf = dense_ob.matrix_world.inverted() @ guide_ob.matrix_world
     is_ident = all(abs(xf[r][c] - (1.0 if r == c else 0.0)) < 1e-5 for r in range(4) for c in range(4))
-    verts = []
+    guide_strands = []
     guide_roots = []
     for g in range(n_guide):
+        strand = []
         for j in range(k_guide):
             idx = (g * k_guide + j) * 3
             v = Vector((flat[idx], flat[idx + 1], flat[idx + 2]))
             if not is_ident:
                 v = xf @ v
             t = (v.x, v.y, v.z)
-            verts.append(t)
+            strand.append(t)
             if j == 0:
                 guide_roots.append(t)
+        guide_strands.append(strand)
 
-    edges = [
-        (g * k_guide + j, g * k_guide + j + 1)
-        for g in range(n_guide)
-        for j in range(k_guide - 1)
-    ]
+    verts, faces = build_sim_guide_ribbon_geometry(guide_strands, width=ribbon_width)
 
     sim_name = f"{dense_ob.name}_sim_guides"
     old = bpy.data.objects.get(sim_name)
@@ -1294,7 +1354,7 @@ def _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll):
             bpy.data.meshes.remove(old_data)
 
     me = bpy.data.meshes.new(sim_name)
-    me.from_pydata(verts, edges, [])
+    me.from_pydata(verts, [], faces)
     me.update()
 
     rest_attr = me.attributes.new("rest_pos", "FLOAT_VECTOR", "POINT")
@@ -1312,10 +1372,10 @@ def _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll):
     pin_vg = sim_ob.vertex_groups.new(name="Pin")
     pin_w = compute_pin_weights(k_guide)
     for g in range(n_guide):
-        base = g * k_guide
+        base = g * k_guide * 2
         for j, w in enumerate(pin_w):
             if w > 0.0:
-                pin_vg.add([base + j], w, "REPLACE")
+                pin_vg.add([base + 2 * j, base + 2 * j + 1], w, "REPLACE")
 
     cloth_mod = sim_ob.modifiers.new("Cloth", "CLOTH")
     cs = cloth_mod.settings
@@ -1327,7 +1387,7 @@ def _build_sim_guide_mesh(dense_ob, guide_ob, sim_coll):
     cs.air_damping = 1.5
     cs.quality = 5
     cloth_mod.collision_settings.use_collision = True
-    cloth_mod.collision_settings.distance_min = 0.008
+    cloth_mod.collision_settings.distance_min = 0.001
 
     # Keep `hide_viewport = False` so Blender's depsgraph always steps Cloth
     # during animation playback, while hiding the wireframe guide mesh from
@@ -1393,7 +1453,9 @@ def setup_hair_physics(made, arm=None):
             dense_clumps = [0] * n_dense
             dcv.attributes["clump"].data.foreach_get("value", dense_clumps)
 
-        g0, g1, g2, weights = compute_guide_bindings(dense_roots, dense_clumps, guide_roots, k_dense, k_guide)
+        g0, g1, g2, weights = compute_guide_bindings(
+            dense_roots, dense_clumps, guide_roots, k_dense, k_guide, vert_stride=2
+        )
         add_attr(dcv, "sim_g0", "INT", "POINT", g0)
         add_attr(dcv, "sim_g1", "INT", "POINT", g1)
         add_attr(dcv, "sim_g2", "INT", "POINT", g2)

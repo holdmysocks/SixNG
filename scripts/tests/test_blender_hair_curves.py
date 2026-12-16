@@ -225,6 +225,38 @@ class TestBlenderHairCurvesHelpers(unittest.TestCase):
         self.assertEqual([v % 5 for v in g1], [0, 2, 4])
         self.assertEqual([v % 5 for v in g2], [0, 2, 4])
 
+    def test_sim_guide_ribbon_geometry_and_strided_bindings(self):
+        strands = [
+            [(0.0, 0.0, 1.0), (0.05, 0.0, 0.95), (0.10, 0.0, 0.90), (0.15, 0.0, 0.85)],
+            [(0.0, 0.0, 1.0), (0.0, 0.0, 0.90), (0.0, 0.0, 0.80), (0.0, 0.0, 0.70)],
+        ]
+        verts, faces = bhc.build_sim_guide_ribbon_geometry(strands, width=0.002)
+        # 2 guides x 4 CVs x 2 ribbon edges = 16 verts; 2 guides x 3 quads = 6 faces
+        self.assertEqual(len(verts), 16)
+        self.assertEqual(len(faces), 6)
+        # Spine vertices sit at even indices and match input points verbatim; extruded twins sit 2 mm away
+        for gi, s in enumerate(strands):
+            for j, pt in enumerate(s):
+                v_spine = verts[(gi * 4 + j) * 2]
+                v_twin = verts[(gi * 4 + j) * 2 + 1]
+                self.assertEqual(v_spine, pt)
+                d = ((v_twin[0] - v_spine[0]) ** 2 + (v_twin[1] - v_spine[1]) ** 2 + (v_twin[2] - v_spine[2]) ** 2) ** 0.5
+                self.assertAlmostEqual(d, 0.002, places=6)
+        # Every face is a valid 4-vertex quad referencing distinct indices
+        for f in faces:
+            self.assertEqual(len(f), 4)
+            self.assertEqual(len(set(f)), 4)
+            self.assertTrue(all(0 <= idx < len(verts) for idx in f))
+
+        # `vert_stride=2` maps dense strands directly onto even spine vertex indices
+        g0, g1, g2, w = bhc.compute_guide_bindings(
+            [(0.001, 0.0, 1.0)], [1], [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0)], 4, 4, vert_stride=2
+        )
+        self.assertEqual(g0, [0, 2, 4, 6])
+        self.assertEqual(g1, [0, 2, 4, 6])
+        self.assertEqual(g2, [0, 2, 4, 6])
+        self.assertEqual(w, [1.0, 0.0, 0.0])
+
 
 if __name__ == "__main__":
     unittest.main()
