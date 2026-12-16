@@ -1106,6 +1106,9 @@ pub struct LookInfo {
     /// The colours of the game's hair palette (`ped_tint_hair`, each row at
     /// mid shade, sRGB), to pick from.
     pub hair_swatches: Vec<[u8; 3]>,
+    /// Unified named hair-colour presets (Barbershop dyes, human colour sets,
+    /// and `ped_tint_hair` rows) built on the outfit load worker thread.
+    pub hair_colour_presets: Vec<sixng_core::hairtone::HairColourPreset>,
     /// Every part of the character's outfits and wardrobe (`pedset`).
     pub parts: Option<Arc<sixng_core::pedset::PartSet>>,
 }
@@ -2245,6 +2248,9 @@ pub struct ModelView {
     drawable_variants_slot: AsyncGenSlot<String, sixng_core::pedlook::DrawableVariantSet>,
     /// Active standalone variation index (`None` = Default, `Some(i)` = `variants[i]`).
     drawable_variant_pick: Option<usize>,
+    /// Active shop catalog item ID (`#shop=<hex>`) when opened from Library -> Shops & Catalog,
+    /// forwarded as `--shop-item <hex>` on GUI Export unless overridden by `Variation:`.
+    pub active_shop_item: Option<u32>,
     /// Active standalone variation styling override (`(label, PartFx)`), cleared when opening a different model.
     standalone_fx: Option<(String, PartFx)>,
     /// Cached `"Sold in N store(s)"` provenance entries for the currently viewed standalone drawable.
@@ -3328,6 +3334,11 @@ pub struct Hair {
     slot_of: HashMap<u64, String>,
     /// The piece the hair palette swatches paint.
     paint: usize,
+    /// Active named hair-colour override CLI spec (`--hair-colour <name|palette:N|#RRGGBB>`),
+    /// set when the user selects a named preset or palette swatch and cleared on `stored` or character switch.
+    pub selected_colour_preset: Option<String>,
+    /// Filter query for the named hair-colour preset selector in the Character panel.
+    pub colour_preset_filter: String,
     /// Draw the chosen grooms (the guide strands); off hides them without
     /// dropping the choice.
     pub show: bool,
@@ -3407,6 +3418,8 @@ impl Default for Hair {
             pieces: Vec::new(),
             slot_of: HashMap::new(),
             paint: 0,
+            selected_colour_preset: None,
+            colour_preset_filter: String::new(),
             show: true,
             full_coat: true,
             density: 1.0,
@@ -4244,6 +4257,7 @@ impl ModelView {
             drawable_variants: None,
             drawable_variants_slot: AsyncGenSlot::new(),
             drawable_variant_pick: None,
+            active_shop_item: None,
             standalone_fx: None,
             drawable_sold_in_key: None,
             drawable_sold_in: Vec::new(),
@@ -5351,7 +5365,16 @@ impl ModelView {
             Some(Ok(_)) => {}
         }
 
-        // Compact "Sold in N store(s)" badge from cached shops_v1.json: non-blocking
+        if let Some(shop_h) = self.active_shop_item {
+            let shop_lbl = sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&self.work))
+                .and_then(|c| c.get(shop_h))
+                .map(|it| format!("Shop item: {} (0x{shop_h:08x})", it.label))
+                .unwrap_or_else(|| format!("Shop item: 0x{shop_h:08x}"));
+            ui.label(egui::RichText::new(shop_lbl).small().weak())
+                .on_hover_text("Opened from Shops & Catalog; GUI Export forwards --shop-item with this styling automatically.");
+            drew_any = true;
+        }
+        // Compact "Sold in N store(s)" badge from cached shops_v2.json: non-blocking
         // on the UI thread via `get_if_loaded`, falling back to a generation-guarded
         // background load when the shop catalog hasn't been built/cached yet.
         if let Some(Ok(entries)) = self.drawable_sold_in_slot.take_current(&name) {
@@ -5958,12 +5981,14 @@ impl ModelView {
         if !same_model {
             self.standalone_fx = None;
             self.drawable_variant_pick = want_var;
+            self.active_shop_item = want_shop;
             if !query.contains("#outfit:") && !BODY_PINNED.load(std::sync::atomic::Ordering::Relaxed) {
                 *BODY_SHAPE.lock().unwrap() = NEUTRAL_BODY;
                 self.body_shape_shown = NEUTRAL_BODY;
             }
         } else if want_var.is_some() || want_shop.is_some() {
             self.drawable_variant_pick = want_var;
+            self.active_shop_item = want_shop;
         }
         self.query = query.to_string();
         if query.contains('@') && !query.contains("#parts=") {
@@ -6005,6 +6030,7 @@ impl ModelView {
             Some((v.label.clone(), part_fx_from_look_part(&v.part, Path::new(&self.game))))
         });
         self.drawable_variant_pick = pick.filter(|_| fx_opt.is_some());
+        self.active_shop_item = None;
         self.standalone_fx = fx_opt.clone();
         self.keep_cam_once = true;
         self.loading = true;
@@ -6229,13 +6255,63 @@ impl ModelView {
                     if self.hair.export_no_guides {
                         args.push("--hair-no-guides".into());
                     }
-                    if let Some(style) = self.auto.hair_style.as_deref().filter(|s| !s.trim().is_empty()) {
-                        args.extend(["--hair-style".into(), style.trim().to_string()]);
+                    if let Some(style) = self.active_hair_style_arg(li) {
+                        args.extend(["--hair-style".into(), style]);
+                    }
+                    if let Some(col) = self.hair_colour_export_arg() {
+                        args.extend(["--hair-colour".into(), col]);
                     }
                 }
             }
         }
         Some((file, args))
+    }
+
+    /// Resolve the `--hair-style` CLI argument when the viewer has an explicit
+    /// CLI override (`auto.hair_style`) or the user enabled an alternate scalp
+    /// hairstyle (`other hair`) in the Character panel.
+    pub(crate) fn active_hair_style_arg(&self, li: &LookInfo) -> Option<String> {
+        if let Some(style) = self.auto.hair_style.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(style.to_string());
+        }
+        let default_hair_on = li
+            .hair
+            .iter()
+            .any(|h| h.slot == "hair" && !h.grooms.is_empty() && h.grooms.iter().all(|g| self.hair.selected.contains(g)));
+        li.hair
+            .iter()
+            .find(|h| {
+                h.slot == "other hair"
+                    && !h.grooms.is_empty()
+                    && h.grooms.iter().all(|g| self.hair.selected.contains(g))
+                    && (!default_hair_on || !h.shown)
+            })
+            .map(|h| h.placeholder.clone())
+    }
+
+    /// Resolve the `--hair-colour` CLI argument when the user picked a named
+    /// hair-colour preset, palette swatch, or custom RGB colour in Model Viewer.
+    pub(crate) fn hair_colour_export_arg(&self) -> Option<String> {
+        if let Some(p) = self.hair.selected_colour_preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(p.to_string());
+        }
+        if let Some(piece) = self
+            .hair
+            .pieces
+            .iter()
+            .find(|p| p.slot == "hair" && p.link.is_none())
+            .or_else(|| self.hair.pieces.iter().find(|p| p.link.is_none()))
+        {
+            if !piece.stored {
+                let c = piece.colour.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                return Some(format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]));
+            }
+        }
+        if let Some(c) = self.auto.hair_colour {
+            let b = c.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            return Some(format!("#{:02X}{:02X}{:02X}", b[0], b[1], b[2]));
+        }
+        None
     }
 
     /// Build a lightweight animation-only (`--anim-only`) export command for one
@@ -6609,6 +6685,8 @@ impl ModelView {
         if matches_loaded {
             if let Some(vi) = self.drawable_variant_pick {
                 extra.extend(["--variant".into(), (vi + 1).to_string()]);
+            } else if let Some(shop_h) = self.active_shop_item {
+                extra.extend(["--shop-item".into(), format!("{shop_h:08x}")]);
             }
             if is_ped && self.body_shape_shown != NEUTRAL_BODY {
                 extra.extend(["--body-shape".into(), body_shape_spec(&self.body_shape_shown)]);
@@ -6637,6 +6715,9 @@ impl ModelView {
                 }
                 if self.hair.export_no_guides {
                     extra.push("--hair-no-guides".into());
+                }
+                if let Some(col) = self.hair_colour_export_arg() {
+                    extra.extend(["--hair-colour".into(), col]);
                 }
             }
         }
@@ -7120,14 +7201,19 @@ impl ModelView {
             ui.label(egui::RichText::new(n).weak().small());
         }
         if !look.hair.is_empty() {
+            let shops_cat = sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&self.work));
             ui.label("Hair");
             for h in &look.hair {
                 let mut on = !h.grooms.is_empty() && h.grooms.iter().all(|g| self.hair.selected.contains(g));
-                let name = h.placeholder.trim_end_matches("_full");
-                let mut text = if h.exact { format!("{}: {name}", h.slot) } else { format!("{}: {name} ({:.0} %)", h.slot, h.confidence * 100.0) };
-                if h.off_head > 0 {
-                    text += &format!(", {} piece(s) not on this head left out", h.off_head);
-                }
+                let display_name = shops_cat.and_then(|c| c.display_name_for_drawable(&h.placeholder));
+                let mut text = format_hair_pick_label(
+                    &h.slot,
+                    &h.placeholder,
+                    display_name,
+                    h.exact,
+                    h.confidence,
+                    h.off_head,
+                );
                 if h.colour.is_some() {
                     text += ", stored colour";
                 }
@@ -7140,9 +7226,9 @@ impl ModelView {
             }
         }
         let unplaced: Vec<String> = look.strands.iter().filter(|s| !look.hair.iter().any(|h| h.slot == s.0)).map(|s| s.1.clone()).collect();
-        let swatches = (!look.hair.is_empty()).then(|| look.hair_swatches.clone());
-        if let Some(sw) = swatches {
-            self.hair_pieces_ui(ui, &sw);
+        let hair_palette = (!look.hair.is_empty()).then(|| (look.hair_swatches.clone(), look.hair_colour_presets.clone()));
+        if let Some((sw, presets)) = hair_palette {
+            self.hair_pieces_ui(ui, &sw, &presets);
         }
         if !unplaced.is_empty() {
             ui.label(egui::RichText::new(format!("Strand hair with no grooms placed: {}", unplaced.join(", "))).weak().small());
@@ -7249,17 +7335,26 @@ impl ModelView {
                 );
             });
         if !standalone_fur.is_empty() {
+            let shops_cat = sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&self.work));
             egui::CollapsingHeader::new("Fur")
                 .id_salt("standalone_ped_fur")
                 .default_open(true)
                 .show(ui, |ui| {
                     for h in &standalone_fur {
                         let mut on = !h.grooms.is_empty() && h.grooms.iter().all(|g| self.hair.selected.contains(g));
-                        let name = h.placeholder.trim_end_matches("_full");
+                        let display_name = shops_cat.and_then(|c| c.display_name_for_drawable(&h.placeholder));
+                        let base_lbl = format_hair_pick_label(
+                            &h.slot,
+                            &h.placeholder,
+                            display_name,
+                            h.exact,
+                            h.confidence,
+                            0,
+                        );
                         let text = if h.exact {
-                            format!("{}: {name} ({} piece{})", h.slot, h.grooms.len(), if h.grooms.len() == 1 { "" } else { "s" })
+                            format!("{base_lbl} ({} piece{})", h.grooms.len(), if h.grooms.len() == 1 { "" } else { "s" })
                         } else {
-                            format!("{}: {name} ({:.0} %)", h.slot, h.confidence * 100.0)
+                            base_lbl
                         };
                         if ui
                             .checkbox(&mut on, text)
@@ -7287,18 +7382,24 @@ impl ModelView {
 
     /// A character's hair colours: one row per piece (hair, brows, lashes,
     /// beard ...), each with its own colour, its stored colours, or the same
-    /// colour as another piece; the palette swatches paint the chosen piece.
-    fn hair_pieces_ui(&mut self, ui: &mut egui::Ui, swatches: &[[u8; 3]]) {
+    /// colour as another piece; unified named presets & palette swatches paint
+    /// the chosen piece and forward `--hair-colour` on export.
+    fn hair_pieces_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        swatches: &[[u8; 3]],
+        presets: &[sixng_core::hairtone::HairColourPreset],
+    ) {
         let n = self.hair.pieces.len();
         if n == 0 {
             return;
         }
         let has_tones = !self.hair.tones.is_empty();
-        ui.label("Hair colours").on_hover_text("Each piece has its own colour, or the same colour as another piece. Click a piece's name to choose it for the palette swatches below.");
+        ui.label("Hair colours").on_hover_text("Each piece has its own colour, or the same colour as another piece. Click a piece's name to choose it for the named presets or palette swatches below.");
         egui::Grid::new("hair_pieces").num_columns(3).spacing([6.0, 2.0]).show(ui, |ui| {
             for i in 0..n {
                 let slot = self.hair.pieces[i].slot.clone();
-                if ui.selectable_label(self.hair.paint == i, &slot).on_hover_text("Paint this piece with the palette swatches").clicked() {
+                if ui.selectable_label(self.hair.paint == i, &slot).on_hover_text("Paint this piece with the presets / swatches").clicked() {
                     self.hair.paint = i;
                 }
                 let link = self.hair.pieces[i].link.clone();
@@ -7335,9 +7436,17 @@ impl ModelView {
                         // a colour picked here is drawn: it turns the stored colours off
                         if ui.color_edit_button_rgb(&mut p.colour).changed() {
                             p.stored = false;
+                            self.hair.colour = p.colour;
+                            self.hair.selected_colour_preset = None;
                         }
                         if has_tones {
-                            ui.checkbox(&mut p.stored, "stored").on_hover_text("On: each groom of this piece (and of the pieces linked to it) takes the colours of the hair preset its item names. Off: the colour picked here.");
+                            let prev_stored = p.stored;
+                            if ui.checkbox(&mut p.stored, "stored").on_hover_text("On: each groom of this piece (and of the pieces linked to it) takes the colours of the hair preset its item names. Off: the colour picked here.").changed()
+                                && p.stored
+                                && !prev_stored
+                            {
+                                self.hair.selected_colour_preset = None;
+                            }
                         }
                     } else {
                         let r = self.hair.resolve(i);
@@ -7354,18 +7463,40 @@ impl ModelView {
             }
         });
         ui.label(egui::RichText::new("(stored for items that name the hair palette; most leave it to the game, so pick one)").weak().small());
-        if !swatches.is_empty() {
-            let r = self.hair.resolve(self.hair.paint.min(n - 1));
+        let r = self.hair.resolve(self.hair.paint.min(n - 1));
+        if !presets.is_empty() {
+            ui.label(egui::RichText::new(format!("hair colour presets: paints {}", self.hair.pieces[r].slot)).weak().small());
+            if let Some(chosen) = hair_colour_presets_ui(
+                ui,
+                presets,
+                &mut self.hair.colour_preset_filter,
+                self.hair.selected_colour_preset.as_deref(),
+            ) {
+                let rgb = chosen.swatch_srgb.map(|x| x as f32 / 255.0);
+                let p = &mut self.hair.pieces[r];
+                p.colour = rgb;
+                p.stored = false;
+                self.hair.colour = rgb;
+                self.hair.selected_colour_preset = Some(hair_colour_preset_cli_arg(chosen));
+            }
+        } else if !swatches.is_empty() {
             ui.label(egui::RichText::new(format!("palette: paints {}", self.hair.pieces[r].slot)).weak().small());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                for c in swatches.iter().take(64) {
+                for (idx, c) in swatches.iter().take(64).enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
                     ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
-                    if resp.on_hover_text("A colour of the game's hair palette (ped_tint_hair)").clicked() {
+                    let tip = format!(
+                        "Hair palette swatch #{idx}\n#{:02X}{:02X}{:02X} (ped_tint_hair)",
+                        c[0], c[1], c[2]
+                    );
+                    if resp.on_hover_text(tip).clicked() {
+                        let rgb = c.map(|x| x as f32 / 255.0);
                         let p = &mut self.hair.pieces[r];
-                        p.colour = c.map(|x| x as f32 / 255.0);
+                        p.colour = rgb;
                         p.stored = false;
+                        self.hair.colour = rgb;
+                        self.hair.selected_colour_preset = Some(format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]));
                     }
                 }
             });
@@ -7794,6 +7925,7 @@ impl ModelView {
                         self.hair.pieces.clear();
                         self.hair.slot_of.clear();
                         self.hair.paint = 0;
+                        self.hair.selected_colour_preset = None;
                         for h in active_picks {
                             let slot = piece_slot(&h.slot).to_string();
                             if !self.hair.pieces.iter().any(|p| p.slot == slot) {
@@ -7843,6 +7975,7 @@ impl ModelView {
                     self.hair.look_key.clear();
                     self.hair.pieces.clear();
                     self.hair.slot_of.clear();
+                    self.hair.selected_colour_preset = None;
                     self.hair.hat = None;
                     self.hair.collide = None;
                     if self.hair.fur.is_none() {
@@ -11799,6 +11932,147 @@ fn split_shop_item(q: &str) -> (&str, Option<u32>) {
     (q, None)
 }
 
+/// Format a Hair/Fur checkbox label showing the localized Barbershop display
+/// name alongside the placeholder stem when known (non-blocking).
+pub(crate) fn format_hair_pick_label(
+    slot: &str,
+    placeholder: &str,
+    display_name: Option<&str>,
+    exact: bool,
+    confidence: f32,
+    off_head: usize,
+) -> String {
+    let short = placeholder.trim_end_matches("_full");
+    let display = display_name
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(short) && !d.eq_ignore_ascii_case(placeholder));
+    let named = match display {
+        Some(d) => format!("{d} ({short})"),
+        None => short.to_string(),
+    };
+    let mut text = if exact {
+        format!("{slot}: {named}")
+    } else {
+        format!("{slot}: {named} ({:.0} %)", confidence * 100.0)
+    };
+    if off_head > 0 {
+        text += &format!(", {off_head} piece(s) not on this head left out");
+    }
+    text
+}
+
+/// CLI `--hair-colour` argument string for a unified [`HairColourPreset`].
+pub(crate) fn hair_colour_preset_cli_arg(p: &sixng_core::hairtone::HairColourPreset) -> String {
+    if p.source == "ped_tint_hair" {
+        if let Some(idx) = p.palette_index {
+            return format!("palette:{idx}");
+        }
+    }
+    p.name.clone()
+}
+
+/// Tooltip text for a unified hair-colour preset swatch or dropdown entry:
+/// preset name, source, optional `ped_tint_hair` palette index, and sRGB hex.
+pub(crate) fn format_hair_colour_preset_tooltip(p: &sixng_core::hairtone::HairColourPreset) -> String {
+    let [r, g, b] = p.swatch_srgb;
+    let mut tip = format!("{} (#{r:02X}{g:02X}{b:02X})", p.name);
+    let src_label = match p.source.as_str() {
+        "barbershop" => "Barbershop dye",
+        "colour_set" => "Hair colour set",
+        "ped_tint_hair" => "ped_tint_hair palette",
+        other => other,
+    };
+    tip.push('\n');
+    tip.push_str(src_label);
+    if let Some(idx) = p.palette_index {
+        tip.push_str(&format!(" · palette #{idx}"));
+    }
+    tip
+}
+
+/// Searchable dropdown + swatch grid for unified named hair-colour presets
+/// (Barbershop dyes first, then human colour sets, then `ped_tint_hair` rows).
+/// Returns `Some(preset)` when the user selects a preset or clicks a swatch.
+pub(crate) fn hair_colour_presets_ui<'a>(
+    ui: &mut egui::Ui,
+    presets: &'a [sixng_core::hairtone::HairColourPreset],
+    filter: &mut String,
+    selected: Option<&str>,
+) -> Option<&'a sixng_core::hairtone::HairColourPreset> {
+    let mut picked: Option<&'a sixng_core::hairtone::HairColourPreset> = None;
+    let f_low = filter.trim().to_ascii_lowercase();
+    let human_or_all: Vec<&sixng_core::hairtone::HairColourPreset> = {
+        let h: Vec<_> = presets.iter().filter(|p| p.human).collect();
+        if h.is_empty() { presets.iter().collect() } else { h }
+    };
+    let filtered: Vec<&sixng_core::hairtone::HairColourPreset> = if f_low.is_empty() {
+        human_or_all
+    } else {
+        human_or_all
+            .into_iter()
+            .filter(|p| {
+                p.name.to_ascii_lowercase().contains(&f_low)
+                    || p.raw_name.to_ascii_lowercase().contains(&f_low)
+                    || p.source.to_ascii_lowercase().contains(&f_low)
+                    || p.palette_index.is_some_and(|i| i.to_string() == f_low)
+            })
+            .collect()
+    };
+    ui.horizontal(|ui| {
+        let sel_text = selected.unwrap_or("Pick hair colour preset…");
+        egui::ComboBox::from_id_salt("mv_hair_colour_preset_combo")
+            .selected_text(sel_text)
+            .width(185.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(filter)
+                        .hint_text("Filter dyes / colours…")
+                        .desired_width(170.0),
+                );
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for p in filtered.iter().take(120) {
+                        let [r, g, b] = p.swatch_srgb;
+                        let cli_val = hair_colour_preset_cli_arg(p);
+                        let is_sel = selected == Some(cli_val.as_str()) || selected == Some(p.name.as_str());
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+                            if ui
+                                .selectable_label(is_sel, &p.name)
+                                .on_hover_text(format_hair_colour_preset_tooltip(p))
+                                .clicked()
+                            {
+                                picked = Some(*p);
+                            }
+                        });
+                    }
+                });
+            });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        for p in filtered.iter().take(64) {
+            let [r, g, b] = p.swatch_srgb;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+            ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+            let cli_val = hair_colour_preset_cli_arg(p);
+            if selected == Some(cli_val.as_str()) || selected == Some(p.name.as_str()) {
+                ui.painter().rect_stroke(
+                    rect.expand(1.0),
+                    2.0,
+                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if resp.on_hover_text(format_hair_colour_preset_tooltip(p)).clicked() {
+                picked = Some(*p);
+            }
+        }
+    });
+    picked
+}
+
 /// Filter a wardrobe/catalog part's `skins` pairs identically across outfit
 /// assembly, standalone `Variation:` preview, and `#shop=<id>` catalog preview.
 ///
@@ -15335,7 +15609,10 @@ fn load_query_sel(
                         }
                     }
                 }
-                if let Some(p) = sixng_core::pedtint::palettes(&ws.game).ok().and_then(|ps| ps.get(&0x1e64_f584)) {
+                let hair_pal_for_presets = sixng_core::pedtint::palettes(&ws.game)
+                    .ok()
+                    .and_then(|ps| ps.get(&0x1e64_f584).cloned());
+                if let Some(p) = &hair_pal_for_presets {
                     for row in 0..p.h.min(256) {
                         let c = p.sample(row as u8, 128);
                         // rows repeat and the unused ones are black or white
@@ -15344,6 +15621,20 @@ fn load_query_sel(
                             info.hair_swatches.push(c);
                         }
                     }
+                }
+                {
+                    let strand_data = sixng_core::hairtables::load_or_build(&ws, &a)
+                        .ok()
+                        .map(|v| sixng_core::hairtone::StrandData::from_json(&v));
+                    let htab = sixng_core::hairtone::Table::load_or_build(&ws).ok();
+                    let shops_cat = sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)
+                        .or_else(|| sixng_core::shops::ShopCatalog::get_cached(&ws.game));
+                    info.hair_colour_presets = sixng_core::hairtone::build_colour_presets(
+                        strand_data.as_ref(),
+                        htab.as_ref(),
+                        shops_cat,
+                        hair_pal_for_presets.as_ref(),
+                    );
                 }
                 // strand hair: the grooms placed for each hair asset
                 match sixng_core::hairlink::get(&ws.work, &a, &ix.entries) {
@@ -22119,5 +22410,202 @@ mod vehicle_lamp_tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn hair_display_name_colour_presets_and_shop_item_export_forwarding() {
+        // 1. Barbershop display-name formatting alongside placeholders.
+        assert_eq!(
+            super::format_hair_pick_label("hair", "hair_sample_000_full", Some("Messy Waves"), true, 1.0, 0),
+            "hair: Messy Waves (hair_sample_000)"
+        );
+        assert_eq!(
+            super::format_hair_pick_label("hair", "hair_sample_000_full", None, true, 1.0, 0),
+            "hair: hair_sample_000"
+        );
+        assert_eq!(
+            super::format_hair_pick_label("hair", "hair_sample_000_full", Some("hair_sample_000"), false, 0.75, 2),
+            "hair: hair_sample_000 (75 %), 2 piece(s) not on this head left out"
+        );
+
+        // 2. Named hair-colour presets: CLI arg, tooltip, and headless UI render.
+        let presets = vec![
+            sixng_core::hairtone::HairColourPreset {
+                id: "barber_01".into(),
+                hash: 0x1111_2222,
+                name: "Chestnut Brown".into(),
+                raw_name: "chestnut_brown".into(),
+                source: "barbershop".into(),
+                palette_index: None,
+                swatch_srgb: [120, 72, 46],
+                root_linear: [0.18, 0.06, 0.03],
+                tip_linear: [0.24, 0.09, 0.04],
+                colour_set: Some("11112222".into()),
+                hair_preset: None,
+                human: true,
+            },
+            sixng_core::hairtone::HairColourPreset {
+                id: "pal_12".into(),
+                hash: 12,
+                name: "Hair Palette #12".into(),
+                raw_name: "palette:12".into(),
+                source: "ped_tint_hair".into(),
+                palette_index: Some(12),
+                swatch_srgb: [210, 175, 110],
+                root_linear: [0.64, 0.43, 0.16],
+                tip_linear: [0.64, 0.43, 0.16],
+                colour_set: None,
+                hair_preset: None,
+                human: true,
+            },
+        ];
+        assert_eq!(super::hair_colour_preset_cli_arg(&presets[0]), "Chestnut Brown");
+        assert_eq!(super::hair_colour_preset_cli_arg(&presets[1]), "palette:12");
+        let tip0 = super::format_hair_colour_preset_tooltip(&presets[0]);
+        assert!(tip0.contains("Chestnut Brown") && tip0.contains("#78482E") && tip0.contains("Barbershop dye"), "{tip0}");
+        let tip1 = super::format_hair_colour_preset_tooltip(&presets[1]);
+        assert!(tip1.contains("palette #12") && tip1.contains("#D2AF6E"), "{tip1}");
+
+        let ctx = eframe::egui::Context::default();
+        let mut filt = String::new();
+        for f in ["", "chestnut"] {
+            filt = f.to_string();
+            let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = super::hair_colour_presets_ui(ui, &presets, &mut filt, Some("Chestnut Brown"));
+                });
+            });
+            out.textures_delta.clear();
+        }
+
+        // 3. Outfit export forwards --hair-style (when alt style checked) and --hair-colour.
+        let mut mv = super::ModelView::new("", "/tmp/work_hair_shop_test");
+        let look = super::LookInfo {
+            model: "sample_char".into(),
+            labels: vec!["Default".into()],
+            current: 0,
+            hair: vec![
+                super::HairPick {
+                    slot: "hair".into(),
+                    placeholder: "hair_default_000_full".into(),
+                    confidence: 1.0,
+                    exact: true,
+                    grooms: vec![100],
+                    off_head: 0,
+                    shown: true,
+                    colour: None,
+                    tone: None,
+                    mat_map_preset: None,
+                    garment_fur: false,
+                },
+                super::HairPick {
+                    slot: "other hair".into(),
+                    placeholder: "hair_alt_002_full".into(),
+                    confidence: 1.0,
+                    exact: true,
+                    grooms: vec![200],
+                    off_head: 0,
+                    shown: false,
+                    colour: None,
+                    tone: None,
+                    mat_map_preset: None,
+                    garment_fur: false,
+                },
+            ],
+            hair_colour_presets: presets,
+            ..Default::default()
+        };
+        mv.hair.show = true;
+        mv.hair.selected = vec![200];
+        mv.hair.selected_colour_preset = Some("Chestnut Brown".into());
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::from("model.glb"),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                joints: Vec::new(),
+                images: Vec::new(),
+                bbox: [[0.0; 3], [1.0; 3]],
+                triangles: 0,
+                vertices: 0,
+                extras: serde_json::json!({}),
+            },
+            lods: vec![std::path::PathBuf::from("model.glb")],
+            lod: 0,
+            out_root: std::path::PathBuf::from("/tmp/work_hair_shop_test"),
+            source: "sample_char (outfit, 2 parts)".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf#outfit:sample_char".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: std::sync::Arc::new(std::collections::HashMap::new()),
+            look: Some(look),
+            standalone_hair: Vec::new(),
+            hair_bounds: None,
+        });
+        let (_, outfit_args) = mv.outfit_export("packs.rpf#outfit:sample_char", "/tmp/out", Some(0), false).expect("outfit_export args");
+        assert!(
+            outfit_args.windows(2).any(|w| w[0] == "--hair-style" && w[1] == "hair_alt_002_full"),
+            "expected --hair-style in {outfit_args:?}"
+        );
+        assert!(
+            outfit_args.windows(2).any(|w| w[0] == "--hair-colour" && w[1] == "Chestnut Brown"),
+            "expected --hair-colour in {outfit_args:?}"
+        );
+
+        // Clearing selected preset and using a manual RGB piece colour forwards #RRGGBB.
+        mv.hair.selected_colour_preset = None;
+        mv.hair.pieces = vec![super::HairPiece {
+            slot: "hair".into(),
+            link: None,
+            colour: [1.0, 0.0, 0.5],
+            stored: false,
+        }];
+        assert_eq!(mv.hair_colour_export_arg().as_deref(), Some("#FF0080"));
+        mv.hair.pieces[0].stored = true;
+        assert_eq!(mv.hair_colour_export_arg(), None);
+
+        // 4. Standalone #shop=<hex> export forwards --shop-item unless --variant overrides it.
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::from("model.glb"),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                joints: Vec::new(),
+                images: Vec::new(),
+                bbox: [[0.0; 3], [1.0; 3]],
+                triangles: 0,
+                vertices: 0,
+                extras: serde_json::json!({}),
+            },
+            lods: vec![std::path::PathBuf::from("model.glb")],
+            lod: 0,
+            out_root: std::path::PathBuf::from("/tmp/work_hair_shop_test"),
+            source: "packs.rpf@1234 sample_garment_000".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf@1234".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: std::sync::Arc::new(std::collections::HashMap::new()),
+            look: None,
+            standalone_hair: Vec::new(),
+            hair_bounds: None,
+        });
+        mv.active_shop_item = Some(0xdead_beef);
+        mv.drawable_variant_pick = None;
+        let (_, shop_args) = mv.current_export("/tmp/out", false).expect("shop current_export args");
+        assert!(
+            shop_args.windows(2).any(|w| w[0] == "--shop-item" && w[1] == "deadbeef"),
+            "expected --shop-item deadbeef in {shop_args:?}"
+        );
+        // Switching to explicit Variation: overrides --shop-item with --variant.
+        mv.drawable_variant_pick = Some(1);
+        let (_, var_args) = mv.current_export("/tmp/out", false).expect("variant current_export args");
+        assert!(var_args.windows(2).any(|w| w[0] == "--variant" && w[1] == "2"), "{var_args:?}");
+        assert!(!var_args.iter().any(|a| a == "--shop-item"), "{var_args:?}");
     }
 }

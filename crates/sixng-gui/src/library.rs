@@ -255,12 +255,22 @@ pub fn query_parts(q: &str) -> (&str, Option<&'static str>) {
         Some("finish")
     } else if rest.contains("#look=") {
         Some("look")
+    } else if rest.contains("#shop=") {
+        Some("shop")
     } else if rest.is_empty() {
         None
     } else {
         Some("custom")
     };
     (base, extra)
+}
+
+/// Extract a normalized 8-hex shop catalog item ID from a `#shop=<hex>` query
+/// suffix (accepting an optional `0x` prefix).
+pub(crate) fn extract_shop_query_hex(q: &str) -> Option<String> {
+    let (_, rest) = q.split_once("#shop=")?;
+    let tok = rest.split('#').next()?.trim();
+    sixng_core::shops::parse_hex_id(tok).map(|h| format!("{h:08x}"))
 }
 
 /// Title and subtitle of a recents or favourites entry: the item's
@@ -836,7 +846,7 @@ impl Library {
                     ui.heading("🛍 Shops & Catalog");
                     ui.add_space(4.0);
                     ui.label("Browse Clothing, Barbershop (hairstyles, beards, brows, makeup), and Tattoos with presets, prices, and store inventories.");
-                    ui.weak("Builds <work>/index/shops_v1.json once (takes a few seconds). Requires indexed packs.rpf and data.rpf.");
+                    ui.weak("Builds <work>/index/shops_v2.json once (takes a few seconds). Requires indexed packs.rpf and data.rpf.");
                     ui.add_space(10.0);
                     if ui
                         .add_enabled(!mv.game.trim().is_empty(), egui::Button::new("Build Shops & Catalog Index"))
@@ -882,7 +892,7 @@ impl Library {
             ui.separator();
             if ui
                 .small_button("🔄 Rebuild")
-                .on_hover_text("Rebuild shops_v1.json from the game files")
+                .on_hover_text("Rebuild shops_v2.json from the game files")
                 .clicked()
             {
                 rebuild_clicked = true;
@@ -1044,8 +1054,8 @@ impl Library {
 
             ui.add(
                 egui::TextEdit::singleline(&mut self.shops.search)
-                    .hint_text("Filter name, drawable, category, hash…")
-                    .desired_width(210.0),
+                    .hint_text("Filter name, drawable, category, 0xID, label hash…")
+                    .desired_width(220.0),
             );
             if !self.shops.search.is_empty() && ui.small_button("✖").on_hover_text("Clear search").clicked() {
                 self.shops.search.clear();
@@ -1163,8 +1173,9 @@ impl Library {
                                                         .styling
                                                         .as_ref()
                                                         .is_some_and(|s| s.has_visual_override());
+                                                    let shop_q = format!("{eid}#shop={}", it.id);
                                                     let open_q = if has_style {
-                                                        format!("{eid}#shop={}", it.id)
+                                                        shop_q.clone()
                                                     } else {
                                                         eid.clone()
                                                     };
@@ -1177,10 +1188,10 @@ impl Library {
                                                     }
                                                     if ui
                                                         .small_button("Details")
-                                                        .on_hover_text("Open Library item details & export")
+                                                        .on_hover_text("Open Library item details & export with this shop item's styling")
                                                         .clicked()
                                                     {
-                                                        open_item_detail = Some(eid.clone());
+                                                        open_item_detail = Some(shop_q);
                                                     }
                                                 }
                                             }
@@ -1383,8 +1394,9 @@ impl Library {
         act: &mut Option<Action>,
     ) {
         let ctx = ui.ctx().clone();
-        // `id` may be a query with a choice on top (`…#finish=…`): the item, its parts and its thumbnail go by the entry id
+        // `id` may be a query with a choice on top (`…#finish=…`, `…#shop=…`): the item, its parts and its thumbnail go by the entry id
         let query = id;
+        let shop_hex = extract_shop_query_hex(query);
         let id = query_parts(query).0;
         let it = items.iter().find(|it| it.id == id);
         let name = it.map(|i| i.name.clone()).unwrap_or_else(|| id.to_string());
@@ -1427,6 +1439,27 @@ impl Library {
                     ui.label("Entry");
                     ui.label(egui::RichText::new(id).monospace());
                     ui.end_row();
+                    if let Some(sh) = &shop_hex {
+                        let shop_info = self
+                            .shops
+                            .catalog
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok())
+                            .and_then(|c| c.get_by_str(sh))
+                            .or_else(|| {
+                                sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&mv.work))
+                                    .and_then(|c| c.get_by_str(sh))
+                            })
+                            .map(|it| match it.price {
+                                Some(p) => format!("{} (${p}) · 0x{sh}", it.label),
+                                None => format!("{} · 0x{sh}", it.label),
+                            })
+                            .unwrap_or_else(|| format!("0x{sh}"));
+                        ui.label("Shop item");
+                        ui.label(shop_info)
+                            .on_hover_text("Exporting from this page forwards --shop-item with this catalog item's styling.");
+                        ui.end_row();
+                    }
                     if let Some(it) = it {
                         ui.label("Category");
                         ui.label(cat_label(it.cat));
@@ -1577,6 +1610,11 @@ impl Library {
                         let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--force".into(), "--tex".into(), tex_arg.into()];
                         args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
                         args.extend(mv.extract_extra_args(id, &name));
+                        if let Some(sh) = &shop_hex {
+                            if !args.iter().any(|a| a == "--shop-item" || a == "--variant") {
+                                args.extend(["--shop-item".into(), sh.clone()]);
+                            }
+                        }
                         if self.export_obj {
                             args.push("--obj".into());
                         }
@@ -2021,5 +2059,66 @@ mod query_tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn shop_query_hex_0x_search_and_detail_view_render_headlessly() {
+        assert_eq!(query_parts("packs.rpf@1234#shop=0xdeadbeef"), ("packs.rpf@1234", Some("shop")));
+        assert_eq!(extract_shop_query_hex("packs.rpf@1234#shop=0xDEADbeef").as_deref(), Some("deadbeef"));
+        assert_eq!(extract_shop_query_hex("packs.rpf@1234#shop=0011aabb").as_deref(), Some("0011aabb"));
+        assert_eq!(extract_shop_query_hex("packs.rpf@1234#variant=2"), None);
+
+        use sixng_core::shops::{CatalogKind, ShopCatalog, ShopQuery};
+        let cat: ShopCatalog = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "has_stores": true,
+            "shop_types": [],
+            "stores": [],
+            "items": [{
+                "id": "deadbeef",
+                "id_hash": 0xdead_beefu32,
+                "kind": "clothing",
+                "label": "Sample Varsity Jacket",
+                "label_hash": "12345678",
+                "slot": "Tops",
+                "category": "jackets",
+                "fit": "male",
+                "drawable": "sample_mr1_000_jacket_full",
+                "styling": { "decorations": ["aabbccdd"] },
+                "price": 150
+            }]
+        }))
+        .expect("deserialize v2 ShopCatalog");
+
+        // 0x-prefixed hex ID and label hash both match through ShopCatalog::filter.
+        let hit_0x = cat.filter(&ShopQuery {
+            kind: Some(CatalogKind::Clothing),
+            search: Some("0xDEADBEEF"),
+            ..Default::default()
+        });
+        assert_eq!(hit_0x.len(), 1);
+        assert_eq!(hit_0x[0].label, "Sample Varsity Jacket");
+
+        let mut lib = Library::new("", "/tmp/work_shop_detail_test", 64);
+        lib.shops.checked_disk = true;
+        lib.shops.catalog = Some(Ok(Arc::new(cat)));
+        let mut mv = ModelView::new("", "/tmp/work_shop_detail_test");
+        let items = Arc::new(vec![Item {
+            id: "packs.rpf@1234".into(),
+            name: "sample_mr1_000_jacket_full".into(),
+            lname: "sample_mr1_000_jacket_full".into(),
+            rtype: "dr",
+            cat: Cat::People,
+            bytes: 1024,
+            variant: false,
+        }]);
+        let ctx = egui::Context::default();
+        let mut act = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                lib.item(ui, &items, "packs.rpf@1234#shop=deadbeef", &mut mv, "/tmp/out", &mut act);
+            });
+        });
+        out.textures_delta.clear();
     }
 }
