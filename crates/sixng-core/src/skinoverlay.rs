@@ -60,7 +60,7 @@ const VERSION: u32 = 2;
 /// Bake algorithm version mixed into [`fingerprint`] so changes to compositing
 /// math refresh baked `*_skinov_<fp>.png` caches without rebuilding
 /// `<work>/index/skin_overlays.json` when the JSON schema is unchanged.
-const BAKE_VERSION: u32 = 6;
+const BAKE_VERSION: u32 = 7;
 
 fn one_f32() -> f32 {
     1.0
@@ -121,6 +121,11 @@ pub struct OverlayLayer {
     /// Optional threshold cut (`aa690696.useThreshold`).
     #[serde(default)]
     pub use_threshold: bool,
+    /// Mask-only normal weighting flag (`18a74dd2.cef61f40` -> shader `flags & 1`).
+    /// When `false` (default), tiled normal layers weight perturbations by the
+    /// full tile-shaped layer weight `wt`; when `true`, they weight by `opacity * m`.
+    #[serde(default)]
+    pub normal_mask_only: bool,
 }
 
 /// One skin-overlay preset (`8a641355`): target body zone and enabled layers.
@@ -311,6 +316,7 @@ impl Table {
                 };
                 let tint_amount = f32_field(mat, "tintAmount", 0x5c36_d2fa, 0.5);
                 let use_threshold = bool_field(la, "useThreshold", 0x76b1_a19d, false);
+                let normal_mask_only = bool_field(mat, "cef61f40", 0xcef6_1f40, false);
 
                 let override_inks = bool_field(lref, "f468dd2b", 0xf468_dd2b, false);
                 let (inks, dark_range, bright_range) = if override_inks {
@@ -344,6 +350,7 @@ impl Table {
                     dark_range,
                     bright_range,
                     use_threshold,
+                    normal_mask_only,
                 });
             }
             if !out_layers.is_empty() {
@@ -730,7 +737,7 @@ pub fn fingerprint(layers: &[OverlayLayer], base_chromo: [f32; 3]) -> u64 {
         mix(&c.to_bits().to_le_bytes());
     }
     for l in layers {
-        mix(&[l.mode, l.slot, l.use_gradient as u8, l.use_threshold as u8]);
+        mix(&[l.mode, l.slot, l.use_gradient as u8, l.use_threshold as u8, l.normal_mask_only as u8]);
         mix(&l.mask.to_le_bytes());
         mix(&l.tile.to_le_bytes());
         mix(&l.normal.to_le_bytes());
@@ -1220,11 +1227,32 @@ pub fn bake_rgba_ex_with(
                                 continue;
                             }
                             let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
-                            let w_nrm = (l.opacity * m).clamp(0.0, 1.0);
+                            let tfoot = foot * l.scale[0].abs().max(l.scale[1].abs());
+                            let w_nrm = if l.normal_mask_only || l.mode == 1 || l.tile == 0 {
+                                (l.opacity * m).clamp(0.0, 1.0)
+                            } else {
+                                let ts = match tex_cache.get(&l.tile).and_then(|o| o.as_ref()) {
+                                    Some(t) => t.sample(tuv[0], tuv[1], true, tfoot),
+                                    None => continue,
+                                };
+                                let t_shaped = match l.mode {
+                                    5 => {
+                                        let t_val = (ts[0] * l.tile_scale).clamp(0.0, 1.0);
+                                        shape_tile_weight(l, m, t_val, true)
+                                    }
+                                    6 => {
+                                        let t_val = (ts[3] * l.tile_scale).clamp(0.0, 1.0);
+                                        shape_tile_weight(l, m, t_val, false)
+                                    }
+                                    2 | 8 => (ts[0] * l.tile_scale).clamp(0.0, 1.0),
+                                    _ => 1.0,
+                                };
+                                (l.opacity * m * t_shaped).clamp(0.0, 1.0)
+                            };
                             if w_nrm <= 1e-4 {
                                 continue;
                             }
-                            let ns = ntex.sample(tuv[0], tuv[1], true, foot * l.scale[0].abs().max(l.scale[1].abs()));
+                            let ns = ntex.sample(tuv[0], tuv[1], true, tfoot);
                             let mut lx = (ns[0] * 2.0 - 1.0) * l.normal_strength * w_nrm;
                             let mut ly = (ns[1] * 2.0 - 1.0) * l.normal_strength * w_nrm;
                             if l.scale[0] < 0.0 {
@@ -1233,9 +1261,11 @@ pub fn bake_rgba_ex_with(
                             if l.scale[1] < 0.0 {
                                 ly = -ly;
                             }
+                            // `tile_uv` rotates UVs by `+rot`, so pulling the texture-space
+                            // normal back into mesh tangent space uses the inverse `-rot`.
                             let (sr, cr) = l.rotation_deg.to_radians().sin_cos();
-                            dx += cr * lx - sr * ly;
-                            dy += sr * lx + cr * ly;
+                            dx += cr * lx + sr * ly;
+                            dy += -sr * lx + cr * ly;
                         }
                         if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
                             let o = (ny * nt.w + nx) * 4;
@@ -1543,6 +1573,7 @@ mod tests {
             dark_range: 0.1,
             bright_range: 0.55,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv2, &idx, &[layer], [0.15, 0.5, 0.1], Some(&lut), |hash| match hash {
             1 => Some(Tex { w, h, px: mask_px.clone() }),
@@ -1596,6 +1627,7 @@ mod tests {
             dark_range: 0.1,
             bright_range: 0.5,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, |hash| match hash {
             1 => Some(Tex { w, h, px: mask_px.clone() }),
@@ -1649,6 +1681,7 @@ mod tests {
             dark_range: 0.1,
             bright_range: 0.55,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, |hash| match hash {
             1 => Some(Tex { w, h, px: tile_px.clone() }),
@@ -1707,6 +1740,7 @@ mod tests {
             dark_range: 0.0,
             bright_range: 0.0,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[mole], [0.15, 0.5, 0.1], Some(&lut), |hash| match hash {
             1 => Some(Tex { w, h, px: mask_px.clone() }),
@@ -1758,6 +1792,7 @@ mod tests {
             dark_range: 0.0,
             bright_range: 0.0,
             use_threshold: true,
+            normal_mask_only: false,
         };
         let n2 = bake_rgba_with(&mut px2, None, w, h, true, &uv0, &uv0, &idx, &[freckles], [0.15, 0.5, 0.1], Some(&lut), |hash| match hash {
             1 => Some(Tex { w, h, px: mask_px.clone() }),
@@ -1799,6 +1834,7 @@ mod tests {
             dark_range: 0.0,
             bright_range: 0.0,
             use_threshold: false,
+            normal_mask_only: false,
         };
         export_overlay_raw_textures_with(&sink, "hand_test", 1, &[layer], |_| {
             Some((vec![128, 128, 255, 255].repeat(4), 2, 2))
@@ -1849,6 +1885,7 @@ mod tests {
             dark_range: 0.0,
             bright_range: 0.0,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let load = |hash: u64| match hash {
             1 => Some(Tex { w, h, px: mask_px.clone() }),
@@ -1915,6 +1952,7 @@ mod tests {
             dark_range: 0.1,
             bright_range: 0.55,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let load = |hash: u64| match hash {
             1 => Some(Tex { w: 4, h: 4, px: mask_px.clone() }),
@@ -1962,6 +2000,7 @@ mod tests {
             dark_range: 0.1,
             bright_range: 0.55,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let mut px = vec![200, 170, 150, 255].repeat(w * h);
         assert_eq!(bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, |_| None), 1);
@@ -2020,6 +2059,7 @@ mod tests {
             dark_range: 0.1,
             bright_range: 0.55,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let mut px = vec![200, 170, 150, 255].repeat(w * h);
         let load = |hash: u64| (hash == 1).then(|| Tex { w: 8, h: 8, px: mask_px.clone() });
@@ -2065,6 +2105,7 @@ mod tests {
             dark_range: 0.1,
             bright_range: 0.55,
             use_threshold: false,
+            normal_mask_only: false,
         };
         let mut diff = [200u8, 170, 150, 255].repeat(w * h);
         let mut nrm = [128u8, 128, 255, 255].repeat(w * h);
@@ -2092,5 +2133,203 @@ mod tests {
         // Normal map received +X tilt on the UV0 left half (x=4, y=8).
         let n_left = (8 * w + 4) * 4;
         assert!(nrm[n_left] >= 170, "UV0 left half should receive overlay +X normal, got {:?}", &nrm[n_left..n_left + 4]);
+    }
+
+    #[test]
+    fn bake_normal_uses_tile_weight_preventing_bc1_border_seams_and_neutral_bias() {
+        // Reproduces a sparse rotated Mode 5 mole overlay whose BC1 normal map has
+        // quantized neutral (126, 126) in the interior, a 1-px (123, 125) border
+        // along all 4 tile edges, and a raised bump only at the center spot where
+        // the paired tile mask is non-zero.
+        let (w, h) = (32, 32);
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mask_px = vec![255u8; 8 * 8 * 4];
+        let (tw, th) = (16, 16);
+        let mut tile_px = vec![0u8; tw * th * 4];
+        let mut nrm_px = vec![0u8; tw * th * 4];
+        for y in 0..th {
+            for x in 0..tw {
+                let o = (y * tw + x) * 4;
+                let border = x == 0 || y == 0 || x == tw - 1 || y == th - 1;
+                let in_spot = (x >= 6 && x <= 9) && (y >= 6 && y <= 9);
+                let tv = if in_spot { 255u8 } else { 0u8 };
+                tile_px[o..o + 4].copy_from_slice(&[tv, tv, tv, 255]);
+                let (nr, ng) = if in_spot {
+                    (192u8, 128u8)
+                } else if border {
+                    (123u8, 125u8)
+                } else {
+                    (126u8, 126u8)
+                };
+                nrm_px[o..o + 4].copy_from_slice(&[nr, ng, 255, 255]);
+            }
+        }
+        let mk_layer = |normal_mask_only: bool| OverlayLayer {
+            mode: 5,
+            slot: 15,
+            opacity: 0.7,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 3,
+            scale: [2.0, 2.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 45.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 4.0,
+            use_gradient: false,
+            tint: 0,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.0,
+            bright_range: 0.0,
+            use_threshold: false,
+            normal_mask_only,
+        };
+        let load = |hash: u64| match hash {
+            1 => Some(Tex { w: 8, h: 8, px: mask_px.clone() }),
+            2 => Some(Tex { w: tw, h: th, px: tile_px.clone() }),
+            3 => Some(Tex { w: tw, h: th, px: nrm_px.clone() }),
+            _ => None,
+        };
+
+        // Default (`normal_mask_only = false`): blank tile regions (including 1-px
+        // BC1 borders) stay untouched at neutral (128, 128, 255), while real spots
+        // still receive strong normal perturbation.
+        let mut diff = [180u8, 150, 130, 255].repeat(w * h);
+        let mut nrm = [128u8, 128, 255, 255].repeat(w * h);
+        bake_rgba_with(&mut diff, Some(NormalTarget { px: &mut nrm, w, h }), w, h, true, &uv0, &uv0, &idx, &[mk_layer(false)], DEFAULT_CHROMOPHORE, None, load);
+        let mut untouched = 0usize;
+        let mut bumped = 0usize;
+        for p in nrm.chunks_exact(4) {
+            if p[0] == 128 && p[1] == 128 && p[2] == 255 {
+                untouched += 1;
+            } else if p[0].abs_diff(128) >= 20 || p[1].abs_diff(128) >= 20 {
+                bumped += 1;
+            }
+        }
+        assert!(untouched > (w * h) / 2, "blank areas & tile borders must stay untouched, untouched={untouched}/{}", w * h);
+        assert!(bumped > 0, "actual tile spot must still perturb normals");
+
+        // Explicit `normal_mask_only = true` applies the normal map across the whole mask.
+        let mut diff_mo = [180u8, 150, 130, 255].repeat(w * h);
+        let mut nrm_mo = [128u8, 128, 255, 255].repeat(w * h);
+        bake_rgba_with(&mut diff_mo, Some(NormalTarget { px: &mut nrm_mo, w, h }), w, h, true, &uv0, &uv0, &idx, &[mk_layer(true)], DEFAULT_CHROMOPHORE, None, load);
+        let touched_mo = nrm_mo.chunks_exact(4).filter(|p| p[0] != 128 || p[1] != 128).count();
+        assert_eq!(touched_mo, w * h, "mask-only flag should apply across all masked pixels");
+    }
+
+    #[test]
+    fn bake_normal_mode6_weights_by_tile_alpha() {
+        let (w, h) = (8, 8);
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mask_px = vec![255u8; w * h * 4];
+        // Mode 6 uses tile.A: left half A=0 (must stay neutral), right half A=255 (must tilt +X).
+        let mut tile_px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let a = if x < 4 { 0u8 } else { 255u8 };
+                tile_px[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[255, 255, 255, a]);
+            }
+        }
+        let nrm_px = [192u8, 128, 255, 255].repeat(w * h);
+        let layer = OverlayLayer {
+            mode: 6,
+            slot: 19,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 3,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 1.0,
+            use_gradient: false,
+            tint: 0,
+            tint_amount: 1.0,
+            inks: [0; 3],
+            dark_range: 0.1,
+            bright_range: 0.55,
+            use_threshold: false,
+            normal_mask_only: false,
+        };
+        let mut diff = [180u8, 150, 130, 255].repeat(w * h);
+        let mut nrm = [128u8, 128, 255, 255].repeat(w * h);
+        let load = |hash: u64| match hash {
+            1 => Some(Tex { w, h, px: mask_px.clone() }),
+            2 => Some(Tex { w, h, px: tile_px.clone() }),
+            3 => Some(Tex { w, h, px: nrm_px.clone() }),
+            _ => None,
+        };
+        bake_rgba_with(&mut diff, Some(NormalTarget { px: &mut nrm, w, h }), w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, load);
+        assert_eq!(&nrm[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3], &[128, 128, 255], "Mode 6 tile.A==0 must not perturb normal");
+        assert!(nrm[(4 * w + 6) * 4] >= 170, "Mode 6 tile.A==255 must tilt +X, got {:?}", &nrm[(4 * w + 6) * 4..(4 * w + 6) * 4 + 3]);
+    }
+
+    #[test]
+    fn bake_normal_uses_inverse_tangent_rotation_for_rotated_tiles() {
+        // A pure +X texture-space normal (lx > 0, ly = 0) sampled with `tile_uv` rotated by +rot
+        // pulls back into mesh tangent space via R(-rot): dx = cos(rot)*lx, dy = -sin(rot)*lx.
+        // At +90 deg: (dx, dy) = (0, -lx) -> R ≈ 128, G < 100.
+        // At +45 deg: (dx, dy) = (+0.707*lx, -0.707*lx) -> R > 150, G < 105.
+        let (w, h) = (8, 8);
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let nrm_px = [200u8, 128, 255, 255].repeat(4 * 4);
+        let run = |rot: f32| -> [u8; 3] {
+            let layer = OverlayLayer {
+                mode: 5,
+                slot: 15,
+                opacity: 1.0,
+                layer_opacity: 1.0,
+                mask: 0,
+                tile: 0,
+                normal: 1,
+                scale: [1.0, 1.0],
+                offset: [0.0, 0.0],
+                rotation_deg: rot,
+                mask_scale: 1.0,
+                tile_scale: 1.0,
+                pow_exp: 1.0,
+                w_bias: 0.0,
+                w_scale: 1.0,
+                delta_chromo: [0.0; 3],
+                normal_strength: 1.0,
+                use_gradient: false,
+                tint: 0,
+                tint_amount: 0.5,
+                inks: [0; 3],
+                dark_range: 0.0,
+                bright_range: 0.0,
+                use_threshold: false,
+                normal_mask_only: false,
+            };
+            let mut diff = [180u8, 150, 130, 255].repeat(w * h);
+            let mut nrm = [128u8, 128, 255, 255].repeat(w * h);
+            bake_rgba_with(&mut diff, Some(NormalTarget { px: &mut nrm, w, h }), w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, |hash| {
+                (hash == 1).then(|| Tex { w: 4, h: 4, px: nrm_px.clone() })
+            });
+            let o = (4 * w + 4) * 4;
+            [nrm[o], nrm[o + 1], nrm[o + 2]]
+        };
+
+        let n90 = run(90.0);
+        assert!(n90[0].abs_diff(128) <= 2 && n90[1] < 100, "+90 deg tile rotation must map +X normal to -Y, got {n90:?}");
+        let n45 = run(45.0);
+        assert!(n45[0] > 150 && n45[1] < 105, "+45 deg tile rotation must map +X normal to (+X, -Y), got {n45:?}");
     }
 }
