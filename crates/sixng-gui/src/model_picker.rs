@@ -310,12 +310,14 @@ impl ModelPicker {
                 let mut errs = Vec::new();
                 let mut outfits: std::collections::BTreeMap<String, u64> =
                     std::collections::BTreeMap::new();
+                let mut ped_lod0_winners: HashMap<String, String> = HashMap::new();
                 for a in ARCHIVES {
                     log(&format!("loading index {a}"));
                     match crate::model_view::index_for(&ws, a, &idx) {
-                        Ok((_, ix)) => {
+                        Ok((archive_info, ix)) => {
                             log(&format!("index {a}: {} entries", ix.entries.len()));
-                            for e in ix.entries.iter() {
+                            let mut ped_dup_entries: HashMap<String, Vec<usize>> = HashMap::new();
+                            for (ei, e) in ix.entries.iter().enumerate() {
                                 let rtype: &'static str = match e.rtype.as_deref() {
                                     Some("dr" | "dd") => "dr",
                                     Some("ft") => "ft",
@@ -351,6 +353,14 @@ impl ModelPicker {
                                         }
                                         _ => source_name.is_some() && is_variant(&lname),
                                     };
+                                    if *a == "packs"
+                                        && cat == Cat::People
+                                        && !variant
+                                        && e.members.is_empty()
+                                        && e.rtype.as_deref() == Some("dr")
+                                    {
+                                        ped_dup_entries.entry(lname.clone()).or_default().push(ei);
+                                    }
                                     if let Some(p) = crate::assemble::outfit_prefix(&lname) {
                                         *outfits.entry(p).or_insert(0) += e.usize;
                                     }
@@ -364,6 +374,15 @@ impl ModelPicker {
                                         bytes: e.usize,
                                     });
                                 }
+                            }
+                            if *a == "packs" {
+                                ped_lod0_winners = load_or_build_ped_lod0_winners(
+                                    &ws,
+                                    &archive_info,
+                                    &ix,
+                                    &ped_dup_entries,
+                                    &log,
+                                );
                             }
                             let arch = a.to_string();
                             for (p, bytes) in std::mem::take(&mut outfits) {
@@ -421,35 +440,12 @@ impl ModelPicker {
                     Err(e) => log(&format!("ped model list: {e}")),
                 }
                 v.sort_by(|a, b| a.lname.cmp(&b.lname));
-                // generic ped pieces come as several entries with one name (their LOD
-                // copies): keep the largest listed, the others count as LOD copies
-                let mut best: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::new();
-                for (i, it) in v.iter().enumerate() {
-                    if it.cat == Cat::People && !it.variant && it.rtype != "outfit" {
-                        best.entry(it.lname.as_str())
-                            .and_modify(|b| {
-                                if v[*b].bytes < it.bytes {
-                                    *b = i
-                                }
-                            })
-                            .or_insert(i);
-                    }
-                }
-                let copies: Vec<usize> = v
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, it)| {
-                        it.cat == Cat::People
-                            && !it.variant
-                            && it.rtype != "outfit"
-                            && best.get(it.lname.as_str()) != Some(i)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                for i in copies {
-                    v[i].variant = true;
-                }
+                // Generic ped pieces come as several archive entries with one name
+                // (their LOD copies). Multi-LOD packed copies (LOD1+LOD2) can have a
+                // larger raw `usize` than the true single-LOD high copy (LOD0), so
+                // prefer the per-LOD geometry winner from `dedupe_lod0` when present
+                // and fall back to largest `bytes` otherwise.
+                mark_duplicate_people_variants(&mut v, &ped_lod0_winners);
                 refine_vehicles(&mut v);
                 if v.is_empty() {
                     Err(if errs.is_empty() {
@@ -998,6 +994,137 @@ pub fn tidy_name(n: &str) -> String {
     n.replace('_', " ")
 }
 
+const PED_LOD0_CACHE_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PedLod0Cache {
+    version: u32,
+    archive: String,
+    entries: usize,
+    winners: HashMap<String, String>,
+}
+
+/// Rank duplicate-name generic ped drawables in `archive` by true highest-detail
+/// LOD0 geometry (`sixng_core::outfit::dedupe_lod0`) and cache the winning entry
+/// IDs under `<work>/index/ped_lod0_v1.json` so subsequent launches load in <5 ms.
+fn load_or_build_ped_lod0_winners(
+    ws: &Workspace,
+    archive: &sixng_core::game::ArchiveInfo,
+    ix: &ArchiveIndex,
+    dup_entries: &HashMap<String, Vec<usize>>,
+    log: &dyn Fn(&str),
+) -> HashMap<String, String> {
+    let cache_path = ws.index_dir().join("ped_lod0_v1.json");
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        if let Ok(cached) = serde_json::from_slice::<PedLod0Cache>(&bytes) {
+            if cached.version == PED_LOD0_CACHE_VERSION
+                && cached.archive == archive.id
+                && cached.entries == ix.entries.len()
+            {
+                log(&format!("ped LOD0 cache hit: {} ranked names", cached.winners.len()));
+                return cached.winners;
+            }
+        }
+    }
+    if !archive.path.is_file() {
+        return HashMap::new();
+    }
+    let groups: Vec<(&String, Vec<&sixng_core::scan::Entry>)> = dup_entries
+        .iter()
+        .filter(|(_, idxs)| idxs.len() > 1)
+        .filter_map(|(lname, idxs)| {
+            let mut copies: Vec<&sixng_core::scan::Entry> = idxs
+                .iter()
+                .filter_map(|&ei| ix.entries.get(ei))
+                .collect();
+            if copies.len() < 2 {
+                return None;
+            }
+            copies.sort_by_key(|e| (std::cmp::Reverse(e.usize), e.off));
+            let max_u = copies[0].usize;
+            // Always keep at least the top 2 copies plus any copy >= 25% of largest,
+            // skipping tiny LOD3 entries to keep the one-time scan fast.
+            let mut trimmed: Vec<&sixng_core::scan::Entry> = copies
+                .iter()
+                .enumerate()
+                .filter(|&(rank, e)| rank < 2 || e.usize.saturating_mul(4) >= max_u)
+                .map(|(_, &e)| e)
+                .collect();
+            if trimmed.len() < 2 {
+                trimmed = copies;
+            }
+            Some((lname, trimmed))
+        })
+        .collect();
+    if groups.is_empty() {
+        return HashMap::new();
+    }
+    use rayon::prelude::*;
+    log(&format!("ranking {} duplicate ped drawable groups by LOD0 detail", groups.len()));
+    let winners: HashMap<String, String> = groups
+        .par_iter()
+        .filter_map(|(lname, copies)| {
+            let ranked = sixng_core::outfit::dedupe_lod0(
+                archive,
+                copies.iter().map(|&e| ((*lname).clone(), e)),
+            );
+            ranked.get(*lname).map(|best| ((*lname).clone(), best.id.clone()))
+        })
+        .collect();
+    let payload = PedLod0Cache {
+        version: PED_LOD0_CACHE_VERSION,
+        archive: archive.id.clone(),
+        entries: ix.entries.len(),
+        winners: winners.clone(),
+    };
+    if let Ok(json) = serde_json::to_vec(&payload) {
+        let _ = std::fs::create_dir_all(ws.index_dir());
+        let _ = sixng_core::atomic::write(&cache_path, json);
+    }
+    log(&format!("ped LOD0 cache built: {} ranked names", winners.len()));
+    winners
+}
+
+/// Deduplicate duplicate-name `Cat::People` non-outfit items by marking every
+/// copy other than the winning LOD0 entry as `variant = true`.
+///
+/// When `preferred_ids` names an entry ID for `it.lname` (from `dedupe_lod0`),
+/// that entry wins even if a packed multi-LOD copy has larger raw `bytes`;
+/// otherwise falls back to the largest `bytes` copy.
+pub(crate) fn mark_duplicate_people_variants(
+    v: &mut [Item],
+    preferred_ids: &HashMap<String, String>,
+) {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, it) in v.iter().enumerate() {
+        if it.cat == Cat::People && !it.variant && it.rtype != "outfit" {
+            groups.entry(it.lname.clone()).or_default().push(i);
+        }
+    }
+    for (lname, idxs) in groups {
+        if idxs.len() < 2 {
+            continue;
+        }
+        let winner = preferred_ids
+            .get(&lname)
+            .and_then(|want_id| idxs.iter().copied().find(|&i| v[i].id == *want_id))
+            .unwrap_or_else(|| {
+                let mut best = idxs[0];
+                for &i in &idxs[1..] {
+                    if v[best].bytes < v[i].bytes {
+                        best = i;
+                    }
+                }
+                best
+            });
+        for i in idxs {
+            if i != winner {
+                v[i].variant = true;
+            }
+        }
+    }
+}
+
 /// Split fragment "vehicles" into vehicles and their parts. A vehicle is a
 /// fragment with a `<name>_hi` sibling whose name is one word or one word
 /// plus a short suffix (`sandking_4dr`); everything else in that group is a
@@ -1092,5 +1219,70 @@ mod name_tests {
         p.filtered.clear();
         assert!(!p.has_filtered());
         assert_eq!(p.random_with_seed(42), None);
+    }
+
+    #[test]
+    fn mark_duplicate_people_variants_prefers_lod0_winner_over_larger_packed_copy() {
+        let mut items = vec![
+            // Packed multi-LOD copy (LOD1+LOD2): larger raw byte count than true LOD0.
+            Item {
+                id: "packs.rpf@1000".into(),
+                name: "jacket_sample_000_full".into(),
+                lname: "jacket_sample_000_full".into(),
+                rtype: "dr",
+                cat: Cat::People,
+                bytes: 1_880_000,
+                variant: false,
+            },
+            // True single-LOD high copy (LOD0): slightly smaller on disk, highest LOD0 detail.
+            Item {
+                id: "packs.rpf@2000".into(),
+                name: "jacket_sample_000_full".into(),
+                lname: "jacket_sample_000_full".into(),
+                rtype: "dr",
+                cat: Cat::People,
+                bytes: 1_710_000,
+                variant: false,
+            },
+            // Low LOD3 copy.
+            Item {
+                id: "packs.rpf@3000".into(),
+                name: "jacket_sample_000_full".into(),
+                lname: "jacket_sample_000_full".into(),
+                rtype: "dr",
+                cat: Cat::People,
+                bytes: 420_000,
+                variant: false,
+            },
+            // Unranked duplicate falls back cleanly to largest `bytes`.
+            Item {
+                id: "packs.rpf@4000".into(),
+                name: "hat_sample_000_full".into(),
+                lname: "hat_sample_000_full".into(),
+                rtype: "dr",
+                cat: Cat::People,
+                bytes: 200_000,
+                variant: false,
+            },
+            Item {
+                id: "packs.rpf@5000".into(),
+                name: "hat_sample_000_full".into(),
+                lname: "hat_sample_000_full".into(),
+                rtype: "dr",
+                cat: Cat::People,
+                bytes: 600_000,
+                variant: false,
+            },
+        ];
+        let mut preferred = HashMap::new();
+        preferred.insert("jacket_sample_000_full".to_string(), "packs.rpf@2000".to_string());
+
+        mark_duplicate_people_variants(&mut items, &preferred);
+
+        assert!(items[0].variant, "larger packed multi-LOD copy must be demoted to variant");
+        assert!(!items[1].variant, "true LOD0 winner must stay primary");
+        assert!(items[2].variant, "LOD3 copy must be demoted to variant");
+        assert!(items[3].variant, "smaller unranked copy must be demoted");
+        assert!(!items[4].variant, "largest unranked copy stays primary fallback");
     }
 }

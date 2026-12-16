@@ -2114,6 +2114,9 @@ pub struct ModelView {
     /// Minimum target resolution for baked diffuse/normal/MR/decal/overlay textures on export
     /// (`0` = `Auto`, or `1024`/`2048`/`4096`/`8192` -> `--bake-res 1k|2k|4k|8k`).
     pub export_bake_res: u32,
+    /// Optional folder of upscaled/edited `<hash>.png` source maps substituted
+    /// before skin-detail, fabric, decal, or overlay baking (`--tex-override`).
+    pub export_tex_override: String,
     /// Target skeleton mode for character outfit exports (`sixng outfit --rig`).
     pub export_rig_mode: sixng_core::outfit::RigMode,
     /// Also export companion `.cloth.glb` (`--cloth`: garment Verlet cloth
@@ -2653,6 +2656,54 @@ fn bake_res_hover(res: u32) -> &'static str {
         4096 => "4K (4096 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (UDIM 2W×H clamped to 4096 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
         8192 => "8K (8192 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (high RAM/export time; UDIM 2W×H clamped to 8192 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
         _ => "Minimum target resolution for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export.",
+    }
+}
+
+/// CLI `--tex-override` argument value (`None` when unset/blank).
+pub(crate) fn tex_override_cli_arg(dir: &str) -> Option<&str> {
+    let t = dir.trim();
+    (!t.is_empty()).then_some(t)
+}
+
+/// Compact optional texture-override picker (`--tex-override <dir>`) shared by
+/// Model Viewer export bar, Library export rows, and Archives bar.
+pub(crate) fn tex_override_button_ui(ui: &mut egui::Ui, dir: &mut String) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        if ui
+            .small_button("Override…")
+            .on_hover_text("Optional texture override folder (--tex-override): drop upscaled or edited <hash>.png files here to substitute them before skin-detail, fabric, decal, and overlay baking. Synced across Library, Model viewer, Archives, and Settings.")
+            .clicked()
+        {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                *dir = p.display().to_string();
+            }
+        }
+    } else {
+        let short = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed);
+        let label = format!("Override: {short}");
+        if ui
+            .small_button(label)
+            .on_hover_text(format!(
+                "Active --tex-override folder:\n{trimmed}\nClick to pick another folder."
+            ))
+            .clicked()
+        {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                *dir = p.display().to_string();
+            }
+        }
+        if ui
+            .small_button("✖")
+            .on_hover_text("Clear texture override folder")
+            .clicked()
+        {
+            dir.clear();
+        }
     }
 }
 
@@ -4125,6 +4176,7 @@ impl ModelView {
             export_tex_png: true,
             export_tex_dds: false,
             export_bake_res: 0,
+            export_tex_override: String::new(),
             export_rig_mode: sixng_core::outfit::RigMode::Native,
             export_cloth: false,
             export_hair_abc: false,
@@ -5950,7 +6002,7 @@ impl ModelView {
         let fx_opt = pick.and_then(|i| {
             let vset = self.drawable_variants.as_ref()?.as_ref().ok()?;
             let v = vset.variants.get(i)?;
-            Some((v.label.clone(), part_fx_from_look_part(&v.part)))
+            Some((v.label.clone(), part_fx_from_look_part(&v.part, Path::new(&self.game))))
         });
         self.drawable_variant_pick = pick.filter(|_| fx_opt.is_some());
         self.standalone_fx = fx_opt.clone();
@@ -6065,6 +6117,9 @@ impl ModelView {
         }
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
+        }
+        if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
+            args.extend(["--tex-override".into(), ov.into()]);
         }
         match self.export_rig_mode {
             sixng_core::outfit::RigMode::Native => {}
@@ -6416,6 +6471,9 @@ impl ModelView {
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
         }
+        if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
+            args.extend(["--tex-override".into(), ov.into()]);
+        }
         Some((file, args))
     }
 
@@ -6503,6 +6561,9 @@ impl ModelView {
         }
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
+        }
+        if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
+            args.extend(["--tex-override".into(), ov.into()]);
         }
         Some((stem, args))
     }
@@ -6648,6 +6709,7 @@ impl ModelView {
             ids,
             "-o".into(),
             out_root.into(),
+            "--force".into(),
             "--tex".into(),
             tex_cli_arg(self.export_tex_png, self.export_tex_dds).into(),
             "--lod".into(),
@@ -6662,6 +6724,9 @@ impl ModelView {
         }
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
+        }
+        if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
+            args.extend(["--tex-override".into(), ov.into()]);
         }
         Some((name_tok.to_string(), args))
     }
@@ -9784,6 +9849,7 @@ impl ModelView {
                 .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
             tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
             bake_res_combo_ui(ui, "mv_export_bake_res", &mut self.export_bake_res);
+            tex_override_button_ui(ui, &mut self.export_tex_override);
             if self.loaded.as_ref().is_some_and(Loaded::is_outfit) {
                 outfit_export_options_ui(
                     ui,
@@ -11733,19 +11799,90 @@ fn split_shop_item(q: &str) -> (&str, Option<u32>) {
     (q, None)
 }
 
+/// Filter a wardrobe/catalog part's `skins` pairs identically across outfit
+/// assembly, standalone `Variation:` preview, and `#shop=<id>` catalog preview.
+///
+/// For non-skin garments (`!skin_part`), engine placeholder hashes are always
+/// excluded; when a `GarmentPreset` is present (`has_preset`), only the first
+/// pair is considered and only if `is_valid_srgb(albedo)` confirms a real >8×8
+/// sRGB base texture (matching outfit assembly so linear/packed maps never
+/// replace the fabric bake's greyscale shade map).
+pub(crate) fn filter_part_skins_with(
+    skins: &[(String, String)],
+    skin_part: bool,
+    has_preset: bool,
+    is_valid_srgb: impl Fn(u64) -> bool,
+) -> Vec<(u64, u64)> {
+    if skins.is_empty() {
+        return Vec::new();
+    }
+    let src: &[(String, String)] = if skin_part || !has_preset {
+        skins
+    } else {
+        &skins[..1]
+    };
+    src.iter()
+        .filter_map(|(a, n)| {
+            Some((
+                u64::from_str_radix(a, 16).ok()?,
+                u64::from_str_radix(n, 16).unwrap_or(0),
+            ))
+        })
+        .filter(|&(a, _)| {
+            if skin_part {
+                true
+            } else if matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2) {
+                false
+            } else if has_preset {
+                is_valid_srgb(a)
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+fn filter_part_skins(
+    skins: &[(String, String)],
+    skin_part: bool,
+    has_preset: bool,
+    game: &Path,
+) -> Vec<(u64, u64)> {
+    filter_part_skins_with(skins, skin_part, has_preset, |a| {
+        sixng_core::ttpf::global(game)
+            .get(a)
+            .is_some_and(|(_, t)| {
+                sixng_core::clothskin::is_srgb_format(t.dxgi_format)
+                    && t.width > 8
+                    && t.height > 8
+            })
+    })
+}
+
+/// Ordered deduplicated cache roots searched by [`colour_part`] for
+/// `speculartex`, `speculartex2`, `materialid`, and fallback normal maps:
+/// `used_cache` (e.g. `cache/variant_<vk>` or `cache/shaped_<h>_v<vk>`) is
+/// always checked first before the base `cache` and legacy `cache/shaped`.
+pub(crate) fn colour_part_cache_roots(cache: &Path, used_cache: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(3);
+    for p in [used_cache.to_path_buf(), cache.to_path_buf(), cache.join("shaped")] {
+        if !roots.iter().any(|r| r == &p) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
 /// Convert a `shops::ItemStyling` into a standalone viewer `PartFx`, resolving
 /// `diffusetex`/`bumptex` texture remaps against `drawable_name`'s bound slots
 /// so `#shop=<id>` links match Model Viewer's `Variation:` picker.
 fn part_fx_from_item_styling(
     st: &sixng_core::shops::ItemStyling,
+    game: &Path,
     work: &Path,
     drawable_name: &str,
 ) -> PartFx {
-    let skins: Vec<(u64, u64)> = st
-        .skins
-        .iter()
-        .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
-        .collect();
+    let skins = filter_part_skins(&st.skins, false, st.preset.is_some(), game);
     let tex_remap = if drawable_name.is_empty() {
         Vec::new()
     } else {
@@ -11874,12 +12011,9 @@ fn split_variant(q: &str) -> (&str, Option<usize>) {
 /// Build a [`PartFx`] carrying all 6 wardrobe styling channels (`skins`,
 /// `decorations`, `tint`, `preset` + `preset_colours`, `colour`, `tex_remap`)
 /// for previewing a standalone clothing or accessory variation.
-fn part_fx_from_look_part(p: &sixng_core::pedlook::LookPart) -> PartFx {
-    let skins: Vec<(u64, u64)> = p
-        .skins
-        .iter()
-        .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
-        .collect();
+fn part_fx_from_look_part(p: &sixng_core::pedlook::LookPart, game: &Path) -> PartFx {
+    let skin_part = matches!(p.slot.as_str(), "head" | "body upper" | "body lower");
+    let skins = filter_part_skins(&p.skins, skin_part, p.preset.is_some(), game);
     let tex_remap: Vec<(u64, u64)> = p
         .tex_remap
         .iter()
@@ -12049,7 +12183,7 @@ fn load_query_with_standalone_fx(
         let item = cat.get(h)?;
         let st = item.styling.as_ref().filter(|s| s.has_visual_override())?;
         let dname = item.drawable.as_deref().unwrap_or("");
-        Some((item.label.clone(), part_fx_from_item_styling(st, &ws.work, dname)))
+        Some((item.label.clone(), part_fx_from_item_styling(st, &ws.game, &ws.work, dname)))
     });
     let eff_fx = standalone_fx.or_else(|| shop_fx.as_ref().map(|(l, f)| (l.as_str(), f)));
     let mut l = load_query_sel(ws, cache, q_clean, sel, lod, idx, want_variant, eff_fx)?;
@@ -12207,7 +12341,7 @@ fn load_parts(
         sixng_core::bodyshape::outfit_layer_rig_sources(&slot_pairs)
     };
     let outfit_layer_rigs_ref = (outfit_layer_rigs.0.as_deref(), outfit_layer_rigs.1.as_deref());
-    let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)>> = HashMap::new();
+    let mut posed: HashMap<u64, anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value, PathBuf)>> = HashMap::new();
     let mut skeletal_fur_skins: HashMap<u64, HashMap<u32, glam::Mat4>> = HashMap::new();
     let mut skeletal_fur_deforms: HashMap<u64, Arc<sixng_core::hairexport::SurfaceDeform>> = HashMap::new();
     let build_surface_deform = |pre_yup: &[Vec<[f32; 3]>], post: &glb::Model| -> Option<Arc<sixng_core::hairexport::SurfaceDeform>> {
@@ -12241,7 +12375,7 @@ fn load_parts(
             let skin_deco = if f.head || f.body { (f.decorations.as_slice(), f.skin_tone) } else { (&[][..], 0) };
             let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, shape, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), fx_export_flat_colour(f), outfit_layer_rigs_ref);
             if f.skeletal {
-                if let Ok((m, skin2, _, _)) = &mut r {
+                if let Ok((m, skin2, _, _, _)) = &mut r {
                     if f.head || head_shape.is_none() {
                         if let Some(s) = joint_skin(m, "BM_Head").filter(|s| !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5)) {
                             head_shape = Some(s);
@@ -12286,7 +12420,7 @@ fn load_parts(
             }
             let Some(f) = fx.get(&e.off) else { continue };
             let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), fx_export_flat_colour(f), outfit_layer_rigs_ref);
-            if let Ok((m, skin2, _, _)) = &mut r {
+            if let Ok((m, skin2, _, _, _)) = &mut r {
                 if f.skeletal || (m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty()) {
                     let pre_fur = f.has_fur.then(|| m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect::<Vec<_>>()).collect::<Vec<_>>());
                     apply_pose(m, skin2);
@@ -12323,7 +12457,7 @@ fn load_parts(
             ),
         };
         match r {
-            Ok((mut m, skin2, lods, _)) => {
+            Ok((mut m, skin2, lods, _, used_cache)) => {
                 if first.is_empty() {
                     first = lods;
                 }
@@ -12389,7 +12523,7 @@ fn load_parts(
                             }
                         }
                     }
-                    if colour_part(&mut m, f, game, cache) {
+                    if colour_part(&mut m, f, game, cache, &used_cache) {
                         coloured += 1;
                     }
                     if !f.skin_overlays.is_empty() {
@@ -13278,7 +13412,7 @@ fn pick_lens_transmission_sub(
     best.map(|(s, rec, _, _, _)| (s, rec))
 }
 
-fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> bool {
+fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path, used_cache: &Path) -> bool {
     // Garment preset colours win over the stored swatch/average flat colour
     // (`46d26d93`): one base colour per sub-material. The sub-material of a
     // texel comes from the material's `materialid` texture; a material without
@@ -13287,7 +13421,8 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
     // the colour as its vertex tint.
     if f.subs.iter().any(|c| c.is_some()) {
         let first = f.subs.iter().flatten().next().copied().unwrap_or([128; 3]);
-        let shaped = cache.join("shaped");
+        let root_bufs = colour_part_cache_roots(cache, used_cache);
+        let roots: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
         let mut done = std::collections::HashSet::new();
         // clothing whose textures are not in the install: the preset colour
         // per vertex (part number in the vertex colour's green, as below)
@@ -13314,11 +13449,11 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                                 let by_vertex: Vec<usize> = mats
                                     .iter()
                                     .copied()
-                                    .filter(|&k| sub_material_map(&m.materials[k], &[cache, shaped.as_path()], 1, 1).is_none())
+                                    .filter(|&k| sub_material_map(&m.materials[k], &roots, 1, 1).is_none())
                                     .collect();
-                                let spec = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR_PARAM);
+                                let spec = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR_PARAM);
                                 let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
-                                let spec2 = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR2_PARAM);
+                                let spec2 = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR2_PARAM);
                                 let spec2_arg = spec2.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
                                 crate::fabric::bake_mr_only(
                                     m,
@@ -13329,7 +13464,7 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                                     spec2_arg,
                                     &fab,
                                     preset_id,
-                                    &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h),
+                                    &|w, h| sub_material_map(&mat, &roots, w, h),
                                 );
                             }
                         }
@@ -13356,7 +13491,7 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                 let detail = !crate::METAL4_BUILD && std::env::var_os("SIXNG_NO_FABRIC_DETAIL").is_none() && mats.iter().all(|&k| m.materials[k].alpha_mode == "OPAQUE");
                 // materials sharing the texture that mark their sub-material per
                 // vertex (a lens on a frame that has a `materialid` texture)
-                let by_vertex: Vec<usize> = mats.iter().copied().filter(|&k| sub_material_map(&m.materials[k], &[cache, shaped.as_path()], 1, 1).is_none()).collect();
+                let by_vertex: Vec<usize> = mats.iter().copied().filter(|&k| sub_material_map(&m.materials[k], &roots, 1, 1).is_none()).collect();
                 // ped glass (`ped_standard_muv_alpha` drawn blended, its
                 // sub-material per vertex): the transmission record of the
                 // sub-material covering the largest 3D triangle area (preferring
@@ -13391,9 +13526,9 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                         glass.push(k);
                     }
                 }
-                let spec = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR_PARAM);
+                let spec = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR_PARAM);
                 let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
-                let spec2 = slot_rgba_map(&mat, &[cache, shaped.as_path()], sixng_core::fabric::SPECULAR2_PARAM);
+                let spec2 = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR2_PARAM);
                 let spec2_arg = spec2.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
                 let stitch_atlas = (fab.stitches.blend > 0.0).then(|| crate::fabric::stitch_atlas(game).ok()).flatten();
                 let normal = stitch_atlas.as_ref().and_then(|_| {
@@ -13415,7 +13550,7 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                         })
                         .or_else(|| {
                             let png = mat.slots.iter().find(|s| s.role == "normal").and_then(|s| s.png.as_ref())?;
-                            let img = [cache, shaped.as_path()].iter().find_map(|r| image::open(r.join(png)).ok())?.to_rgba8();
+                            let img = roots.iter().find_map(|r| image::open(r.join(png)).ok())?.to_rgba8();
                             let (nw, nh) = img.dimensions();
                             Some((nw, nh, img.into_raw()))
                         })
@@ -13434,7 +13569,7 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                     &fab,
                     stitch_atlas,
                     preset_id,
-                    &|w, h| sub_material_map(&mat, &[cache, shaped.as_path()], w, h),
+                    &|w, h| sub_material_map(&mat, &roots, w, h),
                     detail,
                 ) {
                     m.images[i].key = format!("{}#fabric4_{:08x}{}", m.images[i].key, preset_id, if main.is_some() { "d" } else { "" });
@@ -13449,9 +13584,9 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path) -> boo
                     continue;
                 }
             }
-            let by_texture = sub_material_map(&m.materials[mi], &[cache, shaped.as_path()], 1, 1).is_some();
+            let by_texture = sub_material_map(&m.materials[mi], &roots, 1, 1).is_some();
             for (level, (w, h)) in dims.into_iter().enumerate() {
-                let ids = if by_texture { sub_material_map(&m.materials[mi], &[cache, shaped.as_path()], w, h) } else { None };
+                let ids = if by_texture { sub_material_map(&m.materials[mi], &roots, w, h) } else { None };
                 let px = &mut m.images[i].mips[level].2;
                 for (k, t) in px.chunks_exact_mut(4).enumerate() {
                     // the fabric shade is mid grey (about 125) on plain cloth
@@ -15134,27 +15269,7 @@ fn load_query_sel(
                                 Vec::new()
                             };
                             let skin_part = p.slot == "head" || body;
-                            let part_skins: Vec<(u64, u64)> = if !p.skins.is_empty() {
-                                let src: &[(String, String)] = if skin_part || p.preset.is_none() { &p.skins } else { &p.skins[..1] };
-                                src.iter()
-                                    .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
-                                    .filter(|&(a, _)| {
-                                        if skin_part {
-                                            true
-                                        } else if matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2) {
-                                            false
-                                        } else if p.preset.is_some() {
-                                            sixng_core::ttpf::global(&ws.game)
-                                                .get(a)
-                                                .is_some_and(|(_, t)| sixng_core::clothskin::is_srgb_format(t.dxgi_format) && t.width > 8 && t.height > 8)
-                                        } else {
-                                            true
-                                        }
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
+                            let part_skins = filter_part_skins(&p.skins, skin_part, p.preset.is_some(), &ws.game);
                             let tex_remap: Vec<(u64, u64)> = p
                                 .tex_remap
                                 .iter()
@@ -15582,7 +15697,7 @@ fn load_query_sel(
                 .resolve(&ix.entries, &id)?
                 .0
         }
-        Some(re) => find_name(&ix, re.trim_start_matches('~'))?,
+        Some(re) => find_name(&a, &ix, re.trim_start_matches('~'))?,
         None => unreachable!(),
     };
     let selected = member
@@ -15595,7 +15710,7 @@ fn load_query_sel(
         e.name.as_deref().and_then(|dname| {
             let vset = sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, dname).ok()?;
             let v = vset.variants.get(vi)?;
-            Some((v.label.clone(), part_fx_from_look_part(&v.part)))
+            Some((v.label.clone(), part_fx_from_look_part(&v.part, &ws.game)))
         })
     } else {
         None
@@ -15605,7 +15720,7 @@ fn load_query_sel(
     });
     let standalone_shape = if is_animal_entry { NEUTRAL_BODY } else { *BODY_SHAPE.lock().unwrap() };
     let (model, lods, mut info) = if let Some((lbl, f)) = &resolved_fx {
-        let (mut m, _, lods, mut info) = export_load_shaped(
+        let (mut m, _, lods, mut info, used_cache) = export_load_shaped(
             &a,
             e,
             cache,
@@ -15620,7 +15735,7 @@ fn load_query_sel(
             fx_export_flat_colour(f),
             (None, None),
         )?;
-        let _ = colour_part(&mut m, f, &ws.game, cache);
+        let _ = colour_part(&mut m, f, &ws.game, cache, &used_cache);
         if !f.decorations.is_empty() {
             let _ = bake_garment_decorations(&mut m, &f.decorations, &ws.game);
         }
@@ -15644,7 +15759,7 @@ fn load_query_sel(
             None,
             (None, None),
         )
-        .map(|(m, _, lods, info)| (m, lods, info))?
+        .map(|(m, _, lods, info, _)| (m, lods, info))?
     } else {
         export_load(&a, e, cache, lod)?
     };
@@ -17565,7 +17680,7 @@ fn export_load_skin(
     decorations: (&[u32], u32),
 ) -> anyhow::Result<(glb::Model, Vec<PathBuf>, serde_json::Value)> {
     export_load_shaped(a, e, cache, lod, skins, decorations, NEUTRAL_BODY, &[], &[], None, None, None, (None, None))
-        .map(|(m, _, lods, info)| (m, lods, info))
+        .map(|(m, _, lods, info, _)| (m, lods, info))
 }
 
 /// Deterministic FNV-1a 64-bit cache key for per-variation export overrides
@@ -17655,7 +17770,7 @@ fn export_load_shaped(
     part_preset: Option<u32>,
     part_flat_colour: Option<[u8; 3]>,
     layer_rig_sources: (Option<&str>, Option<&str>),
-) -> anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value)> {
+) -> anyhow::Result<(glb::Model, Vec<glb::ExtraSkin>, Vec<PathBuf>, serde_json::Value, PathBuf)> {
     // a content-pack part of an outfit is read from its own archive
     let a = &*sixng_core::packparts::archive_of(a, e);
     let shaped = shape != NEUTRAL_BODY || !extra_rig.is_empty();
@@ -17834,7 +17949,7 @@ fn export_load_shaped(
     }
     let (mut model, skin2) = glb::load_with_skin2(&lods[lod], cache)?;
     crate::assemble::mark_missing_colour(&mut model);
-    Ok((model, skin2, lods, info))
+    Ok((model, skin2, lods, info, cache.to_path_buf()))
 }
 
 trait CloneWith {
@@ -17846,11 +17961,15 @@ impl CloneWith for (String, Option<String>) {
     }
 }
 
-fn find_name<'a>(ix: &'a ArchiveIndex, re: &str) -> anyhow::Result<&'a sixng_core::scan::Entry> {
+fn find_name<'a>(
+    a: &sixng_core::game::ArchiveInfo,
+    ix: &'a ArchiveIndex,
+    re: &str,
+) -> anyhow::Result<&'a sixng_core::scan::Entry> {
     let r = regex::RegexBuilder::new(re)
         .case_insensitive(true)
         .build()?;
-    // prefer fragments, then drawables
+    // prefer fragments, then drawables (and larger copies within the same kind)
     let mut best: Option<&sixng_core::scan::Entry> = None;
     for e in &ix.entries {
         let Some(n) = &e.name else { continue };
@@ -17858,16 +17977,41 @@ fn find_name<'a>(ix: &'a ArchiveIndex, re: &str) -> anyhow::Result<&'a sixng_cor
             continue;
         }
         let rank = |e: &sixng_core::scan::Entry| match e.rtype.as_deref() {
-            Some("ft") => 0,
+            Some("ft") => 0u8,
             Some("dr") => 1,
             _ => 2,
         };
-        if best.map(|b| rank(e) < rank(b)).unwrap_or(true) {
+        if best
+            .map(|b| (rank(e), std::cmp::Reverse(e.usize)) < (rank(b), std::cmp::Reverse(b.usize)))
+            .unwrap_or(true)
+        {
             best = Some(e);
         }
     }
-    best.filter(|e| matches!(e.rtype.as_deref(), Some("ft") | Some("dr") | Some("dd")))
-        .ok_or_else(|| anyhow::anyhow!("no drawable/fragment named like {re}"))
+    let best = best
+        .filter(|e| matches!(e.rtype.as_deref(), Some("ft") | Some("dr") | Some("dd")))
+        .ok_or_else(|| anyhow::anyhow!("no drawable/fragment named like {re}"))?;
+    // When multiple `dr` copies share the matched name (split-LOD ped garments
+    // where packed LOD1+LOD2 can exceed LOD0's `usize`), pick true LOD0.
+    if best.rtype.as_deref() == Some("dr") && a.path.is_file() {
+        if let Some(name) = best.name.as_deref() {
+            let dup_count = ix
+                .entries
+                .iter()
+                .filter(|c| {
+                    c.rtype.as_deref() == Some("dr")
+                        && c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))
+                })
+                .take(2)
+                .count();
+            if dup_count > 1 {
+                if let Some(&(lod0, _)) = sixng_core::outfit::part_lod_chain(a, ix, best).first() {
+                    return Ok(lod0);
+                }
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// Same rule as sixng_core::export::sanitize (kept local: it is private there).
@@ -21790,5 +21934,190 @@ mod vehicle_lamp_tests {
         assert_eq!(check_g, expected_g);
         assert_eq!(check_s, expected_s);
         assert!(ap.sec_sim.as_ref().unwrap().current_angles_deg().iter().all(|&(_, d)| d == 0.0));
+    }
+
+    #[test]
+    fn colour_part_cache_roots_prioritize_variant_and_shaped_caches_and_load_slot_maps() {
+        let base = std::env::temp_dir().join(format!(
+            "sixng_colour_part_roots_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let variant = base.join("variant_0123456789abcdef");
+        let shaped_v = base.join("shaped_1111222233334444_v0123456789abcdef");
+
+        assert_eq!(
+            super::colour_part_cache_roots(&base, &variant),
+            vec![variant.clone(), base.clone(), base.join("shaped")]
+        );
+        assert_eq!(
+            super::colour_part_cache_roots(&base, &shaped_v),
+            vec![shaped_v.clone(), base.clone(), base.join("shaped")]
+        );
+        assert_eq!(
+            super::colour_part_cache_roots(&base, &base),
+            vec![base.clone(), base.join("shaped")]
+        );
+
+        // Write a tiny 2x2 PNG solely under `variant_<vk>/textures/` and verify
+        // `slot_rgba_map` finds it via `colour_part_cache_roots` even when base
+        // `cache/textures/` has no copy.
+        let tex_rel = "textures/0011223344556677.png";
+        let tex_path = variant.join(tex_rel);
+        std::fs::create_dir_all(tex_path.parent().unwrap()).unwrap();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([11, 22, 33, 255]));
+        img.save(&tex_path).unwrap();
+
+        let mat = crate::glb::Material {
+            name: "sample_muv".into(),
+            class: "opaque".into(),
+            alpha_mode: "OPAQUE".into(),
+            base_factor: [1.0; 4],
+            base: None,
+            base_uv: 0,
+            normal: None,
+            packed: None,
+            emissive: None,
+            mr: None,
+            tint_mask: false,
+            ped_shade: true,
+            detail: None,
+            ramp_u: None,
+            ramp: None,
+            wear_mask: None,
+            primer_mask: None,
+            dust_mask: None,
+            parts: false,
+            occlusion_only: false,
+            verified_rg_pbr: false,
+            multilayer: None,
+            skin_spec: None,
+            skin_detail: None,
+            emissive_scale: 1.0,
+            lit: false,
+            emissive_tint: [1.0; 3],
+            slots: vec![crate::glb::Slot {
+                role: "data".into(),
+                param_hash: sixng_core::fabric::SPECULAR_PARAM.into(),
+                hash: "0011223344556677".into(),
+                png: Some(tex_rel.into()),
+                status: "ok".into(),
+                mip: 0,
+                size: [2, 2],
+                format: "BC7_UNORM".into(),
+            }],
+            gap: "ok".into(),
+            shader_hash: String::new(),
+            decal: None,
+            glass: None,
+        };
+        let root_bufs = super::colour_part_cache_roots(&base, &variant);
+        let roots: Vec<&std::path::Path> = root_bufs.iter().map(std::path::PathBuf::as_path).collect();
+        let loaded = super::slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR_PARAM)
+            .expect("slot_rgba_map should find texture under used_cache variant dir");
+        assert_eq!((loaded.0, loaded.1), (2, 2));
+        assert_eq!(&loaded.2[0..4], &[11, 22, 33, 255]);
+
+        // Without `variant` in roots (old behavior), base + shaped alone miss it.
+        let legacy_shaped = base.join("shaped");
+        assert!(
+            super::slot_rgba_map(&mat, &[base.as_path(), legacy_shaped.as_path()], sixng_core::fabric::SPECULAR_PARAM)
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn filter_part_skins_matches_outfit_preset_and_placeholder_rules() {
+        let pairs = vec![
+            ("1111222233334444".to_string(), "5555666677778888".to_string()),
+            ("9999aaaabbbbcccc".to_string(), "ddddeeeeffff0000".to_string()),
+        ];
+        // Skin part keeps all pairs regardless of preset.
+        assert_eq!(
+            super::filter_part_skins_with(&pairs, true, true, |_| false),
+            vec![
+                (0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+                (0x9999_aaaa_bbbb_cccc, 0xdddd_eeee_ffff_0000),
+            ]
+        );
+        // Non-skin with preset restricts to first pair and requires valid sRGB (>8x8).
+        assert_eq!(
+            super::filter_part_skins_with(&pairs, false, true, |_| false),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            super::filter_part_skins_with(&pairs, false, true, |h| h == 0x1111_2222_3333_4444),
+            vec![(0x1111_2222_3333_4444, 0x5555_6666_7777_8888)]
+        );
+        // Non-skin without preset keeps all non-placeholder pairs.
+        let with_placeholder = vec![
+            ("2e67967223889f9d".to_string(), "0".to_string()),
+            ("d2288f458ac8c7e2".to_string(), "0".to_string()),
+            ("1111222233334444".to_string(), "5555666677778888".to_string()),
+        ];
+        assert_eq!(
+            super::filter_part_skins_with(&with_placeholder, false, false, |_| true),
+            vec![(0x1111_2222_3333_4444, 0x5555_6666_7777_8888)]
+        );
+    }
+
+    #[test]
+    fn tex_override_arg_and_current_export_forwarding_work_and_render_headlessly() {
+        assert_eq!(super::tex_override_cli_arg(""), None);
+        assert_eq!(super::tex_override_cli_arg("   "), None);
+        assert_eq!(super::tex_override_cli_arg(" /tmp/upscaled "), Some("/tmp/upscaled"));
+
+        let mut mv = super::ModelView::new("", "/tmp/work_override_test");
+        mv.export_bake_res = 4096;
+        mv.export_tex_override = "/tmp/upscaled_tex".into();
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::from("model.glb"),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                joints: Vec::new(),
+                images: Vec::new(),
+                bbox: [[0.0; 3], [1.0; 3]],
+                triangles: 0,
+                vertices: 0,
+                extras: serde_json::json!({}),
+            },
+            lods: vec![std::path::PathBuf::from("model.glb")],
+            lod: 0,
+            out_root: std::path::PathBuf::from("/tmp/work_override_test"),
+            source: "packs.rpf@1234 sample_garment_000".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf@1234".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: std::sync::Arc::new(std::collections::HashMap::new()),
+            look: None,
+            standalone_hair: Vec::new(),
+            hair_bounds: None,
+        });
+        let (_, args) = mv.current_export("/tmp/out", false).expect("current_export args");
+        assert!(args.iter().any(|a| a == "--force"), "explicit GUI export must pass --force: {args:?}");
+        assert!(
+            args.windows(2).any(|w| w[0] == "--bake-res" && w[1] == "4k"),
+            "expected --bake-res 4k in {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "--tex-override" && w[1] == "/tmp/upscaled_tex"),
+            "expected --tex-override in {args:?}"
+        );
+
+        let ctx = eframe::egui::Context::default();
+        for initial in ["", "/tmp/upscaled_tex"] {
+            let mut dir = initial.to_string();
+            let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    super::tex_override_button_ui(ui, &mut dir);
+                });
+            });
+            out.textures_delta.clear();
+        }
     }
 }

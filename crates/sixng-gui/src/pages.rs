@@ -179,6 +179,8 @@ impl App {
         let out = (!out_trimmed.is_empty()
             && !crate::same_path(Path::new(out_trimmed), &default_o))
         .then(|| out_trimmed.to_string());
+        let ov_trimmed = self.tex_override.trim();
+        let tex_override = (!ov_trimmed.is_empty()).then(|| ov_trimmed.to_string());
         AppSettings {
             game: Some(self.game.clone()),
             work,
@@ -187,6 +189,8 @@ impl App {
             setup_done: self.setup_done,
             update_mode: self.update_mode,
             updates_prompted: self.updates_prompted,
+            export_bake_res: sixng_core::export::normalize_bake_res(self.bake_res),
+            tex_override,
         }
     }
 
@@ -195,6 +199,8 @@ impl App {
         let _ = std::fs::create_dir_all(&self.work);
         sixng_core::names::set_work_dir(Path::new(&self.work));
         self.model = crate::model_view::ModelView::new(&self.game, &self.work);
+        self.model.export_bake_res = self.bake_res;
+        self.model.export_tex_override = self.tex_override.clone();
         self.map2d = crate::map2d::Map2D::new(&self.game, &self.work);
         self.map3d = crate::map3d::Map3D::new(&self.game, &self.work);
         self.map3d.load_settings();
@@ -631,6 +637,7 @@ impl App {
             let mut g = self.game.clone();
             let mut w = self.work.clone();
             let mut o = self.out.clone();
+            let mut ov = self.tex_override.clone();
             egui::Grid::new("settings_grid")
                 .num_columns(2)
                 .spacing([10.0, 8.0])
@@ -643,6 +650,29 @@ impl App {
                         &mut o,
                         "where Export and extract jobs write",
                     );
+                    Self::folder_row(
+                        ui,
+                        "Texture override",
+                        &mut ov,
+                        "optional folder of upscaled/edited <hash>.png files (--tex-override)",
+                    );
+                    ui.label("Bake resolution");
+                    ui.horizontal(|ui| {
+                        let prev_bake = self.bake_res;
+                        crate::model_view::bake_res_combo_ui(
+                            ui,
+                            "settings_bake_res",
+                            &mut self.bake_res,
+                        );
+                        self.bake_res = sixng_core::export::normalize_bake_res(self.bake_res);
+                        if self.bake_res != prev_bake {
+                            let _ = save_settings(&self.settings());
+                        }
+                        if !ov.trim().is_empty() && ui.small_button("Clear override").clicked() {
+                            ov.clear();
+                        }
+                    });
+                    ui.end_row();
                     ui.label("Thumbnail cache");
                     ui.horizontal(|ui| {
                         ui.add(
@@ -659,10 +689,15 @@ impl App {
                     ui.end_row();
                 });
             let folders_changed = g != self.game || w != self.work;
+            let ov_changed = ov != self.tex_override;
             self.out = o;
+            self.tex_override = ov;
             if folders_changed {
                 self.game = g;
                 self.work = w;
+            }
+            if ov_changed && !folders_changed {
+                let _ = save_settings(&self.settings());
             }
             self.nested_game_folder_warning_ui(ui, true);
             ui.add_space(8.0);
@@ -671,6 +706,7 @@ impl App {
                     self.game = self.game.trim().to_string();
                     self.work = self.work.trim().to_string();
                     self.out = self.out.trim().to_string();
+                    self.tex_override = self.tex_override.trim().to_string();
                     let st = self.settings();
                     self.settings_msg = match save_settings(&st) {
                         Ok(()) => "Saved.".into(),

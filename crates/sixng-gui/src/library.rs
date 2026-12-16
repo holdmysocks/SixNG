@@ -1490,6 +1490,7 @@ impl Library {
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                         crate::model_view::tex_format_combo_ui(ui, "lib_char_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                         crate::model_view::bake_res_combo_ui(ui, "lib_char_export_bake_res", &mut mv.export_bake_res);
+                        crate::model_view::tex_override_button_ui(ui, &mut mv.export_tex_override);
                         crate::model_view::outfit_export_options_ui(
                             ui,
                             "lib_char_export",
@@ -1529,6 +1530,7 @@ impl Library {
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                         crate::model_view::tex_format_combo_ui(ui, "lib_veh_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                         crate::model_view::bake_res_combo_ui(ui, "lib_veh_export_bake_res", &mut mv.export_bake_res);
+                        crate::model_view::tex_override_button_ui(ui, &mut mv.export_tex_override);
                     });
                 } else {
                 if it.is_some_and(|i| i.cat == Cat::Interiors) {
@@ -1572,7 +1574,7 @@ impl Library {
                     if ui.button("⬇ Export (glTF + textures)").on_hover_text(hover).clicked() {
                         let first = parts.as_ref().and_then(|p| p.first().cloned()).unwrap_or_else(|| id.to_string());
                         let tex_arg = crate::model_view::tex_cli_arg(mv.export_tex_png, mv.export_tex_dds);
-                        let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--tex".into(), tex_arg.into()];
+                        let mut args = vec!["extract".into(), archive_of(&first).into(), "--id".into(), ids, "-o".into(), out_root.into(), "--force".into(), "--tex".into(), tex_arg.into()];
                         args.extend(["--lod".into(), self.model_export_lod.cli_arg()]);
                         args.extend(mv.extract_extra_args(id, &name));
                         if self.export_obj {
@@ -1583,6 +1585,9 @@ impl Library {
                         }
                         if let Some(br) = crate::model_view::bake_res_cli_arg(mv.export_bake_res) {
                             args.extend(["--bake-res".into(), br.into()]);
+                        }
+                        if let Some(ov) = crate::model_view::tex_override_cli_arg(&mv.export_tex_override) {
+                            args.extend(["--tex-override".into(), ov.into()]);
                         }
                         *act = Some(Action::Job(format!("export {name}"), args));
                     }
@@ -1602,6 +1607,7 @@ impl Library {
                         .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                     crate::model_view::tex_format_combo_ui(ui, "lib_model_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                     crate::model_view::bake_res_combo_ui(ui, "lib_model_export_bake_res", &mut mv.export_bake_res);
+                    crate::model_view::tex_override_button_ui(ui, &mut mv.export_tex_override);
                     let is_standalone_ped = it.is_some_and(|i| i.cat == Cat::People)
                         || sixng_core::outfit::is_ped_part(&name)
                         || mv.loaded.as_ref().is_some_and(|l| l.is_ped_piece() && l.source.contains(id));
