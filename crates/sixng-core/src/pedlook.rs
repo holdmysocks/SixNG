@@ -2215,17 +2215,20 @@ pub fn drawable_variants(
     ix: &ArchiveIndex,
     drawable_name: &str,
 ) -> Result<DrawableVariantSet, String> {
-    static CACHE: OnceLock<std::sync::Mutex<(u64, HashMap<String, DrawableVariantSet>)>> = OnceLock::new();
+    static CACHE: OnceLock<std::sync::Mutex<(u64, bool, HashMap<String, DrawableVariantSet>)>> = OnceLock::new();
     let gen = crate::names::work_dir_gen();
+    let shops_cat = crate::names::work_dir().and_then(|w| crate::shops::ShopCatalog::get_if_loaded(&w));
+    let has_shops = shops_cat.is_some();
     let target = normalize_drawable_query(drawable_name);
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((gen, HashMap::new())));
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((gen, has_shops, HashMap::new())));
     {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0 != gen {
+        if g.0 != gen || g.1 != has_shops {
             g.0 = gen;
-            g.1.clear();
+            g.1 = has_shops;
+            g.2.clear();
         }
-        if let Some(hit) = g.1.get(&target).cloned() {
+        if let Some(hit) = g.2.get(&target).cloned() {
             return Ok(hit);
         }
     }
@@ -2276,7 +2279,7 @@ pub fn drawable_variants(
             .collect();
         collect_drawable_variants_from(rows, scanned_resources, total_resources)
     };
-    if let Some(cat) = crate::shops::ShopCatalog::get_cached(game_root) {
+    if let Some(cat) = shops_cat {
         let citems = cat.items_for_drawable(&target);
         if !citems.is_empty() {
             let mut bound_slots = crate::names::work_dir()
@@ -2289,11 +2292,12 @@ pub fn drawable_variants(
         }
     }
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if g.0 != gen {
+    if g.0 != gen || g.1 != has_shops {
         g.0 = gen;
-        g.1.clear();
+        g.1 = has_shops;
+        g.2.clear();
     }
-    g.1.insert(target, out.clone());
+    g.2.insert(target, out.clone());
     Ok(out)
 }
 

@@ -413,8 +413,16 @@ impl ShopCatalog {
     }
 
     /// Load a cached `shops_v1.json` if present and matching [`VERSION`].
+    ///
+    /// Peeks the `"version"` header in the first 128 bytes before reading the
+    /// full file so stale older-version caches (e.g. `v1` after upgrading to
+    /// `v2`) are rejected in microseconds without parsing megabytes of JSON.
     pub fn load(work: &Path) -> Option<ShopCatalog> {
-        let bytes = std::fs::read(Self::path(work)).ok()?;
+        let path = Self::path(work);
+        if !cache_header_version_matches(&path) {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
         let cat: ShopCatalog = serde_json::from_slice(&bytes).ok()?;
         (cat.version == VERSION).then(|| cat.indexed())
     }
@@ -437,6 +445,8 @@ impl ShopCatalog {
         }
         let bytes = serde_json::to_vec(&cat)?;
         crate::atomic::write(&p, bytes)?;
+        let gen = crate::names::work_dir_gen();
+        cached_catalog_store(gen, work.to_path_buf(), cat.clone());
         Ok(cat)
     }
 
@@ -463,6 +473,9 @@ impl ShopCatalog {
     /// Safe to call from UI threads:
     /// - Returns immediately in O(1) when already cached in memory (even while
     ///   a background thread is running [`ShopCatalog::build`]).
+    /// - Caches a negative/stale-file `(gen, path, mtime, len)` sentinel so an
+    ///   older-version (`version != VERSION`) or unreadable `shops_v1.json` is
+    ///   checked once and never re-read/re-parsed on every UI frame.
     /// - Never triggers [`ShopCatalog::build`]; returns `None` when
     ///   `shops_v1.json` has not been built yet or another thread holds the
     ///   load/build lock.
@@ -474,15 +487,31 @@ impl ShopCatalog {
         if let Some(hit) = cached_catalog_read(gen, work) {
             return Some(hit);
         }
-        if !Self::path(work).is_file() {
+        let path = Self::path(work);
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let sig = (meta.modified().ok(), meta.len());
+        if cached_miss_matches(gen, work, sig) {
             return None;
         }
         let _build_guard = CATALOG_BUILD_LOCK.try_lock().ok()?;
         if let Some(hit) = cached_catalog_read(gen, work) {
             return Some(hit);
         }
-        let cat = Self::load(work)?;
-        Some(cached_catalog_store(gen, work.to_path_buf(), cat))
+        if cached_miss_matches(gen, work, sig) {
+            return None;
+        }
+        #[cfg(test)]
+        GET_IF_LOADED_DISK_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match Self::load(work) {
+            Some(cat) => Some(cached_catalog_store(gen, work.to_path_buf(), cat)),
+            None => {
+                cached_miss_store(gen, work.to_path_buf(), sig);
+                None
+            }
+        }
     }
 
     /// Every catalog item matching `drawable_name` (or its `_full` / `_cull_NN` twin).
@@ -799,7 +828,49 @@ impl ShopCatalog {
 /// background `ShopCatalog::build`.
 static CATALOG_CACHE: std::sync::RwLock<Option<(u64, PathBuf, &'static ShopCatalog)>> =
     std::sync::RwLock::new(None);
+/// Negative/stale-file sentinel for `get_if_loaded`: remembers `(gen, work, (mtime, len))`
+/// when `shops_v1.json` failed to load (e.g. stale `v1` schema) so UI frames
+/// short-circuit in O(1) without re-reading the file until it changes on disk.
+type CatalogMissEntry = (u64, PathBuf, (Option<std::time::SystemTime>, u64));
+static CATALOG_MISS_CACHE: std::sync::RwLock<Option<CatalogMissEntry>> =
+    std::sync::RwLock::new(None);
 static CATALOG_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+static GET_IF_LOADED_DISK_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Fast 128-byte header peek for `shops_v1.json`: returns `false` immediately if
+/// a leading `"version":N` field is present with `N != VERSION`, avoiding a
+/// full multi-MB read/JSON parse on stale caches. Returns `true` when the
+/// version matches or if `"version"` is not in the leading 128 bytes (letting
+/// full JSON parsing decide).
+fn cache_header_version_matches(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 128];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&buf[..n]) else {
+        return true;
+    };
+    if let Some(pos) = head.find("\"version\"") {
+        let rest = head[pos + "\"version\"".len()..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let digits: String = after_colon
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = digits.parse::<u32>() {
+                return v == VERSION;
+            }
+        }
+    }
+    true
+}
 
 fn cached_catalog_read(gen: u64, work: &Path) -> Option<&'static ShopCatalog> {
     let g = CATALOG_CACHE.read().unwrap_or_else(|e| e.into_inner());
@@ -811,9 +882,25 @@ fn cached_catalog_read(gen: u64, work: &Path) -> Option<&'static ShopCatalog> {
 
 fn cached_catalog_store(gen: u64, work: PathBuf, cat: ShopCatalog) -> &'static ShopCatalog {
     let leaked: &'static ShopCatalog = Box::leak(Box::new(cat));
-    let mut g = CATALOG_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    *g = Some((gen, work, leaked));
+    {
+        let mut g = CATALOG_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        *g = Some((gen, work, leaked));
+    }
+    {
+        let mut m = CATALOG_MISS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        *m = None;
+    }
     leaked
+}
+
+fn cached_miss_matches(gen: u64, work: &Path, sig: (Option<std::time::SystemTime>, u64)) -> bool {
+    let g = CATALOG_MISS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    matches!(g.as_ref(), Some((mg, mw, msig)) if *mg == gen && mw.as_path() == work && *msig == sig)
+}
+
+fn cached_miss_store(gen: u64, work: PathBuf, sig: (Option<std::time::SystemTime>, u64)) {
+    let mut g = CATALOG_MISS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    *g = Some((gen, work, sig));
 }
 
 /// Unique single-slot `(diffusetex, bumptex)` map for `packs.rpf` drawables,
@@ -1748,7 +1835,7 @@ fn read_tier_b(game_root: &Path, ws: &Workspace) -> Result<RawTierB, String> {
     let mut f = std::fs::File::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
 
     let mut raw = RawTierB::default();
-    let mut got_inv = false;
+    let (mut got_inv, mut got_cost, mut got_cat) = (false, false, false);
     let mut todo = vec![0u64];
     while let Some(base) = todo.pop() {
         let Ok(toc) = rpf9toc::open_toc(cipher.as_mut(), &mut f, base) else {
@@ -1773,17 +1860,24 @@ fn read_tier_b(game_root: &Path, ws: &Workspace) -> Result<RawTierB, String> {
             let Some(p) = pso::parse(&d) else {
                 continue;
             };
-            if p.structs.contains_key(&hashes::SHOP_INV_ROOT) {
-                got_inv |= parse_shop_inventory_pso(&p, &mut raw);
+            if !got_inv && p.structs.contains_key(&hashes::SHOP_INV_ROOT) {
+                got_inv = parse_shop_inventory_pso(&p, &mut raw);
             }
-            if p.structs.contains_key(&hashes::COST_VALUE) {
-                let _ = parse_cost_pso(&p, &mut raw.prices);
+            if !got_cost && p.structs.contains_key(&hashes::COST_VALUE) {
+                got_cost = parse_cost_pso(&p, &mut raw.prices);
             }
-            if p.structs.contains_key(&hashes::CATALOG_ITEM)
-                || p.structs.contains_key(&hashes::CATALOG_DISPLAY_ENTRY)
+            if !got_cat
+                && (p.structs.contains_key(&hashes::CATALOG_ITEM)
+                    || p.structs.contains_key(&hashes::CATALOG_DISPLAY_ENTRY))
             {
-                let _ = parse_catalog_labels_pso(&p, &mut raw.catalog_labels);
+                got_cat = parse_catalog_labels_pso(&p, &mut raw.catalog_labels);
             }
+            if got_inv && got_cost && got_cat {
+                break;
+            }
+        }
+        if got_inv && got_cost && got_cat {
+            break;
         }
         todo.extend(rpf9toc::nested_archives(&mut f, base, &files).into_iter().map(|o| base + o));
     }
@@ -1970,6 +2064,22 @@ fn clean_drawable_label(drawable: &str) -> String {
     }
 }
 
+/// Intersect one parsed text table with `want`, iterating whichever side is
+/// smaller (`O(min(|table|, |want|))`) instead of scanning all 45k+ `want`
+/// hashes per 50-entry table.
+fn match_text_table_entries(table: &BTreeMap<u32, String>, want: &HashSet<u32>) -> Vec<(u32, String)> {
+    if table.len() <= want.len() {
+        table
+            .iter()
+            .filter_map(|(h, s)| want.contains(h).then(|| (*h, crate::text::plain(s))))
+            .collect()
+    } else {
+        want.iter()
+            .filter_map(|h| table.get(h).map(|s| (*h, crate::text::plain(s))))
+            .collect()
+    }
+}
+
 /// Read English strings from `data.rpf` text tables for the requested `u32` label hashes.
 fn lookup_english_text(game_root: &Path, work: &Path, want: &HashSet<u32>) -> HashMap<u32, String> {
     if want.is_empty() {
@@ -1989,10 +2099,7 @@ fn lookup_english_text(game_root: &Path, work: &Path, want: &HashSet<u32>) -> Ha
                 return None;
             }
             let t = crate::text::parse(&b).ok()?;
-            let hits: Vec<(u32, String)> = want
-                .iter()
-                .filter_map(|h| t.get(h).map(|s| (*h, crate::text::plain(s))))
-                .collect();
+            let hits = match_text_table_entries(&t, want);
             (!hits.is_empty()).then_some((e.off, hits))
         })
         .collect();
@@ -2977,8 +3084,11 @@ mod tests {
         assert_eq!(parsed[0].tags, vec![(crate::peddeco::TAG, vec![0xdead_beef])]);
     }
 
+    static TEST_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn get_if_loaded_never_builds_and_loads_existing_cache() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sixng_shops_nonblock_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3003,6 +3113,62 @@ mod tests {
         assert_eq!(hit.items.len(), cat.items.len());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_if_loaded_short_circuits_stale_v1_cache_until_updated() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("sixng_shops_stale_v1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = ShopCatalog::path(&dir);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+
+        // Write a stale v1 cache (older schema than VERSION = 2)
+        let mut stale = synthetic_catalog();
+        stale.version = VERSION - 1;
+        std::fs::write(&p, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(!cache_header_version_matches(&p));
+
+        let before = GET_IF_LOADED_DISK_PROBES.load(std::sync::atomic::Ordering::Relaxed);
+        // First call probes disk once and caches the negative/stale sentinel;
+        // subsequent UI-frame calls must short-circuit in O(1) without touching `load()`.
+        for _ in 0..10 {
+            assert!(ShopCatalog::get_if_loaded(&dir).is_none());
+        }
+        let after_stale = GET_IF_LOADED_DISK_PROBES.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_stale - before, 1, "stale v1 cache must only be probed once per file signature");
+
+        // Replacing the file with a valid VERSION cache (different byte length / mtime)
+        // invalidates the negative sentinel and loads cleanly.
+        let mut fresh = synthetic_catalog();
+        fresh.stores_note = Some("rebuilt".into());
+        std::fs::write(&p, serde_json::to_vec(&fresh).unwrap()).unwrap();
+        assert!(cache_header_version_matches(&p));
+        let loaded = ShopCatalog::get_if_loaded(&dir).expect("rebuilt v2 cache loads immediately");
+        assert_eq!(loaded.items.len(), fresh.items.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn match_text_table_entries_agrees_across_both_cardinality_branches() {
+        let mut small_table = BTreeMap::new();
+        small_table.insert(0x1111_0001, "~y~Golden Jacket~s~".to_string());
+        small_table.insert(0x2222_0002, "Short Wave".to_string());
+
+        // Branch 1: table.len() <= want.len() (iterates table)
+        let mut big_want: HashSet<u32> = (0x3000_0000..0x3000_0040).collect();
+        big_want.insert(0x1111_0001);
+        let mut hits_inv = match_text_table_entries(&small_table, &big_want);
+        hits_inv.sort_by_key(|(h, _)| *h);
+        assert_eq!(hits_inv, vec![(0x1111_0001, "Golden Jacket".to_string())]);
+
+        // Branch 2: table.len() > want.len() (iterates want)
+        let mut small_want = HashSet::new();
+        small_want.insert(0x2222_0002);
+        let mut hits_dir = match_text_table_entries(&small_table, &small_want);
+        hits_dir.sort_by_key(|(h, _)| *h);
+        assert_eq!(hits_dir, vec![(0x2222_0002, "Short Wave".to_string())]);
     }
 
     #[test]
