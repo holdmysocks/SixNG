@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// On-disk cache schema version (`<work>/index/shops_v1.json`).
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Maximum protected PSO size read while scanning the story archive for shop catalogs.
 const MAX_SHOP_PSO: u64 = 24 << 20;
@@ -65,6 +65,7 @@ mod hashes {
     pub const TAG_COLOUR: u32 = 0xe606_17ae;
     pub const TAG_HAIR_COLOUR_SET: u32 = 0x3938_f375;
     pub const TAG_MAT_MAP_PRESET: u32 = 0x2cd3_1b46;
+    pub const TAG_STRAND_COLOUR: u32 = 0xb28c_2b3f;
     pub const TAG_NAME_KEYS: [u32; 4] = [0x4bfd_27dd, 0x023e_5a2f, 0x2a8c_db1d, 0x2cd3_1b46];
     pub const MAP_KEY_FIELD: u32 = 0x6098_a50e;
     pub const MAP_ITEM_FIELD: u32 = 0x063f_a3f2;
@@ -106,9 +107,15 @@ mod hashes {
     /// Primary purchase cost-type key (`1e28ed16.e9806307`) preferred over secondary entries.
     pub const COST_TYPE_BUY: u32 = 0xc96f_ec6b;
 
-    // Tier B: catalog item metadata PSO (`78a842ad`)
+    // Tier B: catalog item metadata PSO (`78a842ad` + display-label table `be8d71a3` -> `102b3cf2`)
     pub const CATALOG_ITEM: u32 = 0x78a8_42ad;
     pub const CATALOG_LABEL_FIELD: u32 = 0x6c42_f444;
+    pub const CATALOG_DISPLAY_ENTRY: u32 = 0xbe8d_71a3;
+    pub const CATALOG_DISPLAY_SLOTS: u32 = 0xc9b8_217d;
+    pub const CATALOG_DISPLAY_SLOT: u32 = 0x102b_3cf2;
+    pub const CATALOG_DISPLAY_HASHES: u32 = 0x3342_9e55;
+    /// `102b3cf2.3165b05d` slot key for localized item display titles (vs descriptions/subtitles).
+    pub const DISPLAY_SLOT_TITLE: u32 = 0x1e32_a1bb;
 }
 
 /// Top-level browse mode for the Shops & Catalog UI and CLI.
@@ -232,6 +239,11 @@ pub struct CatalogItem {
     /// Human-readable display label (resolved from game text tables when
     /// available, else cleaned drawable/slot/id fallback).
     pub label: String,
+    /// Source 8-hex text-table label hash when `label` resolved from the game's
+    /// English text tables (used for search and distinguishing localized names
+    /// from drawable-stem fallbacks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_hash: Option<String>,
     /// UI filter bucket (`Tops`, `Bottoms`, `Full`, `Shoes`, `Hats`,
     /// `Accessories`, `Hair`, `Beards`, `Brows`, `Lashes`, `Makeup`,
     /// `Head`, `Upper`, `Lower`).
@@ -321,6 +333,24 @@ pub struct ShopQuery<'a> {
     pub search: Option<&'a str>,
 }
 
+/// One Barbershop hair/beard/brow dye entry from the master wardrobe catalog
+/// (`STRAND_COLOUR_TAG` `0xb28c2b3f`), linking a localized display name to its
+/// `hair_tables.json` colour-set hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HairDyeItem {
+    pub id: String,
+    pub id_hash: u32,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_hash: Option<String>,
+    /// Target strand category hash hex (e.g. `864b03ae` hair, `44d2709f` beard).
+    pub category: String,
+    /// Target `hair_tables.json` `colour_sets` hash (8-hex).
+    pub colour_set: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<i32>,
+}
+
 /// Complete Tier A + optional Tier B Shops & Catalog index (`shops_v1.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShopCatalog {
@@ -336,12 +366,29 @@ pub struct ShopCatalog {
     pub stores: Vec<ShopStore>,
     #[serde(default)]
     pub items: Vec<CatalogItem>,
+    /// Barbershop hair/beard/brow dye items linking localized dye names to
+    /// `hair_tables.json` colour-set hashes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hair_dyes: Vec<HairDyeItem>,
     /// In-memory lookup: normalized drawable stem -> indices into `items`.
     #[serde(skip)]
     by_drawable_stem: HashMap<String, Vec<usize>>,
     /// In-memory lookup: `id_hash` -> index into `items`.
     #[serde(skip)]
     by_id: HashMap<u32, usize>,
+}
+
+/// Parse a 32-bit hex catalog/item identifier, accepting an optional `0x`/`0X` prefix.
+pub fn parse_hex_id(s: &str) -> Option<u32> {
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
 }
 
 impl ShopCatalog {
@@ -452,6 +499,123 @@ impl ShopCatalog {
         self.by_id.get(&id_hash).and_then(|&i| self.items.get(i))
     }
 
+    /// Lookup one catalog item by hex string (with or without `0x`/`0X` prefix)
+    /// or decimal `u32` string.
+    pub fn get_by_str(&self, id: &str) -> Option<&CatalogItem> {
+        let trimmed = id.trim();
+        if let Some(h) = parse_hex_id(trimmed) {
+            if let Some(hit) = self.get(h) {
+                return Some(hit);
+            }
+        }
+        if let Ok(dec) = trimmed.parse::<u32>() {
+            if let Some(hit) = self.get(dec) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Best human-readable display name for a `packs.rpf` drawable (or its
+    /// `_full` / `_cull_NN` twin), preferring localized Barbershop / Clothing
+    /// text-table labels (`label_hash.is_some()`).
+    pub fn display_name_for_drawable(&self, drawable_name: &str) -> Option<&str> {
+        let items = self.items_for_drawable(drawable_name);
+        if items.is_empty() {
+            return None;
+        }
+        let best = items
+            .iter()
+            .filter(|it| !it.label.is_empty() && !it.label.starts_with("Item 0x"))
+            .min_by_key(|it| {
+                let loc_rank = if it.label_hash.is_some() { 0u8 } else { 1u8 };
+                let kind_rank = match it.kind {
+                    CatalogKind::Barbershop => 0u8,
+                    CatalogKind::Clothing => 1u8,
+                    CatalogKind::Tattoo => 2u8,
+                };
+                let stocked_rank = if !it.shop_types.is_empty() || !it.stores.is_empty() { 0u8 } else { 1u8 };
+                (loc_rank, kind_rank, stocked_rank, it.label.len(), it.id_hash)
+            })?;
+        // Only return when localized (or a barbershop item with a real label)
+        // so raw drawable-stem fallbacks don't clutter UI badges unnecessarily.
+        (best.label_hash.is_some()).then_some(best.label.as_str())
+    }
+
+    /// Localized display name for a catalog item by hex id (with or without `0x`).
+    pub fn display_name_for_item(&self, item_id: &str) -> Option<&str> {
+        let it = self.get_by_str(item_id)?;
+        (it.label_hash.is_some() && !it.label.is_empty()).then_some(it.label.as_str())
+    }
+
+    /// Find Barbershop catalog items (`CatalogKind::Barbershop`) matching an
+    /// in-game display name, drawable name, hex id, substring, or case-insensitive
+    /// regex. Exact matches take precedence over substring/regex matches.
+    pub fn find_barbershop_by_name_or_regex(&self, query: &str) -> Vec<&CatalogItem> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let ql = q.to_ascii_lowercase();
+        let qhex = ql.strip_prefix("0x").unwrap_or(&ql);
+        let q_id = parse_hex_id(q);
+
+        let barber: Vec<&CatalogItem> = self
+            .items
+            .iter()
+            .filter(|it| it.kind == CatalogKind::Barbershop)
+            .collect();
+
+        // 1. Exact id, label, or drawable match
+        let exact: Vec<&CatalogItem> = barber
+            .iter()
+            .copied()
+            .filter(|it| {
+                q_id.is_some_and(|h| it.id_hash == h)
+                    || it.id == qhex
+                    || it.label.eq_ignore_ascii_case(q)
+                    || it.drawable.as_deref().is_some_and(|d| {
+                        d.eq_ignore_ascii_case(q) || drawable_stem_key(d) == drawable_stem_key(q)
+                    })
+            })
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+
+        // 2. Case-insensitive regex (or substring fallback if query isn't valid regex)
+        let re = regex::RegexBuilder::new(q).case_insensitive(true).build().ok();
+        let mut hits: Vec<&CatalogItem> = barber
+            .into_iter()
+            .filter(|it| {
+                let sub_hit = it.label.to_ascii_lowercase().contains(&ql)
+                    || it.id.contains(qhex)
+                    || it.label_hash.as_deref().is_some_and(|lh| lh.contains(qhex))
+                    || it.drawable.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains(&ql))
+                    || it.slot.to_ascii_lowercase().contains(&ql)
+                    || it.category.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains(&ql));
+                let re_hit = re.as_ref().is_some_and(|r| {
+                    r.is_match(&it.label)
+                        || it.drawable.as_deref().is_some_and(|d| r.is_match(d))
+                });
+                sub_hit || re_hit
+            })
+            .collect();
+        // Prefer localized matches and shorter names first
+        hits.sort_by_key(|it| (it.label_hash.is_none(), it.label.len(), it.id_hash));
+        hits
+    }
+
+    /// Localized Barbershop dye name for a `hair_tables.json` colour-set hash, if known.
+    pub fn hair_dye_label_for_colour_set(&self, colour_set_hash: u32) -> Option<&str> {
+        let hex = format!("{colour_set_hash:08x}");
+        self.hair_dyes
+            .iter()
+            .filter(|d| d.colour_set == hex && !d.label.is_empty())
+            .min_by_key(|d| (d.label_hash.is_none(), d.category != "864b03ae", d.id_hash))
+            .map(|d| d.label.as_str())
+    }
+
     /// Store / shop-type provenance entries for a single catalog item.
     pub fn sold_in_item(&self, item: &CatalogItem) -> Vec<SoldInEntry> {
         let mut out = Vec::new();
@@ -522,6 +686,9 @@ impl ShopCatalog {
         let slot_low = q.slot.map(|s| s.trim().to_ascii_lowercase());
         let fit_low = q.fit.map(|s| s.trim().to_ascii_lowercase());
         let search_low = q.search.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let search_hex = search_low.as_deref().map(|s| s.strip_prefix("0x").unwrap_or(s));
+        let search_hex_u32 = search_low.as_deref().and_then(parse_hex_id);
+        let search_dec_u32 = search_low.as_deref().and_then(|s| s.parse::<u32>().ok());
 
         self.items
             .iter()
@@ -560,15 +727,22 @@ impl ShopCatalog {
                     }
                 }
                 if let Some(ref needle) = search_low {
+                    let needle_hex = search_hex.unwrap_or(needle.as_str());
                     let hit = it.label.to_ascii_lowercase().contains(needle)
-                        || it.id.contains(needle)
+                        || it.id.contains(needle_hex)
+                        || search_hex_u32.is_some_and(|h| it.id_hash == h)
+                        || search_dec_u32.is_some_and(|h| it.id_hash == h)
+                        || it.label_hash.as_deref().is_some_and(|lh| lh.contains(needle_hex))
                         || it.drawable.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains(needle))
                         || it.category.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains(needle))
                         || it.slot.to_ascii_lowercase().contains(needle)
                         || it.menu_categories.iter().any(|m| m.to_ascii_lowercase().contains(needle))
                         || it.styling.as_ref().is_some_and(|st| {
                             st.colour_tag.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains(needle))
-                                || st.preset.as_deref().is_some_and(|p| p.contains(needle))
+                                || st.preset.as_deref().is_some_and(|p| p.contains(needle_hex))
+                                || st.hair_preset.as_deref().is_some_and(|p| p.contains(needle_hex))
+                                || st.hair_colour_set.as_deref().is_some_and(|p| p.contains(needle_hex))
+                                || st.decorations.iter().any(|d| d.contains(needle_hex))
                         });
                     if !hit {
                         return false;
@@ -1445,42 +1619,120 @@ fn parse_cost_pso(p: &Pso, prices: &mut HashMap<u32, i32>) -> bool {
     found_any
 }
 
-/// Parse item display-label hashes from the catalog metadata PSO (`78a842ad`).
+/// Parse item display-label hashes from the catalog metadata PSO:
+/// 1. `be8d71a3` (`CATALOG_DISPLAY_ENTRY`) -> `c9b8217d` array of `102b3cf2`
+///    (`CATALOG_DISPLAY_SLOT`) -> `3165b05d == 0x1e32a1bb` (title slot) ->
+///    `33429e55` text-table label hashes (carries localized clothing, barbershop,
+///    and tattoo titles).
+/// 2. `78a842ad` (`CATALOG_ITEM`) `6c42f444` fallback (and aliasing through
+///    `be8d71a3` when `6c42f444` points to a shared display entry).
 fn parse_catalog_labels_pso(p: &Pso, labels: &mut HashMap<u32, u32>) -> bool {
-    let Some(csd) = p.structs.get(&hashes::CATALOG_ITEM) else {
-        return false;
-    };
-    let (Some(m_id), Some(m_lbl)) = (
-        find_member(csd, hashes::COMMON_ID_FIELD, None),
-        find_member(csd, hashes::CATALOG_LABEL_FIELD, None),
-    ) else {
-        return false;
-    };
     let d = &p.res.sys;
-    let mut holders: Vec<(u32, usize)> = Vec::new();
-    for (&sh, sd) in &p.structs {
-        if sh == hashes::CATALOG_ITEM {
-            holders.push((sh, 0));
-        } else {
-            for m in &sd.members {
-                if m.ty == 0x05 && m.extra == hashes::CATALOG_ITEM {
-                    holders.push((sh, m.off as usize));
+    let mut found_any = false;
+    let mut display_entries: HashMap<u32, u32> = HashMap::new();
+
+    // 1. Primary: `be8d71a3` -> `c9b8217d` (`102b3cf2`) -> `33429e55` text hashes
+    if let (Some(dsd), Some(ssd)) = (
+        p.structs.get(&hashes::CATALOG_DISPLAY_ENTRY),
+        p.structs.get(&hashes::CATALOG_DISPLAY_SLOT),
+    ) {
+        if let (Some(m_id), Some(m_slots), Some(m_stype), Some(m_hashes)) = (
+            find_member(dsd, hashes::COMMON_ID_FIELD, None),
+            find_member(dsd, hashes::CATALOG_DISPLAY_SLOTS, None),
+            find_member(ssd, hashes::STORE_TYPE_FIELD, None),
+            find_member(ssd, hashes::CATALOG_DISPLAY_HASHES, None),
+        ) {
+            let mut holders: Vec<(u32, usize)> = Vec::new();
+            for (&sh, sd) in &p.structs {
+                if sh == hashes::CATALOG_DISPLAY_ENTRY {
+                    holders.push((sh, 0));
+                } else {
+                    for m in &sd.members {
+                        if m.ty == 0x05 && m.extra == hashes::CATALOG_DISPLAY_ENTRY {
+                            holders.push((sh, m.off as usize));
+                        }
+                    }
+                }
+            }
+            for (sh, rel_off) in holders {
+                for obj_off in p.meta().objects(sh) {
+                    let co = obj_off + rel_off;
+                    let id = read_u32_member(d, co, m_id);
+                    if id == 0 {
+                        continue;
+                    }
+                    let Some((cnt, arr_base, el)) = read_array(p, dsd, m_slots, co) else {
+                        continue;
+                    };
+                    let esz = pso_elem_size(p, el);
+                    if esz == 0 {
+                        continue;
+                    }
+                    let mut title_hash: Option<u32> = None;
+                    for i in 0..cnt {
+                        let so = arr_base + i * esz;
+                        let stype = read_u32_member(d, so, m_stype);
+                        if stype != hashes::DISPLAY_SLOT_TITLE {
+                            continue;
+                        }
+                        if let Some((hcnt, hbase, hel)) = read_array(p, ssd, m_hashes, so) {
+                            if pso_elem_size(p, hel) == 4 {
+                                for j in 0..hcnt {
+                                    let lh = le32(d, hbase + j * 4);
+                                    if lh != 0 {
+                                        title_hash = Some(lh);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if title_hash.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(lh) = title_hash {
+                        display_entries.entry(id).or_insert(lh);
+                        labels.insert(id, lh);
+                        found_any = true;
+                    }
                 }
             }
         }
     }
-    let mut found_any = false;
-    for (sh, rel_off) in holders {
-        for obj_off in p.meta().objects(sh) {
-            let co = obj_off + rel_off;
-            let id = read_u32_member(d, co, m_id);
-            let lbl = read_u32_member(d, co, m_lbl);
-            if id != 0 && lbl != 0 {
-                labels.entry(id).or_insert(lbl);
-                found_any = true;
+
+    // 2. Secondary: `78a842ad` (`CATALOG_ITEM`) `6c42f444` (resolve through `display_entries` first)
+    if let Some(csd) = p.structs.get(&hashes::CATALOG_ITEM) {
+        if let (Some(m_id), Some(m_lbl)) = (
+            find_member(csd, hashes::COMMON_ID_FIELD, None),
+            find_member(csd, hashes::CATALOG_LABEL_FIELD, None),
+        ) {
+            let mut holders: Vec<(u32, usize)> = Vec::new();
+            for (&sh, sd) in &p.structs {
+                if sh == hashes::CATALOG_ITEM {
+                    holders.push((sh, 0));
+                } else {
+                    for m in &sd.members {
+                        if m.ty == 0x05 && m.extra == hashes::CATALOG_ITEM {
+                            holders.push((sh, m.off as usize));
+                        }
+                    }
+                }
+            }
+            for (sh, rel_off) in holders {
+                for obj_off in p.meta().objects(sh) {
+                    let co = obj_off + rel_off;
+                    let id = read_u32_member(d, co, m_id);
+                    let lbl = read_u32_member(d, co, m_lbl);
+                    if id != 0 && lbl != 0 {
+                        let resolved = display_entries.get(&lbl).copied().unwrap_or(lbl);
+                        labels.entry(id).or_insert(resolved);
+                        found_any = true;
+                    }
+                }
             }
         }
     }
+
     found_any
 }
 
@@ -1496,7 +1748,7 @@ fn read_tier_b(game_root: &Path, ws: &Workspace) -> Result<RawTierB, String> {
     let mut f = std::fs::File::open(&a.path).map_err(|e| format!("open {}: {e}", a.path.display()))?;
 
     let mut raw = RawTierB::default();
-    let (mut got_inv, mut got_cost, mut got_cat) = (false, false, false);
+    let mut got_inv = false;
     let mut todo = vec![0u64];
     while let Some(base) = todo.pop() {
         let Ok(toc) = rpf9toc::open_toc(cipher.as_mut(), &mut f, base) else {
@@ -1521,21 +1773,17 @@ fn read_tier_b(game_root: &Path, ws: &Workspace) -> Result<RawTierB, String> {
             let Some(p) = pso::parse(&d) else {
                 continue;
             };
-            if !got_inv && p.structs.contains_key(&hashes::SHOP_INV_ROOT) {
-                got_inv = parse_shop_inventory_pso(&p, &mut raw);
+            if p.structs.contains_key(&hashes::SHOP_INV_ROOT) {
+                got_inv |= parse_shop_inventory_pso(&p, &mut raw);
             }
-            if !got_cost && p.structs.contains_key(&hashes::COST_VALUE) {
-                got_cost = parse_cost_pso(&p, &mut raw.prices);
+            if p.structs.contains_key(&hashes::COST_VALUE) {
+                let _ = parse_cost_pso(&p, &mut raw.prices);
             }
-            if !got_cat && p.structs.contains_key(&hashes::CATALOG_ITEM) {
-                got_cat = parse_catalog_labels_pso(&p, &mut raw.catalog_labels);
+            if p.structs.contains_key(&hashes::CATALOG_ITEM)
+                || p.structs.contains_key(&hashes::CATALOG_DISPLAY_ENTRY)
+            {
+                let _ = parse_catalog_labels_pso(&p, &mut raw.catalog_labels);
             }
-            if got_inv && got_cost && got_cat {
-                break;
-            }
-        }
-        if got_inv && got_cost && got_cat {
-            break;
         }
         todo.extend(rpf9toc::nested_archives(&mut f, base, &files).into_iter().map(|o| base + o));
     }
@@ -1919,8 +2167,9 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
             .unwrap_or_default()
     };
 
-    // 5. Build Tier A Clothing & Barbershop items + map tattoo-kit items -> `peddeco` ids.
+    // 5. Build Tier A Clothing & Barbershop items, Barbershop hair dyes, and map tattoo-kit items -> `peddeco` ids.
     let mut items: Vec<CatalogItem> = Vec::new();
+    let mut hair_dyes: Vec<HairDyeItem> = Vec::new();
     // peddeco decoration u32 name -> wardrobe KitName hashes that apply it (for Tier B tattoo store/price joining)
     let mut deco_to_kits: HashMap<u32, Vec<u32>> = HashMap::new();
 
@@ -1929,6 +2178,28 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
         let item = chain[0];
         let cat_hash = chain.iter().find_map(|c| (c.category != 0).then_some(c.category)).unwrap_or(0);
         let cat_str = category_name(cat_hash, &vocab);
+
+        // Barbershop hair/beard/brow dye items carry `STRAND_COLOUR_TAG` (`b28c2b3f`: `[slot_cat, colour_set_hash]`)
+        // without a mesh drawable. Capture them so `hairtone` & UI pickers get exact localized dye names.
+        let strand_colour_pair = item
+            .tags
+            .iter()
+            .find(|(k, v)| *k == hashes::TAG_STRAND_COLOUR && v.len() >= 2 && v[1] != 0)
+            .map(|(_, v)| (v[0], v[1]));
+        if let Some((slot_cat, cs_hash)) = strand_colour_pair {
+            let (dye_label, dye_lhash) = resolve_item_label(&chain, None, tier_b.as_ref(), &text_map);
+            if dye_lhash.is_some() || !dye_label.starts_with("Item 0x") {
+                hair_dyes.push(HairDyeItem {
+                    id: format!("{:08x}", item.id),
+                    id_hash: item.id,
+                    label: dye_label,
+                    label_hash: dye_lhash,
+                    category: format!("{slot_cat:08x}"),
+                    colour_set: format!("{cs_hash:08x}"),
+                    price: tier_b.as_ref().and_then(|tb| tb.prices.get(&item.id).copied()),
+                });
+            }
+        }
 
         let asset_guid = chain.iter().find_map(|c| (c.asset_guid != 0).then_some(c.asset_guid));
         let mut drawable = asset_guid.and_then(|g| guid_to_drawable.get(&g).cloned());
@@ -2044,13 +2315,14 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
         .then_some(styling);
 
         // Dynamic label: catalog text label -> menu text label -> item id text -> cleaned drawable
-        let label = resolve_item_label(item.id, drawable.as_deref(), tier_b.as_ref(), &text_map);
+        let (label, label_hash) = resolve_item_label(&chain, drawable.as_deref(), tier_b.as_ref(), &text_map);
 
         items.push(CatalogItem {
             id: format!("{:08x}", item.id),
             id_hash: item.id,
             kind,
             label,
+            label_hash,
             slot,
             category: cat_str,
             fit,
@@ -2101,27 +2373,14 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
                     kits.and_then(|ks| ks.iter().find_map(|k| tb.prices.get(k).copied()))
                 })
             });
-            let label = text_map
-                .get(&rec.name)
-                .cloned()
-                .or_else(|| {
-                    kits.and_then(|ks| {
-                        ks.iter().find_map(|&k| {
-                            tier_b
-                                .as_ref()
-                                .and_then(|tb| tb.catalog_labels.get(&k).or_else(|| tb.menu_item_labels.get(&k)))
-                                .and_then(|lh| text_map.get(lh).cloned())
-                        })
-                    })
-                })
-                .or_else(|| crate::names::lookup(rec.name, crate::names::Ctx::Field).filter(|n| !n.is_empty()))
-                .unwrap_or_else(|| format!("{slot} Tattoo 0x{:08x}", rec.name));
+            let (label, label_hash) = resolve_tattoo_label(rec.name, &slot, kits, tier_b.as_ref(), &text_map);
 
             items.push(CatalogItem {
                 id: format!("{:08x}", rec.name),
                 id_hash: rec.name,
                 kind: CatalogKind::Tattoo,
                 label,
+                label_hash,
                 slot,
                 category: Some(skin_slot.to_string()),
                 fit: "unisex".into(),
@@ -2155,6 +2414,13 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
             .then_with(|| a.id_hash.cmp(&b.id_hash))
     });
 
+    hair_dyes.sort_by(|a, b| {
+        a.label
+            .cmp(&b.label)
+            .then_with(|| a.colour_set.cmp(&b.colour_set))
+            .then_with(|| a.id_hash.cmp(&b.id_hash))
+    });
+
     Ok(ShopCatalog {
         version: VERSION,
         has_stores,
@@ -2162,36 +2428,98 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
         shop_types,
         stores,
         items,
+        hair_dyes,
         by_drawable_stem: HashMap::new(),
         by_id: HashMap::new(),
     }
     .indexed())
 }
 
+/// Heuristic filter rejecting ambient pedestrian dialogue lines that collide
+/// by 32-bit hash when falling back to raw `item.id` text lookups.
+fn looks_like_dialogue(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 72 || t.contains('\n') {
+        return true;
+    }
+    if t.contains(". ") || t.contains("? ") {
+        return true;
+    }
+    if (t.ends_with('.') && !t.ends_with("...")) || t.ends_with('?') {
+        return true;
+    }
+    false
+}
+
 fn resolve_item_label(
-    id: u32,
+    chain: &[&RawWardrobeItem],
     drawable: Option<&str>,
     tier_b: Option<&RawTierB>,
     text_map: &HashMap<u32, String>,
-) -> String {
+) -> (String, Option<String>) {
+    let id = chain[0].id;
     if let Some(tb) = tier_b {
-        if let Some(s) = tb.catalog_labels.get(&id).and_then(|lh| text_map.get(lh)) {
-            return s.clone();
+        if let Some(&lh) = tb.catalog_labels.get(&id) {
+            if let Some(s) = text_map.get(&lh) {
+                return (s.clone(), Some(format!("{lh:08x}")));
+            }
         }
-        if let Some(s) = tb.menu_item_labels.get(&id).and_then(|lh| text_map.get(lh)) {
-            return s.clone();
+        if let Some(&lh) = tb.menu_item_labels.get(&id) {
+            if let Some(s) = text_map.get(&lh) {
+                return (s.clone(), Some(format!("{lh:08x}")));
+            }
+        }
+        // Walk TemplateName parents for shared catalog titles when the child variant has no own label
+        for parent in &chain[1..] {
+            if let Some(&lh) = tb.catalog_labels.get(&parent.id) {
+                if let Some(s) = text_map.get(&lh) {
+                    return (s.clone(), Some(format!("{lh:08x}")));
+                }
+            }
         }
     }
-    if let Some(s) = text_map.get(&id) {
-        return s.clone();
+    if let Some(s) = text_map.get(&id).filter(|s| !looks_like_dialogue(s)) {
+        return (s.clone(), Some(format!("{id:08x}")));
     }
     if let Some(n) = crate::names::lookup(id, crate::names::Ctx::Field).filter(|n| !n.is_empty()) {
-        return n;
+        return (n, None);
     }
     if let Some(d) = drawable {
-        return clean_drawable_label(d);
+        return (clean_drawable_label(d), None);
     }
-    format!("Item 0x{id:08x}")
+    (format!("Item 0x{id:08x}"), None)
+}
+
+fn resolve_tattoo_label(
+    deco_hash: u32,
+    slot: &str,
+    kits: Option<&Vec<u32>>,
+    tier_b: Option<&RawTierB>,
+    text_map: &HashMap<u32, String>,
+) -> (String, Option<String>) {
+    if let Some(tb) = tier_b {
+        if let Some(&lh) = tb.catalog_labels.get(&deco_hash) {
+            if let Some(s) = text_map.get(&lh) {
+                return (s.clone(), Some(format!("{lh:08x}")));
+            }
+        }
+        if let Some(ks) = kits {
+            for &k in ks {
+                if let Some(&lh) = tb.catalog_labels.get(&k).or_else(|| tb.menu_item_labels.get(&k)) {
+                    if let Some(s) = text_map.get(&lh) {
+                        return (s.clone(), Some(format!("{lh:08x}")));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(s) = text_map.get(&deco_hash).filter(|s| !looks_like_dialogue(s)) {
+        return (s.clone(), Some(format!("{deco_hash:08x}")));
+    }
+    if let Some(n) = crate::names::lookup(deco_hash, crate::names::Ctx::Field).filter(|n| !n.is_empty()) {
+        return (n, None);
+    }
+    (format!("{slot} Tattoo 0x{deco_hash:08x}"), None)
 }
 
 fn attach_tier_b(
@@ -2406,6 +2734,7 @@ mod tests {
                     id_hash: 0x0000_1001,
                     kind: CatalogKind::Clothing,
                     label: "Racing Jacket Blue".into(),
+                    label_hash: Some("cafe0001".into()),
                     slot: "Tops".into(),
                     category: Some("jackets".into()),
                     fit: "female".into(),
@@ -2430,6 +2759,7 @@ mod tests {
                     id_hash: 0x0000_1002,
                     kind: CatalogKind::Barbershop,
                     label: "Short Wave".into(),
+                    label_hash: Some("cafe0002".into()),
                     slot: "Hair".into(),
                     category: Some("hair".into()),
                     fit: "male".into(),
@@ -2449,6 +2779,7 @@ mod tests {
                     id_hash: 0x0000_2001,
                     kind: CatalogKind::Tattoo,
                     label: "Anchor Sleeve".into(),
+                    label_hash: Some("cafe0003".into()),
                     slot: "Upper".into(),
                     category: Some("body upper".into()),
                     fit: "unisex".into(),
@@ -2464,6 +2795,15 @@ mod tests {
                     menu_categories: vec!["Sleeves".into()],
                 },
             ],
+            hair_dyes: vec![HairDyeItem {
+                id: "00003001".into(),
+                id_hash: 0x0000_3001,
+                label: "Jet Black".into(),
+                label_hash: Some("cafe0004".into()),
+                category: "864b03ae".into(),
+                colour_set: "22334455".into(),
+                price: Some(30),
+            }],
             by_drawable_stem: HashMap::new(),
             by_id: HashMap::new(),
         };
@@ -2703,5 +3043,45 @@ mod tests {
         let smap = DrawableSlotMap::from_tex_users(&tu);
         assert_eq!(smap.lookup("testgarment_mr1_000_full"), (Some(0x5555_6666_7777_8888), Some(0x1234_5678_9abc_def0)));
         assert_eq!(smap.lookup("testgarment_mr1_000"), (Some(0x5555_6666_7777_8888), Some(0x1234_5678_9abc_def0)));
+    }
+
+    #[test]
+    fn hex_prefix_search_barbershop_lookup_and_display_names() {
+        let cat = synthetic_catalog();
+        assert_eq!(parse_hex_id("0x00001001"), Some(0x0000_1001));
+        assert_eq!(parse_hex_id("0X00001001"), Some(0x0000_1001));
+        assert_eq!(parse_hex_id("00001001"), Some(0x0000_1001));
+        assert_eq!(parse_hex_id("not_hex"), None);
+
+        // `0x`-prefixed id search, label_hash search, decoration search, decimal id search
+        assert_eq!(cat.filter(&ShopQuery { search: Some("0x00001001"), ..Default::default() }).len(), 1);
+        assert_eq!(cat.filter(&ShopQuery { search: Some("0xCAFE0002"), ..Default::default() }).len(), 1);
+        assert_eq!(cat.filter(&ShopQuery { search: Some("0xDEADBEEF"), ..Default::default() }).len(), 1);
+        assert_eq!(cat.filter(&ShopQuery { search: Some("4097"), ..Default::default() }).len(), 1);
+
+        // get_by_str handles hex, 0x-hex, and decimal
+        assert_eq!(cat.get_by_str("0x00001001").map(|i| i.id.as_str()), Some("00001001"));
+        assert_eq!(cat.get_by_str("00001002").map(|i| i.id.as_str()), Some("00001002"));
+        assert_eq!(cat.get_by_str("4097").map(|i| i.id.as_str()), Some("00001001"));
+
+        // display_name_for_drawable & display_name_for_item
+        assert_eq!(cat.display_name_for_drawable("hairtest_mr1_001_cull_00"), Some("Short Wave"));
+        assert_eq!(cat.display_name_for_drawable("jackettest_fr1_000"), Some("Racing Jacket Blue"));
+        assert_eq!(cat.display_name_for_item("0x00001002"), Some("Short Wave"));
+
+        // find_barbershop_by_name_or_regex
+        assert_eq!(cat.find_barbershop_by_name_or_regex("Short Wave").len(), 1);
+        assert_eq!(cat.find_barbershop_by_name_or_regex("short.*wave").len(), 1);
+        assert_eq!(cat.find_barbershop_by_name_or_regex("0x00001002").len(), 1);
+        assert!(cat.find_barbershop_by_name_or_regex("Racing Jacket").is_empty());
+
+        // hair dye lookup
+        assert_eq!(cat.hair_dye_label_for_colour_set(0x2233_4455), Some("Jet Black"));
+        assert_eq!(cat.hair_dye_label_for_colour_set(0xdead_beef), None);
+
+        // dialogue guard
+        assert!(looks_like_dialogue("Move along. Go get a job."));
+        assert!(!looks_like_dialogue("Short Wave"));
+        assert!(!looks_like_dialogue("Bold Graphic! T-Shirt"));
     }
 }

@@ -440,6 +440,8 @@ impl ColourRamp {
 #[derive(Debug, Clone, Default)]
 pub struct StrandData {
     colour_sets: std::collections::HashMap<u32, [ColourRamp; 4]>,
+    colour_set_names: std::collections::BTreeMap<String, u32>,
+    colour_set_by_hash: std::collections::HashMap<u32, String>,
     param_sets: std::collections::HashMap<u32, [ParamRamp; 4]>,
     param_flags: std::collections::HashMap<u32, (bool, f32)>,
 }
@@ -463,10 +465,12 @@ impl StrandData {
             Some(ParamRamp { width: f("Thickness")?, mul: [f("Roughness")?, f("Translucency")?, f("BinormalRoughness")?], curves: [pairs20(&r["ThicknessCurve"])?, pairs20(&r["RoughnessCurve"])?, pairs20(&r["TranslucencyCurve"])?, pairs20(&r["BinormalRoughnessCurve"])?] })
         };
         let mut d = StrandData::default();
-        for s in v["colour_sets"].as_object().into_iter().flat_map(|m| m.values()) {
+        for (name, s) in v["colour_sets"].as_object().into_iter().flatten() {
             let ramps: Vec<ColourRamp> = s["colours"].as_array().into_iter().flatten().filter_map(|n| ColourRamp::from_json(&v["colour_ramps"][n.as_str()?])).collect();
             if let (Some(h), Ok(r)) = (hash(s), <[ColourRamp; 4]>::try_from(ramps)) {
                 d.colour_sets.insert(h, r);
+                d.colour_set_names.insert(name.clone(), h);
+                d.colour_set_by_hash.entry(h).or_insert_with(|| name.clone());
             }
         }
         for s in v["parameter_sets"].as_object().into_iter().flat_map(|m| m.values()) {
@@ -483,6 +487,26 @@ impl StrandData {
     /// set's name hash.
     pub fn colour_set(&self, name: u32) -> Option<&[ColourRamp; 4]> {
         self.colour_sets.get(&name)
+    }
+
+    /// Original `hair_tables.json` colour-set name for a hash, if present.
+    pub fn colour_set_name(&self, hash: u32) -> Option<&str> {
+        self.colour_set_by_hash.get(&hash).map(String::as_str)
+    }
+
+    /// All loaded `(name, hash)` colour-set entries in deterministic sorted order.
+    pub fn colour_set_names(&self) -> Vec<(&str, u32)> {
+        self.colour_set_names.iter().map(|(k, &v)| (k.as_str(), v)).collect()
+    }
+
+    /// Lookup a colour set by exact (case-insensitive) `hair_tables.json` name.
+    pub fn colour_set_by_name(&self, name: &str) -> Option<(u32, &[ColourRamp; 4])> {
+        let (&h, ramps) = self
+            .colour_set_names
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .and_then(|(_, h)| Some((h, self.colour_sets.get(h)?)))?;
+        Some((h, ramps))
     }
 
     /// The parameter ramps of the four strand variants of a parameter set.
@@ -595,6 +619,661 @@ fn srgb_to_lin(x: f32) -> f32 {
     } else {
         ((x + 0.055) / 1.055).powf(2.4)
     }
+}
+
+fn lin_to_srgb(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x < 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn f32_rgb_to_u8(c: [f32; 3]) -> [u8; 3] {
+    c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// One entry in the unified hair-colour preset catalog (combining localized
+/// Barbershop dye names, `hair_tables.json` colour sets, and `ped_tint_hair`
+/// palette rows).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HairColourPreset {
+    /// Stable identifier (8-hex colour-set/preset hash, or `palette:NN`).
+    pub id: String,
+    /// 32-bit colour-set or preset hash (`0` for palette-only entries).
+    pub hash: u32,
+    /// Human-readable display name (localized Barbershop dye name where known,
+    /// else clean `hair_tables` colour-set name or `Palette #NN`).
+    pub name: String,
+    /// Raw source key (e.g. `"Blonde_Golden_000"` or `"ped_tint_hair:12"`).
+    pub raw_name: String,
+    /// Provenance: `"barbershop"`, `"colour_set"`, `"preset"`, or `"ped_tint_hair"`.
+    pub source: String,
+    /// Optional 0-based row index in `ped_tint_hair`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette_index: Option<u8>,
+    /// Display sRGB swatch `[r, g, b]` (`0..=255`) for UI pickers & listings.
+    pub swatch_srgb: [u8; 3],
+    /// Root linear RGB `[r, g, b]` (`0..=1`).
+    pub root_linear: [f32; 3],
+    /// Tip linear RGB `[r, g, b]` (`0..=1`).
+    pub tip_linear: [f32; 3],
+    /// Optional `hair_tables.json` colour-set hash (8-hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour_set: Option<String>,
+    /// Optional `hair_presets.json` preset hash (8-hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hair_preset: Option<String>,
+    /// True for human Barbershop / natural / dye colours (false for animal fur sets).
+    pub human: bool,
+}
+
+/// Resolved user hair-colour override (shared by CLI `--hair-colour`, `hairexport`,
+/// `UnderPaint` scalp baking, and GUI hair-colour pickers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HairColourOverride {
+    /// A `hair_tables.json` 4-variant strand colour set (`hash` = set hash).
+    ColourSet { hash: u32, name: String },
+    /// A `hair_presets.json` `Table` preset (`hash` = preset key).
+    Preset { hash: u32, name: String },
+    /// An explicit sRGB colour (`#RRGGBB` or `ped_tint_hair` palette row).
+    Rgb {
+        srgb: [u8; 3],
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette_index: Option<u8>,
+    },
+}
+
+impl HairColourOverride {
+    /// Human-readable display label for logs, GLB metadata, and CLI summaries.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::ColourSet { name, .. } | Self::Preset { name, .. } | Self::Rgb { name, .. } => name.as_str(),
+        }
+    }
+
+    /// Associated 32-bit colour-set/preset hash, or `0` for RGB/palette overrides.
+    pub fn hash_or_zero(&self) -> u32 {
+        match self {
+            Self::ColourSet { hash, .. } | Self::Preset { hash, .. } => *hash,
+            Self::Rgb { .. } => 0,
+        }
+    }
+}
+
+/// True when a `hair_tables.json` colour-set name is a human hair/beard/brow
+/// colour (excluding animal fur, creature, hat novelty, and albedo-white sets).
+pub fn is_human_colour_set(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    !(low.starts_with("fur_")
+        || low.starts_with("crm_")
+        || low.starts_with("crf_")
+        || low.starts_with("crb_")
+        || low.starts_with("albedo_")
+        || low.starts_with("hat_")
+        || low.starts_with("a_c_")
+        || low.contains("_fur_"))
+}
+
+/// Convert a raw `hair_tables.json` colour-set key (e.g. `"Blonde_Golden_000"`,
+/// `"Color_S01_Black_Jet_002"`, `"MultiColor_Black_Blonde_000"`) into a clean
+/// human-readable label.
+pub fn human_colour_set_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut toks: Vec<&str> = trimmed.split('_').filter(|t| !t.is_empty()).collect();
+    if toks.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut series: Option<&str> = None;
+    if toks.len() >= 3 && toks[0].eq_ignore_ascii_case("color") {
+        let s1 = toks[1];
+        if s1.len() >= 2 && s1.as_bytes()[0].eq_ignore_ascii_case(&b's') && s1[1..].bytes().all(|b| b.is_ascii_digit()) {
+            series = Some(s1);
+            toks.drain(0..2);
+        } else {
+            toks.remove(0);
+        }
+    }
+    let is_multi = toks
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("multicolor"));
+    if is_multi && toks.len() > 1 {
+        toks.remove(0);
+    }
+    // Strip trailing numeric variant suffix (`000` -> omit, `001` -> `#2` / `2`)
+    let mut variant_num: Option<u32> = None;
+    if toks.len() > 1 && toks.last().is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) {
+        if let Ok(n) = toks.pop().unwrap().parse::<u32>() {
+            if n > 0 {
+                variant_num = Some(n + 1);
+            }
+        }
+    }
+    let words: Vec<String> = toks
+        .into_iter()
+        .map(|w| {
+            if w.eq_ignore_ascii_case("lavander") {
+                "Lavender".to_string()
+            } else if w.eq_ignore_ascii_case("bodyhair") {
+                "Body Hair".to_string()
+            } else {
+                let mut cs = w.chars();
+                match cs.next() {
+                    Some(first) => {
+                        let mut out = String::new();
+                        out.extend(first.to_uppercase());
+                        out.push_str(&cs.as_str().to_ascii_lowercase());
+                        out
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    let mut base = if is_multi && words.len() == 2 {
+        format!("{} / {}", words[0], words[1])
+    } else {
+        words.join(" ")
+    };
+    if let Some(n) = variant_num {
+        base.push_str(&format!(" {n}"));
+    }
+    if let Some(s) = series {
+        base.push_str(&format!(" ({})", s.to_ascii_uppercase()));
+    }
+    base
+}
+
+/// Parse an sRGB hex colour (`#RRGGBB`, `RRGGBB` only with leading `#`, or `#RGB`).
+pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let t = s.trim();
+    let hex = t.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some([r, g, b])
+        }
+        3 => {
+            let dup = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| v * 17);
+            Some([dup(0)?, dup(1)?, dup(2)?])
+        }
+        _ => None,
+    }
+}
+
+/// Build the unified hair-colour preset catalog combining:
+/// 1. Localized Barbershop hair dyes (`ShopCatalog::hair_dyes`) backed by `StrandData` colour sets,
+/// 2. Remaining `hair_tables.json` colour sets (`StrandData`, with clean human-readable names),
+/// 3. Optional `ped_tint_hair` palette rows (`pedtint::Palette`, with `palette_index`).
+///
+/// Entries are ordered with localized human Barbershop dyes first, then human
+/// `hair_tables` colour sets, then `ped_tint_hair` palette rows, then non-human
+/// animal/fur colour sets (`human: false`).
+pub fn build_colour_presets(
+    strand_data: Option<&StrandData>,
+    table: Option<&Table>,
+    shops: Option<&crate::shops::ShopCatalog>,
+    ped_tint_hair: Option<&crate::pedtint::Palette>,
+) -> Vec<HairColourPreset> {
+    let mut out = Vec::new();
+    let mut seen_cs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut seen_barber_names: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
+
+    // 1. Localized Barbershop dyes (`ShopCatalog::hair_dyes`)
+    if let (Some(sc), Some(sd)) = (shops, strand_data) {
+        let mut dyes: Vec<&crate::shops::HairDyeItem> = sc.hair_dyes.iter().collect();
+        // Prefer head-hair category (`864b03ae`) over beard/brow duplicates of the same colour set
+        dyes.sort_by_key(|d| (d.label_hash.is_none(), d.category != "864b03ae", d.label.clone(), d.id_hash));
+        for dye in dyes {
+            let Ok(h) = u32::from_str_radix(&dye.colour_set, 16) else { continue };
+            let Some(ramps) = sd.colour_set(h) else { continue };
+            if !seen_barber_names.insert((h, dye.label.to_ascii_lowercase())) {
+                continue;
+            }
+            seen_cs.insert(h);
+            let root_srgb = ramps[0].at(0.0);
+            let mid_srgb = ramps[0].at(0.5);
+            let tip_srgb = ramps[0].at(1.0);
+            let raw_name = sd
+                .colour_set_name(h)
+                .map(str::to_string)
+                .unwrap_or_else(|| dye.colour_set.clone());
+            out.push(HairColourPreset {
+                id: format!("{h:08x}"),
+                hash: h,
+                name: dye.label.clone(),
+                raw_name,
+                source: "barbershop".into(),
+                palette_index: None,
+                swatch_srgb: f32_rgb_to_u8(mid_srgb),
+                root_linear: root_srgb.map(srgb_to_lin),
+                tip_linear: tip_srgb.map(srgb_to_lin),
+                colour_set: Some(format!("{h:08x}")),
+                hair_preset: table.and_then(|t| t.get(h).map(|_| format!("{h:08x}"))),
+                human: true,
+            });
+        }
+    }
+
+    // 2. Remaining `hair_tables.json` colour sets (`StrandData`)
+    let mut human_sets = Vec::new();
+    let mut other_sets = Vec::new();
+    if let Some(sd) = strand_data {
+        for (raw, h) in sd.colour_set_names() {
+            if seen_cs.contains(&h) {
+                continue;
+            }
+            let Some(ramps) = sd.colour_set(h) else { continue };
+            let root_srgb = ramps[0].at(0.0);
+            let mid_srgb = ramps[0].at(0.5);
+            let tip_srgb = ramps[0].at(1.0);
+            let human = is_human_colour_set(raw);
+            let preset = HairColourPreset {
+                id: format!("{h:08x}"),
+                hash: h,
+                name: human_colour_set_name(raw),
+                raw_name: raw.to_string(),
+                source: "colour_set".into(),
+                palette_index: None,
+                swatch_srgb: f32_rgb_to_u8(mid_srgb),
+                root_linear: root_srgb.map(srgb_to_lin),
+                tip_linear: tip_srgb.map(srgb_to_lin),
+                colour_set: Some(format!("{h:08x}")),
+                hair_preset: table.and_then(|t| t.get(h).map(|_| format!("{h:08x}"))),
+                human,
+            };
+            if human {
+                human_sets.push(preset);
+            } else {
+                other_sets.push(preset);
+            }
+        }
+    }
+    human_sets.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    other_sets.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    out.extend(human_sets);
+
+    // 3. `ped_tint_hair` palette rows (skipping trailing uniform blank rows)
+    if let Some(pal) = ped_tint_hair {
+        let mut last_non_black = 0usize;
+        for row in 0..pal.h.min(255) {
+            let s = pal.sample(row as u8, 160);
+            if s != [0, 0, 0] {
+                last_non_black = row + 1;
+            }
+        }
+        let mut seen_rgb: std::collections::HashSet<[u8; 3]> = std::collections::HashSet::new();
+        for row in 0..last_non_black {
+            let root = pal.sample(row as u8, 96);
+            let mid = pal.sample(row as u8, 160);
+            let tip = pal.sample(row as u8, 224);
+            if !seen_rgb.insert(mid) {
+                continue;
+            }
+            out.push(HairColourPreset {
+                id: format!("palette:{row}"),
+                hash: 0,
+                name: format!("Hair Palette #{row}"),
+                raw_name: format!("ped_tint_hair:{row}"),
+                source: "ped_tint_hair".into(),
+                palette_index: Some(row as u8),
+                swatch_srgb: mid,
+                root_linear: root.map(|c| srgb_to_lin(c as f32 / 255.0)),
+                tip_linear: tip.map(|c| srgb_to_lin(c as f32 / 255.0)),
+                colour_set: None,
+                hair_preset: None,
+                human: true,
+            });
+        }
+    }
+
+    out.extend(other_sets);
+    out
+}
+
+/// Resolve a user hair-colour query into a [`HairColourOverride`].
+///
+/// Supported formats:
+/// - `#RRGGBB` or `#RGB` sRGB hex colour
+/// - `palette:<row>` or `tint:<row>` (`ped_tint_hair` row index `0..255`)
+/// - Numeric preset index `0..presets.len()` (or `ped_tint_hair` row when `presets` is empty)
+/// - 8-hex colour-set or preset hash (with optional `0x` prefix)
+/// - Exact or substring case-insensitive match against localized Barbershop dye
+///   names or `hair_tables.json` colour-set names (human presets preferred)
+pub fn resolve_colour_override(
+    query: &str,
+    presets: &[HairColourPreset],
+    strand_data: Option<&StrandData>,
+    table: Option<&Table>,
+    ped_tint_hair: Option<&crate::pedtint::Palette>,
+) -> Result<HairColourOverride, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("empty hair colour specification (pass a preset name, index, palette:<row>, or #RRGGBB)".into());
+    }
+
+    // 1. Explicit #RRGGBB / #RGB hex colour
+    if let Some(srgb) = parse_hex_rgb(q) {
+        return Ok(HairColourOverride::Rgb {
+            srgb,
+            name: format!("#{:02X}{:02X}{:02X}", srgb[0], srgb[1], srgb[2]),
+            palette_index: None,
+        });
+    }
+
+    // 2. Explicit `palette:<row>` or `tint:<row>`
+    let ql = q.to_ascii_lowercase();
+    if let Some(rest) = ql.strip_prefix("palette:").or_else(|| ql.strip_prefix("tint:")) {
+        let row: u8 = rest
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid hair palette row {q:?} (expected 0..255)"))?;
+        let pal = ped_tint_hair.ok_or_else(|| format!("hair palette `ped_tint_hair` is unavailable for {q:?}"))?;
+        let srgb = pal.sample(row, 160);
+        return Ok(HairColourOverride::Rgb {
+            srgb,
+            name: format!("Hair Palette #{row}"),
+            palette_index: Some(row),
+        });
+    }
+
+    // 3. Pure decimal integer index
+    if q.bytes().all(|b| b.is_ascii_digit()) {
+        let idx: usize = q
+            .parse()
+            .map_err(|_| format!("invalid hair colour index {q:?}"))?;
+        if let Some(p) = presets.get(idx) {
+            return Ok(preset_to_override(p));
+        }
+        if let Some(pal) = ped_tint_hair.filter(|pal| idx < pal.h && idx <= 255) {
+            let row = idx as u8;
+            return Ok(HairColourOverride::Rgb {
+                srgb: pal.sample(row, 160),
+                name: format!("Hair Palette #{row}"),
+                palette_index: Some(row),
+            });
+        }
+        return Err(format!(
+            "hair colour index {idx} out of range (have {} preset(s); pass `--hair-colour list` to view options)",
+            presets.len()
+        ));
+    }
+
+    // 4. 8-hex hash (with or without `0x`)
+    if let Some(h) = crate::shops::parse_hex_id(q) {
+        if let Some(p) = presets.iter().find(|p| p.hash == h) {
+            return Ok(preset_to_override(p));
+        }
+        if let Some(sd) = strand_data.filter(|sd| sd.colour_set(h).is_some()) {
+            let name = sd
+                .colour_set_name(h)
+                .map(human_colour_set_name)
+                .unwrap_or_else(|| format!("0x{h:08x}"));
+            return Ok(HairColourOverride::ColourSet { hash: h, name });
+        }
+        if table.is_some_and(|t| t.get(h).is_some()) {
+            return Ok(HairColourOverride::Preset {
+                hash: h,
+                name: format!("0x{h:08x}"),
+            });
+        }
+    }
+
+    // 5. Exact case-insensitive match on preset display name or raw_name
+    if let Some(p) = presets
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(q) || p.raw_name.eq_ignore_ascii_case(q))
+        .min_by_key(|p| (!p.human, p.source != "barbershop", p.name.len()))
+    {
+        return Ok(preset_to_override(p));
+    }
+
+    // 6. Direct `StrandData` colour-set name or joaat lookup
+    if let Some(sd) = strand_data {
+        if let Some((h, _)) = sd.colour_set_by_name(q) {
+            return Ok(HairColourOverride::ColourSet {
+                hash: h,
+                name: human_colour_set_name(q),
+            });
+        }
+        let jh = crate::meta7a::joaat(&ql);
+        if sd.colour_set(jh).is_some() {
+            let name = sd
+                .colour_set_name(jh)
+                .map(human_colour_set_name)
+                .unwrap_or_else(|| q.to_string());
+            return Ok(HairColourOverride::ColourSet { hash: jh, name });
+        }
+    }
+    if let Some(t) = table {
+        let jh = crate::meta7a::joaat(&ql);
+        if t.get(jh).is_some() {
+            return Ok(HairColourOverride::Preset {
+                hash: jh,
+                name: q.to_string(),
+            });
+        }
+    }
+
+    // 7. Substring match on preset display name or raw_name (preferring human Barbershop dyes)
+    if let Some(p) = presets
+        .iter()
+        .filter(|p| {
+            p.name.to_ascii_lowercase().contains(&ql) || p.raw_name.to_ascii_lowercase().contains(&ql)
+        })
+        .min_by_key(|p| (!p.human, p.source != "barbershop", p.name.len()))
+    {
+        return Ok(preset_to_override(p));
+    }
+
+    let samples: Vec<&str> = presets
+        .iter()
+        .filter(|p| p.human)
+        .take(6)
+        .map(|p| p.name.as_str())
+        .collect();
+    if samples.is_empty() {
+        Err(format!("unknown hair colour {q:?} (use #RRGGBB, palette:<row>, or a colour-set hash)"))
+    } else {
+        Err(format!(
+            "unknown hair colour {q:?} (examples: {}; pass `--hair-colour list` or `#RRGGBB`)",
+            samples.join(", ")
+        ))
+    }
+}
+
+fn preset_to_override(p: &HairColourPreset) -> HairColourOverride {
+    if p.colour_set.is_some() && p.hash != 0 {
+        HairColourOverride::ColourSet {
+            hash: p.hash,
+            name: p.name.clone(),
+        }
+    } else if p.hair_preset.is_some() && p.hash != 0 {
+        HairColourOverride::Preset {
+            hash: p.hash,
+            name: p.name.clone(),
+        }
+    } else {
+        HairColourOverride::Rgb {
+            srgb: p.swatch_srgb,
+            name: p.name.clone(),
+            palette_index: p.palette_index,
+        }
+    }
+}
+
+/// Linear identity curve `[0, 0] -> [1, 1]` for synthesized `ColourRamp`s.
+fn linear_ramp_curve() -> [f32; 20] {
+    [
+        0.0, 0.0, 0.3333, 0.3333, 0.6667, 0.6667, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ]
+}
+
+/// Build a 4-variant `[ColourRamp; 4]` (sRGB-encoded stops) from a [`HairColourOverride`],
+/// ready to wrap in `hairexport::HairColour::Set` for strand GLB / Alembic / ribbon export.
+pub fn override_strand_ramps(
+    ov: &HairColourOverride,
+    strand_data: Option<&StrandData>,
+    table: Option<&Table>,
+) -> Option<[ColourRamp; 4]> {
+    match ov {
+        HairColourOverride::ColourSet { hash, .. } => {
+            if let Some(cs) = strand_data.and_then(|sd| sd.colour_set(*hash)) {
+                return Some(cs.clone());
+            }
+            let vars = table?.variants(*hash)?;
+            Some(presets_to_ramps(&vars))
+        }
+        HairColourOverride::Preset { hash, .. } => {
+            if let Some(vars) = table.and_then(|t| t.variants(*hash)) {
+                return Some(presets_to_ramps(&vars));
+            }
+            strand_data.and_then(|sd| sd.colour_set(*hash)).cloned()
+        }
+        HairColourOverride::Rgb { srgb, .. } => {
+            let base = srgb.map(|c| c as f32 / 255.0);
+            let scale = |k: f32| base.map(|c| (c * k).clamp(0.0, 1.0));
+            let c = linear_ramp_curve();
+            // Subtle root-to-tip depth + minor per-variant modulation for realistic strands
+            let mk = |v_mul: f32| ColourRamp {
+                stops: [
+                    scale(0.82 * v_mul),
+                    scale(0.95 * v_mul),
+                    scale(1.02 * v_mul),
+                    scale(1.08 * v_mul),
+                ],
+                curve: c,
+            };
+            Some([mk(1.0), mk(0.94), mk(1.05), mk(0.97)])
+        }
+    }
+}
+
+fn presets_to_ramps(vars: &[Preset; 4]) -> [ColourRamp; 4] {
+    let curve = linear_ramp_curve();
+    [0, 1, 2, 3].map(|i| {
+        let a = vars[i].a.map(|x| lin_to_srgb(x as f32 / 255.0));
+        let b = vars[i].b.map(|x| lin_to_srgb(x as f32 / 255.0));
+        let m1 = [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * 0.3333);
+        let m2 = [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * 0.6667);
+        ColourRamp {
+            stops: [a, m1, m2, b],
+            curve,
+        }
+    })
+}
+
+/// Compute linear `(a, b)` scalp/brow/beard under-paint colours for one slot
+/// from a [`HairColourOverride`].
+pub fn override_under_paint_ab(
+    ov: &HairColourOverride,
+    slot: usize,
+    strand_data: Option<&StrandData>,
+    table: Option<&Table>,
+) -> Option<([f32; 3], [f32; 3])> {
+    match ov {
+        HairColourOverride::ColourSet { hash, .. } => {
+            if let Some(cs) = strand_data.and_then(|sd| sd.colour_set(*hash)) {
+                let slot_ramp = &cs[slot.min(3)];
+                let root_slot = slot_ramp.at(0.0).map(srgb_to_lin);
+                let root_primary = cs[0].at(0.0).map(srgb_to_lin);
+                let b = if root_primary != root_slot {
+                    root_primary
+                } else {
+                    slot_ramp.at(0.25).map(srgb_to_lin)
+                };
+                return Some((root_slot, b));
+            }
+            table
+                .and_then(|t| t.slot_preset(*hash, slot))
+                .filter(|pr| !pr.flag)
+                .map(|pr| (pr.a.map(|x| x as f32 / 255.0), pr.b.map(|x| x as f32 / 255.0)))
+        }
+        HairColourOverride::Preset { hash, .. } => table
+            .and_then(|t| t.slot_preset(*hash, slot))
+            .filter(|pr| !pr.flag)
+            .map(|pr| (pr.a.map(|x| x as f32 / 255.0), pr.b.map(|x| x as f32 / 255.0))),
+        HairColourOverride::Rgb { srgb, .. } => {
+            let b = srgb.map(|c| srgb_to_lin(c as f32 / 255.0));
+            let a = srgb.map(|c| srgb_to_lin((c as f32 / 255.0) * 0.82));
+            Some((a, b))
+        }
+    }
+}
+
+/// Retint head-hair (`zone == 0` / scalp, brows, lashes, beard) `UnderPaint`
+/// layers in-place using a [`HairColourOverride`].
+pub fn apply_colour_override_to_under_paints(
+    layers: &mut [UnderPaint],
+    ov: &HairColourOverride,
+    strand_data: Option<&StrandData>,
+    table: Option<&Table>,
+) {
+    for up in layers.iter_mut() {
+        if up.layer.zone == 0 || is_head_hair_slot(&up.slot_name) {
+            if let Some((a, b)) = override_under_paint_ab(ov, up.layer.slot, strand_data, table) {
+                up.a = a;
+                up.b = b;
+            }
+        }
+    }
+}
+
+/// Resolve all active painted hair under-layers across head (`0`), upper body
+/// (`1`), and lower body (`2`) zones for an outfit, applying an optional
+/// [`HairColourOverride`] to head-hair layers (including strand parts whose
+/// default `hair_preset` was unset or flagged skin-coloured).
+pub fn under_paints_for_outfit_with_override(
+    parts: &[crate::pedlook::LookPart],
+    strand_colours: &[(String, String)],
+    strand_colour_families: &[(String, String)],
+    table: &Table,
+    strand_data: Option<&StrandData>,
+    colour_override: Option<&HairColourOverride>,
+) -> Vec<UnderPaint> {
+    let Some(ov) = colour_override else {
+        return under_paints_for_outfit(parts, strand_colours, strand_colour_families, table, strand_data);
+    };
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    let mut out = Vec::new();
+    // Zone 0 (head): emit under-layers for every head-hair strand part with the override colour
+    for p in parts.iter().filter(|p| p.strands && is_head_hair_slot(&p.slot)) {
+        let key = p
+            .layer_set
+            .as_deref()
+            .and_then(hex)
+            .unwrap_or_else(|| crate::meta7a::joaat(p.drawable.to_ascii_lowercase().trim_end_matches("_full")));
+        for l in table.under_layers(key) {
+            if l.zone != 0 {
+                continue;
+            }
+            if let Some((a, b)) = override_under_paint_ab(ov, l.slot, strand_data, Some(table)) {
+                out.push(UnderPaint {
+                    slot_name: p.slot.clone(),
+                    layer: l.clone(),
+                    a,
+                    b,
+                });
+            }
+        }
+    }
+    // Zones 1 & 2 (body hair): preserve normal outfit resolution
+    out.extend(under_paints_for_outfit_zone(parts, strand_colours, strand_colour_families, table, strand_data, 1));
+    out.extend(under_paints_for_outfit_zone(parts, strand_colours, strand_colour_families, table, strand_data, 2));
+    out
 }
 
 /// Resolve all active painted hair under-layers for an outfit's parts matching
@@ -1646,5 +2325,124 @@ mod tests {
         let nontoc = under_paints_for_outfit(&parts, &strand_colours, &strand_families, &t, None);
         assert_eq!(nontoc.len(), 1);
         assert!((nontoc[0].b[0] - 73.0 / 255.0).abs() < 1e-5, "expected gray_light_000 fallback, got {:?}", nontoc[0].b);
+    }
+
+    #[test]
+    fn colour_presets_override_resolution_and_under_paint_retint() {
+        assert_eq!(human_colour_set_name("Blonde_Golden_000"), "Blonde Golden");
+        assert_eq!(human_colour_set_name("Color_S01_Black_Jet_002"), "Black Jet 3 (S01)");
+        assert_eq!(human_colour_set_name("MultiColor_Black_Blonde_000"), "Black / Blonde");
+        assert_eq!(human_colour_set_name("Lavander_000"), "Lavender");
+        assert!(is_human_colour_set("Blonde_Golden_000"));
+        assert!(!is_human_colour_set("Fur_Black_00"));
+        assert!(!is_human_colour_set("CRM_TestAnimal_M_000"));
+        assert!(!is_human_colour_set("Albedo_White_000"));
+
+        assert_eq!(parse_hex_rgb("#ff8040"), Some([0xff, 0x80, 0x40]));
+        assert_eq!(parse_hex_rgb("#f84"), Some([0xff, 0x88, 0x44]));
+        assert_eq!(parse_hex_rgb("ff8040"), None);
+
+        let h_blonde = crate::meta7a::joaat("blonde_golden_000");
+        let h_fur = crate::meta7a::joaat("fur_black_00");
+        let tables_json = serde_json::json!({
+            "colour_ramps": {
+                "R_Blonde": { "colours": [[0.80, 0.70, 0.45], [0.85, 0.75, 0.50], [0.90, 0.80, 0.55], [0.92, 0.84, 0.60]], "curve": [[0.0,0.0],[0.3,0.3],[0.6,0.6],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0]] },
+                "R_Fur": { "colours": [[0.05, 0.05, 0.05], [0.05, 0.05, 0.05], [0.05, 0.05, 0.05], [0.05, 0.05, 0.05]], "curve": [[0.0,0.0],[0.3,0.3],[0.6,0.6],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0],[1.0,1.0]] }
+            },
+            "colour_sets": {
+                "Blonde_Golden_000": { "hash": format!("{h_blonde:08x}"), "colours": ["R_Blonde", "R_Blonde", "R_Blonde", "R_Blonde"] },
+                "Fur_Black_00": { "hash": format!("{h_fur:08x}"), "colours": ["R_Fur", "R_Fur", "R_Fur", "R_Fur"] }
+            },
+            "parameter_ramps": {},
+            "parameter_sets": {}
+        });
+        let sd = StrandData::from_json(&tables_json);
+        assert_eq!(sd.colour_set_name(h_blonde), Some("Blonde_Golden_000"));
+
+        let mut sc = crate::shops::ShopCatalog::default();
+        sc.hair_dyes.push(crate::shops::HairDyeItem {
+            id: "00004000".into(),
+            id_hash: 0x0000_4000,
+            label: "Golden Blonde".into(),
+            label_hash: Some("00004000".into()),
+            category: "864b03ae".into(),
+            colour_set: format!("{h_blonde:08x}"),
+            price: Some(45),
+        });
+
+        let presets = build_colour_presets(Some(&sd), None, Some(&sc), None);
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name, "Golden Blonde");
+        assert_eq!(presets[0].source, "barbershop");
+        assert!(presets[0].human);
+        assert!(!presets[1].human);
+
+        // Resolve by localized dye name, index, 0x-hex, and #RRGGBB
+        let ov_name = resolve_colour_override("Golden Blonde", &presets, Some(&sd), None, None).unwrap();
+        assert_eq!(ov_name, HairColourOverride::ColourSet { hash: h_blonde, name: "Golden Blonde".into() });
+        let ov_idx = resolve_colour_override("0", &presets, Some(&sd), None, None).unwrap();
+        assert_eq!(ov_idx, ov_name);
+        let ov_hex = resolve_colour_override(&format!("0x{h_blonde:08x}"), &presets, Some(&sd), None, None).unwrap();
+        assert_eq!(ov_hex, ov_name);
+        let ov_rgb = resolve_colour_override("#cc3366", &presets, Some(&sd), None, None).unwrap();
+        assert_eq!(ov_rgb, HairColourOverride::Rgb { srgb: [0xcc, 0x33, 0x66], name: "#CC3366".into(), palette_index: None });
+
+        // Strand ramps & UnderPaint retinting
+        let ramps = override_strand_ramps(&ov_rgb, Some(&sd), None).expect("rgb ramps");
+        assert!(ramps[0].at(0.5)[0] > 0.7 && ramps[0].at(0.5)[1] < 0.25);
+
+        let mut t = Table::default();
+        t.under.insert(
+            "00000100".into(),
+            vec![UnderLayer {
+                slot: 0,
+                zone: 0,
+                mask: 1,
+                direction: 2,
+                detail: 3,
+                lo: 0.1,
+                hi: 0.9,
+                strength: 1.0,
+                tile: 20.0,
+                detail_scale: 10.0,
+                opacity: 1.0,
+                other_uv: false,
+                mirror: [false, false],
+            }],
+        );
+        let part = crate::pedlook::LookPart {
+            slot: "hair".into(),
+            drawable: "hair_test_full".into(),
+            item: "00000001".into(),
+            strands: true,
+            guid: None,
+            tint: None,
+            colour: None,
+            colour_tag: None,
+            hair_preset: None,
+            hair_colour_set: None,
+            material_map_preset: None,
+            layer_set: Some("00000100".into()),
+            preset_colours: vec![],
+            preset: None,
+            tex_remap: vec![],
+            skins: vec![],
+            decorations: vec![],
+            skin_tone: None,
+            skin_overlays: vec![],
+            found_by: "test",
+            category: None,
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            hair_state: None,
+            skin_from: None,
+            state_guids: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+        };
+        let ups = under_paints_for_outfit_with_override(&[part], &[], &[], &t, Some(&sd), Some(&ov_rgb));
+        assert_eq!(ups.len(), 1);
+        assert!(ups[0].b[0] > 0.5 && ups[0].b[1] < 0.06, "expected crimson linear RGB in UnderPaint, got {:?}", ups[0].b);
     }
 }

@@ -4354,6 +4354,80 @@ fn collect_body_preset_items(vs: &[&Variation], sets_body: impl Fn(&str) -> bool
     (body_shape, items)
 }
 
+/// Localized Barbershop / Clothing display name for a [`LookPart`], preferring
+/// an exact catalog item id match before falling back to the drawable stem.
+pub fn display_name_for_part<'a>(part: &LookPart, shops: &'a crate::shops::ShopCatalog) -> Option<&'a str> {
+    if !part.item.is_empty() {
+        if let Some(name) = shops.display_name_for_item(&part.item) {
+            return Some(name);
+        }
+    }
+    shops.display_name_for_drawable(&part.drawable)
+}
+
+fn enrich_part_object_json(obj: &mut serde_json::Map<String, serde_json::Value>, shops: &crate::shops::ShopCatalog) {
+    let by_item = obj
+        .get("item")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|id| shops.display_name_for_item(id));
+    let by_drawable = obj
+        .get("drawable")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|d| shops.display_name_for_drawable(d));
+    if let Some(name) = by_item.or(by_drawable) {
+        obj.insert("display_name".into(), serde_json::Value::String(name.to_string()));
+    }
+}
+
+/// Enrich serialized `pedlook::Look` JSON (`sixng ped-look`) with localized
+/// `"display_name"` fields from [`crate::shops::ShopCatalog`] on every outfit
+/// part whose item or drawable has a Barbershop / Clothing display name.
+pub fn attach_shop_display_names_to_look_json(val: &mut serde_json::Value, shops: &crate::shops::ShopCatalog) {
+    for key in ["outfits", "other_variations"] {
+        let Some(arr) = val.get_mut(key).and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for outfit in arr {
+            let Some(parts) = outfit.get_mut("parts").and_then(|v| v.as_array_mut()) else {
+                continue;
+            };
+            for part in parts {
+                if let Some(obj) = part.as_object_mut() {
+                    enrich_part_object_json(obj, shops);
+                }
+            }
+        }
+    }
+}
+
+/// Enrich serialized `pedset::PartSet` JSON (`sixng ped-parts`) with localized
+/// `"display_name"` fields from [`crate::shops::ShopCatalog`] on parts and
+/// their variants.
+pub fn attach_shop_display_names_to_parts_json(val: &mut serde_json::Value, shops: &crate::shops::ShopCatalog) {
+    let Some(parts) = val.get_mut("parts").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for part in parts {
+        let Some(obj) = part.as_object_mut() else { continue };
+        enrich_part_object_json(obj, shops);
+        if let Some(variants) = obj.get_mut("variants").and_then(|v| v.as_array_mut()) {
+            for var in variants {
+                if let Some(vobj) = var.as_object_mut() {
+                    if let Some(name) = vobj
+                        .get("item")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| shops.display_name_for_item(id))
+                    {
+                        vobj.insert("display_name".into(), serde_json::Value::String(name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4921,6 +4995,7 @@ mod tests {
             id_hash: 0x101,
             kind: CatalogKind::Clothing,
             label: "Jacket Racing".into(),
+            label_hash: None,
             slot: "Tops".into(),
             category: Some("jackets".into()),
             fit: "female".into(),
@@ -5016,6 +5091,7 @@ mod tests {
             id_hash: 0x201,
             kind: CatalogKind::Clothing,
             label: "Garment Dark".into(),
+            label_hash: None,
             slot: "Full".into(),
             category: None,
             fit: "male".into(),
@@ -5060,5 +5136,65 @@ mod tests {
             vec![("9999000011112222".to_string(), "bbbb444455556666".to_string())]
         );
         assert!(with_npc.variants[1].summary.contains("1 tex remap"));
+    }
+
+    #[test]
+    fn attach_shop_display_names_enriches_look_and_parts_json() {
+        use crate::shops::{CatalogItem, CatalogKind, ShopCatalog};
+        let mut sc = ShopCatalog::default();
+        sc.items.push(CatalogItem {
+            id: "00001002".into(),
+            id_hash: 0x0000_1002,
+            kind: CatalogKind::Barbershop,
+            label: "Short Wave".into(),
+            label_hash: Some("cafe0002".into()),
+            slot: "Hair".into(),
+            category: Some("hair".into()),
+            fit: "female".into(),
+            drawable: Some("hairtest_fr1_001_full".into()),
+            asset_guid: None,
+            styling: None,
+            grooms: vec![],
+            texture: None,
+            textures: vec![],
+            price: Some(130),
+            stores: vec![],
+            shop_types: vec![],
+            menu_categories: vec![],
+        });
+        // Re-index through roundtrip
+        let sc: ShopCatalog = {
+            let bytes = serde_json::to_vec(&sc).unwrap();
+            let mut parsed: ShopCatalog = serde_json::from_slice(&bytes).unwrap();
+            let dir = std::env::temp_dir().join(format!("sixng_pedlook_disp_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(dir.join("index"));
+            parsed.version = crate::shops::VERSION;
+            std::fs::write(ShopCatalog::path(&dir), serde_json::to_vec(&parsed).unwrap()).unwrap();
+            let loaded = ShopCatalog::load(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            loaded
+        };
+
+        let mut look_json = serde_json::json!({
+            "outfits": [{
+                "parts": [
+                    { "slot": "hair", "drawable": "hairtest_fr1_001_full", "item": "00001002" },
+                    { "slot": "head", "drawable": "head_000_full", "item": "" }
+                ]
+            }]
+        });
+        super::attach_shop_display_names_to_look_json(&mut look_json, &sc);
+        assert_eq!(look_json["outfits"][0]["parts"][0]["display_name"], "Short Wave");
+        assert!(look_json["outfits"][0]["parts"][1].get("display_name").is_none());
+
+        let mut parts_json = serde_json::json!({
+            "parts": [{
+                "drawable": "hairtest_fr1_001_full",
+                "variants": [{ "item": "00001002" }]
+            }]
+        });
+        super::attach_shop_display_names_to_parts_json(&mut parts_json, &sc);
+        assert_eq!(parts_json["parts"][0]["display_name"], "Short Wave");
+        assert_eq!(parts_json["parts"][0]["variants"][0]["display_name"], "Short Wave");
     }
 }
