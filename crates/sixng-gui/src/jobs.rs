@@ -700,11 +700,7 @@ impl Jobs {
                         let frac = if total > 0 { pct / 100.0 } else { 0.0 };
                         ui.add(
                             egui::ProgressBar::new(frac)
-                                .text(if total > 0 {
-                                    format!("{stage} {done}/{total} ({pct:.1} %)")
-                                } else {
-                                    "starting …".into()
-                                })
+                                .text(format_job_progress_text(&stage, pct, done, total))
                                 .animate(true),
                         );
                     }
@@ -795,6 +791,16 @@ fn index_summary(r: &serde_json::Value) -> Option<Vec<(String, String, String, f
     )
 }
 
+pub(crate) fn format_job_progress_text(stage: &str, pct: f32, done: u64, total: u64) -> String {
+    if total > 0 {
+        format!("{stage} {done}/{total} ({pct:.1} %)")
+    } else if !stage.is_empty() {
+        format!("{stage} …")
+    } else {
+        "starting …".into()
+    }
+}
+
 impl Drop for Jobs {
     fn drop(&mut self) {
         for j in self.jobs.iter_mut() {
@@ -847,5 +853,18 @@ mod tests {
         );
         assert_eq!(c.fields[0].default.as_deref(), Some("levels"));
         assert_eq!(split_values("a \"b c\" d"), vec!["a", "b c", "d"]);
+    }
+
+    #[test]
+    fn job_progress_text_shows_stage_even_when_total_is_zero() {
+        assert_eq!(format_job_progress_text("", 0.0, 0, 0), "starting …");
+        assert_eq!(
+            format_job_progress_text("assembling outfit", 0.0, 0, 0),
+            "assembling outfit …"
+        );
+        assert_eq!(
+            format_job_progress_text("exporting hair", 50.0, 1, 2),
+            "exporting hair 1/2 (50.0 %)"
+        );
     }
 }

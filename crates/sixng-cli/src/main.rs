@@ -2202,21 +2202,38 @@ impl Out {
     }
 }
 
+fn should_emit_progress(stage_changed: bool, done: u64, total: u64, elapsed_ms: u128) -> bool {
+    stage_changed || done == total || elapsed_ms >= 1000
+}
+
 fn progress(quiet: bool) -> Progress {
     if quiet {
         return export::no_progress();
     }
-    let last = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let last = Arc::new(std::sync::Mutex::new((Instant::now(), String::new())));
     Arc::new(move |stage: &str, done: u64, total: u64| {
         let mut l = last.lock().unwrap();
-        if done == total || l.elapsed().as_millis() >= 1000 {
-            *l = Instant::now();
+        let stage_changed = l.1 != stage;
+        if should_emit_progress(stage_changed, done, total, l.0.elapsed().as_millis()) {
+            l.0 = Instant::now();
+            if stage_changed {
+                l.1.clear();
+                l.1.push_str(stage);
+            }
             let e = json!({"event":"progress","stage":stage,"done":done,"total":total,
-                "pct": if total>0 {(done as f64*1000.0/total as f64).round()/10.0} else {100.0}});
+                "pct": if total>0 {(done as f64*1000.0/total as f64).round()/10.0} else {0.0}});
             let mut err = std::io::stderr().lock();
             let _ = writeln!(err, "{e}");
         }
     })
+}
+
+/// Non-blocking Shops & Catalog lookup for hair exports (`--hair`, `--hair-abc`,
+/// `--hair-mesh`, `--hair-ribbons`, `--hair-colour list`): reads an already-built
+/// v2 `<work>/index/shops_v1.json` without ever triggering a full-archive
+/// `ShopCatalog::build`.
+fn shops_for_hair_nonblocking(work: &std::path::Path) -> Option<&'static sixng_core::shops::ShopCatalog> {
+    sixng_core::shops::ShopCatalog::get_if_loaded(work)
 }
 
 fn entry_json(e: &sixng_core::scan::Entry, streams: bool) -> serde_json::Value {
@@ -2731,8 +2748,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     .and_then(|ai| sixng_core::hairtables::load_or_build(&ws, ai).ok())
                     .map(|v| sixng_core::hairtone::StrandData::from_json(&v));
                 let htab = sixng_core::hairtone::Table::load_or_build(&ws).ok();
-                let shops_cat = sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)
-                    .or_else(|| sixng_core::shops::ShopCatalog::get_cached(&ws.game));
+                let shops_cat = shops_for_hair_nonblocking(&ws.work);
                 let hair_pal = sixng_core::pedtint::palettes(&ws.game)
                     .ok()
                     .and_then(|m| m.get(&sixng_core::meta7a::joaat("ped_tint_hair")).cloned());
@@ -2761,8 +2777,10 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 return Ok(());
             }
             let rig_mode = sixng_core::outfit::RigMode::parse(rig)?;
+            pr("loading archive index", 0, 0);
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
+            pr("assembling outfit", 0, 0);
             let prefix = character.to_ascii_lowercase();
             let animal = sixng_core::outfit::is_animal(&prefix);
             let opts = if animal { sixng_core::outfit::animal_options(&ix, &prefix) } else { sixng_core::outfit::outfit_options(&ix, &prefix) };
@@ -3256,9 +3274,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     eo.skin_tone = t;
                 }
             }
-            let shops_for_hair = if !animal && (!hair_style.is_empty() || hair_colour.is_some() || *hair || *hair_abc || hair_mesh.is_some() || hair_ribbons.is_some()) {
-                sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)
-                    .or_else(|| sixng_core::shops::ShopCatalog::get_cached(&ws.game))
+            let mut shops_for_hair = if !animal && (!hair_style.is_empty() || hair_colour.is_some() || *hair || *hair_abc || hair_mesh.is_some() || hair_ribbons.is_some()) {
+                shops_for_hair_nonblocking(&ws.work)
             } else {
                 None
             };
@@ -3278,13 +3295,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     let hair_pal = sixng_core::pedtint::palettes(&ws.game)
                         .ok()
                         .and_then(|m| m.get(&sixng_core::meta7a::joaat("ped_tint_hair")).cloned());
-                    let presets = sixng_core::hairtone::build_colour_presets(
-                        strand_data_shared.as_ref(),
-                        hair_table_shared.as_ref(),
-                        shops_for_hair,
-                        hair_pal.as_ref(),
-                    );
-                    Some(
+                    let try_resolve = |sc: Option<&sixng_core::shops::ShopCatalog>| {
+                        let presets = sixng_core::hairtone::build_colour_presets(
+                            strand_data_shared.as_ref(),
+                            hair_table_shared.as_ref(),
+                            sc,
+                            hair_pal.as_ref(),
+                        );
                         sixng_core::hairtone::resolve_colour_override(
                             q,
                             &presets,
@@ -3292,8 +3309,21 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             hair_table_shared.as_ref(),
                             hair_pal.as_ref(),
                         )
-                        .map_err(|e| anyhow!("--hair-colour: {e}"))?,
-                    )
+                    };
+                    match try_resolve(shops_for_hair) {
+                        Ok(ov) => Some(ov),
+                        Err(_) if shops_for_hair.is_none() => {
+                            // Only build the Shops catalog on demand when an explicit
+                            // `--hair-colour` query did not match built-in presets/RGB/palette.
+                            pr("building shops catalog", 0, 0);
+                            shops_for_hair = sixng_core::shops::ShopCatalog::get_cached(&ws.game);
+                            Some(
+                                try_resolve(shops_for_hair)
+                                    .map_err(|e| anyhow!("--hair-colour: {e}"))?,
+                            )
+                        }
+                        Err(e) => return Err(anyhow!("--hair-colour: {e}")),
+                    }
                 }
                 None => None,
             };
@@ -3367,10 +3397,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 Vec::new()
             };
             let multi_lod = target_lods.len() > 1;
+            let want_hair_export = (*hair || *hair_abc || hair_mesh.is_some() || hair_ribbons.is_some()) && !*anim_only;
+            let total_steps = (target_lods.len() + usize::from(want_hair_export)).max(1) as u64;
             let mut results = Vec::with_capacity(target_lods.len());
             let mut first_glb = glb.clone();
             let mut baked_skin_by_hash_rage = std::collections::HashMap::new();
             for (li, &lod_level) in target_lods.iter().enumerate() {
+                pr(&format!("exporting LOD {lod_level}"), li as u64, total_steps);
                 let mut hidden_lod: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = Default::default();
                 for pl in eo.part_layers.values_mut() {
                     pl.feet_masks.clear();
@@ -3425,6 +3458,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             };
             let mut hair_report = serde_json::Value::Null;
             if (*hair || *hair_abc || hair_mesh_req.is_some()) && !*anim_only {
+                pr("exporting hair", target_lods.len() as u64, total_steps);
                 // the strand pieces of the outfit (human hair or animal fur), then any extra styles
                 let slots: Vec<String> = if hair_slots.iter().any(|s| s == "all") { Vec::new() } else { hair_slots.clone() };
                 let ped = if animal { Err(String::new()) } else { sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix) };
@@ -3479,36 +3513,58 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         style_ov.push((bi.slot.to_ascii_lowercase(), bi.id.clone(), bi.grooms.clone(), 1.0));
                     }
                 }
-                // Then resolve `--hair-style`: try in-game Barbershop catalog name/regex first,
-                // falling back to placeholder drawable regex matching.
+                // Then resolve `--hair-style`: use already-loaded Barbershop catalog when
+                // available, otherwise try placeholder drawable regex first so GUI exports
+                // never trigger a full Shops build; only build Shops on demand if a CLI
+                // Barbershop display name failed placeholder regex matching.
                 for st in hair_style {
-                    let mut matched_catalog = false;
-                    if let Some(sc) = shops_for_hair {
+                    let catalog_hits = |sc: &sixng_core::shops::ShopCatalog| -> Result<Vec<(String, String, Vec<u64>, f32)>> {
                         let hits = sc.find_barbershop_by_name_or_regex(st);
-                        if !hits.is_empty() {
-                            matched_catalog = true;
-                            let mut seen_dr: std::collections::HashSet<String> = std::collections::HashSet::new();
-                            for hit in hits {
-                                if let Some(dr) = hit.drawable.as_deref() {
-                                    if !seen_dr.insert(dr.to_ascii_lowercase()) {
-                                        continue;
-                                    }
-                                    let re = regex::RegexBuilder::new(&format!("^{}$", regex::escape(dr))).case_insensitive(true).build()?;
-                                    let mut got = sixng_core::hairexport::placeholder_grooms(&ws.work, &a, &ix.entries, &re).map_err(|e| anyhow!(e))?;
-                                    if got.is_empty() && !hit.grooms.is_empty() {
-                                        let slot = sixng_core::pedlook::slot_of(&dr.to_ascii_lowercase());
-                                        got.push((slot, dr.to_string(), hit.grooms.clone(), 1.0));
-                                    }
-                                    style_ov.extend(got);
-                                } else if !hit.grooms.is_empty() {
-                                    style_ov.push((hit.slot.to_ascii_lowercase(), hit.id.clone(), hit.grooms.clone(), 1.0));
+                        if hits.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let mut out = Vec::new();
+                        let mut seen_dr: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for hit in hits {
+                            if let Some(dr) = hit.drawable.as_deref() {
+                                if !seen_dr.insert(dr.to_ascii_lowercase()) {
+                                    continue;
                                 }
+                                let re = regex::RegexBuilder::new(&format!("^{}$", regex::escape(dr))).case_insensitive(true).build()?;
+                                let mut got = sixng_core::hairexport::placeholder_grooms(&ws.work, &a, &ix.entries, &re).map_err(|e| anyhow!(e))?;
+                                if got.is_empty() && !hit.grooms.is_empty() {
+                                    let slot = sixng_core::pedlook::slot_of(&dr.to_ascii_lowercase());
+                                    got.push((slot, dr.to_string(), hit.grooms.clone(), 1.0));
+                                }
+                                out.extend(got);
+                            } else if !hit.grooms.is_empty() {
+                                out.push((hit.slot.to_ascii_lowercase(), hit.id.clone(), hit.grooms.clone(), 1.0));
                             }
                         }
+                        Ok(out)
+                    };
+                    let mut matched = false;
+                    if let Some(sc) = shops_for_hair {
+                        let got = catalog_hits(sc)?;
+                        if !got.is_empty() {
+                            style_ov.extend(got);
+                            matched = true;
+                        }
                     }
-                    if !matched_catalog {
+                    if !matched {
                         let re = regex::RegexBuilder::new(st).case_insensitive(true).build()?;
-                        style_ov.extend(sixng_core::hairexport::placeholder_grooms(&ws.work, &a, &ix.entries, &re).map_err(|e| anyhow!(e))?);
+                        let got = sixng_core::hairexport::placeholder_grooms(&ws.work, &a, &ix.entries, &re).map_err(|e| anyhow!(e))?;
+                        if !got.is_empty() {
+                            style_ov.extend(got);
+                            matched = true;
+                        }
+                    }
+                    if !matched && shops_for_hair.is_none() {
+                        pr("building shops catalog", 0, 0);
+                        shops_for_hair = sixng_core::shops::ShopCatalog::get_cached(&ws.game);
+                        if let Some(sc) = shops_for_hair {
+                            style_ov.extend(catalog_hits(sc)?);
+                        }
                     }
                 }
                 pieces = sixng_core::hairexport::merge_slot_overrides(pieces, style_ov);
@@ -3950,6 +4006,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     hair_report = rep;
                 }
             }
+            pr("exporting outfit", total_steps, total_steps);
             let raw_report = match raw_guard {
                 Some(g) => g.finish()?,
                 None => None,
@@ -7177,8 +7234,7 @@ fn export_standalone_hair(
         .map_err(|e| eprintln!("--hair: strand tables not read: {e:#}"))
         .ok();
     let tables = raw_tables.as_ref().map(sixng_core::hairtone::StrandData::from_json);
-    let shops = sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)
-        .or_else(|| sixng_core::shops::ShopCatalog::get_cached(&ws.game));
+    let mut shops = shops_for_hair_nonblocking(&ws.work);
     let hair_table = oa
         .hair_colour
         .as_ref()
@@ -7188,13 +7244,13 @@ fn export_standalone_hair(
             let hair_pal = sixng_core::pedtint::palettes(&ws.game)
                 .ok()
                 .and_then(|m| m.get(&sixng_core::meta7a::joaat("ped_tint_hair")).cloned());
-            let presets = sixng_core::hairtone::build_colour_presets(
-                tables.as_ref(),
-                hair_table.as_ref(),
-                shops,
-                hair_pal.as_ref(),
-            );
-            Some(
+            let try_resolve = |sc: Option<&sixng_core::shops::ShopCatalog>| {
+                let presets = sixng_core::hairtone::build_colour_presets(
+                    tables.as_ref(),
+                    hair_table.as_ref(),
+                    sc,
+                    hair_pal.as_ref(),
+                );
                 sixng_core::hairtone::resolve_colour_override(
                     q,
                     &presets,
@@ -7202,8 +7258,15 @@ fn export_standalone_hair(
                     hair_table.as_ref(),
                     hair_pal.as_ref(),
                 )
-                .map_err(|e| anyhow!("--hair-colour: {e}"))?,
-            )
+            };
+            match try_resolve(shops) {
+                Ok(ov) => Some(ov),
+                Err(_) if shops.is_none() => {
+                    shops = sixng_core::shops::ShopCatalog::get_cached(&ws.game);
+                    Some(try_resolve(shops).map_err(|e| anyhow!("--hair-colour: {e}"))?)
+                }
+                Err(e) => return Err(anyhow!("--hair-colour: {e}")),
+            }
         }
         None => None,
     };
@@ -7889,5 +7952,33 @@ mod tests {
             Cmd::Outfit { hair_colour, .. } => assert_eq!(hair_colour.as_deref(), Some("#CC3366")),
             _ => panic!("unexpected command variant"),
         }
+    }
+
+    #[test]
+    fn shops_for_hair_nonblocking_never_builds_missing_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sixng_cli_shops_nonblocking_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("index")).unwrap();
+        assert!(shops_for_hair_nonblocking(&tmp).is_none());
+        assert!(
+            !sixng_core::shops::ShopCatalog::path(&tmp).exists(),
+            "non-blocking lookup must never build or create shops_v1.json"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn progress_emits_immediately_on_stage_transition() {
+        // Stage transition emits immediately even at elapsed=0ms and done<total.
+        assert!(should_emit_progress(true, 0, 2, 0));
+        assert!(should_emit_progress(true, 0, 0, 0));
+        // Same stage with done<total is throttled under 1000ms and emitted at >=1000ms.
+        assert!(!should_emit_progress(false, 1, 10, 250));
+        assert!(should_emit_progress(false, 1, 10, 1000));
+        // Completion always emits immediately.
+        assert!(should_emit_progress(false, 10, 10, 5));
     }
 }
