@@ -1898,10 +1898,22 @@ enum Cmd {
         hair_colour: Option<String>,
         /// Equip/apply one or more shop catalog items by hex id (optional `0x`
         /// prefix, e.g. `--shop-item 0x11223344`): replaces conflicting
-        /// clothing slots, applies a Barbershop hairstyle, or bakes a Tattoo
-        /// decoration.
+        /// clothing slots (preserving distinct retail upper-body layers such as
+        /// undershirt + open overshirt), applies a Barbershop hairstyle, or
+        /// bakes a Tattoo decoration.
         #[arg(long, value_name = "HEX")]
         shop_item: Vec<String>,
+        /// Layer one or more shop catalog clothing items by hex id without
+        /// replacing conflicting slots (pairs 1:1 with the viewer's `+ Layer`
+        /// button while still feeding hide masks, cull-twins, and styling).
+        #[arg(long = "add-shop-item", value_name = "HEX")]
+        add_shop_item: Vec<String>,
+        /// Switch a worn garment to an alternate retail state (`<part>=<state>`,
+        /// e.g. `top=open`, `top=tucked`, `outer=hood up`, state hex id, or
+        /// target state drawable name), updating its drawable, layer, hide
+        /// masks, cull-twins, and accessory rigs.
+        #[arg(long = "part-state", value_name = "PART=STATE")]
+        part_state: Vec<String>,
         /// Override a worn part's colorway/variant (`<part>=<N>`, 1-based,
         /// matching standalone `--variant N`; `<part>` matches a drawable name,
         /// twin stem, slot like `top`/`bottom`/`outer`/`feet`/`hat`, or substring).
@@ -2750,7 +2762,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, shop_item, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, tex_override } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, shop_item, add_shop_item, part_state, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, tex_override } => {
             export::set_bake_res(*bake_res);
             export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
@@ -2894,50 +2906,97 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let mut applied_shop_items: Vec<sixng_core::shops::CatalogItem> = Vec::new();
             let mut shop_hair_items: Vec<sixng_core::shops::CatalogItem> = Vec::new();
             let mut shop_tattoos: Vec<sixng_core::shops::CatalogItem> = Vec::new();
-            if !shop_item.is_empty() {
+            let mut loaded_scat: Option<sixng_core::shops::ShopCatalog> = None;
+            if !shop_item.is_empty() || !add_shop_item.is_empty() {
                 let scat = sixng_core::shops::ShopCatalog::load_or_build(&ws.game, &ws.work)?;
-                for sid in shop_item {
-                    let it = scat
-                        .get_by_str(sid)
-                        .ok_or_else(|| anyhow!("--shop-item {sid:?}: no catalog item found in shops catalog"))?
-                        .clone();
-                    match it.kind {
-                        sixng_core::shops::CatalogKind::Tattoo => {
-                            shop_tattoos.push(it);
-                        }
-                        sixng_core::shops::CatalogKind::Barbershop => {
-                            shop_hair_items.push(it);
-                        }
-                        sixng_core::shops::CatalogKind::Clothing => {
-                            if let Some(dr) = it.drawable.as_deref() {
-                                let new_slot = sixng_core::pedlook::slot_of(&dr.to_ascii_lowercase());
-                                let pat = format!("^{}$", regex::escape(dr));
-                                let new_offs = pick(&[pat])?;
-                                // Replace any existing worn garment in a conflicting slot
-                                // (e.g. swapping a shirt replaces the existing `top`/`full`)
-                                // rather than stacking duplicate garments.
-                                offs.retain(|&o| {
-                                    name_of(o)
-                                        .map(|n| !sixng_core::pedlook::slots_conflict(&new_slot, &sixng_core::pedlook::slot_of(&n)))
-                                        .unwrap_or(true)
-                                });
-                                look_parts.retain(|(o, _)| offs.contains(o));
-                                applied_shop_items.retain(|prev| {
-                                    prev.drawable
-                                        .as_deref()
-                                        .map(|d| !sixng_core::pedlook::slots_conflict(&new_slot, &sixng_core::pedlook::slot_of(&d.to_ascii_lowercase())))
-                                        .unwrap_or(true)
-                                });
-                                for o in new_offs {
-                                    if !offs.contains(&o) {
-                                        offs.push(o);
+                for (layered, flag, sids) in [
+                    (false, "--shop-item", shop_item.as_slice()),
+                    (true, "--add-shop-item", add_shop_item.as_slice()),
+                ] {
+                    for sid in sids {
+                        let it = scat
+                            .get_by_str(sid)
+                            .ok_or_else(|| anyhow!("{flag} {sid:?}: no catalog item found in shops catalog"))?
+                            .clone();
+                        match it.kind {
+                            sixng_core::shops::CatalogKind::Tattoo => {
+                                shop_tattoos.push(it);
+                            }
+                            sixng_core::shops::CatalogKind::Barbershop => {
+                                shop_hair_items.push(it);
+                            }
+                            sixng_core::shops::CatalogKind::Clothing => {
+                                if let Some(dr) = it.drawable.as_deref() {
+                                    let new_slot = sixng_core::pedlook::slot_of(&dr.to_ascii_lowercase());
+                                    let new_layer = it.layer.as_deref();
+                                    let pat = format!("^{}$", regex::escape(dr));
+                                    let new_offs = pick(&[pat])?;
+                                    if !layered {
+                                        // Replace conflicting slots while preserving distinct
+                                        // retail upper-body layers (e.g. undershirt + open overshirt).
+                                        let layer_of_off = |o: u64, n: &str| -> Option<String> {
+                                            look_parts
+                                                .iter()
+                                                .find(|(lo, _)| *lo == o)
+                                                .and_then(|(_, lp)| lp.layer.clone())
+                                                .or_else(|| {
+                                                    applied_shop_items
+                                                        .iter()
+                                                        .find(|p| {
+                                                            p.drawable.as_deref().is_some_and(|d| {
+                                                                sixng_core::pedlook::same_or_cull_twin_name(d, n)
+                                                            })
+                                                        })
+                                                        .and_then(|p| p.layer.clone())
+                                                })
+                                                .or_else(|| {
+                                                    scat.items_for_drawable(n)
+                                                        .into_iter()
+                                                        .find_map(|ci| ci.layer.clone())
+                                                })
+                                        };
+                                        offs.retain(|&o| {
+                                            name_of(o)
+                                                .map(|n| {
+                                                    let ex_slot = sixng_core::pedlook::slot_of(&n);
+                                                    let ex_layer = layer_of_off(o, &n);
+                                                    !sixng_core::pedlook::slots_conflict_with_layers(
+                                                        &new_slot,
+                                                        new_layer,
+                                                        &ex_slot,
+                                                        ex_layer.as_deref(),
+                                                    )
+                                                })
+                                                .unwrap_or(true)
+                                        });
+                                        look_parts.retain(|(o, _)| offs.contains(o));
+                                        applied_shop_items.retain(|prev| {
+                                            prev.drawable
+                                                .as_deref()
+                                                .map(|d| {
+                                                    let ex_slot = sixng_core::pedlook::slot_of(&d.to_ascii_lowercase());
+                                                    !sixng_core::pedlook::slots_conflict_with_layers(
+                                                        &new_slot,
+                                                        new_layer,
+                                                        &ex_slot,
+                                                        prev.layer.as_deref(),
+                                                    )
+                                                })
+                                                .unwrap_or(true)
+                                        });
+                                    }
+                                    for o in new_offs {
+                                        if !offs.contains(&o) {
+                                            offs.push(o);
+                                        }
                                     }
                                 }
+                                applied_shop_items.push(it);
                             }
-                            applied_shop_items.push(it);
                         }
                     }
                 }
+                loaded_scat = Some(scat);
             }
             // Hide masks over the exported parts, by drawable name. A part's item
             // is its --look outfit part, a synthesized `--shop-item` LookPart,
@@ -2947,12 +3006,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             // `_cull_00` or `_undertshirt` twin.
             let mut hide_parts: Vec<sixng_core::pedlook::LookPart> = Vec::new();
             let mut hide_twins: std::collections::HashMap<String, String> = Default::default();
+            let mut state_swaps: std::collections::HashMap<String, String> = Default::default();
             let mut layers: std::collections::HashMap<String, sixng_core::export::PartLayer> = Default::default();
             if !animal {
                 let selected_names: Vec<String> = offs.iter().filter_map(|&o| name_of(o)).collect();
-                // When `--parts` or `--shop-item` modifies the worn set, only keep
-                // look parts that are still actually being exported so replaced
-                // garments never leak stale hide masks or rig controls.
+                // When `--parts`, `--shop-item`, or `--add-shop-item` modifies the worn
+                // set, only keep look parts that are still actually being exported so
+                // replaced garments never leak stale hide masks or rig controls.
                 let mut all: Vec<sixng_core::pedlook::LookPart> = if !parts.is_empty() || !applied_shop_items.is_empty() {
                     look_parts
                         .iter()
@@ -3018,6 +3078,158 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     for e in &pp.entries {
                         if let Some(n) = e.name.as_ref() {
                             names.insert(n.to_ascii_lowercase());
+                        }
+                    }
+                }
+                // Apply `--part-state <part>=<state>` BEFORE `cull_twins` & layer/rig
+                // resolution so opening/closing/tucking a garment swaps both its
+                // drawable AND its state-accurate `layer`/`hides`/`rig_presets`.
+                if !part_state.is_empty() {
+                    if loaded_scat.is_none() {
+                        loaded_scat = sixng_core::shops::ShopCatalog::load_or_build(&ws.game, &ws.work).ok();
+                    }
+                    for spec in part_state {
+                        let (part_q, state_q) = parse_part_override_spec("--part-state", spec)?;
+                        let cur_worn: Vec<String> = offs.iter().filter_map(|&o| name_of(o)).collect();
+                        let targets = resolve_part_target_drawables(part_q, &cur_worn);
+                        if targets.is_empty() {
+                            bail!("--part-state {spec:?}: no worn drawable or slot matches {part_q:?}");
+                        }
+                        let multi_target = targets.len() > 1;
+                        let mut applied_any = false;
+                        let mut last_err: Option<anyhow::Error> = None;
+                        for dname in targets {
+                            let shop_state = applied_shop_items
+                                .iter()
+                                .find(|sit| {
+                                    sit.drawable.as_deref().is_some_and(|d| {
+                                        sixng_core::pedlook::same_or_cull_twin_name(d, &dname)
+                                            || state_swaps.get(&d.to_ascii_lowercase()).is_some_and(|sw| sw == &dname)
+                                    })
+                                })
+                                .and_then(|sit| sit.find_state(state_q).cloned());
+                            let resolved = match shop_state {
+                                Some(st) => st,
+                                None => {
+                                    let avail = match loaded_scat.as_ref() {
+                                        Some(sc) => sc.states_for_drawable_with_fallback(&dname, names.iter()),
+                                        None => sixng_core::shops::sibling_drawable_states(&dname, names.iter()),
+                                    };
+                                    if avail.is_empty() {
+                                        let err = anyhow!("--part-state {spec:?}: {dname} has no alternate retail states");
+                                        if multi_target {
+                                            last_err = Some(err);
+                                            continue;
+                                        }
+                                        return Err(err);
+                                    }
+                                    match sixng_core::shops::find_state_in(&avail, state_q).cloned() {
+                                        Some(st) => st,
+                                        None => {
+                                            let labels: Vec<String> = avail
+                                                .iter()
+                                                .map(|s| format!("{} ({})", s.label, s.state_id))
+                                                .collect();
+                                            let err = anyhow!(
+                                                "--part-state {spec:?}: no state matching {state_q:?} for {dname} (available: {})",
+                                                labels.join(", ")
+                                            );
+                                            if multi_target {
+                                                last_err = Some(err);
+                                                continue;
+                                            }
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            };
+                            applied_any = true;
+                            let pat = format!("^{}$", regex::escape(&resolved.drawable));
+                            let new_offs = pick(&[pat])?;
+                            let Some(&new_off) = new_offs.first() else { continue };
+                            for off in offs.iter_mut() {
+                                if name_of(*off).as_deref() == Some(dname.as_str()) {
+                                    for lp in look_parts.iter_mut().filter(|lp| lp.0 == *off) {
+                                        lp.0 = new_off;
+                                        lp.1.drawable = resolved.drawable.clone();
+                                        if let Some(ref g) = resolved.asset_guid {
+                                            lp.1.guid = Some(g.clone());
+                                        }
+                                        if let Some(ref l) = resolved.layer {
+                                            lp.1.layer = Some(l.clone());
+                                        }
+                                        if !resolved.hides.is_empty() || !resolved.hides_sub.is_empty() {
+                                            lp.1.hides = resolved.hides.clone();
+                                            lp.1.hides_sub = resolved.hides_sub.clone();
+                                        }
+                                        if !resolved.rig_presets.is_empty() || !resolved.rig_asset_guids.is_empty() {
+                                            lp.1.rig_presets = resolved.rig_presets.clone();
+                                            lp.1.rig_asset_guids = resolved.rig_asset_guids.clone();
+                                        }
+                                    }
+                                    *off = new_off;
+                                }
+                            }
+                            let mut updated_all = false;
+                            for lp in all.iter_mut() {
+                                if sixng_core::pedlook::same_or_cull_twin_name(&lp.drawable, &dname) {
+                                    lp.drawable = resolved.drawable.clone();
+                                    if let Some(ref g) = resolved.asset_guid {
+                                        lp.guid = Some(g.clone());
+                                    }
+                                    if let Some(ref l) = resolved.layer {
+                                        lp.layer = Some(l.clone());
+                                    }
+                                    if !resolved.hides.is_empty() || !resolved.hides_sub.is_empty() {
+                                        lp.hides = resolved.hides.clone();
+                                        lp.hides_sub = resolved.hides_sub.clone();
+                                    }
+                                    if !resolved.rig_presets.is_empty() || !resolved.rig_asset_guids.is_empty() {
+                                        lp.rig_presets = resolved.rig_presets.clone();
+                                        lp.rig_asset_guids = resolved.rig_asset_guids.clone();
+                                    }
+                                    updated_all = true;
+                                }
+                            }
+                            if !updated_all && (resolved.layer.is_some() || !resolved.hides.is_empty()) {
+                                all.push(sixng_core::pedlook::LookPart {
+                                    slot: sixng_core::pedlook::slot_of(&resolved.drawable),
+                                    drawable: resolved.drawable.clone(),
+                                    item: String::new(),
+                                    strands: false,
+                                    guid: resolved.asset_guid.clone(),
+                                    tint: None,
+                                    colour: None,
+                                    colour_tag: None,
+                                    hair_preset: None,
+                                    hair_colour_set: None,
+                                    material_map_preset: None,
+                                    layer_set: None,
+                                    preset_colours: Vec::new(),
+                                    preset: None,
+                                    tex_remap: Vec::new(),
+                                    skins: Vec::new(),
+                                    found_by: "state",
+                                    skin_from: None,
+                                    category: None,
+                                    layer: resolved.layer.clone(),
+                                    hides: resolved.hides.clone(),
+                                    hides_sub: resolved.hides_sub.clone(),
+                                    hair_state: None,
+                                    state_guids: Vec::new(),
+                                    decorations: Vec::new(),
+                                    skin_tone: None,
+                                    skin_overlays: Vec::new(),
+                                    rig_presets: resolved.rig_presets.clone(),
+                                    rig_asset_guids: resolved.rig_asset_guids.clone(),
+                                });
+                            }
+                            state_swaps.insert(dname, resolved.drawable);
+                        }
+                        if !applied_any {
+                            if let Some(err) = last_err {
+                                return Err(err);
+                            }
                         }
                     }
                 }
@@ -3270,7 +3482,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             for sit in &applied_shop_items {
                 if let Some(dr) = sit.drawable.as_deref() {
                     let dr_low = dr.to_ascii_lowercase();
-                    let key = hide_twins.get(&dr_low).map(String::as_str).unwrap_or(&dr_low);
+                    let active = state_swaps.get(&dr_low).map(String::as_str).unwrap_or(&dr_low);
+                    let key = hide_twins.get(active).map(String::as_str).unwrap_or(active);
                     apply_shop_item_to_export_opts(&mut eo, &ws.game, &ws.work, key, sit);
                 }
             }
@@ -8154,6 +8367,10 @@ mod tests {
             "out.glb",
             "--hair-color",
             "#CC3366",
+            "--add-shop-item",
+            "0x22334455",
+            "--part-state",
+            "top=open",
             "--part-variant",
             "top=2",
             "--part-preset",
@@ -8165,8 +8382,10 @@ mod tests {
         ])
         .expect("outfit --hair-color and per-part overrides parse");
         match cli_us.cmd.expect("cmd") {
-            Cmd::Outfit { hair_colour, part_variant, part_preset, part_colour, .. } => {
+            Cmd::Outfit { hair_colour, add_shop_item, part_state, part_variant, part_preset, part_colour, .. } => {
                 assert_eq!(hair_colour.as_deref(), Some("#CC3366"));
+                assert_eq!(add_shop_item, vec!["0x22334455".to_string()]);
+                assert_eq!(part_state, vec!["top=open".to_string()]);
                 assert_eq!(part_variant, vec!["top=2".to_string()]);
                 assert_eq!(part_preset, vec!["bottom=0x11223344".to_string()]);
                 assert_eq!(part_colour, vec!["outer=#11AA33".to_string(), "hat=255,128,0".to_string()]);

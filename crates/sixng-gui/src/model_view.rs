@@ -23850,7 +23850,7 @@ mod vehicle_lamp_tests {
         let _ = std::fs::remove_dir_all(&tmp_cat);
         std::fs::create_dir_all(tmp_cat.join("index")).unwrap();
         let cat_json = serde_json::json!({
-            "version": 3,
+            "version": sixng_core::shops::VERSION,
             "has_stores": false,
             "stores": [],
             "shop_types": [],

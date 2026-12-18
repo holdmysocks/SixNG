@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// On-disk cache schema version (`<work>/index/shops_v1.json`).
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Maximum protected PSO size read while scanning the story archive for shop catalogs.
 const MAX_SHOP_PSO: u64 = 24 << 20;
@@ -306,16 +306,330 @@ pub struct CatalogItem {
     /// Auxiliary deform/rig asset GUIDs (`Asset.b70a22c1[0x46e1a048]`, 16-hex).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rig_asset_guids: Vec<String>,
+    /// Alternate wearable states of this item from `f795e8ba.States` (`0xebac_f18c`),
+    /// populated whenever >=2 distinct resolved state drawables exist (base state
+    /// first; empty for single-state items to keep the cache lean).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<CatalogItemState>,
+}
+
+/// One wearable state of a clothing item from `f795e8ba.States` (`0xebac_f18c`),
+/// e.g. tucked vs untucked, open vs half-open vs closed, sleeves rolled, hood up
+/// vs down, cap forwards vs backwards, or pants tucked into boots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogItemState {
+    /// Lowercase 8-hex `StateName` hash (or `"00000000"` for synthetic sibling fallbacks).
+    pub state_id: String,
+    /// Dynamic human-readable label derived from drawable state tokens (e.g.
+    /// `"Open · Untucked"`, `"Half-Open · Untucked"`, `"Closed · Tucked"`,
+    /// `"Hood Up"`, `"Rolled Sleeves"`, `"Backwards"`).
+    pub label: String,
+    /// Resolved `packs.rpf` drawable name for this state (lowercase).
+    pub drawable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hides: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hides_sub: Vec<(String, u32, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_asset_guids: Vec<String>,
+}
+
+/// Derive a clean human-readable state label dynamically from a garment
+/// drawable's naming tokens (zero hardcoded item names).
+pub fn garment_state_label(drawable: &str) -> String {
+    let low = drawable_stem_key(drawable);
+    let toks: Vec<&str> = low.split('_').collect();
+    let is_hat = toks.first().is_some_and(|w| w.starts_with("hat") || w.starts_with("cap"));
+    let mut parts: Vec<&'static str> = Vec::new();
+    for &t in &toks {
+        let lbl = match t {
+            "o" => Some("Open"),
+            "h" => Some("Half-Open"),
+            "c" => Some("Closed"),
+            "hu" => Some("Hood Up"),
+            "hd" => Some("Hood Down"),
+            "tu" => Some("Tucked"),
+            "un" => Some("Untucked"),
+            "ht" => Some("Half-Tucked"),
+            "st" => Some("Side-Tucked"),
+            "roll" | "rolled" => Some("Rolled Sleeves"),
+            "mid" => Some("Mid"),
+            "short" => Some("Short"),
+            "long" => Some("Long"),
+            "tied" => Some("Tied"),
+            "oc" => Some("Open Collar"),
+            "cc" => Some("Closed Collar"),
+            "boottuckmid" | "boottuck" => Some("Boot-Tucked"),
+            "pulleddown" => Some("Pulled Down"),
+            "calf" => Some("Calf"),
+            "high" => Some("High"),
+            "lw" => Some("Low-Waist"),
+            "mw" => Some("Mid-Waist"),
+            "hw" => Some("High-Waist"),
+            "ws00" if is_hat => Some("Forwards"),
+            "ws01" if is_hat => Some("Backwards"),
+            "ws01" => Some("Style 1"),
+            "ws02" => Some("Style 2"),
+            "ws03" => Some("Style 3"),
+            _ => None,
+        };
+        if let Some(l) = lbl {
+            if !parts.contains(&l) {
+                parts.push(l);
+            }
+        }
+    }
+    if parts.is_empty() {
+        "Default".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Disambiguate state labels across a garment's state list by dropping tokens
+/// that are identical across every state (e.g. when every state is `Short · Open Collar`,
+/// display `"Closed · Tucked"` vs `"Half-Open · Untucked"` vs `"Open · Untucked"`).
+fn simplify_state_labels(states: &mut [CatalogItemState]) {
+    if states.len() < 2 {
+        return;
+    }
+    let tokenized: Vec<Vec<String>> = states
+        .iter()
+        .map(|s| s.label.split(" · ").map(str::to_string).collect())
+        .collect();
+    let common: HashSet<String> = tokenized[0]
+        .iter()
+        .filter(|tok| tokenized[1..].iter().all(|row| row.contains(tok)))
+        .cloned()
+        .collect();
+    for (st, row) in states.iter_mut().zip(tokenized.iter()) {
+        let diff: Vec<&str> = row
+            .iter()
+            .filter(|t| !common.contains(t.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !diff.is_empty() {
+            st.label = diff.join(" · ");
+        }
+    }
+    // If any two states still collide on label, append the differing raw token(s)
+    // from their drawable stem so every option in UI/CLI is uniquely labeled.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for s in states.iter() {
+        *counts.entry(s.label.clone()).or_default() += 1;
+    }
+    if counts.values().any(|&c| c > 1) {
+        let raw_toks: Vec<Vec<String>> = states
+            .iter()
+            .map(|s| drawable_stem_key(&s.drawable).split('_').map(str::to_string).collect())
+            .collect();
+        let raw_common: HashSet<String> = raw_toks[0]
+            .iter()
+            .filter(|tok| raw_toks[1..].iter().all(|row| row.contains(tok)))
+            .cloned()
+            .collect();
+        for (i, st) in states.iter_mut().enumerate() {
+            if counts.get(&st.label).copied().unwrap_or(0) > 1 {
+                let extra: Vec<&str> = raw_toks[i]
+                    .iter()
+                    .filter(|t| !raw_common.contains(t.as_str()))
+                    .map(String::as_str)
+                    .collect();
+                if !extra.is_empty() {
+                    st.label = format!("{} ({})", st.label, extra.join("_"));
+                } else {
+                    st.label = format!("{} (#{})", st.label, i + 1);
+                }
+            }
+        }
+    }
+}
+
+/// Garment base key (`<prefix_><word>_<fit>_<num>`) shared by sibling drawable
+/// states of the same garment (e.g. `shirttest_mr1_000_regular_o_oc_un_short_full`
+/// and `shirttest_mr1_000_regular_c_oc_tu_short_full` -> `shirttest_mr1_000`).
+pub(crate) fn garment_base_key(drawable: &str) -> Option<String> {
+    let low = drawable_stem_key(drawable);
+    let toks: Vec<&str> = low.split('_').collect();
+    let fi = toks.iter().position(|t| crate::outfit::is_fit(t))?;
+    if fi == 0 || fi + 1 >= toks.len() {
+        return None;
+    }
+    if !toks[fi + 1].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(toks[..=fi + 1].join("_"))
+}
+
+/// Match a state query (`state_id` hex, drawable name/twin, exact/normalized
+/// label, or token/substring such as `"open"`, `"tucked"`, `"hood up"`,
+/// `"rolled"`, `"half"`) against a slice of [`CatalogItemState`].
+pub fn find_state_in<'a>(states: &'a [CatalogItemState], query: &str) -> Option<&'a CatalogItemState> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() || states.is_empty() {
+        return None;
+    }
+    let q_hex = parse_hex_id(&q).map(|h| format!("{h:08x}"));
+    // 1. Exact state_id hex match
+    if let Some(ref hx) = q_hex {
+        if let Some(st) = states.iter().find(|s| s.state_id.eq_ignore_ascii_case(hx)) {
+            return Some(st);
+        }
+    }
+    // 2. Exact drawable or cull/undertshirt twin match
+    if let Some(st) = states
+        .iter()
+        .find(|s| s.drawable == q || crate::pedlook::same_or_cull_twin_name(&s.drawable, &q))
+    {
+        return Some(st);
+    }
+    // 3. Exact case-insensitive label match (normalizing `_` / `·` / spaces; keep `-`
+    //    separately so `"open"` never collides with `"half-open"` before `"open ..."`).
+    let norm = |s: &str| {
+        s.to_ascii_lowercase()
+            .replace(['_', '·'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let norm_loose = |s: &str| norm(s).replace('-', " ");
+    let q_norm = norm(&q);
+    let q_loose = norm_loose(&q);
+    if let Some(st) = states.iter().find(|s| norm(&s.label) == q_norm || norm_loose(&s.label) == q_loose) {
+        return Some(st);
+    }
+    // 4. Label starts with query (e.g. `"open"` matches `"Open · Untucked"` ahead of `"Half-Open · Untucked"`).
+    if let Some(st) = states.iter().find(|s| {
+        let ln = norm(&s.label);
+        ln.starts_with(&q_norm)
+            && ln[q_norm.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == ' ' || c == '(')
+    }) {
+        return Some(st);
+    }
+    // 5. All query words match whole tokens in the label (respecting hyphens first, then loose).
+    let q_words: Vec<&str> = q_norm.split_whitespace().collect();
+    if !q_words.is_empty() {
+        if let Some(st) = states.iter().find(|s| {
+            let ln = norm(&s.label);
+            let lwords: Vec<&str> = ln.split_whitespace().collect();
+            q_words.iter().all(|w| lwords.iter().any(|lw| lw == w))
+        }) {
+            return Some(st);
+        }
+        let q_lwords: Vec<&str> = q_loose.split_whitespace().collect();
+        if let Some(st) = states.iter().find(|s| {
+            let ln = norm_loose(&s.label);
+            let lwords: Vec<&str> = ln.split_whitespace().collect();
+            q_lwords.iter().all(|w| lwords.iter().any(|lw| lw == w))
+        }) {
+            return Some(st);
+        }
+        // 6. Substring fallback across label or drawable name
+        if let Some(st) = states.iter().find(|s| {
+            let ln = norm_loose(&s.label);
+            let dn = s.drawable.replace('_', " ");
+            q_lwords.iter().all(|w| ln.contains(w) || dn.contains(w))
+        }) {
+            return Some(st);
+        }
+    }
+    None
+}
+
+/// Build fallback [`CatalogItemState`] entries by scanning sibling `_full`
+/// drawables in an archive sharing the same garment base key (`<word>_<fit>_<num>`).
+/// Used for character-specific garments outside the master shop catalog.
+pub fn sibling_drawable_states<I, S>(drawable_name: &str, archive_drawables: I) -> Vec<CatalogItemState>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let Some(base) = garment_base_key(drawable_name) else {
+        return Vec::new();
+    };
+    let mut sibs: Vec<String> = Vec::new();
+    for raw in archive_drawables {
+        let low = raw.as_ref().trim().to_ascii_lowercase();
+        if !low.ends_with("_full") || low.contains("_cull") || low.contains("_fp") {
+            continue;
+        }
+        if garment_base_key(&low).as_deref() == Some(base.as_str()) && !sibs.contains(&low) {
+            sibs.push(low);
+        }
+    }
+    if sibs.len() < 2 {
+        return Vec::new();
+    }
+    sibs.sort();
+    // Place the requested drawable first if present so index 0 is the current state.
+    let cur_low = drawable_name.trim().to_ascii_lowercase();
+    if let Some(pos) = sibs
+        .iter()
+        .position(|d| d == &cur_low || crate::pedlook::same_or_cull_twin_name(d, &cur_low))
+    {
+        if pos > 0 {
+            let cur = sibs.remove(pos);
+            sibs.insert(0, cur);
+        }
+    }
+    let mut out: Vec<CatalogItemState> = sibs
+        .into_iter()
+        .map(|dr| CatalogItemState {
+            state_id: "00000000".to_string(),
+            label: garment_state_label(&dr),
+            drawable: dr,
+            asset_guid: None,
+            layer: None,
+            hides: Vec::new(),
+            hides_sub: Vec::new(),
+            rig_presets: Vec::new(),
+            rig_asset_guids: Vec::new(),
+        })
+        .collect();
+    simplify_state_labels(&mut out);
+    out
 }
 
 impl CatalogItem {
-    /// Synthesize a [`crate::pedlook::LookPart`] from this catalog item so
-    /// cross-character shop garments carry full body/garment hide masks,
+    /// Match an alternate state on this item by `state_id` hex, drawable name,
+    /// label, or state token (e.g. `"open"`, `"tucked"`, `"hood up"`).
+    pub fn find_state(&self, query: &str) -> Option<&CatalogItemState> {
+        find_state_in(&self.states, query)
+    }
+
+    /// Synthesize a [`crate::pedlook::LookPart`] from this catalog item's base
+    /// state so cross-character shop garments carry full body/garment hide masks,
     /// `_cull_00`/`_undertshirt` twin triggers, accessory rig controls,
     /// texture remaps, presets, tints, and decorations identically to native
     /// wardrobe outfits. Returns `None` for non-drawable items (e.g. tattoos).
     pub fn to_look_part(&self, work: &Path) -> Option<crate::pedlook::LookPart> {
-        let dr = self.drawable.as_deref()?.trim();
+        self.to_look_part_for_state(work, None)
+    }
+
+    /// Like [`CatalogItem::to_look_part`], selecting an alternate retail state
+    /// (`state_or_drawable` matched via [`CatalogItem::find_state`]) when
+    /// provided so the returned [`crate::pedlook::LookPart`] carries that
+    /// state's exact drawable, `layer`, `hides`, `hides_sub`, `rig_presets`,
+    /// and `rig_asset_guids`.
+    pub fn to_look_part_for_state(
+        &self,
+        work: &Path,
+        state_or_drawable: Option<&str>,
+    ) -> Option<crate::pedlook::LookPart> {
+        let picked = state_or_drawable.and_then(|q| self.find_state(q));
+        let dr = picked
+            .map(|s| s.drawable.as_str())
+            .or(self.drawable.as_deref())?
+            .trim();
         if dr.is_empty() {
             return None;
         }
@@ -330,12 +644,32 @@ impl CatalogItem {
         let strands = self.kind == CatalogKind::Barbershop
             && (!self.grooms.is_empty()
                 || crate::pedlook::is_strand_word(crate::pedlook::item_word(&dr_low)));
+        let guid = picked
+            .and_then(|s| s.asset_guid.clone())
+            .or_else(|| self.asset_guid.clone());
+        let layer = picked
+            .and_then(|s| s.layer.clone())
+            .or_else(|| self.layer.clone());
+        let (hides, hides_sub) = match picked {
+            Some(s) if !s.hides.is_empty() || !s.hides_sub.is_empty() => {
+                (s.hides.clone(), s.hides_sub.clone())
+            }
+            _ => (self.hides.clone(), self.hides_sub.clone()),
+        };
+        let rig_presets = match picked {
+            Some(s) if !s.rig_presets.is_empty() => s.rig_presets.clone(),
+            _ => self.rig_presets.clone(),
+        };
+        let rig_asset_guids = match picked {
+            Some(s) if !s.rig_asset_guids.is_empty() => s.rig_asset_guids.clone(),
+            _ => self.rig_asset_guids.clone(),
+        };
         Some(crate::pedlook::LookPart {
             slot: crate::pedlook::slot_of(&dr_low),
             drawable: dr_low,
             item: self.id.clone(),
             strands,
-            guid: self.asset_guid.clone(),
+            guid,
             tint: st.and_then(ItemStyling::to_part_tint),
             colour: st.and_then(|s| s.colour),
             colour_tag: st.and_then(ItemStyling::static_colour_tag),
@@ -350,16 +684,16 @@ impl CatalogItem {
             found_by: "shop",
             skin_from: None,
             category: self.category.clone(),
-            layer: self.layer.clone(),
-            hides: self.hides.clone(),
-            hides_sub: self.hides_sub.clone(),
+            layer,
+            hides,
+            hides_sub,
             hair_state: None,
             state_guids: Vec::new(),
             decorations: st.map(|s| s.decorations.clone()).unwrap_or_default(),
             skin_tone: None,
             skin_overlays: Vec::new(),
-            rig_presets: self.rig_presets.clone(),
-            rig_asset_guids: self.rig_asset_guids.clone(),
+            rig_presets,
+            rig_asset_guids,
         })
     }
 }
@@ -480,11 +814,21 @@ impl ShopCatalog {
         self.by_id.clear();
         for (idx, it) in self.items.iter().enumerate() {
             self.by_id.entry(it.id_hash).or_insert(idx);
+            let mut seen_stems: Vec<String> = Vec::new();
             if let Some(d) = it.drawable.as_deref() {
                 let stem = drawable_stem_key(d);
                 if !stem.is_empty() {
-                    self.by_drawable_stem.entry(stem).or_default().push(idx);
+                    seen_stems.push(stem);
                 }
+            }
+            for st in &it.states {
+                let stem = drawable_stem_key(&st.drawable);
+                if !stem.is_empty() && !seen_stems.contains(&stem) {
+                    seen_stems.push(stem);
+                }
+            }
+            for stem in seen_stems {
+                self.by_drawable_stem.entry(stem).or_default().push(idx);
             }
         }
         self
@@ -592,13 +936,47 @@ impl ShopCatalog {
         }
     }
 
-    /// Every catalog item matching `drawable_name` (or its `_full` / `_cull_NN` twin).
+    /// Every catalog item matching `drawable_name` (or its `_full` / `_cull_NN`
+    /// / `_undertshirt` twin, including alternate states in `CatalogItem::states`).
     pub fn items_for_drawable(&self, drawable_name: &str) -> Vec<&CatalogItem> {
         let stem = drawable_stem_key(drawable_name);
         self.by_drawable_stem
             .get(&stem)
             .map(|idxs| idxs.iter().filter_map(|&i| self.items.get(i)).collect())
             .unwrap_or_default()
+    }
+
+    /// Retail wearable states for `drawable_name` from the shop catalog (empty
+    /// when single-state or absent from the catalog).
+    pub fn states_for_drawable(&self, drawable_name: &str) -> Vec<&CatalogItemState> {
+        let items = self.items_for_drawable(drawable_name);
+        let Some(best) = items
+            .into_iter()
+            .filter(|it| it.states.len() >= 2)
+            .max_by_key(|it| it.states.len())
+        else {
+            return Vec::new();
+        };
+        best.states.iter().collect()
+    }
+
+    /// Like [`ShopCatalog::states_for_drawable`], falling back to sibling `_full`
+    /// drawables in `archive_drawables` for character-specific garments outside
+    /// the master shop catalog.
+    pub fn states_for_drawable_with_fallback<I, S>(
+        &self,
+        drawable_name: &str,
+        archive_drawables: I,
+    ) -> Vec<CatalogItemState>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let cat = self.states_for_drawable(drawable_name);
+        if cat.len() >= 2 {
+            return cat.into_iter().cloned().collect();
+        }
+        sibling_drawable_states(drawable_name, archive_drawables)
     }
 
     /// Lookup one catalog item by its `id_hash`.
@@ -1306,6 +1684,20 @@ fn read_bitset_hex(d: &[u8], base: usize, m: &Member) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+struct RawWardrobeState {
+    state_name: u32,
+    asset_guid: u64,
+    albedo: u64,
+    normal: u64,
+    colour: Option<[u8; 4]>,
+    layer: u32,
+    hides: Vec<(u32, String)>,
+    hides_sub: Vec<(u32, u32, String)>,
+    rig_presets: Vec<u32>,
+    rig_asset_guids: Vec<u64>,
+}
+
+#[derive(Debug, Clone)]
 struct RawWardrobeItem {
     id: u32,
     parent: u32,
@@ -1323,6 +1715,7 @@ struct RawWardrobeItem {
     hides_sub: Vec<(u32, u32, String)>,
     rig_presets: Vec<u32>,
     rig_asset_guids: Vec<u64>,
+    raw_states: Vec<RawWardrobeState>,
 }
 
 /// Parse every `f795e8ba` wardrobe item from a decoded PSO (used for the master
@@ -1398,22 +1791,17 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
             }
         }
 
-        // States array -> first non-zero Asset.Drawable, Albedo, Normal, flat colour,
-        // plus base state (`i == 0`) layer, hide masks, and accessory rig metadata.
-        let mut asset_guid = 0u64;
-        let mut albedo = 0u64;
-        let mut normal = 0u64;
-        let mut colour: Option<[u8; 4]> = None;
-        let mut layer = 0u32;
-        let mut hides: Vec<(u32, String)> = Vec::new();
-        let mut hides_sub: Vec<(u32, u32, String)> = Vec::new();
-        let mut rig_presets: Vec<u32> = Vec::new();
-        let mut rig_asset_guids: Vec<u64> = Vec::new();
+        // States array -> parse every state entry (`0..cnt`) so alternate garment
+        // states (tucked/untucked, open/half/closed, rolled sleeves, hood up/down,
+        // cap forwards/backwards, etc.) retain their exact drawable GUID, layer,
+        // hide masks, and accessory rig metadata.
+        let mut raw_states: Vec<RawWardrobeState> = Vec::new();
         if let Some(ms) = m_states {
             if let Some((cnt, arr_base, el)) = read_array(p, sd, ms, off) {
                 let esz = pso_elem_size(p, el);
                 if esz > 0 && el.ty == 0x05 {
                     if let Some(ssd) = p.structs.get(&el.extra) {
+                        let m_sname = find_member(ssd, joaat("StateName"), Some("StateName"));
                         let m_asset = find_member(ssd, hashes::STATE_ASSET, Some("Asset"));
                         let m_col = find_member(ssd, hashes::STATE_COLOUR, None);
                         let m_layer = find_member(ssd, hashes::STATE_LAYER, None);
@@ -1422,102 +1810,75 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
                         let m_stags = find_member(ssd, hashes::STATE_PROP_TAGS, Some("PropertyTags"));
                         for i in 0..cnt {
                             let so = arr_base + i * esz;
-                            if i == 0 {
-                                if let Some(ml) = m_layer {
-                                    layer = read_u32_member(d, so, ml);
-                                }
-                                if let Some(mh) = m_hides {
-                                    if let Some((ehash, hbase, hcnt)) = read_map_entries(p, ssd, mh, so) {
-                                        if let Some(hsd) = p.structs.get(&ehash) {
-                                            let hsz = hsd.size as usize;
-                                            let mk = find_member(hsd, hashes::MAP_KEY_FIELD, Some("Key"));
-                                            let mi = find_member(hsd, hashes::MAP_ITEM_FIELD, Some("Item"));
-                                            if hsz > 0 {
-                                                for j in 0..hcnt {
-                                                    let eo = hbase + j * hsz;
-                                                    if eo + hsz > d.len() {
-                                                        break;
-                                                    }
-                                                    let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
-                                                    if k == 0 {
-                                                        continue;
-                                                    }
-                                                    if let Some(mask) = mi.and_then(|m| read_bitset_hex(d, eo, m)) {
-                                                        hides.push((k, mask));
-                                                    }
+                            if so + esz > d.len() {
+                                break;
+                            }
+                            let state_name = m_sname.map_or(0, |m| read_u32_member(d, so, m));
+                            let layer = m_layer.map_or(0, |m| read_u32_member(d, so, m));
+                            let colour = m_col.and_then(|mc| {
+                                let c = read_u32_member(d, so, mc);
+                                (c != 0).then(|| c.to_be_bytes())
+                            });
+                            let mut hides: Vec<(u32, String)> = Vec::new();
+                            if let Some(mh) = m_hides {
+                                if let Some((ehash, hbase, hcnt)) = read_map_entries(p, ssd, mh, so) {
+                                    if let Some(hsd) = p.structs.get(&ehash) {
+                                        let hsz = hsd.size as usize;
+                                        let mk = find_member(hsd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                        let mi = find_member(hsd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                        if hsz > 0 {
+                                            for j in 0..hcnt {
+                                                let eo = hbase + j * hsz;
+                                                if eo + hsz > d.len() {
+                                                    break;
+                                                }
+                                                let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                if k == 0 {
+                                                    continue;
+                                                }
+                                                if let Some(mask) = mi.and_then(|m| read_bitset_hex(d, eo, m)) {
+                                                    hides.push((k, mask));
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                if let Some(mhs) = m_hides_sub {
-                                    if let Some((ehash, hbase, hcnt)) = read_map_entries(p, ssd, mhs, so) {
-                                        if let Some(hsd) = p.structs.get(&ehash) {
-                                            let hsz = hsd.size as usize;
-                                            let mk = find_member(hsd, hashes::MAP_KEY_FIELD, Some("Key"));
-                                            let mi = find_member(hsd, hashes::MAP_ITEM_FIELD, Some("Item"));
-                                            if hsz > 0 {
-                                                for j in 0..hcnt {
-                                                    let eo = hbase + j * hsz;
-                                                    if eo + hsz > d.len() {
-                                                        break;
-                                                    }
-                                                    let layer_k = mk.map_or(0, |m| read_u32_member(d, eo, m));
-                                                    if layer_k == 0 {
-                                                        continue;
-                                                    }
-                                                    if let Some(mi_m) = mi {
-                                                        if let Some((ihash, ibase, icnt)) = read_map_entries(p, hsd, mi_m, eo) {
-                                                            if let Some(isd) = p.structs.get(&ihash) {
-                                                                let isz = isd.size as usize;
-                                                                let imk = find_member(isd, hashes::MAP_KEY_FIELD, Some("Key"));
-                                                                let imi = find_member(isd, hashes::MAP_ITEM_FIELD, Some("Item"));
-                                                                if isz > 0 {
-                                                                    for l in 0..icnt {
-                                                                        let ieo = ibase + l * isz;
-                                                                        if ieo + isz > d.len() {
-                                                                            break;
-                                                                        }
-                                                                        let lod_k = imk.map_or(0, |m| read_u32_member(d, ieo, m));
-                                                                        if lod_k == 0 {
-                                                                            continue;
-                                                                        }
-                                                                        if let Some(mask) = imi.and_then(|m| read_bitset_hex(d, ieo, m)) {
-                                                                            hides_sub.push((layer_k, lod_k, mask));
-                                                                        }
+                            }
+                            let mut hides_sub: Vec<(u32, u32, String)> = Vec::new();
+                            if let Some(mhs) = m_hides_sub {
+                                if let Some((ehash, hbase, hcnt)) = read_map_entries(p, ssd, mhs, so) {
+                                    if let Some(hsd) = p.structs.get(&ehash) {
+                                        let hsz = hsd.size as usize;
+                                        let mk = find_member(hsd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                        let mi = find_member(hsd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                        if hsz > 0 {
+                                            for j in 0..hcnt {
+                                                let eo = hbase + j * hsz;
+                                                if eo + hsz > d.len() {
+                                                    break;
+                                                }
+                                                let layer_k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                if layer_k == 0 {
+                                                    continue;
+                                                }
+                                                if let Some(mi_m) = mi {
+                                                    if let Some((ihash, ibase, icnt)) = read_map_entries(p, hsd, mi_m, eo) {
+                                                        if let Some(isd) = p.structs.get(&ihash) {
+                                                            let isz = isd.size as usize;
+                                                            let imk = find_member(isd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                                            let imi = find_member(isd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                                            if isz > 0 {
+                                                                for l in 0..icnt {
+                                                                    let ieo = ibase + l * isz;
+                                                                    if ieo + isz > d.len() {
+                                                                        break;
                                                                     }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(mst) = m_stags {
-                                    if let Some((ehash, tbase, tcnt)) = read_map_entries(p, ssd, mst, so) {
-                                        if let Some(tsd) = p.structs.get(&ehash) {
-                                            let esz2 = tsd.size as usize;
-                                            let mk = find_member(tsd, hashes::MAP_KEY_FIELD, Some("Key"));
-                                            let mi = find_member(tsd, hashes::MAP_ITEM_FIELD, Some("Item"));
-                                            if esz2 > 0 {
-                                                for j in 0..tcnt {
-                                                    let eo = tbase + j * esz2;
-                                                    if eo + esz2 > d.len() {
-                                                        break;
-                                                    }
-                                                    let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
-                                                    if k != crate::bodyshape::PROP_RIG_PRESETS {
-                                                        continue;
-                                                    }
-                                                    if let Some(mi_m) = mi {
-                                                        if let Some((vcnt, vbase, vel)) = read_array(p, tsd, mi_m, eo) {
-                                                            if pso_elem_size(p, vel) == 4 {
-                                                                for r in 0..vcnt {
-                                                                    let h = le32(d, vbase + r * 4);
-                                                                    if h != 0 && !rig_presets.contains(&h) {
-                                                                        rig_presets.push(h);
+                                                                    let lod_k = imk.map_or(0, |m| read_u32_member(d, ieo, m));
+                                                                    if lod_k == 0 {
+                                                                        continue;
+                                                                    }
+                                                                    if let Some(mask) = imi.and_then(|m| read_bitset_hex(d, ieo, m)) {
+                                                                        hides_sub.push((layer_k, lod_k, mask));
                                                                     }
                                                                 }
                                                             }
@@ -1529,14 +1890,44 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
                                     }
                                 }
                             }
-                            if colour.is_none() {
-                                if let Some(mc) = m_col {
-                                    let c = read_u32_member(d, so, mc);
-                                    if c != 0 {
-                                        colour = Some(c.to_be_bytes());
+                            let mut rig_presets: Vec<u32> = Vec::new();
+                            if let Some(mst) = m_stags {
+                                if let Some((ehash, tbase, tcnt)) = read_map_entries(p, ssd, mst, so) {
+                                    if let Some(tsd) = p.structs.get(&ehash) {
+                                        let esz2 = tsd.size as usize;
+                                        let mk = find_member(tsd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                        let mi = find_member(tsd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                        if esz2 > 0 {
+                                            for j in 0..tcnt {
+                                                let eo = tbase + j * esz2;
+                                                if eo + esz2 > d.len() {
+                                                    break;
+                                                }
+                                                let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                if k != crate::bodyshape::PROP_RIG_PRESETS {
+                                                    continue;
+                                                }
+                                                if let Some(mi_m) = mi {
+                                                    if let Some((vcnt, vbase, vel)) = read_array(p, tsd, mi_m, eo) {
+                                                        if pso_elem_size(p, vel) == 4 {
+                                                            for r in 0..vcnt {
+                                                                let h = le32(d, vbase + r * 4);
+                                                                if h != 0 && !rig_presets.contains(&h) {
+                                                                    rig_presets.push(h);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            let mut asset_guid = 0u64;
+                            let mut albedo = 0u64;
+                            let mut normal = 0u64;
+                            let mut rig_asset_guids: Vec<u64> = Vec::new();
                             if let Some(ma) = m_asset {
                                 let (a_sd_opt, a_off_opt) = if ma.ty == 0x05 {
                                     (p.structs.get(&ma.extra), Some(so + ma.off as usize))
@@ -1548,58 +1939,52 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
                                     (None, None)
                                 };
                                 if let (Some(asd), Some(ao)) = (a_sd_opt, a_off_opt) {
-                                    if asset_guid == 0 {
-                                        if let Some(md) = find_member(asd, hashes::ASSET_DRAWABLE, Some("Drawable")) {
-                                            asset_guid = le64(d, ao + md.off as usize);
-                                        }
+                                    if let Some(md) = find_member(asd, hashes::ASSET_DRAWABLE, Some("Drawable")) {
+                                        asset_guid = le64(d, ao + md.off as usize);
                                     }
-                                    if albedo == 0 {
-                                        if let Some(malb) = find_member(asd, hashes::ASSET_ALBEDO, Some("Albedo")) {
-                                            let a = le64(d, ao + malb.off as usize);
-                                            if a != 0 {
-                                                albedo = a;
-                                                if let Some(mnrm) = find_member(asd, 0, Some("Normal")) {
-                                                    normal = le64(d, ao + mnrm.off as usize);
-                                                }
+                                    if let Some(malb) = find_member(asd, hashes::ASSET_ALBEDO, Some("Albedo")) {
+                                        let a = le64(d, ao + malb.off as usize);
+                                        if a != 0 {
+                                            albedo = a;
+                                            if let Some(mnrm) = find_member(asd, 0, Some("Normal")) {
+                                                normal = le64(d, ao + mnrm.off as usize);
                                             }
                                         }
                                     }
-                                    if i == 0 {
-                                        if let Some(maux) = find_member(asd, hashes::ASSET_AUX_ASSETS, None) {
-                                            if let Some((ehash, abase, acnt)) = read_map_entries(p, asd, maux, ao) {
-                                                if let Some(esd) = p.structs.get(&ehash) {
-                                                    let esz2 = esd.size as usize;
-                                                    let mk = find_member(esd, hashes::MAP_KEY_FIELD, Some("Key"));
-                                                    let mi = find_member(esd, hashes::MAP_ITEM_FIELD, Some("Item"));
-                                                    if esz2 > 0 {
-                                                        for j in 0..acnt {
-                                                            let eo = abase + j * esz2;
-                                                            if eo + esz2 > d.len() {
-                                                                break;
-                                                            }
-                                                            let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
-                                                            if k != hashes::ASSET_AUX_DEFORM_KEY {
-                                                                continue;
-                                                            }
-                                                            if let Some(mi_m) = mi {
-                                                                let g = match mi_m.ty {
-                                                                    0x05 => p.structs.get(&mi_m.extra).and_then(|isd| {
-                                                                        find_member(isd, hashes::ASSET_NAME_FIELD, Some("AssetName"))
-                                                                            .map(|mn| le64(d, eo + mi_m.off as usize + mn.off as usize))
-                                                                    }).unwrap_or(0),
-                                                                    0x07 => resolve_pool_ptr(p, le64(d, eo + mi_m.off as usize))
-                                                                        .and_then(|(ih, io)| {
-                                                                            let isd = p.structs.get(&ih)?;
-                                                                            let mn = find_member(isd, hashes::ASSET_NAME_FIELD, Some("AssetName"))?;
-                                                                            Some(le64(d, io + mn.off as usize))
-                                                                        })
-                                                                        .unwrap_or(0),
-                                                                    0x08 | 0x17 | 0x4f => le64(d, eo + mi_m.off as usize),
-                                                                    _ => 0,
-                                                                };
-                                                                if g != 0 && !rig_asset_guids.contains(&g) {
-                                                                    rig_asset_guids.push(g);
-                                                                }
+                                    if let Some(maux) = find_member(asd, hashes::ASSET_AUX_ASSETS, None) {
+                                        if let Some((ehash, abase, acnt)) = read_map_entries(p, asd, maux, ao) {
+                                            if let Some(esd) = p.structs.get(&ehash) {
+                                                let esz2 = esd.size as usize;
+                                                let mk = find_member(esd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                                let mi = find_member(esd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                                if esz2 > 0 {
+                                                    for j in 0..acnt {
+                                                        let eo = abase + j * esz2;
+                                                        if eo + esz2 > d.len() {
+                                                            break;
+                                                        }
+                                                        let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                        if k != hashes::ASSET_AUX_DEFORM_KEY {
+                                                            continue;
+                                                        }
+                                                        if let Some(mi_m) = mi {
+                                                            let g = match mi_m.ty {
+                                                                0x05 => p.structs.get(&mi_m.extra).and_then(|isd| {
+                                                                    find_member(isd, hashes::ASSET_NAME_FIELD, Some("AssetName"))
+                                                                        .map(|mn| le64(d, eo + mi_m.off as usize + mn.off as usize))
+                                                                }).unwrap_or(0),
+                                                                0x07 => resolve_pool_ptr(p, le64(d, eo + mi_m.off as usize))
+                                                                    .and_then(|(ih, io)| {
+                                                                        let isd = p.structs.get(&ih)?;
+                                                                        let mn = find_member(isd, hashes::ASSET_NAME_FIELD, Some("AssetName"))?;
+                                                                        Some(le64(d, io + mn.off as usize))
+                                                                    })
+                                                                    .unwrap_or(0),
+                                                                0x08 | 0x17 | 0x4f => le64(d, eo + mi_m.off as usize),
+                                                                _ => 0,
+                                                            };
+                                                            if g != 0 && !rig_asset_guids.contains(&g) {
+                                                                rig_asset_guids.push(g);
                                                             }
                                                         }
                                                     }
@@ -1609,14 +1994,40 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
                                     }
                                 }
                             }
-                            if asset_guid != 0 && albedo != 0 && colour.is_some() {
-                                break;
-                            }
+                            raw_states.push(RawWardrobeState {
+                                state_name,
+                                asset_guid,
+                                albedo,
+                                normal,
+                                colour,
+                                layer,
+                                hides,
+                                hides_sub,
+                                rig_presets,
+                                rig_asset_guids,
+                            });
                         }
                     }
                 }
             }
         }
+
+        let asset_guid = raw_states.iter().find_map(|s| (s.asset_guid != 0).then_some(s.asset_guid)).unwrap_or(0);
+        let (albedo, normal) = raw_states
+            .iter()
+            .find_map(|s| (s.albedo != 0).then_some((s.albedo, s.normal)))
+            .unwrap_or((0, 0));
+        let colour = raw_states.iter().find_map(|s| s.colour);
+        let (layer, hides, hides_sub, rig_presets, rig_asset_guids) = match raw_states.first() {
+            Some(s0) => (
+                s0.layer,
+                s0.hides.clone(),
+                s0.hides_sub.clone(),
+                s0.rig_presets.clone(),
+                s0.rig_asset_guids.clone(),
+            ),
+            None => (0, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        };
 
         out.push(RawWardrobeItem {
             id,
@@ -1635,6 +2046,7 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
             hides_sub,
             rig_presets,
             rig_asset_guids,
+            raw_states,
         });
     }
     out
@@ -2736,6 +3148,24 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
             }
         }
 
+        // Resolve alternate wearable states across the `TemplateName` chain for
+        // clothing items (tucked/untucked, open/half/closed, rolled sleeves,
+        // hood up/down, cap forwards/backwards, etc.).
+        let states = if kind == CatalogKind::Clothing {
+            resolve_chain_states(
+                &chain,
+                &guid_to_drawable,
+                drawable.as_deref(),
+                &layer,
+                &hides,
+                &hides_sub,
+                &rig_presets,
+                &rig_asset_guids,
+            )
+        } else {
+            Vec::new()
+        };
+
         // Dynamic label: catalog text label -> menu text label -> item id text -> cleaned drawable
         let (label, label_hash) = resolve_item_label(&chain, drawable.as_deref(), tier_b.as_ref(), &text_map);
 
@@ -2763,6 +3193,7 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
             hides_sub,
             rig_presets,
             rig_asset_guids,
+            states,
         });
     }
 
@@ -2826,6 +3257,7 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
                 hides_sub: Vec::new(),
                 rig_presets: Vec::new(),
                 rig_asset_guids: Vec::new(),
+                states: Vec::new(),
             });
         }
     }
@@ -2881,6 +3313,116 @@ fn looks_like_dialogue(s: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Resolve all distinct wearable garment states along an item's `TemplateName`
+/// inheritance chain, returning a non-empty list only when `>= 2` distinct
+/// non-FP, non-cull drawables exist (with the base state at index 0).
+#[allow(clippy::too_many_arguments)]
+fn resolve_chain_states(
+    chain: &[&RawWardrobeItem],
+    guid_to_drawable: &HashMap<u64, String>,
+    base_drawable: Option<&str>,
+    base_layer: &Option<String>,
+    base_hides: &[(String, String)],
+    base_hides_sub: &[(String, u32, String)],
+    base_rig_presets: &[String],
+    base_rig_asset_guids: &[String],
+) -> Vec<CatalogItemState> {
+    // Collect distinct `StateName` keys in chain order (leaf -> parent).
+    let mut state_keys: Vec<u32> = Vec::new();
+    for c in chain {
+        for s in &c.raw_states {
+            if !state_keys.contains(&s.state_name) {
+                state_keys.push(s.state_name);
+            }
+        }
+    }
+    let mut out: Vec<CatalogItemState> = Vec::new();
+    let mut seen_drawables: HashSet<String> = HashSet::new();
+    for &sk in &state_keys {
+        // Merge fields for `StateName == sk` along the chain (leaf wins).
+        let matches: Vec<&RawWardrobeState> = chain
+            .iter()
+            .filter_map(|c| c.raw_states.iter().find(|s| s.state_name == sk))
+            .collect();
+        let Some(ag) = matches.iter().find_map(|s| (s.asset_guid != 0).then_some(s.asset_guid)) else {
+            continue;
+        };
+        let Some(dr_raw) = guid_to_drawable.get(&ag) else {
+            continue;
+        };
+        let dr = dr_raw.to_ascii_lowercase();
+        if dr.contains("_fp") || dr.contains("_cull") || dr.ends_with("_undertshirt") {
+            continue;
+        }
+        if !seen_drawables.insert(dr.clone()) {
+            continue;
+        }
+        let layer = matches
+            .iter()
+            .find_map(|s| (s.layer != 0).then(|| format!("{:08x}", s.layer)))
+            .or_else(|| base_layer.clone());
+        let masked = matches.iter().find(|s| !s.hides.is_empty() || !s.hides_sub.is_empty());
+        let hides: Vec<(String, String)> = match masked {
+            Some(s) => s.hides.iter().map(|(k, m)| (format!("{k:08x}"), m.clone())).collect(),
+            None => base_hides.to_vec(),
+        };
+        let hides_sub: Vec<(String, u32, String)> = match masked {
+            Some(s) => s
+                .hides_sub
+                .iter()
+                .map(|(k, lod, m)| (format!("{k:08x}"), *lod, m.clone()))
+                .collect(),
+            None => base_hides_sub.to_vec(),
+        };
+        let mut rig_presets: Vec<String> = Vec::new();
+        let mut rig_asset_guids: Vec<String> = Vec::new();
+        for s in &matches {
+            for &h in &s.rig_presets {
+                let hex = format!("{h:08x}");
+                if !rig_presets.contains(&hex) {
+                    rig_presets.push(hex);
+                }
+            }
+            for &g in &s.rig_asset_guids {
+                let hex = format!("{g:016x}");
+                if !rig_asset_guids.contains(&hex) {
+                    rig_asset_guids.push(hex);
+                }
+            }
+        }
+        if rig_presets.is_empty() && rig_asset_guids.is_empty() {
+            rig_presets = base_rig_presets.to_vec();
+            rig_asset_guids = base_rig_asset_guids.to_vec();
+        }
+        out.push(CatalogItemState {
+            state_id: format!("{sk:08x}"),
+            label: garment_state_label(&dr),
+            drawable: dr,
+            asset_guid: Some(format!("{ag:016x}")),
+            layer,
+            hides,
+            hides_sub,
+            rig_presets,
+            rig_asset_guids,
+        });
+    }
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    // Keep the item's primary/base drawable at index 0 for predictable UI defaults.
+    if let Some(bd) = base_drawable {
+        let bd_low = bd.to_ascii_lowercase();
+        if let Some(pos) = out.iter().position(|s| s.drawable == bd_low) {
+            if pos > 0 {
+                let first = out.remove(pos);
+                out.insert(0, first);
+            }
+        }
+    }
+    simplify_state_labels(&mut out);
+    out
 }
 
 fn resolve_item_label(
@@ -3190,6 +3732,30 @@ mod tests {
                     hides_sub: vec![("189c9bf8".into(), 1, "00060001".into())],
                     rig_presets: vec!["dead1234".into()],
                     rig_asset_guids: vec!["1111222233334444".into()],
+                    states: vec![
+                        CatalogItemState {
+                            state_id: "0000aa01".into(),
+                            label: "Closed · Tucked".into(),
+                            drawable: "jackettest_fr1_000_regular_c_tu_long_full".into(),
+                            asset_guid: Some("1111222233334444".into()),
+                            layer: Some("15793985".into()),
+                            hides: vec![("189c9bf8".into(), "00060000".into())],
+                            hides_sub: vec![("189c9bf8".into(), 1, "00060001".into())],
+                            rig_presets: vec!["dead1234".into()],
+                            rig_asset_guids: vec!["1111222233334444".into()],
+                        },
+                        CatalogItemState {
+                            state_id: "0000aa02".into(),
+                            label: "Open · Untucked".into(),
+                            drawable: "jackettest_fr1_000_regular_o_un_long_full".into(),
+                            asset_guid: Some("1111222233335555".into()),
+                            layer: Some("752a6eba".into()),
+                            hides: vec![("15793985".into(), "0000ffff".into())],
+                            hides_sub: vec![],
+                            rig_presets: vec!["dead5678".into()],
+                            rig_asset_guids: vec![],
+                        },
+                    ],
                 },
                 CatalogItem {
                     id: "00001002".into(),
@@ -3215,6 +3781,7 @@ mod tests {
                     hides_sub: vec![],
                     rig_presets: vec![],
                     rig_asset_guids: vec![],
+                    states: vec![],
                 },
                 CatalogItem {
                     id: "00002001".into(),
@@ -3240,6 +3807,7 @@ mod tests {
                     hides_sub: vec![],
                     rig_presets: vec![],
                     rig_asset_guids: vec![],
+                    states: vec![],
                 },
             ],
             hair_dyes: vec![HairDyeItem {
@@ -3601,5 +4169,156 @@ mod tests {
         assert_eq!(lp.rig_asset_guids, vec!["1111222233334444".to_string()]);
         assert_eq!(lp.preset.as_deref(), Some("aabbccdd"));
         assert!(cat.items[2].to_look_part(Path::new("")).is_none(), "tattoo without drawable yields None");
+
+        // Multi-state garment lookup, `to_look_part_for_state`, chain inheritance, and sibling fallback
+        let open_lp = cat.items[0]
+            .to_look_part_for_state(Path::new(""), Some("open"))
+            .expect("open state converts to LookPart");
+        assert_eq!(open_lp.drawable, "jackettest_fr1_000_regular_o_un_long_full");
+        assert_eq!(open_lp.layer.as_deref(), Some("752a6eba"));
+        assert_eq!(open_lp.hides, vec![("15793985".into(), "0000ffff".into())]);
+        assert_eq!(open_lp.rig_presets, vec!["dead5678".to_string()]);
+        assert_eq!(open_lp.preset.as_deref(), Some("aabbccdd"));
+
+        // Secondary state drawable is indexed in `by_drawable_stem` so `states_for_drawable` finds it in O(1)
+        let st_list = cat.states_for_drawable("jackettest_fr1_000_regular_o_un_long_full");
+        assert_eq!(st_list.len(), 2);
+        assert_eq!(find_state_in(&cat.items[0].states, "0x0000aa02").map(|s| s.label.as_str()), Some("Open · Untucked"));
+
+        // `"open"` must prefer `"Open · Untucked"` over `"Half-Open · Untucked"` even when Half-Open is listed first
+        let order_states = vec![
+            CatalogItemState {
+                state_id: "00000001".into(),
+                label: "Closed · Tucked".into(),
+                drawable: "shirttest_mr1_000_c_tu_full".into(),
+                asset_guid: None,
+                layer: None,
+                hides: vec![],
+                hides_sub: vec![],
+                rig_presets: vec![],
+                rig_asset_guids: vec![],
+            },
+            CatalogItemState {
+                state_id: "00000002".into(),
+                label: "Half-Open · Untucked".into(),
+                drawable: "shirttest_mr1_000_h_un_full".into(),
+                asset_guid: None,
+                layer: None,
+                hides: vec![],
+                hides_sub: vec![],
+                rig_presets: vec![],
+                rig_asset_guids: vec![],
+            },
+            CatalogItemState {
+                state_id: "00000003".into(),
+                label: "Open · Untucked".into(),
+                drawable: "shirttest_mr1_000_o_un_full".into(),
+                asset_guid: None,
+                layer: None,
+                hides: vec![],
+                hides_sub: vec![],
+                rig_presets: vec![],
+                rig_asset_guids: vec![],
+            },
+        ];
+        assert_eq!(find_state_in(&order_states, "open").map(|s| s.drawable.as_str()), Some("shirttest_mr1_000_o_un_full"));
+        assert_eq!(find_state_in(&order_states, "half").map(|s| s.drawable.as_str()), Some("shirttest_mr1_000_h_un_full"));
+        assert_eq!(find_state_in(&order_states, "half open").map(|s| s.drawable.as_str()), Some("shirttest_mr1_000_h_un_full"));
+
+        // Template chain inheritance of alternate states
+        let parent_raw = RawWardrobeItem {
+            id: 1,
+            parent: 0,
+            category: 0,
+            preset: 0,
+            palette: 0,
+            tints: [255; 3],
+            tags: vec![],
+            asset_guid: 0x1001,
+            albedo: 0,
+            normal: 0,
+            colour: None,
+            layer: 0x1579_3985,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+            raw_states: vec![
+                RawWardrobeState {
+                    state_name: 0x1111_0001,
+                    asset_guid: 0x1001,
+                    albedo: 0,
+                    normal: 0,
+                    colour: None,
+                    layer: 0x1579_3985,
+                    hides: vec![(0x189c_9bf8, "00060000".into())],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                },
+                RawWardrobeState {
+                    state_name: 0x1111_0002,
+                    asset_guid: 0x1002,
+                    albedo: 0,
+                    normal: 0,
+                    colour: None,
+                    layer: 0x752a_6eba,
+                    hides: vec![(0x1579_3985, "0000ffff".into())],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                },
+            ],
+        };
+        let child_raw = RawWardrobeItem {
+            id: 2,
+            parent: 1,
+            category: 0,
+            preset: 0xaabb,
+            palette: 0,
+            tints: [255; 3],
+            tags: vec![],
+            asset_guid: 0,
+            albedo: 0,
+            normal: 0,
+            colour: None,
+            layer: 0,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+            raw_states: vec![],
+        };
+        let mut gmap = HashMap::new();
+        gmap.insert(0x1001, "shirttest_mr1_001_regular_c_oc_tu_short_full".to_string());
+        gmap.insert(0x1002, "shirttest_mr1_001_regular_o_oc_un_short_full".to_string());
+        let inherited = resolve_chain_states(
+            &[&child_raw, &parent_raw],
+            &gmap,
+            Some("shirttest_mr1_001_regular_c_oc_tu_short_full"),
+            &Some("15793985".into()),
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(inherited.len(), 2);
+        assert_eq!(inherited[0].label, "Closed · Tucked");
+        assert_eq!(inherited[1].label, "Open · Untucked");
+        assert_eq!(inherited[1].layer.as_deref(), Some("752a6eba"));
+
+        // Sibling-drawable fallback for character-specific garments outside the shop catalog
+        let sibs = sibling_drawable_states(
+            "hoodietest_mr1_009_regular_c_hd_long_full",
+            [
+                "hoodietest_mr1_009_regular_c_hd_long_full",
+                "hoodietest_mr1_009_regular_c_hu_long_full",
+                "hoodietest_mr1_009_regular_c_hd_long_cull_00",
+                "hoodietest_mr1_010_regular_c_hd_long_full",
+            ],
+        );
+        assert_eq!(sibs.len(), 2);
+        assert_eq!(sibs[0].label, "Hood Down");
+        assert_eq!(sibs[1].label, "Hood Up");
     }
 }

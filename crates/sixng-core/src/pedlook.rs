@@ -3106,6 +3106,38 @@ pub fn slots_conflict(new_slot: &str, existing_slot: &str) -> bool {
         || (matches!(new_slot, "top" | "bottom") && existing_slot == "full")
 }
 
+/// Like [`slots_conflict`], respecting distinct retail `layer` hashes on
+/// upper-body garments (`top`): e.g. a Layer-1 undershirt (`15793985`) and a
+/// Layer-2 open overshirt (`752a6eba`) or midlayer (`bbfa031c`) both map to
+/// coarse slot `"top"`, yet wear together cleanly in RAGE (triggering `_cull_00`
+/// on the undershirt via [`cull_twins`]).
+///
+/// Two `"top"` garments with distinct non-empty retail `layer` hashes (excluding
+/// [`SELF_HIDE_LAYER`]) do NOT conflict. Same-layer or unlayered items fall back
+/// to [`slots_conflict`].
+pub fn slots_conflict_with_layers(
+    new_slot: &str,
+    new_layer: Option<&str>,
+    existing_slot: &str,
+    existing_layer: Option<&str>,
+) -> bool {
+    if !slots_conflict(new_slot, existing_slot) {
+        return false;
+    }
+    if new_slot == "top" && existing_slot == "top" {
+        fn norm(l: Option<&str>) -> Option<&str> {
+            l.map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(SELF_HIDE_LAYER))
+        }
+        if let (Some(nl), Some(el)) = (norm(new_layer), norm(existing_layer)) {
+            if !nl.eq_ignore_ascii_case(el) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The garment word of a wardrobe item category (the category is the
 /// joaat of a plural word; given as that word or as hex), for the
 /// categories whose missing model leaves a character visibly undressed.
@@ -4579,6 +4611,17 @@ mod tests {
         assert!(!slots_conflict("outer", "top"));
         assert!(!slots_conflict("top", "body upper"));
         assert!(!slots_conflict("hat", "head"));
+
+        // Layer-aware conflict resolution: distinct retail top layers coexist
+        // (undershirt 15793985 + open overshirt 752a6eba + open hoodie bbfa031c),
+        // while same-layer or unlayered tops still replace cleanly.
+        assert!(!slots_conflict_with_layers("top", Some("752a6eba"), "top", Some("15793985")));
+        assert!(!slots_conflict_with_layers("top", Some("bbfa031c"), "top", Some("752a6eba")));
+        assert!(slots_conflict_with_layers("top", Some("15793985"), "top", Some("15793985")));
+        assert!(slots_conflict_with_layers("top", Some("752a6eba"), "top", Some("752a6eba")));
+        assert!(slots_conflict_with_layers("top", None, "top", Some("15793985")));
+        assert!(slots_conflict_with_layers("full", Some("15793985"), "top", Some("752a6eba")));
+        assert!(!slots_conflict_with_layers("top", Some("752a6eba"), "body upper", Some("b4d9d470")));
         assert_eq!(hidden_masks_for_lod(&parts, 0, 3).0, ["0a00", "0000", "0020"]);
     }
 
@@ -5099,6 +5142,7 @@ mod tests {
             hides_sub: vec![],
             rig_presets: vec![],
             rig_asset_guids: vec![],
+            states: vec![],
         };
         let dup_clone = CatalogItem { id: "00000102".into(), id_hash: 0x102, ..dup_item.clone() };
         let second_print = CatalogItem {
@@ -5202,6 +5246,7 @@ mod tests {
             hides_sub: vec![],
             rig_presets: vec![],
             rig_asset_guids: vec![],
+            states: vec![],
         };
         let distinct_cat = CatalogItem {
             id: "00000202".into(),
@@ -5256,6 +5301,7 @@ mod tests {
             hides_sub: vec![],
             rig_presets: vec![],
             rig_asset_guids: vec![],
+            states: vec![],
         });
         // Re-index through roundtrip
         let sc: ShopCatalog = {
