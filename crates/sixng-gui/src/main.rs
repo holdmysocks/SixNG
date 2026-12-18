@@ -1611,6 +1611,10 @@ impl App {
                         self.model.equip_shop_item(hash, &ctx);
                         self.tab = Tab::Model;
                     }
+                    Some(library::Action::AddShopItemLayer(hash)) => {
+                        self.model.add_shop_item_layer(hash, &ctx);
+                        self.tab = Tab::Model;
+                    }
                     None => {}
                 }
                 return;

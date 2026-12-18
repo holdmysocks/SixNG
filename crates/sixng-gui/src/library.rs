@@ -24,6 +24,9 @@ pub enum Action {
     /// Equip a Shops & Catalog item (clothing, barbershop, or tattoo) onto the
     /// currently loaded character in the 3D Model Viewer.
     EquipShopItem(u32),
+    /// Layer a Shops & Catalog clothing item onto the currently loaded character
+    /// without displacing existing garments in the same slot (`--add-shop-item`).
+    AddShopItemLayer(u32),
 }
 
 #[derive(Clone, PartialEq)]
@@ -1159,6 +1162,17 @@ impl Library {
                                         if can_equip {
                                             let char_lbl = active_char.as_deref().unwrap_or("character");
                                             let equipped = mv.is_shop_item_equipped(it.id_hash);
+                                            if it.kind == sixng_core::shops::CatalogKind::Clothing && !equipped {
+                                                if ui
+                                                    .small_button("+ Layer")
+                                                    .on_hover_text(format!(
+                                                        "Layer onto {char_lbl} without replacing existing clothes (--add-shop-item)"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    *act = Some(Action::AddShopItemLayer(it.id_hash));
+                                                }
+                                            }
                                             let btn_lbl = if equipped { "✓ Equipped" } else { "👕 Equip" };
                                             let tip = if equipped {
                                                 format!("Remove from {char_lbl} in the 3D viewer")
