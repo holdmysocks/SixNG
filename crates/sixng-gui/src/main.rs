@@ -1607,6 +1607,10 @@ impl App {
                         self.scenes.filter_character(&m);
                         self.tab = Tab::Scenes;
                     }
+                    Some(library::Action::EquipShopItem(hash)) => {
+                        self.model.equip_shop_item(hash, &ctx);
+                        self.tab = Tab::Model;
+                    }
                     None => {}
                 }
                 return;

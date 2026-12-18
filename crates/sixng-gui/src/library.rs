@@ -21,6 +21,9 @@ pub enum Action {
     OpenJobs,
     /// the Scenes tab filtered to a character (outfit prefix)
     OpenScenes(String),
+    /// Equip a Shops & Catalog item (clothing, barbershop, or tattoo) onto the
+    /// currently loaded character in the 3D Model Viewer.
+    EquipShopItem(u32),
 }
 
 #[derive(Clone, PartialEq)]
@@ -1148,6 +1151,24 @@ impl Library {
 
                                     // Middle text + right action buttons
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let active_char = mv.active_character_label();
+                                        let can_equip = active_char.is_some()
+                                            && (it.kind == sixng_core::shops::CatalogKind::Tattoo
+                                                || it.drawable.is_some()
+                                                || !it.grooms.is_empty());
+                                        if can_equip {
+                                            let char_lbl = active_char.as_deref().unwrap_or("character");
+                                            let equipped = mv.is_shop_item_equipped(it.id_hash);
+                                            let btn_lbl = if equipped { "✓ Equipped" } else { "👕 Equip" };
+                                            let tip = if equipped {
+                                                format!("Remove from {char_lbl} in the 3D viewer")
+                                            } else {
+                                                format!("Equip on {char_lbl} in the 3D viewer")
+                                            };
+                                            if ui.button(btn_lbl).on_hover_text(tip).clicked() {
+                                                *act = Some(Action::EquipShopItem(it.id_hash));
+                                            }
+                                        }
                                         match it.kind {
                                             sixng_core::shops::CatalogKind::Tattoo => {
                                                 let tex_hash = it
