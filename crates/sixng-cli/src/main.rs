@@ -1897,10 +1897,23 @@ enum Cmd {
         #[arg(long, alias = "hair-color", value_name = "PRESET")]
         hair_colour: Option<String>,
         /// Equip/apply one or more shop catalog items by hex id (optional `0x`
-        /// prefix, e.g. `--shop-item 0x11223344`): adds its drawable & styling,
-        /// applies a Barbershop hairstyle, or bakes a Tattoo decoration.
+        /// prefix, e.g. `--shop-item 0x11223344`): replaces conflicting
+        /// clothing slots, applies a Barbershop hairstyle, or bakes a Tattoo
+        /// decoration.
         #[arg(long, value_name = "HEX")]
         shop_item: Vec<String>,
+        /// Override a worn part's colorway/variant (`<part>=<N>`, 1-based,
+        /// matching standalone `--variant N`; `<part>` matches a drawable name,
+        /// twin stem, slot like `top`/`bottom`/`outer`/`feet`/`hat`, or substring).
+        #[arg(long = "part-variant", value_name = "PART=N")]
+        part_variant: Vec<String>,
+        /// Override a worn part's garment material preset (`<part>=<hex>`,
+        /// optional `0x` prefix).
+        #[arg(long = "part-preset", value_name = "PART=HEX")]
+        part_preset: Vec<String>,
+        /// Override a worn part's flat tint colour (`<part>=#RRGGBB` or `R,G,B`).
+        #[arg(long = "part-colour", alias = "part-color", value_name = "PART=#RRGGBB")]
+        part_colour: Vec<String>,
         /// With --hair: leave out the guide strands.
         #[arg(long)]
         hair_no_guides: bool,
@@ -2737,7 +2750,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, shop_item, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, tex_override } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, shop_item, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, tex_override } => {
             export::set_bake_res(*bake_res);
             export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
@@ -2871,6 +2884,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     offs.push(o);
                 }
             }
+            let name_of = |off: u64| {
+                let e = match sixng_core::packparts::is_pack_key(off) {
+                    true => sixng_core::packparts::loaded().and_then(|t| t.entries.iter().find(|e| e.off == off)),
+                    false => ix.entries.iter().find(|e| e.off == off),
+                };
+                e.and_then(|e| e.name.as_ref()).map(|n| n.to_ascii_lowercase())
+            };
             let mut applied_shop_items: Vec<sixng_core::shops::CatalogItem> = Vec::new();
             let mut shop_hair_items: Vec<sixng_core::shops::CatalogItem> = Vec::new();
             let mut shop_tattoos: Vec<sixng_core::shops::CatalogItem> = Vec::new();
@@ -2890,8 +2910,25 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         }
                         sixng_core::shops::CatalogKind::Clothing => {
                             if let Some(dr) = it.drawable.as_deref() {
+                                let new_slot = sixng_core::pedlook::slot_of(&dr.to_ascii_lowercase());
                                 let pat = format!("^{}$", regex::escape(dr));
-                                for o in pick(&[pat])? {
+                                let new_offs = pick(&[pat])?;
+                                // Replace any existing worn garment in a conflicting slot
+                                // (e.g. swapping a shirt replaces the existing `top`/`full`)
+                                // rather than stacking duplicate garments.
+                                offs.retain(|&o| {
+                                    name_of(o)
+                                        .map(|n| !sixng_core::pedlook::slots_conflict(&new_slot, &sixng_core::pedlook::slot_of(&n)))
+                                        .unwrap_or(true)
+                                });
+                                look_parts.retain(|(o, _)| offs.contains(o));
+                                applied_shop_items.retain(|prev| {
+                                    prev.drawable
+                                        .as_deref()
+                                        .map(|d| !sixng_core::pedlook::slots_conflict(&new_slot, &sixng_core::pedlook::slot_of(&d.to_ascii_lowercase())))
+                                        .unwrap_or(true)
+                                });
+                                for o in new_offs {
                                     if !offs.contains(&o) {
                                         offs.push(o);
                                     }
@@ -2903,56 +2940,52 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
             }
             // Hide masks over the exported parts, by drawable name. A part's item
-            // is its --look outfit part, else the same drawable in the
-            // character's wardrobe (the first outfit or variation that wears
-            // it): --parts, --add and the default parts. A garment another
-            // part hides regions of is drawn as its `_cull_00` twin.
+            // is its --look outfit part, a synthesized `--shop-item` LookPart,
+            // else the same drawable in the character's wardrobe (the first
+            // outfit or variation that wears it): --parts, --add and the default
+            // parts. A garment another part hides regions of is drawn as its
+            // `_cull_00` or `_undertshirt` twin.
             let mut hide_parts: Vec<sixng_core::pedlook::LookPart> = Vec::new();
             let mut hide_twins: std::collections::HashMap<String, String> = Default::default();
             let mut layers: std::collections::HashMap<String, sixng_core::export::PartLayer> = Default::default();
             if !animal {
-                let name_of = |off: u64| {
-                    let e = match sixng_core::packparts::is_pack_key(off) {
-                        true => sixng_core::packparts::loaded().and_then(|t| t.entries.iter().find(|e| e.off == off)),
-                        false => ix.entries.iter().find(|e| e.off == off),
-                    };
-                    e.and_then(|e| e.name.as_ref()).map(|n| n.to_ascii_lowercase())
-                };
                 let selected_names: Vec<String> = offs.iter().filter_map(|&o| name_of(o)).collect();
-                let same_or_cull_twin = |sel_name: &str, look_drawable: &str| -> bool {
-                    sel_name == look_drawable
-                        || sel_name
-                            .strip_suffix("_cull_00")
-                            .is_some_and(|s| look_drawable.strip_suffix("_full") == Some(s))
-                };
-                // When `--parts` explicitly selects a subset/replacement (e.g. from the
-                // GUI Parts panel after removing clothes), only apply hide masks from
-                // the parts actually being exported — never from garments the user
-                // removed from `--look`!
-                let mut all: Vec<sixng_core::pedlook::LookPart> = if !parts.is_empty() {
+                // When `--parts` or `--shop-item` modifies the worn set, only keep
+                // look parts that are still actually being exported so replaced
+                // garments never leak stale hide masks or rig controls.
+                let mut all: Vec<sixng_core::pedlook::LookPart> = if !parts.is_empty() || !applied_shop_items.is_empty() {
                     look_parts
                         .iter()
                         .filter_map(|(off, p)| {
                             if offs.contains(off) {
                                 Some(p.clone())
                             } else {
-                                selected_names.iter().find(|n| same_or_cull_twin(n, &p.drawable)).map(|n| {
-                                    let mut q = p.clone();
-                                    q.drawable = n.clone();
-                                    q
-                                })
+                                selected_names
+                                    .iter()
+                                    .find(|n| sixng_core::pedlook::same_or_cull_twin_name(n, &p.drawable))
+                                    .map(|n| {
+                                        let mut q = p.clone();
+                                        q.drawable = n.clone();
+                                        q
+                                    })
                             }
                         })
                         .collect()
                 } else {
                     look_outfit.clone()
                 };
+                for sit in &applied_shop_items {
+                    if let Some(lp) = sit.to_look_part(&ws.work) {
+                        all.retain(|p| !sixng_core::pedlook::same_or_cull_twin_name(&p.drawable, &lp.drawable));
+                        all.push(lp);
+                    }
+                }
                 let extra: Vec<u64> = offs
                     .iter()
                     .copied()
                     .filter(|o| {
-                        !look_parts.iter().any(|(lo, lp)| {
-                            lo == o || name_of(*o).is_some_and(|n| same_or_cull_twin(&n, &lp.drawable))
+                        !all.iter().any(|lp| {
+                            name_of(*o).is_some_and(|n| sixng_core::pedlook::same_or_cull_twin_name(&n, &lp.drawable))
                         })
                     })
                     .collect();
@@ -2960,7 +2993,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     if let Ok(l) = sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix) {
                         let worn: Vec<&sixng_core::pedlook::LookPart> = l.outfits.iter().chain(&l.other_variations).flat_map(|o| &o.parts).filter(|p| !p.strands).collect();
                         for n in extra.iter().filter_map(|&o| name_of(o)) {
-                            if let Some(p) = worn.iter().find(|p| same_or_cull_twin(&n, &p.drawable)) {
+                            if let Some(p) = worn.iter().find(|p| sixng_core::pedlook::same_or_cull_twin_name(&n, &p.drawable)) {
                                 let mut q = (*p).clone();
                                 q.drawable = n;
                                 // Keep cross-layer hides and preset/tint from the character's
@@ -2975,7 +3008,19 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         }
                     }
                 }
-                let names: std::collections::HashSet<String> = ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| e.name.as_ref().map(|n| n.to_ascii_lowercase())).collect();
+                let mut names: std::collections::HashSet<String> = ix
+                    .entries
+                    .iter()
+                    .filter(|e| e.rtype.as_deref() == Some("dr"))
+                    .filter_map(|e| e.name.as_ref().map(|n| n.to_ascii_lowercase()))
+                    .collect();
+                if let Some(pp) = sixng_core::packparts::loaded() {
+                    for e in &pp.entries {
+                        if let Some(n) = e.name.as_ref() {
+                            names.insert(n.to_ascii_lowercase());
+                        }
+                    }
+                }
                 let twins = sixng_core::pedlook::cull_twins(&all, |n| names.contains(n));
                 for p in &all {
                     if let Some(layer) = &p.layer {
@@ -2993,12 +3038,20 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }));
                 for off in offs.iter_mut() {
                     let Some(t) = name_of(*off).and_then(|n| twins.get(&n)) else { continue };
-                    let Some(e) = twin_of.get(t) else { continue };
+                    let twin_off = twin_of.get(t).map(|e| e.off).or_else(|| {
+                        sixng_core::packparts::loaded().and_then(|pp| {
+                            pp.entries
+                                .iter()
+                                .find(|e| e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(t)))
+                                .map(|e| e.off)
+                        })
+                    });
+                    let Some(new_off) = twin_off else { continue };
                     for lp in look_parts.iter_mut().filter(|lp| lp.0 == *off) {
-                        lp.0 = e.off;
+                        lp.0 = new_off;
                         lp.1.drawable = t.clone();
                     }
-                    *off = e.off;
+                    *off = new_off;
                 }
             }
             let sel: Vec<&sixng_core::scan::Entry> = offs
@@ -3216,8 +3269,88 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             for sit in &applied_shop_items {
                 if let Some(dr) = sit.drawable.as_deref() {
-                    let key = hide_twins.get(dr).map(String::as_str).unwrap_or(dr);
+                    let dr_low = dr.to_ascii_lowercase();
+                    let key = hide_twins.get(&dr_low).map(String::as_str).unwrap_or(&dr_low);
                     apply_shop_item_to_export_opts(&mut eo, &ws.game, &ws.work, key, sit);
+                }
+            }
+            if !part_variant.is_empty() || !part_preset.is_empty() || !part_colour.is_empty() {
+                let worn_drawables: Vec<String> = sel
+                    .iter()
+                    .filter_map(|e| e.name.as_deref().map(|n| n.to_ascii_lowercase()))
+                    .collect();
+                if !part_variant.is_empty() {
+                    let _ = sixng_core::shops::ShopCatalog::load_or_build(&ws.game, &ws.work);
+                    for spec in part_variant {
+                        let (part_q, val) = parse_part_override_spec("--part-variant", spec)?;
+                        let var_num: usize = val
+                            .parse()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| anyhow!("--part-variant {spec:?}: variant index must be >= 1"))?;
+                        let targets = resolve_part_target_drawables(part_q, &worn_drawables);
+                        if targets.is_empty() {
+                            bail!("--part-variant {spec:?}: no worn drawable or slot matches {part_q:?}");
+                        }
+                        for dname in targets {
+                            let vset = sixng_core::pedlook::drawable_variants(&ws.game, &a, &ix, &dname)
+                                .map_err(|e| anyhow!("--part-variant {spec:?} ({dname}): {e}"))?;
+                            let v = vset.variants.get(var_num - 1).ok_or_else(|| {
+                                anyhow!(
+                                    "--part-variant {spec:?}: variant {var_num} out of range for {dname} (has {} variation(s))",
+                                    vset.variants.len()
+                                )
+                            })?;
+                            clear_part_style_overrides(&mut eo, &dname);
+                            apply_look_part_to_export_opts(&mut eo, &ws.game, &dname, &v.part);
+                            eo.force = true;
+                        }
+                    }
+                }
+                if !part_preset.is_empty() {
+                    let mat_presets = sixng_core::matlib::Index::load_or_build(&ws).ok();
+                    for spec in part_preset {
+                        let (part_q, val) = parse_part_override_spec("--part-preset", spec)?;
+                        let preset_u32 = sixng_core::shops::parse_hex_id(val)
+                            .ok_or_else(|| anyhow!("--part-preset {spec:?}: invalid hex preset {val:?}"))?;
+                        let preset_hex = format!("{preset_u32:08x}");
+                        let cols: Option<Vec<Option<[u8; 3]>>> = mat_presets
+                            .as_ref()
+                            .and_then(|m| m.colours(&preset_hex))
+                            .map(|v| v.into_iter().map(|c| c.map(|rgb| [rgb[0], rgb[1], rgb[2]])).collect());
+                        let has_fabric = sixng_core::fabric::fabric(&ws.game, preset_u32).is_some();
+                        if cols.is_none() && !has_fabric {
+                            bail!("--part-preset {spec:?}: unknown garment material preset {preset_hex}");
+                        }
+                        let targets = resolve_part_target_drawables(part_q, &worn_drawables);
+                        if targets.is_empty() {
+                            bail!("--part-preset {spec:?}: no worn drawable or slot matches {part_q:?}");
+                        }
+                        for dname in targets {
+                            clear_part_style_overrides(&mut eo, &dname);
+                            eo.part_presets.insert(dname.clone(), preset_u32);
+                            if let Some(c) = cols.as_ref().filter(|v| v.iter().any(Option::is_some)) {
+                                eo.part_colours.insert(dname.clone(), c.clone());
+                            }
+                            eo.force = true;
+                        }
+                    }
+                }
+                if !part_colour.is_empty() {
+                    for spec in part_colour {
+                        let (part_q, val) = parse_part_override_spec("--part-colour", spec)?;
+                        let rgb = parse_rgb_colour(val)
+                            .map_err(|e| anyhow!("--part-colour {spec:?}: {e}"))?;
+                        let targets = resolve_part_target_drawables(part_q, &worn_drawables);
+                        if targets.is_empty() {
+                            bail!("--part-colour {spec:?}: no worn drawable or slot matches {part_q:?}");
+                        }
+                        for dname in targets {
+                            clear_part_style_overrides(&mut eo, &dname);
+                            eo.part_flat_colours.insert(dname.clone(), rgb);
+                            eo.force = true;
+                        }
+                    }
                 }
             }
             for tat in &shop_tattoos {
@@ -7180,12 +7313,15 @@ fn apply_shop_item_to_export_opts(
         }
     }
     if st.preset_colours.iter().any(|c| c.is_some()) {
+        eo.part_flat_colours.remove(&key_low);
         eo.part_colours.insert(key_low.clone(), st.preset_colours.clone());
         if let Some(h) = st.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
             eo.part_presets.insert(key_low.clone(), h);
         }
         applied = true;
     } else if let Some(c) = st.colour {
+        eo.part_colours.remove(&key_low);
+        eo.part_presets.remove(&key_low);
         eo.part_flat_colours.insert(key_low.clone(), [c[1], c[2], c[3]]);
         applied = true;
     }
@@ -7196,6 +7332,72 @@ fn apply_shop_item_to_export_opts(
         }
     }
     applied
+}
+
+fn parse_part_override_spec<'a>(flag: &str, spec: &'a str) -> Result<(&'a str, &'a str)> {
+    let (k, v) = spec
+        .split_once('=')
+        .ok_or_else(|| anyhow!("{flag} wants <part>=<value>, got {spec:?}"))?;
+    let k = k.trim();
+    let v = v.trim();
+    if k.is_empty() || v.is_empty() {
+        bail!("{flag} wants non-empty <part>=<value>, got {spec:?}");
+    }
+    Ok((k, v))
+}
+
+fn parse_rgb_colour(s: &str) -> Result<[u8; 3]> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix('#').or_else(|| (t.len() == 6 && !t.contains(',')).then_some(t)) {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..2], 16)?;
+            let g = u8::from_str_radix(&hex[2..4], 16)?;
+            let b = u8::from_str_radix(&hex[4..6], 16)?;
+            return Ok([r, g, b]);
+        }
+        bail!("expected #RRGGBB hex colour, got {s:?}");
+    }
+    let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+    if parts.len() == 3 {
+        let r: u8 = parts[0].parse().map_err(|_| anyhow!("invalid red byte {:?}", parts[0]))?;
+        let g: u8 = parts[1].parse().map_err(|_| anyhow!("invalid green byte {:?}", parts[1]))?;
+        let b: u8 = parts[2].parse().map_err(|_| anyhow!("invalid blue byte {:?}", parts[2]))?;
+        return Ok([r, g, b]);
+    }
+    bail!("expected #RRGGBB or R,G,B colour, got {s:?}")
+}
+
+fn resolve_part_target_drawables(query: &str, worn: &[String]) -> Vec<String> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<String> = worn
+        .iter()
+        .filter(|d| *d == &q || sixng_core::pedlook::same_or_cull_twin_name(d, &q))
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let by_slot: Vec<String> = worn
+        .iter()
+        .filter(|d| sixng_core::pedlook::slot_of(d) == q)
+        .cloned()
+        .collect();
+    if !by_slot.is_empty() {
+        return by_slot;
+    }
+    worn.iter().filter(|d| d.contains(&q)).cloned().collect()
+}
+
+fn clear_part_style_overrides(eo: &mut ExportOptions, key_low: &str) {
+    eo.part_colours.remove(key_low);
+    eo.part_presets.remove(key_low);
+    eo.part_flat_colours.remove(key_low);
+    eo.ped_tints.remove(key_low);
+    eo.part_skins.remove(key_low);
+    eo.part_decorations.remove(key_low);
 }
 
 fn export_standalone_hair(
@@ -7943,15 +8145,50 @@ mod tests {
             _ => panic!("unexpected command variant"),
         }
 
-        // US spelling alias `--hair-color`
+        // US spelling alias `--hair-color` and per-part custom outfit flags
         let cli_us = Cli::try_parse_from([
-            "sixng", "outfit", "sample_ped", "-o", "out.glb", "--hair-color", "#CC3366",
+            "sixng",
+            "outfit",
+            "sample_ped",
+            "-o",
+            "out.glb",
+            "--hair-color",
+            "#CC3366",
+            "--part-variant",
+            "top=2",
+            "--part-preset",
+            "bottom=0x11223344",
+            "--part-color",
+            "outer=#11AA33",
+            "--part-colour",
+            "hat=255,128,0",
         ])
-        .expect("outfit --hair-color alias parses");
+        .expect("outfit --hair-color and per-part overrides parse");
         match cli_us.cmd.expect("cmd") {
-            Cmd::Outfit { hair_colour, .. } => assert_eq!(hair_colour.as_deref(), Some("#CC3366")),
+            Cmd::Outfit { hair_colour, part_variant, part_preset, part_colour, .. } => {
+                assert_eq!(hair_colour.as_deref(), Some("#CC3366"));
+                assert_eq!(part_variant, vec!["top=2".to_string()]);
+                assert_eq!(part_preset, vec!["bottom=0x11223344".to_string()]);
+                assert_eq!(part_colour, vec!["outer=#11AA33".to_string(), "hat=255,128,0".to_string()]);
+            }
             _ => panic!("unexpected command variant"),
         }
+
+        // Pure helper coverage for per-part overrides
+        assert_eq!(parse_rgb_colour("#11aa33").unwrap(), [0x11, 0xaa, 0x33]);
+        assert_eq!(parse_rgb_colour("255, 128, 0").unwrap(), [255, 128, 0]);
+        assert!(parse_rgb_colour("not_a_colour").is_err());
+
+        let worn = vec![
+            "tshirt_mr1_000_cull_00".to_string(),
+            "pants_mr1_000_full".to_string(),
+            "chain_mr1_000_undertshirt".to_string(),
+        ];
+        assert_eq!(resolve_part_target_drawables("tshirt_mr1_000_full", &worn), vec!["tshirt_mr1_000_cull_00"]);
+        assert_eq!(resolve_part_target_drawables("chain_mr1_000_full", &worn), vec!["chain_mr1_000_undertshirt"]);
+        assert_eq!(resolve_part_target_drawables("bottom", &worn), vec!["pants_mr1_000_full"]);
+        assert_eq!(resolve_part_target_drawables("pants_mr1", &worn), vec!["pants_mr1_000_full"]);
+        assert!(resolve_part_target_drawables("hat", &worn).is_empty());
     }
 
     #[test]

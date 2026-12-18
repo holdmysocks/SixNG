@@ -1856,6 +1856,9 @@ fn drawable_stem(name: &str) -> &str {
     if let Some(s) = name.strip_suffix("_full") {
         return s;
     }
+    if let Some(s) = name.strip_suffix("_undertshirt") {
+        return s;
+    }
     if let Some((s, tail)) = name.rsplit_once("_cull_") {
         if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
             return s;
@@ -1865,8 +1868,8 @@ fn drawable_stem(name: &str) -> &str {
 }
 
 /// Whether two lowercase drawable names refer to the same piece or its
-/// `_full` / `_cull_NN` twin.
-pub(crate) fn same_or_cull_twin_name(a: &str, b: &str) -> bool {
+/// `_full` / `_cull_NN` / `_undertshirt` twin.
+pub fn same_or_cull_twin_name(a: &str, b: &str) -> bool {
     let al = normalize_drawable_query(a);
     let bl = normalize_drawable_query(b);
     al == bl || drawable_stem(&al) == drawable_stem(&bl)
@@ -2129,13 +2132,13 @@ pub(crate) fn merge_catalog_variants(
             decorations: st.decorations.clone(),
             skin_tone: None,
             skin_overlays: Vec::new(),
-            rig_presets: Vec::new(),
-            rig_asset_guids: Vec::new(),
+            rig_presets: item.rig_presets.clone(),
+            rig_asset_guids: item.rig_asset_guids.clone(),
             found_by: "catalog",
             category: item.category.clone(),
-            layer: None,
-            hides: Vec::new(),
-            hides_sub: Vec::new(),
+            layer: item.layer.clone(),
+            hides: item.hides.clone(),
+            hides_sub: item.hides_sub.clone(),
             hair_state: None,
             skin_from: None,
             state_guids: Vec::new(),
@@ -2946,26 +2949,54 @@ pub fn item_word(name: &str) -> &str {
 /// (multi-piercing combos, ring sets, necklaces, shoe variants, shorts, etc.).
 pub const SELF_HIDE_LAYER: &str = "275822c4";
 
-/// Garments of one outfit to draw as their `_cull_00` twin: those another
-/// part of the outfit hides regions of (a t-shirt under an open shirt). The
-/// twin is the same garment cut a little closer to the body, whose vertices
-/// carry the regions the hide masks name; the `_full` meshes carry none (self
-/// regions in byte 1 are already on `_full`). `exists` says whether a drawable
-/// name is in the archive. Returns `_full` name -> twin name.
+/// Layer id for under-shirt neckwear (`189c9bf8`), whose `_undertshirt` twin
+/// drops the tucked chest loop when a closed-collar top hides front-chest
+/// regions 18 & 19.
+pub const UNDER_SHIRT_NECKWEAR_LAYER: &str = "189c9bf8";
+
+/// Front-chest region indices (1-based) on [`UNDER_SHIRT_NECKWEAR_LAYER`]:
+/// closed-collar tops hide both regions while open-collar shirts and tank tops
+/// leave them visible.
+const NECKWEAR_FRONT_CHEST_REGIONS: [u32; 2] = [18, 19];
+
+/// Garments of one outfit to draw as their `_cull_00` or `_undertshirt` twin:
+/// those another part of the outfit hides regions of (a t-shirt under an open
+/// shirt -> `_cull_00`, or an under-shirt necklace hidden across front-chest
+/// regions 18 & 19 by a closed-collar top -> `_undertshirt`). `exists` says
+/// whether a drawable name is in the archive. Returns `_full` name -> twin name.
 pub fn cull_twins(parts: &[LookPart], exists: impl Fn(&str) -> bool) -> HashMap<String, String> {
     parts
         .iter()
         .enumerate()
-        .filter(|(i, p)| {
-            p.drawable.ends_with("_full")
-                && p.layer
-                    .as_deref()
-                    .filter(|&l| l != SELF_HIDE_LAYER)
-                    .is_some_and(|l| parts.iter().enumerate().any(|(j, q)| j != *i && q.hides.iter().any(|h| h.0 == l && h.1.chars().any(|c| c != '0'))))
-        })
-        .filter_map(|(_, p)| {
-            let twin = format!("{}_cull_00", p.drawable.trim_end_matches("_full"));
-            exists(&twin).then(|| (p.drawable.clone(), twin))
+        .filter_map(|(i, p)| {
+            let stem = p.drawable.strip_suffix("_full")?;
+            let layer = p.layer.as_deref().filter(|&l| l != SELF_HIDE_LAYER)?;
+            let masks: Vec<&str> = parts
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, q)| q.hides.iter())
+                .filter(|h| h.0 == layer && h.1.chars().any(|c| c != '0'))
+                .map(|h| h.1.as_str())
+                .collect();
+            if masks.is_empty() {
+                return None;
+            }
+            let cull = format!("{stem}_cull_00");
+            if exists(&cull) {
+                return Some((p.drawable.clone(), cull));
+            }
+            if layer == UNDER_SHIRT_NECKWEAR_LAYER
+                && NECKWEAR_FRONT_CHEST_REGIONS
+                    .iter()
+                    .all(|&r| masks.iter().any(|m| crate::wardrobe::mask_has(m, r)))
+            {
+                let under = format!("{stem}_undertshirt");
+                if exists(&under) {
+                    return Some((p.drawable.clone(), under));
+                }
+            }
+            None
         })
         .collect()
 }
@@ -3053,6 +3084,26 @@ pub fn slot_of(name: &str) -> String {
         }
     }
     crate::outfit::slot_word(w)
+}
+
+/// Whether equipping a garment in `new_slot` replaces an existing worn part in
+/// `existing_slot` (matching slot-swap rules for custom outfits in CLI & GUI).
+///
+/// Base body/head parts (`body upper`, `body lower`, `head`, `eyes`, `teeth`,
+/// `eyecaps`, `nipples`, `genitals`) are never displaced. Full-body garments
+/// (`full`) mutually replace `top` and `bottom`.
+pub fn slots_conflict(new_slot: &str, existing_slot: &str) -> bool {
+    if matches!(
+        existing_slot,
+        "body upper" | "body lower" | "head" | "eyes" | "teeth" | "eyecaps" | "nipples" | "genitals"
+    ) {
+        return false;
+    }
+    if new_slot == existing_slot {
+        return true;
+    }
+    (new_slot == "full" && matches!(existing_slot, "top" | "bottom"))
+        || (matches!(new_slot, "top" | "bottom") && existing_slot == "full")
 }
 
 /// The garment word of a wardrobe item category (the category is the
@@ -4503,6 +4554,31 @@ mod tests {
         assert_eq!(hidden_masks_for_lod(&parts, 0, 0).0, ["0a00", "0000"]);
         assert_eq!(hidden_masks_for_lod(&parts, 0, 1).0, ["0a00", "0000", "0010"]);
         assert_eq!(hidden_masks_for_lod(&parts, 0, 2).0, ["0a00", "0000", "0020"]);
+
+        // Closed-collar top hiding regions 18 & 19 (bits 17 & 18 = 0x00060000) swaps
+        // an under-shirt necklace on layer 189c9bf8 to its `_undertshirt` twin,
+        // while an open-collar / tank mask (shoulder bits only) keeps `_full`.
+        let closed_neck = vec![
+            part("chain_mr1_000_full", Some(UNDER_SHIRT_NECKWEAR_LAYER), vec![], vec![]),
+            part("crewneck_mr1_000_full", Some("15793985"), vec![(UNDER_SHIRT_NECKWEAR_LAYER, "00060000")], vec![]),
+        ];
+        let utwins = cull_twins(&closed_neck, |n| n == "chain_mr1_000_undertshirt");
+        assert_eq!(utwins.get("chain_mr1_000_full").map(String::as_str), Some("chain_mr1_000_undertshirt"));
+
+        let tank_neck = vec![
+            part("chain_mr1_000_full", Some(UNDER_SHIRT_NECKWEAR_LAYER), vec![], vec![]),
+            part("tank_mr1_000_full", Some("15793985"), vec![(UNDER_SHIRT_NECKWEAR_LAYER, "01000000")], vec![]),
+        ];
+        assert!(cull_twins(&tank_neck, |n| n == "chain_mr1_000_undertshirt").is_empty());
+
+        // Twin matching & slot conflict helpers
+        assert!(same_or_cull_twin_name("chain_mr1_000_full", "chain_mr1_000_undertshirt"));
+        assert!(slots_conflict("top", "top"));
+        assert!(slots_conflict("full", "top"));
+        assert!(slots_conflict("bottom", "full"));
+        assert!(!slots_conflict("outer", "top"));
+        assert!(!slots_conflict("top", "body upper"));
+        assert!(!slots_conflict("hat", "head"));
         assert_eq!(hidden_masks_for_lod(&parts, 0, 3).0, ["0a00", "0000", "0020"]);
     }
 
@@ -5018,6 +5094,11 @@ mod tests {
             stores: vec![0],
             shop_types: vec![0],
             menu_categories: vec![],
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
         };
         let dup_clone = CatalogItem { id: "00000102".into(), id_hash: 0x102, ..dup_item.clone() };
         let second_print = CatalogItem {
@@ -5116,6 +5197,11 @@ mod tests {
             stores: vec![],
             shop_types: vec![],
             menu_categories: vec![],
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
         };
         let distinct_cat = CatalogItem {
             id: "00000202".into(),
@@ -5165,6 +5251,11 @@ mod tests {
             stores: vec![],
             shop_types: vec![],
             menu_categories: vec![],
+            layer: None,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
         });
         // Re-index through roundtrip
         let sc: ShopCatalog = {

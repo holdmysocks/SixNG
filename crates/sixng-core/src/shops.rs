@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// On-disk cache schema version (`<work>/index/shops_v1.json`).
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Maximum protected PSO size read while scanning the story archive for shop catalogs.
 const MAX_SHOP_PSO: u64 = 24 << 20;
@@ -58,8 +58,15 @@ mod hashes {
     pub const ITEM_STATES: u32 = 0xebac_f18c;
     pub const STATE_ASSET: u32 = 0xe7cb_9e1b;
     pub const STATE_COLOUR: u32 = 0x46d2_6d93;
+    pub const STATE_LAYER: u32 = 0x1d52_bc91;
+    pub const STATE_HIDES: u32 = 0x35ff_19d7;
+    pub const STATE_HIDES_SUB: u32 = 0x3b76_01de;
+    pub const STATE_PROP_TAGS: u32 = 0x3297_830d;
     pub const ASSET_DRAWABLE: u32 = 0x41ac_f8eb;
     pub const ASSET_ALBEDO: u32 = 0xead7_33fc;
+    pub const ASSET_AUX_ASSETS: u32 = 0xb70a_22c1;
+    pub const ASSET_AUX_DEFORM_KEY: u32 = 0x46e1_a048;
+    pub const ASSET_NAME_FIELD: u32 = 0xc028_5c24;
 
     // Wardrobe tag keys
     pub const TAG_COLOUR: u32 = 0xe606_17ae;
@@ -284,6 +291,77 @@ pub struct CatalogItem {
     /// Menu category labels under which this item appears in shops (Tier B).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub menu_categories: Vec<String>,
+    /// Layer of the item's base state (8-hex, `wardrobe::Part::layer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// Hide masks of the item's base state (`35ff19d7`): `(layer_hex, mask_hex)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hides: Vec<(String, String)>,
+    /// LOD-tier cross-layer hide-mask overrides (`3b7601de`): `(layer_hex, lod_key, mask_hex)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hides_sub: Vec<(String, u32, String)>,
+    /// State-level rig-preset hashes (`PropertyTags[PROP_RIG_PRESETS]`, 8-hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_presets: Vec<String>,
+    /// Auxiliary deform/rig asset GUIDs (`Asset.b70a22c1[0x46e1a048]`, 16-hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rig_asset_guids: Vec<String>,
+}
+
+impl CatalogItem {
+    /// Synthesize a [`crate::pedlook::LookPart`] from this catalog item so
+    /// cross-character shop garments carry full body/garment hide masks,
+    /// `_cull_00`/`_undertshirt` twin triggers, accessory rig controls,
+    /// texture remaps, presets, tints, and decorations identically to native
+    /// wardrobe outfits. Returns `None` for non-drawable items (e.g. tattoos).
+    pub fn to_look_part(&self, work: &Path) -> Option<crate::pedlook::LookPart> {
+        let dr = self.drawable.as_deref()?.trim();
+        if dr.is_empty() {
+            return None;
+        }
+        let dr_low = dr.to_ascii_lowercase();
+        let st = self.styling.as_ref();
+        let tex_remap = match st {
+            Some(s) if !work.as_os_str().is_empty() && !s.skins.is_empty() => {
+                resolve_drawable_tex_remap_hex(work, &dr_low, &s.skins)
+            }
+            _ => Vec::new(),
+        };
+        let strands = self.kind == CatalogKind::Barbershop
+            && (!self.grooms.is_empty()
+                || crate::pedlook::is_strand_word(crate::pedlook::item_word(&dr_low)));
+        Some(crate::pedlook::LookPart {
+            slot: crate::pedlook::slot_of(&dr_low),
+            drawable: dr_low,
+            item: self.id.clone(),
+            strands,
+            guid: self.asset_guid.clone(),
+            tint: st.and_then(ItemStyling::to_part_tint),
+            colour: st.and_then(|s| s.colour),
+            colour_tag: st.and_then(ItemStyling::static_colour_tag),
+            hair_preset: st.and_then(|s| s.hair_preset.clone()),
+            hair_colour_set: st.and_then(|s| s.hair_colour_set.clone()),
+            material_map_preset: st.and_then(|s| s.material_map_preset.clone()),
+            layer_set: None,
+            preset_colours: st.map(|s| s.preset_colours.clone()).unwrap_or_default(),
+            preset: st.and_then(|s| s.preset.clone()),
+            tex_remap,
+            skins: st.map(|s| s.skins.clone()).unwrap_or_default(),
+            found_by: "shop",
+            skin_from: None,
+            category: self.category.clone(),
+            layer: self.layer.clone(),
+            hides: self.hides.clone(),
+            hides_sub: self.hides_sub.clone(),
+            hair_state: None,
+            state_guids: Vec::new(),
+            decorations: st.map(|s| s.decorations.clone()).unwrap_or_default(),
+            skin_tone: None,
+            skin_overlays: Vec::new(),
+            rig_presets: self.rig_presets.clone(),
+            rig_asset_guids: self.rig_asset_guids.clone(),
+        })
+    }
 }
 
 /// One shop-type entry from Tier B (`a0fdcba2` / `be8eeb8d`).
@@ -1071,7 +1149,7 @@ pub fn resolve_drawable_tex_remap_hex(
         .collect()
 }
 
-/// Normalize a drawable query/name to its `_full`/`_cull_NN`-stripped lowercase stem.
+/// Normalize a drawable query/name to its `_full`/`_cull_NN`/`_undertshirt`-stripped lowercase stem.
 pub(crate) fn drawable_stem_key(name: &str) -> String {
     let mut s = name.trim().to_ascii_lowercase();
     if let Some((_, tail)) = s.rsplit_once('#') {
@@ -1087,6 +1165,9 @@ pub(crate) fn drawable_stem_key(name: &str) -> String {
         s = base.to_string();
     }
     if let Some(base) = s.strip_suffix("_full") {
+        return base.to_string();
+    }
+    if let Some(base) = s.strip_suffix("_undertshirt") {
         return base.to_string();
     }
     if let Some((base, tail)) = s.rsplit_once("_cull_") {
@@ -1177,6 +1258,49 @@ fn pso_elem_size(p: &Pso, el: &Member) -> usize {
     }
 }
 
+/// Resolve a PSO map/array member (`0x71`, `0x73`, `0x52`, `0x5c`) of
+/// `{Key, Item}` entry structs into `(entry_struct_hash, base_offset, count)`.
+fn read_map_entries<'a>(p: &'a Pso, sd: &'a StructDef, m: &Member, base: usize) -> Option<(u32, usize, usize)> {
+    let d = &p.res.sys;
+    match m.ty {
+        0x71 => {
+            let at = base + m.off as usize;
+            let cnt = le16(d, at + 16) as usize;
+            resolve_pool_ptr(p, le64(d, at + 8)).map(|(h, b)| (h, b, cnt))
+        }
+        0x73 => {
+            let at = base + m.off as usize;
+            let cap = le32(d, at) as usize;
+            let cnt = le32(d, at + 4) as usize;
+            if cnt == 0 || cap > 200_000 {
+                return None;
+            }
+            resolve_pool_ptr(p, le64(d, at + 8)).map(|(h, b)| (h, b, cap))
+        }
+        0x52 | 0x5c => read_array(p, sd, m, base)
+            .filter(|(_, _, el)| el.ty == 0x05)
+            .map(|(cnt, b, el)| (el.extra, b, cnt)),
+        _ => None,
+    }
+}
+
+/// Read a PSO bitset member (`0x63`, `0x64`, `0x65`, `0x68`) as a lowercase hex
+/// string (highest byte first, matching `meta7a` / `wardrobe::mask_has`).
+fn read_bitset_hex(d: &[u8], base: usize, m: &Member) -> Option<String> {
+    let wb = match m.ty {
+        0x63 => 1,
+        0x64 => 2,
+        0x65 => 4,
+        0x68 => 8,
+        _ => return None,
+    };
+    let bits = if m.reference == 0 { 256 } else { m.reference as usize };
+    let words = bits.div_ceil(wb * 8).clamp(1, 64);
+    let p = base + m.off as usize;
+    let bytes = d.get(p..p + words * wb)?;
+    Some(bytes.iter().rev().map(|b| format!("{b:02x}")).collect())
+}
+
 // ---------------------------------------------------------------------------
 // Raw parsed Tier A wardrobe catalog items
 // ---------------------------------------------------------------------------
@@ -1194,6 +1318,11 @@ struct RawWardrobeItem {
     albedo: u64,
     normal: u64,
     colour: Option<[u8; 4]>,
+    layer: u32,
+    hides: Vec<(u32, String)>,
+    hides_sub: Vec<(u32, u32, String)>,
+    rig_presets: Vec<u32>,
+    rig_asset_guids: Vec<u64>,
 }
 
 /// Parse every `f795e8ba` wardrobe item from a decoded PSO (used for the master
@@ -1234,25 +1363,7 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
         // or `0x52`/`0x5c` array of `{Key (6098a50e), Item (063fa3f2)}`)
         let mut tags = Vec::new();
         if let Some(mt) = m_tags {
-            let map_entries: Option<(u32, usize, usize)> = match mt.ty {
-                // 24-byte meta map: u64 1, u64 pool ptr at +8, u16 count at +16
-                0x71 => {
-                    let at = off + mt.off as usize;
-                    let cnt = le16(d, at + 16) as usize;
-                    resolve_pool_ptr(p, le64(d, at + 8)).map(|(h, base)| (h, base, cnt))
-                }
-                // 16-byte PSO open-addressed map: u32 cap at +0, u32 count at +4, u64 pool ptr at +8
-                0x73 => {
-                    let at = off + mt.off as usize;
-                    let cap = le32(d, at) as usize;
-                    resolve_pool_ptr(p, le64(d, at + 8)).map(|(h, base)| (h, base, cap))
-                }
-                0x52 | 0x5c => read_array(p, sd, mt, off)
-                    .filter(|(_, _, el)| el.ty == 0x05)
-                    .map(|(cnt, base, el)| (el.extra, base, cnt)),
-                _ => None,
-            };
-            if let Some((ehash, arr_base, cnt)) = map_entries {
+            if let Some((ehash, arr_base, cnt)) = read_map_entries(p, sd, mt, off) {
                 if let Some(tsd) = p.structs.get(&ehash) {
                     let esz = tsd.size as usize;
                     let mk = find_member(tsd, hashes::MAP_KEY_FIELD, Some("Key"));
@@ -1287,11 +1398,17 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
             }
         }
 
-        // States array -> first non-zero Asset.Drawable, Albedo, Normal, flat colour
+        // States array -> first non-zero Asset.Drawable, Albedo, Normal, flat colour,
+        // plus base state (`i == 0`) layer, hide masks, and accessory rig metadata.
         let mut asset_guid = 0u64;
         let mut albedo = 0u64;
         let mut normal = 0u64;
         let mut colour: Option<[u8; 4]> = None;
+        let mut layer = 0u32;
+        let mut hides: Vec<(u32, String)> = Vec::new();
+        let mut hides_sub: Vec<(u32, u32, String)> = Vec::new();
+        let mut rig_presets: Vec<u32> = Vec::new();
+        let mut rig_asset_guids: Vec<u64> = Vec::new();
         if let Some(ms) = m_states {
             if let Some((cnt, arr_base, el)) = read_array(p, sd, ms, off) {
                 let esz = pso_elem_size(p, el);
@@ -1299,8 +1416,119 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
                     if let Some(ssd) = p.structs.get(&el.extra) {
                         let m_asset = find_member(ssd, hashes::STATE_ASSET, Some("Asset"));
                         let m_col = find_member(ssd, hashes::STATE_COLOUR, None);
+                        let m_layer = find_member(ssd, hashes::STATE_LAYER, None);
+                        let m_hides = find_member(ssd, hashes::STATE_HIDES, None);
+                        let m_hides_sub = find_member(ssd, hashes::STATE_HIDES_SUB, None);
+                        let m_stags = find_member(ssd, hashes::STATE_PROP_TAGS, Some("PropertyTags"));
                         for i in 0..cnt {
                             let so = arr_base + i * esz;
+                            if i == 0 {
+                                if let Some(ml) = m_layer {
+                                    layer = read_u32_member(d, so, ml);
+                                }
+                                if let Some(mh) = m_hides {
+                                    if let Some((ehash, hbase, hcnt)) = read_map_entries(p, ssd, mh, so) {
+                                        if let Some(hsd) = p.structs.get(&ehash) {
+                                            let hsz = hsd.size as usize;
+                                            let mk = find_member(hsd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                            let mi = find_member(hsd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                            if hsz > 0 {
+                                                for j in 0..hcnt {
+                                                    let eo = hbase + j * hsz;
+                                                    if eo + hsz > d.len() {
+                                                        break;
+                                                    }
+                                                    let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                    if k == 0 {
+                                                        continue;
+                                                    }
+                                                    if let Some(mask) = mi.and_then(|m| read_bitset_hex(d, eo, m)) {
+                                                        hides.push((k, mask));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(mhs) = m_hides_sub {
+                                    if let Some((ehash, hbase, hcnt)) = read_map_entries(p, ssd, mhs, so) {
+                                        if let Some(hsd) = p.structs.get(&ehash) {
+                                            let hsz = hsd.size as usize;
+                                            let mk = find_member(hsd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                            let mi = find_member(hsd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                            if hsz > 0 {
+                                                for j in 0..hcnt {
+                                                    let eo = hbase + j * hsz;
+                                                    if eo + hsz > d.len() {
+                                                        break;
+                                                    }
+                                                    let layer_k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                    if layer_k == 0 {
+                                                        continue;
+                                                    }
+                                                    if let Some(mi_m) = mi {
+                                                        if let Some((ihash, ibase, icnt)) = read_map_entries(p, hsd, mi_m, eo) {
+                                                            if let Some(isd) = p.structs.get(&ihash) {
+                                                                let isz = isd.size as usize;
+                                                                let imk = find_member(isd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                                                let imi = find_member(isd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                                                if isz > 0 {
+                                                                    for l in 0..icnt {
+                                                                        let ieo = ibase + l * isz;
+                                                                        if ieo + isz > d.len() {
+                                                                            break;
+                                                                        }
+                                                                        let lod_k = imk.map_or(0, |m| read_u32_member(d, ieo, m));
+                                                                        if lod_k == 0 {
+                                                                            continue;
+                                                                        }
+                                                                        if let Some(mask) = imi.and_then(|m| read_bitset_hex(d, ieo, m)) {
+                                                                            hides_sub.push((layer_k, lod_k, mask));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(mst) = m_stags {
+                                    if let Some((ehash, tbase, tcnt)) = read_map_entries(p, ssd, mst, so) {
+                                        if let Some(tsd) = p.structs.get(&ehash) {
+                                            let esz2 = tsd.size as usize;
+                                            let mk = find_member(tsd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                            let mi = find_member(tsd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                            if esz2 > 0 {
+                                                for j in 0..tcnt {
+                                                    let eo = tbase + j * esz2;
+                                                    if eo + esz2 > d.len() {
+                                                        break;
+                                                    }
+                                                    let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                    if k != crate::bodyshape::PROP_RIG_PRESETS {
+                                                        continue;
+                                                    }
+                                                    if let Some(mi_m) = mi {
+                                                        if let Some((vcnt, vbase, vel)) = read_array(p, tsd, mi_m, eo) {
+                                                            if pso_elem_size(p, vel) == 4 {
+                                                                for r in 0..vcnt {
+                                                                    let h = le32(d, vbase + r * 4);
+                                                                    if h != 0 && !rig_presets.contains(&h) {
+                                                                        rig_presets.push(h);
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if colour.is_none() {
                                 if let Some(mc) = m_col {
                                     let c = read_u32_member(d, so, mc);
@@ -1336,6 +1564,49 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
                                             }
                                         }
                                     }
+                                    if i == 0 {
+                                        if let Some(maux) = find_member(asd, hashes::ASSET_AUX_ASSETS, None) {
+                                            if let Some((ehash, abase, acnt)) = read_map_entries(p, asd, maux, ao) {
+                                                if let Some(esd) = p.structs.get(&ehash) {
+                                                    let esz2 = esd.size as usize;
+                                                    let mk = find_member(esd, hashes::MAP_KEY_FIELD, Some("Key"));
+                                                    let mi = find_member(esd, hashes::MAP_ITEM_FIELD, Some("Item"));
+                                                    if esz2 > 0 {
+                                                        for j in 0..acnt {
+                                                            let eo = abase + j * esz2;
+                                                            if eo + esz2 > d.len() {
+                                                                break;
+                                                            }
+                                                            let k = mk.map_or(0, |m| read_u32_member(d, eo, m));
+                                                            if k != hashes::ASSET_AUX_DEFORM_KEY {
+                                                                continue;
+                                                            }
+                                                            if let Some(mi_m) = mi {
+                                                                let g = match mi_m.ty {
+                                                                    0x05 => p.structs.get(&mi_m.extra).and_then(|isd| {
+                                                                        find_member(isd, hashes::ASSET_NAME_FIELD, Some("AssetName"))
+                                                                            .map(|mn| le64(d, eo + mi_m.off as usize + mn.off as usize))
+                                                                    }).unwrap_or(0),
+                                                                    0x07 => resolve_pool_ptr(p, le64(d, eo + mi_m.off as usize))
+                                                                        .and_then(|(ih, io)| {
+                                                                            let isd = p.structs.get(&ih)?;
+                                                                            let mn = find_member(isd, hashes::ASSET_NAME_FIELD, Some("AssetName"))?;
+                                                                            Some(le64(d, io + mn.off as usize))
+                                                                        })
+                                                                        .unwrap_or(0),
+                                                                    0x08 | 0x17 | 0x4f => le64(d, eo + mi_m.off as usize),
+                                                                    _ => 0,
+                                                                };
+                                                                if g != 0 && !rig_asset_guids.contains(&g) {
+                                                                    rig_asset_guids.push(g);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if asset_guid != 0 && albedo != 0 && colour.is_some() {
@@ -1347,7 +1618,24 @@ fn parse_wardrobe_catalog_pso(p: &Pso) -> Vec<RawWardrobeItem> {
             }
         }
 
-        out.push(RawWardrobeItem { id, parent, category, preset, palette, tints, tags, asset_guid, albedo, normal, colour });
+        out.push(RawWardrobeItem {
+            id,
+            parent,
+            category,
+            preset,
+            palette,
+            tints,
+            tags,
+            asset_guid,
+            albedo,
+            normal,
+            colour,
+            layer,
+            hides,
+            hides_sub,
+            rig_presets,
+            rig_asset_guids,
+        });
     }
     out
 }
@@ -2421,6 +2709,33 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
             || styling.material_map_preset.is_some())
         .then_some(styling);
 
+        // Resolve base-state layer, hide masks, and accessory rig metadata along
+        // the inheritance chain (matching `wardrobe.rs` precedence).
+        let layer = chain.iter().find_map(|c| (c.layer != 0).then(|| format!("{:08x}", c.layer)));
+        let masked = chain.iter().find(|c| !c.hides.is_empty() || !c.hides_sub.is_empty());
+        let hides: Vec<(String, String)> = masked
+            .map(|c| c.hides.iter().map(|(k, m)| (format!("{k:08x}"), m.clone())).collect())
+            .unwrap_or_default();
+        let hides_sub: Vec<(String, u32, String)> = masked
+            .map(|c| c.hides_sub.iter().map(|(k, lod, m)| (format!("{k:08x}"), *lod, m.clone())).collect())
+            .unwrap_or_default();
+        let mut rig_presets: Vec<String> = Vec::new();
+        let mut rig_asset_guids: Vec<String> = Vec::new();
+        for c in &chain {
+            for &h in &c.rig_presets {
+                let hex = format!("{h:08x}");
+                if !rig_presets.contains(&hex) {
+                    rig_presets.push(hex);
+                }
+            }
+            for &g in &c.rig_asset_guids {
+                let hex = format!("{g:016x}");
+                if !rig_asset_guids.contains(&hex) {
+                    rig_asset_guids.push(hex);
+                }
+            }
+        }
+
         // Dynamic label: catalog text label -> menu text label -> item id text -> cleaned drawable
         let (label, label_hash) = resolve_item_label(&chain, drawable.as_deref(), tier_b.as_ref(), &text_map);
 
@@ -2443,6 +2758,11 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
             stores: Vec::new(),
             shop_types: Vec::new(),
             menu_categories: Vec::new(),
+            layer,
+            hides,
+            hides_sub,
+            rig_presets,
+            rig_asset_guids,
         });
     }
 
@@ -2501,6 +2821,11 @@ fn build_catalog(game_root: &Path, work: &Path) -> Result<ShopCatalog> {
                 stores: Vec::new(),
                 shop_types: Vec::new(),
                 menu_categories: Vec::new(),
+                layer: None,
+                hides: Vec::new(),
+                hides_sub: Vec::new(),
+                rig_presets: Vec::new(),
+                rig_asset_guids: Vec::new(),
             });
         }
     }
@@ -2860,6 +3185,11 @@ mod tests {
                     stores: vec![0],
                     shop_types: vec![0],
                     menu_categories: vec!["Jackets".into()],
+                    layer: Some("15793985".into()),
+                    hides: vec![("189c9bf8".into(), "00060000".into())],
+                    hides_sub: vec![("189c9bf8".into(), 1, "00060001".into())],
+                    rig_presets: vec!["dead1234".into()],
+                    rig_asset_guids: vec!["1111222233334444".into()],
                 },
                 CatalogItem {
                     id: "00001002".into(),
@@ -2880,6 +3210,11 @@ mod tests {
                     stores: vec![0],
                     shop_types: vec![0],
                     menu_categories: vec!["Hairstyles".into()],
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
                 },
                 CatalogItem {
                     id: "00002001".into(),
@@ -2900,6 +3235,11 @@ mod tests {
                     stores: vec![1],
                     shop_types: vec![1],
                     menu_categories: vec!["Sleeves".into()],
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
                 },
             ],
             hair_dyes: vec![HairDyeItem {
@@ -3249,5 +3589,17 @@ mod tests {
         assert!(looks_like_dialogue("Move along. Go get a job."));
         assert!(!looks_like_dialogue("Short Wave"));
         assert!(!looks_like_dialogue("Bold Graphic! T-Shirt"));
+
+        // `_undertshirt` twin stem lookup & `CatalogItem::to_look_part`
+        assert_eq!(drawable_stem_key("chain_mr1_000_undertshirt"), "chain_mr1_000");
+        let lp = cat.items[0].to_look_part(Path::new("")).expect("clothing item converts to LookPart");
+        assert_eq!(lp.drawable, "jackettest_fr1_000_full");
+        assert_eq!(lp.layer.as_deref(), Some("15793985"));
+        assert_eq!(lp.hides, vec![("189c9bf8".into(), "00060000".into())]);
+        assert_eq!(lp.hides_sub, vec![("189c9bf8".into(), 1, "00060001".into())]);
+        assert_eq!(lp.rig_presets, vec!["dead1234".to_string()]);
+        assert_eq!(lp.rig_asset_guids, vec!["1111222233334444".to_string()]);
+        assert_eq!(lp.preset.as_deref(), Some("aabbccdd"));
+        assert!(cat.items[2].to_look_part(Path::new("")).is_none(), "tattoo without drawable yields None");
     }
 }

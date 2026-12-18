@@ -1773,7 +1773,9 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
 /// merges the `_full` twin's rig-set hashes as well: cull variants carry
 /// `GarmentCull*` rig sets whose `GarmentSurface*Cull*` rigs copy `GM_U01_*`
 /// helper bones (populated by the `_full` twin's `*_Upper_GarmentSurface_*`
-/// rigs) onto the drawable's `GM_CULL_*` bones.
+/// rigs) onto the drawable's `GM_CULL_*` bones. For `_undertshirt` twins with
+/// no own `PROP_RIGSETS` entry, falls back to the `_full` twin's rig sets so
+/// they still deform with body-shape sliders.
 fn garment_rig_hashes(assets: &HashMap<u64, Vec<u32>>, drawable_name: &str) -> Vec<u32> {
     let mut hashes = assets.get(&asset_id(drawable_name)).cloned().unwrap_or_default();
     if let Some((prefix, _)) = drawable_name.split_once("_cull_") {
@@ -1783,6 +1785,13 @@ fn garment_rig_hashes(assets: &HashMap<u64, Vec<u32>>, drawable_name: &str) -> V
                 if !hashes.contains(&h) {
                     hashes.push(h);
                 }
+            }
+        }
+    } else if hashes.is_empty() {
+        if let Some(prefix) = drawable_name.strip_suffix("_undertshirt") {
+            let full = format!("{prefix}_full");
+            if let Some(v) = assets.get(&asset_id(&full)) {
+                hashes.extend_from_slice(v);
             }
         }
     }
@@ -1844,12 +1853,39 @@ fn ensure_lower_surface_source(paths: &mut Vec<String>, has_l01: bool, female: b
     }
 }
 
-/// Like [`garment_rigs_for_skeleton`], also inheriting the worn Layer-1 upper
-/// (`top`/`full`) or lower (`bottom`/`full`) garment's non-cull `GarmentSurface`
-/// + `Garment_Shapes` rig chain when `drawable_name` carries `GM_U01_*` or
-/// `GM_L01_*` helper bones but has no own `PROP_RIGSETS` entry (e.g. shirt
-/// badges, ties, and name tags that ride on the worn shirt's shared `GM_U01_*`
-/// skeleton in RAGE).
+/// When `own_paths` contains a Layer-1 accessory base-deformation rig
+/// (`Layer1_*_Accessory_BaseDeformation*`, which blends an accessory between
+/// bare-skin `*_Cache_*` and Layer-1 garment `GM_U01_*`), splice the worn
+/// Layer-1 upper garment's non-cull `Garment_Shapes` rigs immediately before
+/// it so `GM_U01_*` reflects the worn top's outer surface rather than bare
+/// skin.
+pub(crate) fn splice_layer1_garment_shape_paths(own_paths: &mut Vec<String>, upper_paths: &[String]) {
+    let Some(pos) = own_paths
+        .iter()
+        .position(|p| p.contains("Layer1_") && p.contains("Accessory_BaseDeformation"))
+    else {
+        return;
+    };
+    let splice: Vec<String> = upper_paths
+        .iter()
+        .filter(|p| !p.contains("Cull") && p.contains("Garment_Shapes"))
+        .filter(|p| !own_paths.iter().any(|e| e == *p))
+        .cloned()
+        .collect();
+    for (offset, p) in splice.into_iter().enumerate() {
+        own_paths.insert(pos + offset, p);
+    }
+}
+
+/// Like [`garment_rigs_for_skeleton`], also:
+/// 1. Splicing the worn Layer-1 upper garment's non-cull `Garment_Shapes` rigs
+///    immediately before any `Layer1_*_Accessory_BaseDeformation*` rig on an
+///    accessory (e.g. necklaces worn over a shirt) so over-shirt surface
+///    transfer sees the shaped shirt's `GM_U01_*` surface instead of bare skin.
+/// 2. Inheriting the worn Layer-1 upper (`top`/`full`) or lower (`bottom`/`full`)
+///    garment's non-cull `GarmentSurface` + `Garment_Shapes` rig chain when
+///    `drawable_name` carries `GM_U01_*` or `GM_L01_*` helper bones but has no
+///    own `PROP_RIGSETS` entry (e.g. shirt badges, ties, and name tags).
 pub fn garment_rigs_for_skeleton_with_fallback(
     game_root: &Path,
     drawable_name: &str,
@@ -1857,8 +1893,37 @@ pub fn garment_rigs_for_skeleton_with_fallback(
     upper_source: Option<&str>,
     lower_source: Option<&str>,
 ) -> Result<Vec<(String, &'static Rig)>, String> {
-    let own_rigs = garment_rigs_for_skeleton(game_root, drawable_name, own_bones)?;
-    if !own_rigs.is_empty() || own_bones.is_empty() {
+    let mut own_rigs = garment_rigs_for_skeleton(game_root, drawable_name, own_bones)?;
+    if !own_rigs.is_empty() {
+        if let Some(pos) = own_rigs
+            .iter()
+            .position(|(p, _)| p.contains("Layer1_") && p.contains("Accessory_BaseDeformation"))
+        {
+            if let Some(src) = upper_source.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(drawable_name)) {
+                let assets = asset_rigsets(game_root)?;
+                let hashes = garment_rig_hashes(assets, src);
+                if !hashes.is_empty() {
+                    let table = rig_sets(game_root)?;
+                    let upper_paths = select_garment_rig_paths(table, &hashes);
+                    let mut own_paths: Vec<String> = own_rigs.iter().map(|(p, _)| p.clone()).collect();
+                    let before_len = own_paths.len();
+                    splice_layer1_garment_shape_paths(&mut own_paths, &upper_paths);
+                    let added = own_paths.len().saturating_sub(before_len);
+                    if added > 0 {
+                        let mut insert_at = pos;
+                        for p in own_paths.drain(pos..pos + added) {
+                            if let Ok(r) = get_rig_by_path(game_root, &p) {
+                                own_rigs.insert(insert_at, (p, r));
+                                insert_at += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(own_rigs);
+    }
+    if own_bones.is_empty() {
         return Ok(own_rigs);
     }
     let has_u01 = own_bones.iter().any(|b| b.name.starts_with("GM_U01_"));
@@ -2124,6 +2189,10 @@ pub(crate) fn outfit_accessory_controls_from(
     for &raw in drawable_names {
         let low = raw.to_ascii_lowercase();
         if let Some((stem, _)) = low.split_once("_cull_") {
+            if let Some(v) = asset_presets.get(&asset_id(&format!("{stem}_full"))) {
+                preset_ids.extend_from_slice(v);
+            }
+        } else if let Some(stem) = low.strip_suffix("_undertshirt") {
             if let Some(v) = asset_presets.get(&asset_id(&format!("{stem}_full"))) {
                 preset_ids.extend_from_slice(v);
             }
@@ -2592,6 +2661,38 @@ mod tests {
                 garment_rig_path(false),
                 "anim/rig/canonical/source/ped/human/male/garment/GarmentSurfaceMaleCullChest",
                 "anim/rig/generated/source/ped/human/male/garment/cullVolumes/RegularUpperCullChest_CullVolumes_Garment_Shapes_Male",
+            ]
+        );
+
+        // `_undertshirt` falls back to `_full` rig hashes when it has no own entry.
+        let mut uassets = HashMap::new();
+        uassets.insert(asset_id("chain_mr1_000_full"), vec![kf]);
+        assert_eq!(garment_rig_hashes(&uassets, "chain_mr1_000_undertshirt"), vec![kf]);
+        uassets.insert(asset_id("chain_mr1_000_undertshirt"), vec![kc]);
+        assert_eq!(garment_rig_hashes(&uassets, "chain_mr1_000_undertshirt"), vec![kc]);
+
+        // Layer-1 accessory base deformation splices the worn top's non-cull
+        // `Garment_Shapes` rigs right before `Layer1_*_Accessory_BaseDeformation`.
+        let mut neck_paths = vec![
+            "anim/rig/generated/source/ped/human/male/garment/surface/ChestFront_Upper_GarmentSurface_Male".to_string(),
+            "anim/rig/generated/source/ped/human/male/accessory/Neckwear_Accessory_BaseDeformation_Male".to_string(),
+            "anim/rig/generated/source/ped/human/male/accessory/Layer1_Neckwear_Accessory_BaseDeformation_Male".to_string(),
+            "anim/rig/generated/source/ped/human/male/accessory/Layer1_Neckwear_Accessory_Shapes_Male".to_string(),
+        ];
+        let top_paths = vec![
+            "anim/rig/generated/source/ped/human/male/garment/surface/ChestFront_Upper_GarmentSurface_Male".to_string(),
+            "anim/rig/generated/source/ped/human/male/garment/cullVolumes/RegularUpperCullChest_CullVolumes_Garment_Shapes_Male".to_string(),
+            "anim/rig/generated/source/ped/human/male/garment/tshirts/TorsoRegular_TShirts_Garment_Shapes_Male".to_string(),
+        ];
+        splice_layer1_garment_shape_paths(&mut neck_paths, &top_paths);
+        assert_eq!(
+            neck_paths,
+            vec![
+                "anim/rig/generated/source/ped/human/male/garment/surface/ChestFront_Upper_GarmentSurface_Male",
+                "anim/rig/generated/source/ped/human/male/accessory/Neckwear_Accessory_BaseDeformation_Male",
+                "anim/rig/generated/source/ped/human/male/garment/tshirts/TorsoRegular_TShirts_Garment_Shapes_Male",
+                "anim/rig/generated/source/ped/human/male/accessory/Layer1_Neckwear_Accessory_BaseDeformation_Male",
+                "anim/rig/generated/source/ped/human/male/accessory/Layer1_Neckwear_Accessory_Shapes_Male",
             ]
         );
     }
