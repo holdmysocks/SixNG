@@ -537,6 +537,19 @@ pub fn uv_layout_wide(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]], k: usize
     uv_layout_to(base, tris, base.w.saturating_mul(k as u32), base.h, k)
 }
 
+/// On `Space::BodyUpper` (`k == 2`), un-split waistline-cull strips share
+/// `u3 ≈ u0` and overlap the split-mapped (`u3 ≈ u0/2` or `0.5 + u0/2`)
+/// forearm/hand islands. Rasterize un-split triangles first so split-mapped
+/// arm and hand triangles always win regardless of index order.
+fn is_unsplit_waist_tri(t: &[([f32; 2], [f32; 2]); 3]) -> bool {
+    t.iter().all(|&(a, b)| (b[0] - a[0]).abs() < 0.025)
+        && t.iter().any(|&(a, b)| {
+            let err_lo = (b[0] - a[0] * 0.5).abs();
+            let err_hi = (b[0] - (0.5 + a[0] * 0.5)).abs();
+            err_lo.min(err_hi) > 0.025
+        })
+}
+
 /// Like [`uv_layout_wide`], sampling `base` directly into an explicit
 /// `(out_w, out_h)` canvas in a single pass (avoiding a double resample when
 /// baking at a higher target resolution).
@@ -552,19 +565,7 @@ pub fn uv_layout_to(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]], out_w: u32
         })
         .collect();
     let mut covered = vec![false; w * h];
-    // On `Space::BodyUpper` (`k == 2`), un-split waistline-cull strips share
-    // `u1 ≈ u0` and overlap the split-mapped (`u1 ≈ u0/2` or `0.5 + u0/2`)
-    // forearm islands in `UV1`. Rasterize un-split waist triangles first so
-    // split-mapped arm and torso triangles always win regardless of index order.
-    let is_unsplit_waist = |t: &[([f32; 2], [f32; 2]); 3]| -> bool {
-        k == 2
-            && t.iter().all(|&(a, b)| (b[0] - a[0]).abs() < 0.025)
-            && t.iter().any(|&(a, b)| {
-                let err_lo = (b[0] - a[0] * 0.5).abs();
-                let err_hi = (b[0] - (0.5 + a[0] * 0.5)).abs();
-                err_lo.min(err_hi) > 0.025
-            })
-    };
+    let is_unsplit_waist = |t: &[([f32; 2], [f32; 2]); 3]| -> bool { k == 2 && is_unsplit_waist_tri(t) };
     for want_unsplit in [true, false] {
         for t in tris {
             if is_unsplit_waist(t) != want_unsplit {
@@ -1348,6 +1349,93 @@ impl UvMap {
         UvMap { w, h, uv }
     }
 
+    /// Build a `TEXCOORD_3 -> TEXCOORD_1` lookup map for `Space::BodyUpper`
+    /// meshes. Each triangle corner carries `(uv0, uv3, uv1)`.
+    ///
+    /// - Uses the same 2-pass `is_unsplit_waist` priority as [`uv_layout_to`]
+    ///   so split-mapped arm/hand triangles always win over the hidden pelvic
+    ///   waistline strip.
+    /// - Skips triangles whose `UV1` projection is collapsed (`area1 < 1e-7`
+    ///   or `area1 < 0.05 * area3`, e.g. fingernails and inner fingertips) and
+    ///   clears their `UV3` texels to `None` so neither waist strips nor
+    ///   nearby hand tattoos can bleed onto fingernails.
+    pub fn new_body_upper_uv3_to_uv1(w: usize, h: usize, tris: &[[([f32; 2], [f32; 2], [f32; 2]); 3]]) -> UvMap {
+        let mut uv = vec![None; w * h];
+        let area2d = |p: [[f32; 2]; 3]| -> f32 {
+            0.5 * ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])).abs()
+        };
+        for want_unsplit in [true, false] {
+            for t in tris {
+                let pair03 = [(t[0].0, t[0].1), (t[1].0, t[1].1), (t[2].0, t[2].1)];
+                if is_unsplit_waist_tri(&pair03) != want_unsplit {
+                    continue;
+                }
+                let area3 = area2d([t[0].1, t[1].1, t[2].1]);
+                let area1 = area2d([t[0].2, t[1].2, t[2].2]);
+                let collapsed = area1 < 1e-7 || area1 < 0.05 * area3;
+                let corners: [Corner; 3] = std::array::from_fn(|k| Corner { at: t[k].1, colours: [0; 8] });
+                if collapsed {
+                    if !want_unsplit {
+                        raster(w, h, &corners, |i, _| uv[i] = None);
+                    }
+                    continue;
+                }
+                raster(w, h, &corners, |i, b| {
+                    uv[i] = Some(std::array::from_fn(|c| b[0] * t[0].2[c] + b[1] * t[1].2[c] + b[2] * t[2].2[c]));
+                });
+            }
+        }
+        UvMap { w, h, uv }
+    }
+
+    /// Compose `self` (`A -> B`) with `next` (`B -> C`) to produce an `A -> C`
+    /// map at `self`'s resolution (e.g. `UV3 -> UV1` composed with a
+    /// projection mesh's `UV1 -> carry` map). Uses seam-safe bilinear
+    /// interpolation in `next` when all four neighbours are valid and
+    /// continuous, falling back to the nearest valid neighbour across UV seams.
+    pub fn compose(&self, next: &UvMap) -> UvMap {
+        if self.w == 0 || self.h == 0 || next.w == 0 || next.h == 0 {
+            return UvMap { w: self.w, h: self.h, uv: vec![None; self.w * self.h] };
+        }
+        let (nw, nh) = (next.w, next.h);
+        let at = |x: isize, y: isize| -> Option<[f32; 2]> {
+            let cx = x.clamp(0, nw as isize - 1) as usize;
+            let cy = y.clamp(0, nh as isize - 1) as usize;
+            next.uv[cy * nw + cx]
+        };
+        let uv: Vec<Option<[f32; 2]>> = self
+            .uv
+            .par_iter()
+            .map(|entry| {
+                let [u, v] = (*entry)?;
+                if !u.is_finite() || !v.is_finite() {
+                    return None;
+                }
+                let fx = u * nw as f32 - 0.5;
+                let fy = v * nh as f32 - 0.5;
+                let x0 = fx.floor() as isize;
+                let y0 = fy.floor() as isize;
+                let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+                let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+                let (c00, c10, c01, c11) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+                if let (Some(p00), Some(p10), Some(p01), Some(p11)) = (c00, c10, c01, c11) {
+                    let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.08 && (a[1] - b[1]).abs() < 0.08;
+                    if close(p00, p10) && close(p00, p01) && close(p00, p11) {
+                        return Some(std::array::from_fn(|k| {
+                            let top = p00[k] * (1.0 - tx) + p10[k] * tx;
+                            let bot = p01[k] * (1.0 - tx) + p11[k] * tx;
+                            top * (1.0 - ty) + bot * ty
+                        }));
+                    }
+                }
+                let nx = (u * nw as f32).floor() as isize;
+                let ny = (v * nh as f32).floor() as isize;
+                at(nx, ny).or(c00).or(c10).or(c01).or(c11)
+            })
+            .collect();
+        UvMap { w: self.w, h: self.h, uv }
+    }
+
     /// Dilate mapped UVs up to `radius` texels into uncovered UV gutters
     /// (texels not covered by any triangle of `occupied_tris`), so bilinear
     /// filtering and mipmaps across UV seams (such as the head/torso neck seam
@@ -1415,10 +1503,21 @@ pub enum LayerUv<'a> {
     /// layer on another set than its record's). Must be at the skin's size.
     Map(&'a UvMap),
     /// The texel's UV in the record's own UV set (e.g. a garment's
-    /// `TEXCOORD_1` mapped onto its `TEXCOORD_0` fabric texture), which is
+    /// `TEXCOORD_1` mapped onto its `TEXCOORD_0` fabric texture, or an upper
+    /// body's `TEXCOORD_1` mapped onto its `TEXCOORD_3` skin layout), which is
     /// then transformed by the record matrix (`zone`) and layer matrix. Must
     /// be at the skin's size.
     MappedRecord(&'a UvMap),
+    /// Like [`LayerUv::Space`], but reads the texel's UV from `map` (e.g.
+    /// `UV3 -> UV1` for non-projected upper-body decorations baked onto
+    /// `TEXCOORD_3`) before applying `layer_space.place` and `zone_uv`. Must
+    /// be at the skin's size.
+    MappedSpace(&'a UvMap),
+    /// Like [`LayerUv::Map`], but reads the record-square UV from `record`
+    /// (e.g. `UV3 -> UV1`) for `zone_uv` and reads the decal UV from `layer`
+    /// (e.g. composed `UV3 -> UV1 -> carry`) for clip/fold/transform. Both
+    /// maps must be at the skin's size.
+    MappedPair { record: &'a UvMap, layer: &'a UvMap },
 }
 
 /// [`bake_capped`] with each layer's UV source (`uvs[i]` for `layers[i]`;
@@ -1667,11 +1766,20 @@ pub fn bake_pbr_mapped(
         }
         let cap = caps.get(li).copied().flatten().filter(|c| c.len() == w * h);
         let luv = uvs.get(li).copied().unwrap_or_default();
-        if let LayerUv::Map(m) | LayerUv::MappedRecord(m) = luv {
-            if m.w != w || m.h != h {
-                stats.skipped.missing += 1;
-                continue;
+        match luv {
+            LayerUv::Map(m) | LayerUv::MappedRecord(m) | LayerUv::MappedSpace(m) => {
+                if m.w != w || m.h != h {
+                    stats.skipped.missing += 1;
+                    continue;
+                }
             }
+            LayerUv::MappedPair { record, layer } => {
+                if record.w != w || record.h != h || layer.w != w || layer.h != h {
+                    stats.skipped.missing += 1;
+                    continue;
+                }
+            }
+            LayerUv::Space | LayerUv::Own => {}
         }
         // a mask whose decal is missing leaves the layer whole
         let mask = mask.and_then(|m| Some((m, m.diffuse_texture().and_then(decal)?)));
@@ -1733,15 +1841,19 @@ pub fn bake_pbr_mapped(
             let sy = if th == h { y } else { ((tv * h as f32).floor() as usize).min(h.saturating_sub(1)) };
             let (su, sv) = match luv {
                 LayerUv::Space => layer_space.place(tu, tv),
-                LayerUv::MappedRecord(m) => {
+                LayerUv::MappedSpace(m) => {
+                    let [mu, mv] = m.uv[sy * w + sx]?;
+                    layer_space.place(mu, mv)
+                }
+                LayerUv::MappedRecord(m) | LayerUv::MappedPair { record: m, .. } => {
                     let [mu, mv] = m.uv[sy * w + sx]?;
                     (mu, mv)
                 }
-                _ => (tu, tv),
+                LayerUv::Own | LayerUv::Map(_) => (tu, tv),
             };
             let (u, v) = l.zone_uv(su, sv)?;
             let (u, v) = match luv {
-                LayerUv::Map(m) => {
+                LayerUv::Map(m) | LayerUv::MappedPair { layer: m, .. } => {
                     let [mu, mv] = m.uv[sy * w + sx]?;
                     (mu, mv)
                 }
@@ -3030,5 +3142,125 @@ mod tests {
             "skin_blend == 0.0 Screen must preserve direct lightening, got {:?}",
             &garment_screen.rgba[0..4]
         );
+    }
+
+    #[test]
+    fn uv3_to_uv1_skips_collapsed_fingernail_tris_and_blocks_gutter_and_waist_bleed() {
+        // 32x16 UV3 canvas (`Space::BodyUpper` 2:1 aspect):
+        // - Unsplit waist strip (`uv3 == uv0`) covers `u3 in [0.0..0.5], v3 in [0.0..0.5]`
+        //   with valid UV1 coords `[0.8..0.9, 0.8..0.9]`.
+        // - Split-mapped collapsed fingernail quad (`u3 = u0/2`) covers
+        //   `u3 in [0.0..0.25], v3 in [0.0..0.5]` with collapsed UV1 at `(0.54, 0.50)`.
+        // - Split-mapped non-collapsed back-of-hand quad (`u3 = u0/2`) sits right next to it
+        //   at `u3 in [0.25..0.5], v3 in [0.0..0.5]` with valid UV1 `[0.1..0.3, 0.1..0.3]`.
+        let (w, h) = (32, 16);
+        let quad = |c: [([f32; 2], [f32; 2], [f32; 2]); 4]| -> [[([f32; 2], [f32; 2], [f32; 2]); 3]; 2] {
+            [[c[0], c[1], c[2]], [c[0], c[2], c[3]]]
+        };
+        let waist = quad([
+            ([0.05, 0.0], [0.05, 0.0], [0.80, 0.80]),
+            ([0.50, 0.0], [0.50, 0.0], [0.90, 0.80]),
+            ([0.50, 0.5], [0.50, 0.5], [0.90, 0.90]),
+            ([0.05, 0.5], [0.05, 0.5], [0.80, 0.90]),
+        ]);
+        let nail = quad([
+            ([0.0, 0.0], [0.0, 0.0], [0.5400, 0.5000]),
+            ([0.5, 0.0], [0.25, 0.0], [0.5401, 0.5000]),
+            ([0.5, 0.5], [0.25, 0.5], [0.5401, 0.5001]),
+            ([0.0, 0.5], [0.0, 0.5], [0.5400, 0.5001]),
+        ]);
+        let hand = quad([
+            ([0.5, 0.0], [0.25, 0.0], [0.10, 0.10]),
+            ([1.0, 0.0], [0.50, 0.0], [0.30, 0.10]),
+            ([1.0, 0.5], [0.50, 0.5], [0.30, 0.30]),
+            ([0.5, 0.5], [0.25, 0.5], [0.10, 0.30]),
+        ]);
+        let mut tris = Vec::new();
+        // Deliberately place waist AFTER nail/hand to verify 2-pass priority.
+        tris.extend_from_slice(&nail);
+        tris.extend_from_slice(&hand);
+        tris.extend_from_slice(&waist);
+
+        let mut map = UvMap::new_body_upper_uv3_to_uv1(w, h, &tris);
+        let all_uv3: Vec<[[f32; 2]; 3]> = tris.iter().map(|t| [t[0].1, t[1].1, t[2].1]).collect();
+        map.dilate_gutters(&all_uv3, 4);
+
+        // Inside collapsed fingernail (x=4, y=4, u3=0.14): must stay `None` (no waist bleed,
+        // no gutter dilation from adjacent hand quad).
+        assert_eq!(map.uv[4 * w + 4], None, "collapsed UV1 fingernail texel must remain None");
+        // Immediately next to the nail/hand seam on the nail side (x=7, y=4): still `None`
+        // because all UV3 triangles (including nails) were passed as `occupied_tris`.
+        assert_eq!(map.uv[4 * w + 7], None, "gutter dilation must not bleed into collapsed fingernail island");
+        // Inside back-of-hand quad (x=12, y=4): must carry hand's UV1 (~0.20, ~0.21), NOT waist's (0.85, 0.85).
+        let hand_uv = map.uv[4 * w + 12].expect("non-collapsed hand must map to UV1");
+        assert!(hand_uv[0] < 0.35 && hand_uv[1] < 0.35, "hand must win over waist strip, got {hand_uv:?}");
+        // Uncovered gutter just below the hand (x=12, y=9): dilated from the hand island.
+        let gut_uv = map.uv[9 * w + 12].expect("uncovered gutter outside hand must be dilated");
+        assert!(gut_uv[0] < 0.35 && gut_uv[1] < 0.35, "dilated gutter should carry hand UV1, got {gut_uv:?}");
+    }
+
+    #[test]
+    fn layer_uv_mapped_pair_checks_zone_in_record_uv1_and_samples_composed_carry_uv() {
+        // 8x8 UV3 canvas: left half (`x < 4`) maps to record UV1 `(0.25, 0.25)` (inside zone
+        // `[0.0..0.5]^2`), right half (`x >= 4`) maps to record UV1 `(0.75, 0.75)` (outside zone).
+        // A projection map (`UV1 -> carry`) maps UV1 `(0.25, 0.25)` -> carry `(0.5, 0.5)` where
+        // the red decal sits, and maps `(0.75, 0.75)` -> carry `(0.5, 0.5)` too so ONLY the
+        // `record` zone check distinguishes left vs right!
+        let (w, h) = (8, 8);
+        let mut rec_uv = vec![None; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                rec_uv[y * w + x] = Some(if x < 4 { [0.25, 0.25] } else { [0.75, 0.75] });
+            }
+        }
+        let record_map = UvMap { w, h, uv: rec_uv };
+        let proj_map = UvMap { w, h, uv: vec![Some([0.5, 0.5]); w * h] };
+        let composed = record_map.compose(&proj_map);
+        assert_eq!(composed.uv[0], Some([0.5, 0.5]));
+
+        let mut l = layer();
+        // Record zone maps UV1 `[0.0..0.5]^2` -> `[0..1]^2` (rejecting UV1 `0.75`).
+        l.zone = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        l.textures[0] = 1;
+        l.colours = [0; 3];
+        let red = std::sync::Arc::new(Image { w: 4, h: 4, rgba: [255, 0, 0, 255].repeat(16), srgb: true });
+
+        let mut skin = Image { w: w as u32, h: h as u32, rgba: [40, 80, 120, 255].repeat(w * h), srgb: true };
+        let luv = LayerUv::MappedPair { record: &record_map, layer: &composed };
+        let skipped = bake_mapped(&mut skin, &[(&l, None)], &[None], &[luv], &|_| Some(red.clone()), None, Space::BodyUpper);
+        assert_eq!(skipped, Skipped::default());
+        // Left half (`record` UV1 inside zone): painted red.
+        assert_eq!(&skin.rgba[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3], &[255, 0, 0]);
+        // Right half (`record` UV1 outside zone): untouched despite `composed` carry UV being (0.5, 0.5).
+        assert_eq!(&skin.rgba[(4 * w + 6) * 4..(4 * w + 6) * 4 + 3], &[40, 80, 120]);
+    }
+
+    #[test]
+    fn layer_uv_mapped_space_places_non_projected_body_upper_layers_via_uv1() {
+        // Non-projected `Space::BodyUpper` layer placed in the right-side half (`u_space in [1.0..2.0]`,
+        // i.e. `u1 in [0.5..1.0]` since `Space::BodyUpper.place(u1, v1) = (2 * u1, v1)`).
+        // On a UV3 canvas, pixel `(1, 4)` has `tu = 0.1875` (left half of UV3) but its `uv3_to_uv1`
+        // points to `u1 = 0.75` (`2 * 0.75 = 1.5`, inside the layer's `[1.0..2.0]` zone), while
+        // pixel `(6, 4)` has `tu = 0.8125` but `uv3_to_uv1` = `None` (collapsed fingernail).
+        let (w, h) = (8, 8);
+        let mut uv_vec = vec![None; w * h];
+        for y in 0..h {
+            for x in 0..4 {
+                uv_vec[y * w + x] = Some([0.75, 0.5]);
+            }
+        }
+        let u3_1 = UvMap { w, h, uv: uv_vec };
+        let mut l = layer();
+        // Zone maps `[1.0..2.0] x [0..1]` -> `[0..1]^2` (non-sheet).
+        l.zone = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 1.0]];
+        l.textures[0] = 1;
+        l.colours = [0; 3];
+        let green = std::sync::Arc::new(Image { w: 4, h: 4, rgba: [0, 220, 0, 255].repeat(16), srgb: true });
+
+        let mut skin = Image { w: w as u32, h: h as u32, rgba: [100, 100, 100, 255].repeat(w * h), srgb: true };
+        let skipped = bake_mapped(&mut skin, &[(&l, None)], &[None], &[LayerUv::MappedSpace(&u3_1)], &|_| Some(green.clone()), None, Space::BodyUpper);
+        assert_eq!(skipped, Skipped::default());
+        assert_eq!(&skin.rgba[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3], &[0, 220, 0], "MappedSpace must double u1 from UV3->UV1 map");
+        assert_eq!(&skin.rgba[(4 * w + 6) * 4..(4 * w + 6) * 4 + 3], &[100, 100, 100], "None UV3->UV1 pixel must stay untouched");
     }
 }

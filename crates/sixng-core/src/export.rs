@@ -4148,11 +4148,24 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         }
     }
     // decorations, once the meshes and garment fabric are decoded: skin
-    // tattoos/makeup bake into the head/body diffuse (upper body in UV1);
+    // tattoos/makeup bake into the head/body diffuse (upper body in UV3,
+    // preserving full-resolution hands/fingernails while mapping UV1 tattoos);
     // garment prints (shirt logos, patches) bake on top of the garment's
     // fabric/tinted UV0 diffuse via its record UV set (typically TEXCOORD_1).
     if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
-        let udim_unfolded = bake_decorations(a, &mut shader_tex, &info.shaders, names, e.name.as_deref(), dir, o, &fabric_udim2, &|si, set| decoration_triangles(&lod_groups, si, set), &|si, set| decoration_corners(&lod_groups, si, set));
+        let udim_unfolded = bake_decorations(
+            a,
+            &mut shader_tex,
+            &info.shaders,
+            names,
+            e.name.as_deref(),
+            dir,
+            o,
+            &fabric_udim2,
+            &|si, set| decoration_triangles(&lod_groups, si, set),
+            &|si| decoration_body_upper_triangles(&lod_groups, si),
+            &|si, set| decoration_corners(&lod_groups, si, set),
+        );
         if !udim_unfolded.is_empty() {
             for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
                 if p.material.is_some_and(|m| udim_unfolded.contains(&m)) {
@@ -4471,6 +4484,24 @@ fn decoration_triangles(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usiz
         let (Some(u0), Some(uk)) = (p.uvs.first(), p.uvs.get(set)) else { continue };
         for t in p.indices.chunks_exact(3) {
             out.push(std::array::from_fn(|k| (u0[t[k] as usize], uk[t[k] as usize])));
+        }
+    }
+    out
+}
+
+/// The first LOD's triangles of a shader's meshes carrying `(UV0, UV3, UV1)`
+/// per corner for `Space::BodyUpper` (`TEXCOORD_3` skin layout with `TEXCOORD_1`
+/// tattoo projection lookup).
+fn decoration_body_upper_triangles(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize) -> Vec<[([f32; 2], [f32; 2], [f32; 2]); 3]> {
+    let lod = lod_groups.iter().find(|g| g.iter().any(|n| !n.prims.is_empty()));
+    let mut out = Vec::new();
+    for p in lod.into_iter().flatten().flat_map(|n| &n.prims).filter(|p| p.material == Some(shader)) {
+        let (Some(u0), Some(u1), Some(u3)) = (p.uvs.first(), p.uvs.get(1), p.uvs.get(3)) else { continue };
+        for t in p.indices.chunks_exact(3) {
+            out.push(std::array::from_fn(|k| {
+                let i = t[k] as usize;
+                (u0[i], u3[i], u1[i])
+            }));
         }
     }
     out
@@ -5036,7 +5067,19 @@ fn export_decorations_raw_textures<F>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders: &[crate::drawable::Shader], names: &[u32], part: Option<&str>, dir: &Path, o: &ExportOptions, fabric_udim2: &[usize], triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>, region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>) -> Vec<usize> {
+fn bake_decorations(
+    a: &ArchiveInfo,
+    shader_tex: &mut [ShaderTextures],
+    shaders: &[crate::drawable::Shader],
+    names: &[u32],
+    part: Option<&str>,
+    dir: &Path,
+    o: &ExportOptions,
+    fabric_udim2: &[usize],
+    triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>,
+    body_upper_tris: &dyn Fn(usize) -> Vec<[([f32; 2], [f32; 2], [f32; 2]); 3]>,
+    region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>,
+) -> Vec<usize> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     let root = game_root(a);
@@ -5180,7 +5223,9 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
         } else {
             crate::peddeco::Space::Part
         };
+        let body_uv3 = space == crate::peddeco::Space::BodyUpper;
         let second = matches!(space, crate::peddeco::Space::BodyUpper | crate::peddeco::Space::SecondSet);
+        let target_uv_set: usize = if body_uv3 { 3 } else if second { 1 } else { 0 };
         let mut garment_tris: HashMap<usize, Vec<[([f32; 2], [f32; 2]); 3]>> = HashMap::new();
         if !second && any_garment {
             for &set in garment_uv.iter().flatten() {
@@ -5195,7 +5240,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
         };
         let is_skin = shaders.get(si).is_some_and(|s| crate::skinspec::is_skin_shader(&s.name_hash));
         let is_eye = shaders.get(si).is_some_and(|s| crate::skinspec::is_eye_or_cap_shader(&s.name_hash));
-        let suf = if second { "_uv1" } else if udim_unfold { "_udim2" } else { "" };
+        let suf = if body_uv3 { "_uv3" } else if second { "_uv1" } else if udim_unfold { "_udim2" } else { "" };
         let out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}.png"));
         let ov_out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}_overlay.png"));
         // Auxiliary PBR targets are only baked in UV0 (`Space::Part`) and never
@@ -5258,7 +5303,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 crate::peddeco::Space::Part => "part UV0",
                 crate::peddeco::Space::Tiled2X if garment_uv.iter().any(|u| u.is_some()) => "part UV0 (2-tile unfolded UDIM fabric canvas; record-UV prints mapped via mesh)",
                 crate::peddeco::Space::Tiled2X => "part UV0 (2-tile unfolded UDIM fabric canvas; UV0 decals tiled per half)",
-                crate::peddeco::Space::BodyUpper => "upper body space (2 u1, v1): the texture is laid out in TEXCOORD_1 (twice the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
+                crate::peddeco::Space::BodyUpper => "upper body space: the texture is laid out in TEXCOORD_3 (twice the plain texture's width, preserving full-resolution hands and fingernails), with UV1 and projection-mesh decorations mapped onto TEXCOORD_3; gutters take the nearest covered texel's skin",
                 crate::peddeco::Space::SecondSet => "part UV1: the texture is laid out in TEXCOORD_1 (the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
             },
         });
@@ -5304,9 +5349,9 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 match space {
                     crate::peddeco::Space::BodyUpper => {
                         skin = if bake_res == 0 {
-                            crate::peddeco::uv_layout(&skin, &triangles(si, 1))
+                            crate::peddeco::uv_layout(&skin, &tris)
                         } else {
-                            crate::peddeco::uv_layout_to(&skin, &triangles(si, 1), target_w, target_h, 2)
+                            crate::peddeco::uv_layout_to(&skin, &tris, target_w, target_h, 2)
                         };
                     }
                     crate::peddeco::Space::SecondSet => {
@@ -5337,23 +5382,35 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 let caps: std::collections::HashMap<(crate::peddeco::Region, u32), Vec<u8>> = if capped == 0 {
                     std::collections::HashMap::new()
                 } else {
-                    let tris = region_corners(si, if second { 1 } else { 0 });
+                    let cap_tris = region_corners(si, target_uv_set);
                     let want: std::collections::BTreeSet<(crate::peddeco::Region, u32)> = regions.iter().flatten().copied().collect();
-                    want.into_iter().map(|(r, m)| ((r, m), crate::peddeco::region_cap(skin.w as usize, skin.h as usize, &tris, r, m))).collect()
+                    want.into_iter().map(|(r, m)| ((r, m), crate::peddeco::region_cap(skin.w as usize, skin.h as usize, &cap_tris, r, m))).collect()
                 };
                 let per_layer: Vec<Option<&[u8]>> = regions.iter().map(|x| x.and_then(|k| caps.get(&k)).map(|v| v.as_slice())).collect();
-                // the texture's layout is the record set's: UV0 for a part
-                // in its own UV, UV1 for the upper body and the legs
+                // Decoration records live on UV0 for heads/parts and on UV1 for
+                // upper bodies and legs. Upper bodies bake onto TEXCOORD_3 (`uv3_to_uv1`)
+                // so hands/fingernails (collapsed in UV1) stay crisp at full resolution.
                 let layout = if second { 1 } else { 0 };
                 let mine = |p: &(u64, usize, usize)| p.1 == layout;
                 let dilate_px = (8 * (skin.w.max(skin.h) / 2048).max(1)).min(16) as usize;
+                let uv3_to_uv1: Option<crate::peddeco::UvMap> = body_uv3.then(|| {
+                    let bu_tris = body_upper_tris(si);
+                    let mut m = crate::peddeco::UvMap::new_body_upper_uv3_to_uv1(skin.w as usize, skin.h as usize, &bu_tris);
+                    let all_uv3: Vec<[[f32; 2]; 3]> = bu_tris.iter().map(|t| [t[0].1, t[1].1, t[2].1]).collect();
+                    m.dilate_gutters(&all_uv3, dilate_px);
+                    m
+                });
                 let mut maps: HashMap<(u64, usize, usize), crate::peddeco::UvMap> = HashMap::new();
                 for &(id, at, carry) in projected.iter().flatten().filter(|p| mine(p) && p.1 != p.2) {
                     let Some(Some(m)) = projections.get(&id) else { continue };
                     maps.entry((id, at, carry)).or_insert_with(|| {
                         let mut map = crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &m.pairs(at, carry));
                         map.dilate_gutters(&m.at_tris(at), dilate_px);
-                        map
+                        if let Some(ref u3_1) = uv3_to_uv1 {
+                            u3_1.compose(&map)
+                        } else {
+                            map
+                        }
                     });
                 }
                 // Garment prints on secondary UV sets (TEXCOORD_1 / TEXCOORD_2)
@@ -5380,10 +5437,16 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
                 let per_uv: Vec<crate::peddeco::LayerUv> = projected
                     .iter()
                     .zip(&garment_uv)
-                    .map(|(p, g)| match (p, g) {
-                        (Some(k), _) if mine(k) && k.1 == k.2 => crate::peddeco::LayerUv::Own,
-                        (Some(k), _) if mine(k) => crate::peddeco::LayerUv::Map(maps.get(k).unwrap_or(&empty)),
-                        (_, Some(set)) => crate::peddeco::LayerUv::MappedRecord(part_maps.get(set).unwrap_or(&empty)),
+                    .map(|(p, g)| match (p, g, uv3_to_uv1.as_ref()) {
+                        (Some(k), _, Some(u3_1)) if mine(k) && k.1 == k.2 => crate::peddeco::LayerUv::MappedRecord(u3_1),
+                        (Some(k), _, Some(u3_1)) if mine(k) => crate::peddeco::LayerUv::MappedPair {
+                            record: u3_1,
+                            layer: maps.get(k).unwrap_or(&empty),
+                        },
+                        (Some(k), _, None) if mine(k) && k.1 == k.2 => crate::peddeco::LayerUv::Own,
+                        (Some(k), _, None) if mine(k) => crate::peddeco::LayerUv::Map(maps.get(k).unwrap_or(&empty)),
+                        (_, Some(set), _) => crate::peddeco::LayerUv::MappedRecord(part_maps.get(set).unwrap_or(&empty)),
+                        (_, _, Some(u3_1)) => crate::peddeco::LayerUv::MappedSpace(u3_1),
                         _ => crate::peddeco::LayerUv::Space,
                     })
                     .collect();
@@ -5599,7 +5662,9 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], shaders:
             if any_pbr_written {
                 rec["pbr_rule"] = "PS_BakeDecorations multi-target PBR bake (UV0): SV_Target1 normal (textures[1] RG / CONST_NORMAL 0x00200000) rotated by UV Jacobian and blended via RNM (or linear replace for 0x8000 / flat 0x00200200); SV_Target2 spec/roughness (textures[2] / CONST_SPEC 0x00400000) linearly lerped into skin speculartex (R translucency, G roughness, B occlusion) or garment glTF metallicRoughness (G roughness, B metallic from RT2.R); SV_Target4 speculartex2 (textures[4] / CONST_SPEC2 0x01000000) linearly lerped on R/B with discrete overwrite on G (detail-atlas region ID)".into();
             }
-            if second {
+            if body_uv3 {
+                st.base_uv = 3;
+            } else if second {
                 st.base_uv = 1;
             }
             if udim_unfold {
