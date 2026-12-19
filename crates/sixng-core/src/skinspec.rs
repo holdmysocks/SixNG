@@ -439,6 +439,10 @@ pub const DETAIL_FORCE_PARAM: &str = "24ffd0a6";
 pub const OCCLUSION_PARAM: &str = "4d1ecedd";
 /// Material constant +0x60: subtracted from `speculartex` R for the translucency.
 pub const TRANSLUCENCY_BIAS_PARAM: &str = "381999f3";
+/// `ped_standard_head` `materialctexture` shader slot (`12f4ebeb`).
+pub const SLOT_MAT_C: &str = "12f4ebeb";
+/// Face-map record key (`7afafb01`) paired with the face normal (`materialctexture`).
+pub const SLOT_FACE_MAP: &str = "7afafb01";
 
 /// A subsurface (translucency) profile of the engine's profile file.
 ///
@@ -1143,6 +1147,116 @@ pub fn write_baked_detail_control_png(
     Some(rel)
 }
 
+#[inline]
+fn sample_rgba_b_bilinear(rgba: &[u8], w: u32, h: u32, u: f32, v: f32) -> f32 {
+    let fx = u.clamp(0.0, 1.0) * w as f32 - 0.5;
+    let fy = v.clamp(0.0, 1.0) * h as f32 - 0.5;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let wm1 = (w - 1) as i32;
+    let hm1 = (h - 1) as i32;
+    let cx0 = x0.clamp(0, wm1) as usize;
+    let cy0 = y0.clamp(0, hm1) as usize;
+    let cx1 = (x0 + 1).clamp(0, wm1) as usize;
+    let cy1 = (y0 + 1).clamp(0, hm1) as usize;
+    let wu = w as usize;
+    let b00 = rgba[(cy0 * wu + cx0) * 4 + 2] as f32 / 255.0;
+    let b10 = rgba[(cy0 * wu + cx1) * 4 + 2] as f32 / 255.0;
+    let b01 = rgba[(cy1 * wu + cx0) * 4 + 2] as f32 / 255.0;
+    let b11 = rgba[(cy1 * wu + cx1) * 4 + 2] as f32 / 255.0;
+    let b0 = b00 + (b10 - b00) * tx;
+    let b1 = b01 + (b11 - b01) * tx;
+    b0 + (b1 - b0) * ty
+}
+
+#[inline]
+fn photoshop_overlay_channel(base_lin: f32, blend_lin: f32) -> f32 {
+    if base_lin < 0.5 {
+        (2.0 * base_lin * blend_lin).clamp(0.0, 1.0)
+    } else {
+        (1.0 - 2.0 * (1.0 - base_lin) * (1.0 - blend_lin)).clamp(0.0, 1.0)
+    }
+}
+
+/// Bake `ped_standard_head` `materialctexture` (`12f4ebeb` / `7afafb01`) B-channel
+/// Photoshop Overlay micro-cavity contrast (`0.5` = exact identity) into a UV0
+/// sRGB head diffuse buffer (`base_rgb`).
+pub fn bake_head_matc_overlay_with(
+    base_rgb: &[u8],
+    bw: u32,
+    bh: u32,
+    matc: &[u8],
+    mw: u32,
+    mh: u32,
+    target_res: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if bw == 0 || bh == 0 || mw == 0 || mh == 0
+        || base_rgb.len() < (bw as usize) * (bh as usize) * 4
+        || matc.len() < (mw as usize) * (mh as usize) * 4
+    {
+        return None;
+    }
+    let (tw, th) = crate::export::bake_target_dims(bw, bh, target_res);
+    let _guard = crate::export::high_res_bake_guard(tw, th);
+    let mut out = if (tw, th) != (bw, bh) {
+        crate::export::resize_rgba_bilinear(base_rgb, bw, bh, tw, th)
+    } else {
+        base_rgb[..(bw as usize) * (bh as usize) * 4].to_vec()
+    };
+    let tw_usize = tw as usize;
+    out.par_chunks_exact_mut(tw_usize * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / th as f32;
+        for x in 0..tw_usize {
+            let u = (x as f32 + 0.5) / tw as f32;
+            let b = sample_rgba_b_bilinear(matc, mw, mh, u, v);
+            if (b - 0.5).abs() <= 1e-4 {
+                continue;
+            }
+            let o = x * 4;
+            for ch in 0..3 {
+                let c_lin = srgb_to_lin_f32(row[o + ch] as f32 / 255.0);
+                row[o + ch] = srgb8(photoshop_overlay_channel(c_lin, b));
+            }
+        }
+    });
+    Some((tw, th, out))
+}
+
+/// Bake `ped_standard_head` `materialctexture` (`12f4ebeb` / `7afafb01`) B-channel
+/// micro-cavity Overlay contrast into `base_rel` (path relative to `out`),
+/// saving `<stem>_matc{res_tag}.png` beside it.
+pub fn write_baked_head_matc_png(
+    out: &Path,
+    base_rel: &str,
+    matc_rel: &str,
+    bake_res: u32,
+    force: bool,
+) -> Option<String> {
+    let stem = base_rel.strip_suffix(".png")?;
+    let res_tag = crate::export::bake_res_suffix(bake_res);
+    let rel = format!("{stem}_matc{res_tag}.png");
+    let dst = out.join(&rel);
+    if !dst.exists() || (force && crate::ttpf::first_write_this_run(&dst)) {
+        let bimg = image::open(out.join(base_rel)).ok()?.to_rgba8();
+        let mimg = image::open(out.join(matc_rel)).ok()?.to_rgba8();
+        let (bw, bh) = bimg.dimensions();
+        let (mw, mh) = mimg.dimensions();
+        let (tw, th, px) = bake_head_matc_overlay_with(
+            bimg.as_raw(),
+            bw,
+            bh,
+            mimg.as_raw(),
+            mw,
+            mh,
+            bake_res,
+        )?;
+        crate::texture::save_png(&dst, &px, tw, th).ok()?;
+    }
+    Some(rel)
+}
+
 /// `extras.skin_spec.detail` of a skin material: its tiles, strengths and
 /// tiling, and the two sheets (written under `tdir`, paths through `rel`).
 /// None for other shaders or without a region table.
@@ -1704,8 +1818,8 @@ mod tests {
             forced_slice: -1.0,
         };
         let base_nrm = [128u8, 128, 255, 255].repeat(4 * 2);
-        // Upscale 4x2 -> 8x4 via target_res=8 to verify boundary averaging between x=3 (reg 0) and x=4 (reg 1).
-        let (tw, th, baked_n) = bake_detail_normal_with(&base_nrm, 4, 2, &spec2, 4, 2, &cfg, &ntiles, 8).unwrap();
+        // Upscale 4x2 -> 8x4 via 2x multiplier (`target_res=2`) to verify boundary averaging between x=3 (reg 0) and x=4 (reg 1).
+        let (tw, th, baked_n) = bake_detail_normal_with(&base_nrm, 4, 2, &spec2, 4, 2, &cfg, &ntiles, 2).unwrap();
         assert_eq!((tw, th), (8, 4));
         // Pure region 0 at top-left (x=0, y=0): R tilted right (~128 + 0.6 * 0.5 * 127.5 ~= 166), G flat (~128)
         let p0 = &baked_n[0..4];
@@ -1731,7 +1845,7 @@ mod tests {
         ctiles[0] = &c_dark;
         ctiles[1] = &c_bright;
         let base_rgb = [200u8, 160, 140, 255].repeat(4 * 2);
-        let (cw, ch, baked_c) = bake_detail_control_with(&base_rgb, 4, 2, &spec2, 4, 2, &cfg, &ctiles, 8).unwrap();
+        let (cw, ch, baked_c) = bake_detail_control_with(&base_rgb, 4, 2, &spec2, 4, 2, &cfg, &ctiles, 2).unwrap();
         assert_eq!((cw, ch), (8, 4));
         // Reg 0 (x=0, y=0): darkened significantly in linear space (~200 -> ~99 sRGB)
         assert!(baked_c[0] < 120 && baked_c[0] > 80, "reg0 darkened R={}", baked_c[0]);
@@ -1739,6 +1853,43 @@ mod tests {
         assert_eq!(baked_c[7 * 4], 200);
         // Zero-mask bottom row (y=3): completely unchanged
         assert_eq!(&baked_c[(3 * 8) * 4..(3 * 8) * 4 + 3], &[200, 160, 140]);
+    }
+
+    #[test]
+    fn head_matc_overlay_preserves_identity_and_applies_contrast_at_4x() {
+        // Exact Photoshop Overlay identity at b = 0.5 for both dark (<0.5) and bright (>=0.5) channels.
+        for c in [0.0f32, 0.15, 0.499, 0.5, 0.75, 1.0] {
+            assert!((photoshop_overlay_channel(c, 0.5) - c).abs() < 1e-6, "c={c}");
+        }
+        assert!(photoshop_overlay_channel(0.3, 0.25) < 0.3);
+        assert!(photoshop_overlay_channel(0.3, 0.75) > 0.3);
+        assert!(photoshop_overlay_channel(0.7, 0.25) < 0.7);
+        assert!(photoshop_overlay_channel(0.7, 0.75) > 0.7);
+
+        // 2x4 base upscaled 4x -> 8x16 with B=0 (dark cavity), B=128 (~0.5 identity), B=255 (bright ridge).
+        let base_rgb = [180u8, 140, 120, 255].repeat(2 * 4);
+        let mut matc = vec![0u8; 2 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..2 {
+                let b = match y {
+                    0 => 0u8,
+                    1 | 2 => 128u8,
+                    _ => 255u8,
+                };
+                let o = (y * 2 + x) * 4;
+                matc[o..o + 4].copy_from_slice(&[200, 100, b, 255]);
+            }
+        }
+        let (tw, th, baked) = bake_head_matc_overlay_with(&base_rgb, 2, 4, &matc, 2, 4, 4).unwrap();
+        assert_eq!((tw, th), (8, 16));
+        // Top row (B=0): darkened substantially (2 * c * 0 = 0 for linear < 0.5).
+        assert!(baked[0] < 40, "dark cavity R={}", baked[0]);
+        // Middle row (y=6, B=128 ~ 0.502): near-exact identity (within +-1 sRGB code).
+        let mid = &baked[(6 * 8 + 4) * 4..(6 * 8 + 4) * 4 + 3];
+        assert!((mid[0] as i32 - 180).abs() <= 1 && (mid[1] as i32 - 140).abs() <= 1 && (mid[2] as i32 - 120).abs() <= 1, "mid={mid:?}");
+        // Bottom row (y=15, B=255): brightened substantially above base [180, 140, 120].
+        let bot = &baked[(15 * 8 + 4) * 4..(15 * 8 + 4) * 4 + 3];
+        assert!(bot[0] > 220 && bot[1] > 180 && bot[2] > 160, "bot={bot:?}");
     }
 }
 

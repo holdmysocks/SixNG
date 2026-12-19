@@ -218,36 +218,50 @@ pub fn in_region(min: [f32; 3], max: [f32; 3]) -> bool {
 /// Maximum explicit bake resolution supported on any edge (`8K`).
 pub const MAX_BAKE_RES: u32 = 8192;
 
-/// Valid `--bake-res` presets in pixels (`0` = `Auto`).
-pub const BAKE_RES_PRESETS: &[u32] = &[0, 1024, 2048, 4096, 8192];
+/// Valid `--bake-res` presets: `0` = `Auto`, `2` / `4` / `8` = power-of-2
+/// resolution multipliers (`2x`, `4x`, `8x`), and `1024..=8192` = absolute
+/// pixel floors (`1K`..`8K`).
+pub const BAKE_RES_PRESETS: &[u32] = &[0, 2, 4, 8, 1024, 2048, 4096, 8192];
 
-/// Process-wide baked texture resolution override (`0` = `Auto`, or an explicit
-/// target edge such as `1024` / `2048` / `4096` / `8192`). Stored process-wide
-/// (like [`REGION`] and `rawtex`) so all procedural/composited bakers share the
-/// setting without altering [`ExportOptions`]'s struct layout.
+/// Process-wide baked texture resolution override (`0` = `Auto`, `2`/`4`/`8` =
+/// power-of-2 multipliers, or an explicit target edge `1024`/`2048`/`4096`/`8192`).
+/// Stored process-wide (like [`REGION`] and `rawtex`) so all procedural/composited
+/// bakers share the setting without altering [`ExportOptions`]'s struct layout.
 static BAKE_RES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Process-wide detail-map baking toggle (`true` by default: bakes ped skin
+/// micro-detail atlases, head `materialctexture` micro-cavity Overlay, and MUV
+/// cloth `tilenormalmap` weave normals on export).
+static BAKE_DETAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static RIG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static HIGH_RES_BAKE_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static BAKE_RES_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static BAKE_DETAIL_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static RIG_MODE_OVERRIDE: std::cell::Cell<Option<crate::outfit::RigMode>> = const { std::cell::Cell::new(None) };
     static IN_HIGH_RES_BAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VIEWER_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Normalize a requested bake resolution (`0` = `Auto`, otherwise clamped to
-/// `1..=MAX_BAKE_RES`).
+/// True when `res` encodes a relative power-of-2 resolution multiplier (`2x`,
+/// `4x`, or `8x`) rather than `0` (`Auto`) or an absolute pixel floor (`1K`..`8K`).
+#[inline]
+pub fn is_bake_res_multiplier(res: u32) -> bool {
+    matches!(res, 2 | 4 | 8)
+}
+
+/// Normalize a requested bake resolution (`0` = `Auto`, `2`/`4`/`8` = power-of-2
+/// multipliers, otherwise clamped to `1..=MAX_BAKE_RES`).
 pub fn normalize_bake_res(res: u32) -> u32 {
-    if res == 0 {
-        0
+    if res == 0 || is_bake_res_multiplier(res) {
+        res
     } else {
         res.min(MAX_BAKE_RES)
     }
 }
 
 /// Set the process-wide baked texture resolution override (`0` = `Auto`,
-/// `1024` = `1K`, `2048` = `2K`, `4096` = `4K`, `8192` = `8K`).
+/// `2`/`4`/`8` = `2x`/`4x`/`8x`, `1024`..=`8192` = `1K`..`8K`).
 pub fn set_bake_res(res: u32) {
     BAKE_RES.store(normalize_bake_res(res), Ordering::Relaxed);
 }
@@ -260,16 +274,51 @@ pub fn bake_res() -> u32 {
         .unwrap_or_else(|| BAKE_RES.load(Ordering::Relaxed))
 }
 
-/// Parse a CLI `--bake-res` string (`auto`, `0`, `1k`, `1024`, `2k`, `2048`,
-/// `4k`, `4096`, `8k`, `8192`, case-insensitive).
+/// Set the process-wide detail-map baking toggle (`true` by default).
+pub fn set_bake_detail(enabled: bool) {
+    BAKE_DETAIL.store(enabled, Ordering::Relaxed);
+}
+
+/// Current detail-map baking toggle (`true` by default), honoring any
+/// thread-local [`enter_bake_detail`] override first before the process-wide setting.
+pub fn bake_detail() -> bool {
+    BAKE_DETAIL_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or_else(|| BAKE_DETAIL.load(Ordering::Relaxed))
+}
+
+/// Scoped RAII guard for a thread-local [`bake_detail`] override, restoring the
+/// previous thread-local state on drop without mutating the process-wide atomic.
+pub struct BakeDetailGuard {
+    prev: Option<bool>,
+}
+
+impl Drop for BakeDetailGuard {
+    fn drop(&mut self) {
+        BAKE_DETAIL_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Temporarily override [`bake_detail`] on the current thread for the lifetime of
+/// the returned guard (restoring the previous override on drop).
+pub fn enter_bake_detail(enabled: bool) -> BakeDetailGuard {
+    let prev = BAKE_DETAIL_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    BakeDetailGuard { prev }
+}
+
+/// Parse a CLI `--bake-res` string (`auto`, `0`, `2x`, `4x`, `8x`, `1k`,
+/// `1024`, `2k`, `2048`, `4k`, `4096`, `8k`, `8192`, case-insensitive).
 pub fn parse_bake_res(s: &str) -> Result<u32> {
     match s.trim().to_ascii_lowercase().as_str() {
         "auto" | "0" => Ok(0),
+        "2x" | "2" => Ok(2),
+        "4x" | "4" => Ok(4),
+        "8x" | "8" => Ok(8),
         "1k" | "1024" => Ok(1024),
         "2k" | "2048" => Ok(2048),
         "4k" | "4096" => Ok(4096),
         "8k" | "8192" => Ok(8192),
-        other => Err(anyhow!("unsupported --bake-res {other:?} (expected auto, 1k, 2k, 4k, or 8k)")),
+        other => Err(anyhow!("unsupported --bake-res {other:?} (expected auto, 2x, 4x, 8x, 1k, 2k, 4k, or 8k)")),
     }
 }
 
@@ -277,6 +326,9 @@ pub fn parse_bake_res(s: &str) -> Result<u32> {
 pub fn format_bake_res(res: u32) -> &'static str {
     match res {
         0 => "Auto",
+        2 => "2x",
+        4 => "4x",
+        8 => "8x",
         1024 => "1K",
         2048 => "2K",
         4096 => "4K",
@@ -418,12 +470,14 @@ fn write_tex_override_png(ov_path: &Path, target_hash: u64, tdir: &Path) -> Resu
 }
 
 /// True when an existing baked PNG on disk must be regenerated because
-/// `--tex-override` is active or its resolution is below the requested `bake_res`.
+/// `--tex-override` is active or its resolution is below an absolute `bake_res`
+/// floor. Skips the pixel-floor check for relative multipliers (`2x`/`4x`/`8x`),
+/// whose cache files are already isolated by `_2x`/`_4x`/`_8x` suffixes and key hashes.
 fn baked_png_cache_stale(path: &Path, target_bake_res: u32) -> bool {
     if tex_override_dir().is_some() {
         return true;
     }
-    if target_bake_res > 0 {
+    if target_bake_res > 0 && !is_bake_res_multiplier(target_bake_res) {
         if let Ok((w, h)) = image::image_dimensions(path) {
             if w.max(h) < target_bake_res {
                 return true;
@@ -563,12 +617,30 @@ pub fn high_res_bake_guard(w: u32, h: u32) -> HighResBakeGuard {
 }
 
 /// Compute target dimensions `(out_w, out_h)` for a baked texture of native
-/// size `(w, h)` under override `bake_res` (`0` = keep `(w, h)`). Preserves
-/// aspect ratio, guarantees `max(out_w, out_h) >= bake_res.min(MAX_BAKE_RES)`,
-/// and never downscales inputs already larger than `bake_res`.
+/// size `(w, h)` under override `bake_res`:
+/// - `0` (`Auto`): keep `(w, h)`.
+/// - `2` / `4` / `8` (power-of-2 multiplier): scale `(w * m, h * m)` proportionally
+///   capped so `max(out_w, out_h) <= MAX_BAKE_RES` (e.g. `512x1024 @ 4x -> 2048x4096`,
+///   `4096x2048 @ 4x -> 8192x4096`).
+/// - Absolute floor (`1024..=8192`): preserve aspect ratio, guarantee
+///   `max(out_w, out_h) >= bake_res.min(MAX_BAKE_RES)`, never downscale.
 pub fn bake_target_dims(w: u32, h: u32, bake_res: u32) -> (u32, u32) {
     if bake_res == 0 || w == 0 || h == 0 {
         return (w, h);
+    }
+    if is_bake_res_multiplier(bake_res) {
+        let sw = w.saturating_mul(bake_res);
+        let sh = h.saturating_mul(bake_res);
+        if sw.max(sh) <= MAX_BAKE_RES {
+            return (sw, sh);
+        }
+        return if sw >= sh {
+            let out_h = ((sh as u64 * MAX_BAKE_RES as u64 + (sw as u64 / 2)) / sw as u64).max(1) as u32;
+            (MAX_BAKE_RES, out_h)
+        } else {
+            let out_w = ((sw as u64 * MAX_BAKE_RES as u64 + (sh as u64 / 2)) / sh as u64).max(1) as u32;
+            (out_w, MAX_BAKE_RES)
+        };
     }
     let target = bake_res.min(MAX_BAKE_RES);
     if w.max(h) >= target {
@@ -583,16 +655,54 @@ pub fn bake_target_dims(w: u32, h: u32, bake_res: u32) -> (u32, u32) {
     }
 }
 
+/// Clamp a `wide_k * w` by `h` canvas proportionally to `MAX_BAKE_RES` while
+/// keeping `out_w` an exact multiple of `wide_k` (used when an earlier stage
+/// already applied a power-of-2 multiplier and this stage only widens `wide_k`).
+pub fn bake_wide_clamped_dims(w: u32, h: u32, wide_k: u32) -> (u32, u32) {
+    let k = wide_k.max(1);
+    let nat_w = w.saturating_mul(k);
+    if w == 0 || h == 0 || nat_w.max(h) <= MAX_BAKE_RES {
+        return (nat_w, h);
+    }
+    if nat_w >= h {
+        let out_w = ((MAX_BAKE_RES / k).max(1) * k).min(MAX_BAKE_RES);
+        let out_h = ((h as u64 * out_w as u64 + (nat_w as u64 / 2)) / nat_w as u64).max(1) as u32;
+        (out_w, out_h)
+    } else {
+        let out_h = MAX_BAKE_RES;
+        let raw_w = ((nat_w as u64 * out_h as u64 + (h as u64 / 2)) / h as u64).max(1) as u32;
+        let out_w = (((raw_w + k / 2) / k).max(1) * k).min(MAX_BAKE_RES);
+        (out_w, out_h)
+    }
+}
+
 /// Compute target dimensions `(out_w, out_h)` for a `wide_k * w` by `h` canvas
 /// (such as `Space::BodyUpper` or `udim_unfold`, `wide_k = 2`) under override
-/// `bake_res` (`0` = keep `(w * wide_k, h)`). Clamps the final longer edge so
-/// `2W × H` canvases never exceed `MAX_BAKE_RES` (e.g. `8192 × 4096`, never
-/// `16384 × 8192`) and keeps `out_w` an exact multiple of `wide_k`.
+/// `bake_res` (`0` = keep `(w * wide_k, h)`, `2`/`4`/`8` = power-of-2 multiplier
+/// on `(w * wide_k, h)`, or `1024..=8192` = absolute floor). Clamps the final
+/// longer edge to `MAX_BAKE_RES` and keeps `out_w` an exact multiple of `wide_k`.
 pub fn bake_wide_target_dims(w: u32, h: u32, wide_k: u32, bake_res: u32) -> (u32, u32) {
     let k = wide_k.max(1);
     let nat_w = w.saturating_mul(k);
     if bake_res == 0 || w == 0 || h == 0 {
         return (nat_w, h);
+    }
+    if is_bake_res_multiplier(bake_res) {
+        let sw = nat_w.saturating_mul(bake_res);
+        let sh = h.saturating_mul(bake_res);
+        if sw.max(sh) <= MAX_BAKE_RES {
+            return (sw, sh);
+        }
+        return if sw >= sh {
+            let out_w = ((MAX_BAKE_RES / k).max(1) * k).min(MAX_BAKE_RES);
+            let out_h = ((sh as u64 * out_w as u64 + (sw as u64 / 2)) / sw as u64).max(1) as u32;
+            (out_w, out_h)
+        } else {
+            let out_h = MAX_BAKE_RES;
+            let raw_w = ((sw as u64 * out_h as u64 + (sh as u64 / 2)) / sh as u64).max(1) as u32;
+            let out_w = (((raw_w + k / 2) / k).max(1) * k).min(MAX_BAKE_RES);
+            (out_w, out_h)
+        };
     }
     let cap = bake_res.min(MAX_BAKE_RES);
     let target = cap.max(w.max(h)).min(MAX_BAKE_RES);
@@ -1076,12 +1186,47 @@ pub fn resize_normal_rgba(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<
 }
 
 /// Resolution suffix folded into disk cache filenames only when `bake_res != 0`
-/// (preserving 100% of existing `Auto` cache filenames).
+/// (preserving 100% of existing `Auto` cache filenames): `_2x`/`_4x`/`_8x` for
+/// power-of-2 multipliers, `_r<N>` for absolute pixel floors.
 pub(crate) fn bake_res_suffix(bake_res: u32) -> String {
     if bake_res == 0 {
         String::new()
+    } else if is_bake_res_multiplier(bake_res) {
+        format!("_{bake_res}x")
     } else {
         format!("_r{bake_res}")
+    }
+}
+
+/// True when a baked texture URI or stem already carries a power-of-2
+/// multiplier token (`_2x`, `_4x`, or `_8x`), indicating an earlier pipeline
+/// stage already applied the multiplier so downstream stages must not multiply
+/// again.
+pub fn uri_has_bake_res_multiplier(uri: &str) -> bool {
+    let name = uri.rsplit(['/', '\\']).next().unwrap_or(uri);
+    let stem = name.strip_suffix(".png").unwrap_or(name);
+    for tok in ["_2x", "_4x", "_8x"] {
+        let mut rest = stem;
+        while let Some(pos) = rest.find(tok) {
+            let after = &rest[pos + tok.len()..];
+            if after.is_empty() || after.starts_with('_') || after.starts_with('.') {
+                return true;
+            }
+            rest = &rest[pos + tok.len()..];
+        }
+    }
+    false
+}
+
+/// Effective `bake_res` for a chained downstream bake stage (`skinoverlay`,
+/// `hairunder`, head `matc`, etc.): returns `0` when `bake_res` is a power-of-2
+/// multiplier and `uri` was already scaled by an earlier stage.
+#[inline]
+pub fn effective_chained_bake_res(uri: &str, bake_res: u32) -> u32 {
+    if is_bake_res_multiplier(bake_res) && uri_has_bake_res_multiplier(uri) {
+        0
+    } else {
+        bake_res
     }
 }
 
@@ -3536,6 +3681,7 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
                 j["available_lods"] = serde_json::json!(available_lods);
             }
             j["bake_res"] = serde_json::json!(bake_res());
+            j["bake_detail"] = serde_json::json!(bake_detail());
             if o.obj {
                 j["obj"] = serde_json::json!(obj_file);
                 j["lod_objs"] = serde_json::json!(lod_objs);
@@ -4017,6 +4163,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
         .copied()
         .or(cloth_fallback.preset);
     let mut fabric_udim2: Vec<usize> = Vec::new();
+    let mut fabric_baked: Vec<usize> = Vec::new();
     if let Some(preset) = part_preset.filter(|&p| p != 0 && o.png) {
         let (baked, tiled_uv1, udim2_unfolded) = bake_fabric(
             a,
@@ -4030,6 +4177,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             &|si| fabric_triangles(&lod_groups, si),
             &|si| stitch_triangles(&lod_groups, si),
         );
+        fabric_baked.extend(&baked);
         fabric_udim2.extend(udim2_unfolded.iter().map(|&(si, _)| si));
         // the colour is in the texture now: no per-vertex preset colour on top
         for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
@@ -4084,14 +4232,16 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             }
         }
     }
-    // Skin detail micronormals (`DETAIL_NORMAL_ATLAS`) and micro-cavity contrast
-    // (`DETAIL_CONTROL_ATLAS`) for CLI / GUI exports (skipped during live 3D
-    // viewer previews so the GPU shader keeps per-pixel `skin_detail` + toggle).
-    // Runs in UV0 BEFORE `bake_decorations` so tattooed upper-body parts
-    // (`base_uv == 1`) inherit micro-cavity contrast when UV0 -> UV1 resamples,
-    // and decal/overlay normals composite cleanly on top of baked micronormals.
+    // Skin detail micronormals (`DETAIL_NORMAL_ATLAS`), micro-cavity contrast
+    // (`DETAIL_CONTROL_ATLAS`), and `ped_standard_head` `materialctexture`
+    // (`12f4ebeb` / `7afafb01`) B-channel Photoshop Overlay micro-cavity contrast
+    // for CLI / GUI exports (skipped during live 3D viewer previews or when
+    // `bake_detail()` is false). Runs in UV0 BEFORE `bake_decorations` so
+    // tattooed upper-body parts (`base_uv == 3`) inherit micro-cavity contrast
+    // when UV0 -> UV3 resamples, and decal/overlay normals composite cleanly on
+    // top of baked micronormals.
     let mut skin_detail_baked: Vec<(bool, bool)> = vec![(false, false); info.shaders.len()];
-    if o.png && !is_viewer_preview() {
+    if o.png && !is_viewer_preview() && bake_detail() {
         let root = game_root(a);
         let cur_bake_res = bake_res();
         let up = dir.strip_prefix(&o.out).map_or(0, |p| p.components().count());
@@ -4100,49 +4250,80 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             if is_hidden(s, st) {
                 continue;
             }
-            let Some(cfg) = crate::skinspec::DetailConfig::of(&s.name_hash, &s.constants) else {
-                continue;
-            };
-            let Some(spec2_rel) = st.entries.iter().find_map(|e| {
-                if e["param_hash"] != crate::skinspec::SLOT_SPEC2 {
-                    return None;
-                }
-                if e["width"].as_u64().is_some_and(|w| w <= 8) && e["height"].as_u64().is_some_and(|h| h <= 8) {
-                    return None;
-                }
-                e["png"].as_str().map(str::to_string)
-            }) else {
-                continue;
-            };
-            // Run normal pass and control pass sequentially so >=4K working buffers never overlap.
-            if let Some(nrm_uri) = st.normal.clone() {
-                let nrm_rel = nrm_uri.strip_prefix(&prefix).unwrap_or(&nrm_uri);
-                if let Some(baked_nrm) = crate::skinspec::write_baked_detail_normal_png(
-                    &root,
-                    &o.out,
-                    nrm_rel,
-                    &spec2_rel,
-                    &cfg,
-                    cur_bake_res,
-                    o.force,
-                ) {
-                    st.normal = Some(format!("{prefix}{baked_nrm}"));
-                    skin_detail_baked[si].0 = true;
+            if let Some(cfg) = crate::skinspec::DetailConfig::of(&s.name_hash, &s.constants) {
+                if let Some(spec2_rel) = st.entries.iter().find_map(|e| {
+                    if e["param_hash"] != crate::skinspec::SLOT_SPEC2 {
+                        return None;
+                    }
+                    if e["width"].as_u64().is_some_and(|w| w <= 8) && e["height"].as_u64().is_some_and(|h| h <= 8) {
+                        return None;
+                    }
+                    e["png"].as_str().map(str::to_string)
+                }) {
+                    // Run normal pass and control pass sequentially so >=4K working buffers never overlap.
+                    if let Some(nrm_uri) = st.normal.clone() {
+                        let nrm_rel = nrm_uri.strip_prefix(&prefix).unwrap_or(&nrm_uri);
+                        if let Some(baked_nrm) = crate::skinspec::write_baked_detail_normal_png(
+                            &root,
+                            &o.out,
+                            nrm_rel,
+                            &spec2_rel,
+                            &cfg,
+                            cur_bake_res,
+                            o.force,
+                        ) {
+                            st.normal = Some(format!("{prefix}{baked_nrm}"));
+                            skin_detail_baked[si].0 = true;
+                        }
+                    }
+                    if let Some(base_uri) = st.base.clone() {
+                        let base_rel = base_uri.strip_prefix(&prefix).unwrap_or(&base_uri);
+                        if let Some(baked_base) = crate::skinspec::write_baked_detail_control_png(
+                            &root,
+                            &o.out,
+                            base_rel,
+                            &spec2_rel,
+                            &cfg,
+                            cur_bake_res,
+                            o.force,
+                        ) {
+                            st.base = Some(format!("{prefix}{baked_base}"));
+                            skin_detail_baked[si].1 = true;
+                        }
+                    }
                 }
             }
-            if let Some(base_uri) = st.base.clone() {
-                let base_rel = base_uri.strip_prefix(&prefix).unwrap_or(&base_uri);
-                if let Some(baked_base) = crate::skinspec::write_baked_detail_control_png(
-                    &root,
-                    &o.out,
-                    base_rel,
-                    &spec2_rel,
-                    &cfg,
-                    cur_bake_res,
-                    o.force,
-                ) {
-                    st.base = Some(format!("{prefix}{baked_base}"));
-                    skin_detail_baked[si].1 = true;
+            // Head `materialctexture` (`12f4ebeb` / paired `7afafb01`) B-channel
+            // Photoshop Overlay micro-cavity contrast on exported head diffuse.
+            if crate::skinspec::HEAD_SHADERS.contains(&s.name_hash.as_str()) {
+                if let Some(matc_rel) = st.entries.iter().find_map(|e| {
+                    let ph = e["param_hash"].as_str()?;
+                    if ph != crate::skinspec::SLOT_MAT_C && ph != crate::skinspec::SLOT_FACE_MAP {
+                        return None;
+                    }
+                    if e["width"].as_u64().is_some_and(|w| w <= 8) && e["height"].as_u64().is_some_and(|h| h <= 8) {
+                        return None;
+                    }
+                    e["png"].as_str().map(str::to_string)
+                }) {
+                    if let Some(base_uri) = st.base.clone() {
+                        let base_rel = base_uri.strip_prefix(&prefix).unwrap_or(&base_uri);
+                        let eff_res = if skin_detail_baked[si].1 && is_bake_res_multiplier(cur_bake_res) {
+                            0
+                        } else {
+                            cur_bake_res
+                        };
+                        if let Some(baked_base) = crate::skinspec::write_baked_head_matc_png(
+                            &o.out,
+                            base_rel,
+                            &matc_rel,
+                            eff_res,
+                            o.force,
+                        ) {
+                            st.base = Some(format!("{prefix}{baked_base}"));
+                            skin_detail_baked[si].1 = true;
+                        }
+                    }
                 }
             }
         }
@@ -4153,6 +4334,12 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // garment prints (shirt logos, patches) bake on top of the garment's
     // fabric/tinted UV0 diffuse via its record UV set (typically TEXCOORD_1).
     if let Some(names) = e.name.as_deref().and_then(|n| o.part_decorations.get(&n.to_ascii_lowercase())).filter(|n| !n.is_empty() && o.png) {
+        let already_scaled: Vec<(bool, bool, bool)> = (0..info.shaders.len())
+            .map(|si| {
+                let fb = fabric_baked.contains(&si);
+                (skin_detail_baked[si].0 || fb, skin_detail_baked[si].1 || fb, fb)
+            })
+            .collect();
         let udim_unfolded = bake_decorations(
             a,
             &mut shader_tex,
@@ -4162,6 +4349,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             dir,
             o,
             &fabric_udim2,
+            &already_scaled,
             &|si, set| decoration_triangles(&lod_groups, si, set),
             &|si| decoration_body_upper_triangles(&lod_groups, si),
             &|si, set| decoration_corners(&lod_groups, si, set),
@@ -4709,7 +4897,7 @@ fn bake_fabric(
             Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
         };
         let res_tag = bake_res_suffix(bake_res);
-        let want_tile_nrm = fab.has_tile_normal() && !is_viewer_preview();
+        let want_tile_nrm = fab.has_tile_normal() && !is_viewer_preview() && bake_detail();
         let udim2_base = crate::fabric::detect_udim2_u_base(&tris);
         let udim_tag = match udim2_base {
             Some(b) => format!("u{b}"),
@@ -5076,6 +5264,7 @@ fn bake_decorations(
     dir: &Path,
     o: &ExportOptions,
     fabric_udim2: &[usize],
+    already_scaled: &[(bool, bool, bool)],
     triangles: &dyn Fn(usize, usize) -> Vec<[([f32; 2], [f32; 2]); 3]>,
     body_upper_tris: &dyn Fn(usize) -> Vec<[([f32; 2], [f32; 2], [f32; 2]); 3]>,
     region_corners: &dyn Fn(usize, usize) -> Vec<[crate::peddeco::Corner; 3]>,
@@ -5240,9 +5429,15 @@ fn bake_decorations(
         };
         let is_skin = shaders.get(si).is_some_and(|s| crate::skinspec::is_skin_shader(&s.name_hash));
         let is_eye = shaders.get(si).is_some_and(|s| crate::skinspec::is_eye_or_cap_shader(&s.name_hash));
+        let (nrm_scaled, base_scaled, mr_scaled) = already_scaled.get(si).copied().unwrap_or((false, false, false));
         let suf = if body_uv3 { "_uv3" } else if second { "_uv1" } else if udim_unfold { "_udim2" } else { "" };
-        let out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}.png"));
-        let ov_out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}_overlay.png"));
+        let base_mult_tag = if is_bake_res_multiplier(bake_res) && !uri_has_bake_res_multiplier(&stem) {
+            bake_res_suffix(bake_res)
+        } else {
+            String::new()
+        };
+        let out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}{base_mult_tag}.png"));
+        let ov_out = src.with_file_name(format!("{stem}_deco{key:016x}{suf}{base_mult_tag}_overlay.png"));
         // Auxiliary PBR targets are only baked in UV0 (`Space::Part`) and never
         // on eye/eye-cap shaders (whose UV0 is separate from head skin).
         // When `udim_unfold` doubles UV0 width to 2W, any existing UV0 normal /
@@ -5252,10 +5447,15 @@ fn bake_decorations(
             if let Some(uri) = st.normal.clone() {
                 let nsrc = dir.join(&uri);
                 let nstem = nsrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let nout = nsrc.with_file_name(format!("{nstem}_deco{key:016x}{suf}.png"));
+                let nmult_tag = if is_bake_res_multiplier(bake_res) && !uri_has_bake_res_multiplier(&nstem) {
+                    bake_res_suffix(bake_res)
+                } else {
+                    String::new()
+                };
+                let nout = nsrc.with_file_name(format!("{nstem}_deco{key:016x}{suf}{nmult_tag}.png"));
                 Some((Some(uri), Some(nsrc), nout))
             } else {
-                let nout = src.with_file_name(format!("{stem}_deco{key:016x}{suf}_normal.png"));
+                let nout = src.with_file_name(format!("{stem}_deco{key:016x}{suf}{base_mult_tag}_normal.png"));
                 Some((None, None, nout))
             }
         } else {
@@ -5265,10 +5465,15 @@ fn bake_decorations(
             if let Some(uri) = st.metallic_roughness.clone() {
                 let msrc = dir.join(&uri);
                 let mstem = msrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let mout = msrc.with_file_name(format!("{mstem}_deco{key:016x}{suf}.png"));
+                let mmult_tag = if is_bake_res_multiplier(bake_res) && !uri_has_bake_res_multiplier(&mstem) {
+                    bake_res_suffix(bake_res)
+                } else {
+                    String::new()
+                };
+                let mout = msrc.with_file_name(format!("{mstem}_deco{key:016x}{suf}{mmult_tag}.png"));
                 Some((Some(uri), Some(msrc), mout))
             } else {
-                let mout = src.with_file_name(format!("{stem}_deco{key:016x}{suf}_mr.png"));
+                let mout = src.with_file_name(format!("{stem}_deco{key:016x}{suf}{base_mult_tag}_mr.png"));
                 Some((None, None, mout))
             }
         } else {
@@ -5338,31 +5543,45 @@ fn bake_decorations(
             (|| -> anyhow::Result<crate::peddeco::PbrStats> {
                 let img = image::open(&src)?.to_rgba8();
                 let (w, h) = img.dimensions();
+                let base_mult_done = base_scaled && is_bake_res_multiplier(bake_res);
+                let base_eff_res = if base_mult_done { 0 } else { bake_res };
                 let (target_w, target_h) = match space {
-                    crate::peddeco::Space::BodyUpper => bake_wide_target_dims(w, h, 2, bake_res),
-                    crate::peddeco::Space::SecondSet => bake_target_dims(w, h, bake_res),
-                    crate::peddeco::Space::Part if udim_unfold => bake_wide_target_dims(w, h, 2, bake_res),
-                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X => bake_target_dims(w, h, bake_res),
+                    crate::peddeco::Space::BodyUpper => {
+                        if base_mult_done {
+                            bake_wide_clamped_dims(w, h, 2)
+                        } else {
+                            bake_wide_target_dims(w, h, 2, bake_res)
+                        }
+                    }
+                    crate::peddeco::Space::SecondSet => bake_target_dims(w, h, base_eff_res),
+                    crate::peddeco::Space::Part if udim_unfold => {
+                        if base_mult_done {
+                            bake_wide_clamped_dims(w, h, 2)
+                        } else {
+                            bake_wide_target_dims(w, h, 2, bake_res)
+                        }
+                    }
+                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X => bake_target_dims(w, h, base_eff_res),
                 };
                 let _high_res_guard = high_res_bake_guard(target_w, target_h);
                 let mut skin = crate::peddeco::Image { w, h, rgba: img.into_raw(), srgb: true };
                 match space {
                     crate::peddeco::Space::BodyUpper => {
-                        skin = if bake_res == 0 {
+                        skin = if target_w == w.saturating_mul(2) && target_h == h {
                             crate::peddeco::uv_layout(&skin, &tris)
                         } else {
                             crate::peddeco::uv_layout_to(&skin, &tris, target_w, target_h, 2)
                         };
                     }
                     crate::peddeco::Space::SecondSet => {
-                        skin = if bake_res == 0 {
+                        skin = if target_w == w && target_h == h {
                             crate::peddeco::uv_layout_wide(&skin, &triangles(si, 1), 1)
                         } else {
                             crate::peddeco::uv_layout_to(&skin, &triangles(si, 1), target_w, target_h, 1)
                         };
                     }
                     crate::peddeco::Space::Part if udim_unfold => {
-                        if bake_res == 0 {
+                        if target_w == w.saturating_mul(2) && target_h == h {
                             skin = crate::peddeco::tile_image_2x_wide(&skin);
                         } else {
                             let half_w = (target_w / 2).max(1);
@@ -5457,20 +5676,26 @@ fn bake_decorations(
                 };
                 let mut overlay = any_garment.then(|| vec![0u8; (skin.w as usize) * (skin.h as usize) * 4]);
                 let mut nrm_synthesized = false;
+                let nrm_mult_done = nrm_scaled && is_bake_res_multiplier(bake_res);
+                let nrm_eff_res = if nrm_mult_done { 0 } else { bake_res };
                 let mut nrm_img = nrm_paths.as_ref().and_then(|(_, nsrc, _)| match nsrc {
                     Some(p) => load_linear(p).map(|mut im| {
                         if udim_unfold {
-                            if bake_res == 0 {
+                            let (ntw, nth) = if nrm_mult_done {
+                                bake_wide_clamped_dims(im.w, im.h, 2)
+                            } else {
+                                bake_wide_target_dims(im.w, im.h, 2, bake_res)
+                            };
+                            if ntw == im.w.saturating_mul(2) && nth == im.h {
                                 crate::peddeco::tile_image_2x_wide(&im)
                             } else {
-                                let (ntw, nth) = bake_wide_target_dims(im.w, im.h, 2, bake_res);
                                 let half_w = (ntw / 2).max(1);
                                 let half_rgba = resize_normal_rgba(&im.rgba, im.w, im.h, half_w, nth);
                                 let half = crate::peddeco::Image { w: half_w, h: nth, rgba: half_rgba, srgb: false };
                                 crate::peddeco::tile_image_2x_wide(&half)
                             }
                         } else {
-                            let (ntw, nth) = bake_target_dims(im.w, im.h, bake_res);
+                            let (ntw, nth) = bake_target_dims(im.w, im.h, nrm_eff_res);
                             if (ntw, nth) != (im.w, im.h) {
                                 im.rgba = resize_normal_rgba(&im.rgba, im.w, im.h, ntw, nth);
                                 im.w = ntw;
@@ -5489,20 +5714,26 @@ fn bake_decorations(
                     }
                 });
                 let mut mr_synthesized = false;
+                let mr_mult_done = mr_scaled && is_bake_res_multiplier(bake_res);
+                let mr_eff_res = if mr_mult_done { 0 } else { bake_res };
                 let mut mr_img = mr_paths.as_ref().and_then(|(_, msrc, _)| match msrc {
                     Some(p) => load_linear(p).map(|mut im| {
                         if udim_unfold {
-                            if bake_res == 0 {
+                            let (mtw, mth) = if mr_mult_done {
+                                bake_wide_clamped_dims(im.w, im.h, 2)
+                            } else {
+                                bake_wide_target_dims(im.w, im.h, 2, bake_res)
+                            };
+                            if mtw == im.w.saturating_mul(2) && mth == im.h {
                                 crate::peddeco::tile_image_2x_wide(&im)
                             } else {
-                                let (mtw, mth) = bake_wide_target_dims(im.w, im.h, 2, bake_res);
                                 let half_w = (mtw / 2).max(1);
                                 let half_rgba = resize_rgba_bilinear(&im.rgba, im.w, im.h, half_w, mth);
                                 let half = crate::peddeco::Image { w: half_w, h: mth, rgba: half_rgba, srgb: false };
                                 crate::peddeco::tile_image_2x_wide(&half)
                             }
                         } else {
-                            let (mtw, mth) = bake_target_dims(im.w, im.h, bake_res);
+                            let (mtw, mth) = bake_target_dims(im.w, im.h, mr_eff_res);
                             if (mtw, mth) != (im.w, im.h) {
                                 im.rgba = resize_rgba_bilinear(&im.rgba, im.w, im.h, mtw, mth);
                                 im.w = mtw;
@@ -7019,6 +7250,7 @@ fn export_entry_in_siblings(a: &ArchiveInfo, sibs: &SiblingIndex<'_>, e: &Entry,
         "requested_lods": o.lod.requested_json(),
         "available_lods": (0..chain.len()).collect::<Vec<_>>(),
         "bake_res": bake_res(),
+        "bake_detail": bake_detail(),
         "lod_sources": lod_sources,
         "vertex_count": total_verts, "triangle_count": total_tris,
         "coordinate_system": COORDS,
@@ -8630,6 +8862,10 @@ fn model_cache_ok(dir: &Path, marker: &Path, lod: &LodSelection, want_obj: bool,
     if cached_bake_res != bake_res() {
         return false;
     }
+    let cached_bake_detail = meta["bake_detail"].as_bool().unwrap_or(true);
+    if cached_bake_detail != bake_detail() {
+        return false;
+    }
     let objs_ok = |glbs: &[&str]| -> bool {
         if !want_obj {
             return true;
@@ -9644,6 +9880,114 @@ mod dictionary_tests {
         assert_eq!(bake_wide_target_dims(4096, 4096, 2, 4096), (4096, 2048));
         assert_eq!(bake_wide_target_dims(8192, 8192, 2, 8192), (8192, 4096));
         assert_eq!(bake_wide_target_dims(512, 512, 2, 1024), (1024, 512));
+    }
+
+    #[test]
+    fn bake_res_multipliers_chained_guard_and_cache_stale_rules() {
+        for (s, v, lbl, suf) in [
+            ("2x", 2, "2x", "_2x"),
+            ("2X", 2, "2x", "_2x"),
+            ("4x", 4, "4x", "_4x"),
+            ("8x", 8, "8x", "_8x"),
+            ("4", 4, "4x", "_4x"),
+        ] {
+            assert_eq!(parse_bake_res(s).unwrap(), v);
+            assert!(is_bake_res_multiplier(v));
+            assert_eq!(normalize_bake_res(v), v);
+            assert_eq!(format_bake_res(v), lbl);
+            assert_eq!(bake_res_suffix(v), suf);
+        }
+        assert!(!is_bake_res_multiplier(0));
+        assert!(!is_bake_res_multiplier(1024));
+        assert!(!is_bake_res_multiplier(4096));
+        assert!(!is_bake_res_multiplier(3));
+
+        // Power-of-2 multiplier sizing: exact aspect preservation + proportional MAX_BAKE_RES cap.
+        assert_eq!(bake_target_dims(512, 1024, 2), (1024, 2048));
+        assert_eq!(bake_target_dims(512, 1024, 4), (2048, 4096));
+        assert_eq!(bake_target_dims(512, 1024, 8), (4096, 8192));
+        assert_eq!(bake_target_dims(256, 256, 4), (1024, 1024));
+        assert_eq!(bake_target_dims(4096, 2048, 4), (8192, 4096));
+        assert_eq!(bake_target_dims(2048, 4096, 4), (4096, 8192));
+
+        // Wide (2W x H) multiplier sizing + clamped wide helper for already-scaled inputs.
+        assert_eq!(bake_wide_target_dims(512, 1024, 2, 4), (4096, 4096));
+        assert_eq!(bake_wide_target_dims(1024, 1024, 2, 4), (8192, 4096));
+        assert_eq!(bake_wide_target_dims(2048, 2048, 2, 4), (8192, 4096));
+        assert_eq!(bake_wide_clamped_dims(2048, 4096, 2), (4096, 4096));
+        assert_eq!(bake_wide_clamped_dims(8192, 8192, 2), (8192, 4096));
+
+        // 4-stage chained non-double-multiplication simulation on a 512x1024 upper-body skin @ 4x:
+        // stage 1 (skindet): 512x1024 -> 2048x4096 (`..._skindet_12345678_4x.png`)
+        let s1 = bake_target_dims(512, 1024, 4);
+        assert_eq!(s1, (2048, 4096));
+        let u1 = "textures/ttpf/body_skindet_12345678_4x.png";
+        assert!(uri_has_bake_res_multiplier(u1));
+        assert_eq!(effective_chained_bake_res(u1, 4), 0);
+        // stage 2 (BodyUpper UV3 deco): already scaled by skindet, only widens 2x -> 4096x4096
+        let s2 = bake_wide_clamped_dims(s1.0, s1.1, 2);
+        assert_eq!(s2, (4096, 4096));
+        let u2 = "textures/ttpf/body_skindet_12345678_4x_deco0123456789abcdef_uv3.png";
+        assert!(uri_has_bake_res_multiplier(u2));
+        // stage 3 (skinoverlay) & stage 4 (hairunder): see `_4x` -> effective 0 -> keep 4096x4096
+        assert_eq!(bake_target_dims(s2.0, s2.1, effective_chained_bake_res(u2, 4)), (4096, 4096));
+        let u3 = "textures/ttpf/body_skindet_12345678_4x_deco0123456789abcdef_uv3_skinov_aaaa_bbbb.png";
+        assert_eq!(bake_target_dims(s2.0, s2.1, effective_chained_bake_res(u3, 4)), (4096, 4096));
+
+        // Unscaled inputs & non-token lookalikes still scale cleanly; absolute floors are unaffected.
+        assert!(!uri_has_bake_res_multiplier("textures/ttpf/plain_skin.png"));
+        assert!(!uri_has_bake_res_multiplier("textures/ttpf/hash_2x00.png"));
+        assert!(!uri_has_bake_res_multiplier("textures/ttpf/body_r4096.png"));
+        assert_eq!(effective_chained_bake_res("textures/ttpf/plain_skin.png", 4), 4);
+        assert_eq!(effective_chained_bake_res(u1, 4096), 4096);
+
+        // `baked_png_cache_stale` skips the pixel-floor check for multipliers, keeps it for floors.
+        let dir = std::env::temp_dir().join(format!("sixng_stale_mult_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("small_4x.png");
+        texture::save_png(&png, &[255u8; 8 * 8 * 4], 8, 8).unwrap();
+        assert!(!baked_png_cache_stale(&png, 2));
+        assert!(!baked_png_cache_stale(&png, 4));
+        assert!(!baked_png_cache_stale(&png, 8));
+        assert!(baked_png_cache_stale(&png, 1024));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_detail_toggle_guard_and_model_cache_invalidation() {
+        assert!(bake_detail());
+        {
+            let _g = enter_bake_detail(false);
+            assert!(!bake_detail());
+            // Thread-local guard does not disturb sibling threads.
+            let other = std::thread::spawn(bake_detail).join().unwrap();
+            assert!(other);
+        }
+        assert!(bake_detail());
+
+        let dir = std::env::temp_dir().join(format!("sixng_detail_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.glb"), b"glTF").unwrap();
+        let marker = dir.join("model.json");
+        // Legacy cache without `bake_detail` defaults to `true`.
+        std::fs::write(&marker, br#"{"bake_res":0,"meshes":[{}]}"#).unwrap();
+        let lod = LodSelection::default();
+        assert!(model_cache_ok(&dir, &marker, &lod, false, false));
+        {
+            let _g = enter_bake_detail(false);
+            assert!(!model_cache_ok(&dir, &marker, &lod, false, false));
+        }
+        // Cache written with `bake_detail: false` validates only when `bake_detail()` is false.
+        std::fs::write(&marker, br#"{"bake_res":4,"bake_detail":false,"meshes":[{}]}"#).unwrap();
+        {
+            let _r = enter_bake_res(4);
+            assert!(!model_cache_ok(&dir, &marker, &lod, false, false));
+            let _d = enter_bake_detail(false);
+            assert!(model_cache_ok(&dir, &marker, &lod, false, false));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

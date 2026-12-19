@@ -3286,6 +3286,49 @@ mod tests {
     }
 
     #[test]
+    fn bake_with_normal_udim_supports_multipliers_and_detail_normal_bypass() {
+        let tn_px = [180u8, 128, 255, 255].repeat(4 * 4);
+        let fab = Fabric {
+            subs: vec![Sub {
+                stops: Some([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]),
+                alpha: 1.0,
+                scale: 2.0,
+                rot: (0.0, 1.0),
+                rough_mult: 1.0,
+                tile_normal: Some(Arc::new(NormalTex::from_rgba(4, 4, &tn_px))),
+                detail_normal_blend: 1.0,
+                ..Default::default()
+            }],
+            albedo_var: 0.0,
+            curv_pivot_lin: 0.5,
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        assert!(fab.has_tile_normal());
+        let tri = Tri {
+            uv0: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            uv1: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            sub: 0,
+            mixed_sub: false,
+            per_vertex: false,
+            glass: false,
+            cutout: false,
+            hard_alpha: 0.0,
+        };
+        let shade_rect = vec![125u8; 16 * 32 * 4];
+        let base_nrm = [128u8, 128, 255, 255].repeat(16 * 32);
+        // 4x multiplier on 16x32 -> 64x128 with tile normal baked.
+        let b_4x = bake_with_normal_udim(16, 32, &shade_rect, None, None, Some((16, 32, &base_nrm)), &[tri], &fab, &|_, _| None, false, false, true, 4, None).unwrap();
+        assert_eq!((b_4x.w, b_4x.h), (64, 128));
+        assert_eq!(b_4x.nrm_px.as_ref().map(Vec::len), Some(64 * 128 * 4));
+        // 4x multiplier on 2-tile UDIM2 16x32 -> 128x128, and `bake_normal=false` (`bake_detail=false`) skips tile normal output.
+        let b_udim_nodet = bake_with_normal_udim(16, 32, &shade_rect, None, None, Some((16, 32, &base_nrm)), &[tri], &fab, &|_, _| None, false, false, false, 4, Some(0)).unwrap();
+        assert_eq!((b_udim_nodet.w, b_udim_nodet.h), (128, 128));
+        assert!(b_udim_nodet.nrm_px.is_none());
+    }
+
+    #[test]
     fn cutout_tile_handles_overlapping_uv0_fringe_cards_and_skips_non_overlapping_or_spec_cutouts() {
         // 8x8 tile: top half opaque (255), bottom half transparent (0)
         let mut cover_px = vec![0u8; 64];
@@ -3408,7 +3451,7 @@ mod tests {
             Tri { uv0: [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv1: [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], sub: 0, mixed_sub: false, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 },
         ];
         let fab_rot = mk_fab(Arc::clone(&nrm_tile), 1.0, (1.0, 0.0), 1.0);
-        let b1 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_id, &fab_rot, &|_, _| None, false, false, true, 8).unwrap();
+        let b1 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_id, &fab_rot, &|_, _| None, false, false, true, 1).unwrap();
         let n1 = b1.nrm_px.as_ref().expect("should bake tile normal");
         let mid = (4 * 8 + 4) * 4;
         assert!((n1[mid] as i32 - 128).abs() <= 4, "90-deg rotated R should stay ~128, got {}", n1[mid]);
@@ -3420,7 +3463,7 @@ mod tests {
             Tri { uv0: [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uv1: [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], sub: 0, mixed_sub: false, per_vertex: false, glass: false, cutout: false, hard_alpha: 0.0 },
         ];
         let fab_id = mk_fab(Arc::clone(&nrm_tile), 1.0, (0.0, 1.0), 1.0);
-        let b2 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_mir, &fab_id, &|_, _| None, false, false, true, 8).unwrap();
+        let b2 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_mir, &fab_id, &|_, _| None, false, false, true, 1).unwrap();
         let n2 = b2.nrm_px.as_ref().unwrap();
         assert!(n2[mid] < 90, "mirrored UV1 +X tile normal should flip to -X (R < 90), got {}", n2[mid]);
         assert!((n2[mid + 1] as i32 - 128).abs() <= 4, "mirrored UV1 G should stay ~128, got {}", n2[mid + 1]);
@@ -3428,7 +3471,7 @@ mod tests {
         // Case 3: high-frequency checkerboard weave at scale=16 on 8x8 canvas (foot*scale*4 = 8 -> coarse mip)
         // smoothly attenuates to flat ~128 instead of aliasing into +/-96 sparkles.
         let fab_hf = mk_fab(checker_tile, 16.0, (0.0, 1.0), 1.0);
-        let b3 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_id, &fab_hf, &|_, _| None, false, false, true, 8).unwrap();
+        let b3 = bake_with_normal(8, 8, &shade, None, None, Some((8, 8, &flat_nrm)), &tris_id, &fab_hf, &|_, _| None, false, false, true, 1).unwrap();
         let n3 = b3.nrm_px.as_ref().unwrap();
         let max_dev = n3.chunks_exact(4).map(|p| (p[0] as i32 - 128).abs()).max().unwrap();
         assert!(max_dev <= 4, "high-frequency weave should mip-attenuate near 128, max_dev={max_dev}");
@@ -3567,12 +3610,12 @@ mod tests {
 
         // Sub 0 minified weave: both with bake_normal=true (coarse mip) and bake_normal=false,
         // Toksvig lifts twill roughness well above the glossy 0.47 (~120) floor into matte cotton (>= 0.68 / 173).
-        let b_twill = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(0), &fab, &|_, _| None, false, true, true, 8).unwrap();
+        let b_twill = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(0), &fab, &|_, _| None, false, true, true, 1).unwrap();
         let r_twill = b_twill.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4 + 1] as f32 / 255.0;
         assert!(r_twill >= 0.68 && r_twill <= 0.92, "minified twill should fold Toksvig variance into matte roughness, got {r_twill:.3}");
 
         // Sub 1 flat metal zipper: zero lost variance -> roughness stays shiny (~0.17) and metallic stays ~0.90.
-        let b_zip = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(1), &fab, &|_, _| None, false, true, true, 8).unwrap();
+        let b_zip = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(1), &fab, &|_, _| None, false, true, true, 1).unwrap();
         let zip_mr = &b_zip.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4];
         let r_zip = zip_mr[1] as f32 / 255.0;
         let m_zip = zip_mr[2] as f32 / 255.0;
@@ -3600,11 +3643,11 @@ mod tests {
             rough_pivot: 0.682,
             stitches: matlib::StitchParams::default(),
         };
-        let b_res = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(0), &fab_1to1, &|_, _| None, false, true, true, 8).unwrap();
+        let b_res = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), Some((8, 8, &flat_nrm)), &full_quad(0), &fab_1to1, &|_, _| None, false, true, true, 1).unwrap();
         let r_res = b_res.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4 + 1] as f32 / 255.0;
         assert!((r_res - 0.470).abs() <= 0.02, "fully resolved 1:1 normal should not double-count Toksvig variance, got {r_res:.3}");
         fab_1to1.subs[0].detail_normal_blend = 0.0;
-        let b_zero = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), None, &full_quad(0), &fab_1to1, &|_, _| None, false, true, false, 8).unwrap();
+        let b_zero = bake_with_normal(8, 8, &shade, None, Some((8, 8, &spec2)), None, &full_quad(0), &fab_1to1, &|_, _| None, false, true, false, 1).unwrap();
         let r_zero = b_zero.mr_px.as_ref().unwrap()[(4 * 8 + 4) * 4 + 1] as f32 / 255.0;
         assert!((r_zero - 0.470).abs() <= 0.02, "zero detail_normal_blend should not add Toksvig roughness, got {r_zero:.3}");
     }

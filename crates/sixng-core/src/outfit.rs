@@ -2779,7 +2779,6 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                     let fp = crate::skinoverlay::fingerprint(&zone_ovs, base_chromo) as u32;
                     let want_normal = zone_ovs.iter().any(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4);
                     let bake_res = crate::export::bake_res();
-                    let res_tag = crate::export::bake_res_suffix(bake_res);
                     for (mi, m) in b.materials.iter_mut().enumerate() {
                         let Some(uri) = m.base_color_uri.clone() else { continue };
                         let Some(stem) = uri.strip_suffix(".png") else { continue };
@@ -2791,7 +2790,9 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         let Ok(img) = image::open(dir.join(&uri)) else { continue };
                         let rgba = img.to_rgba8();
                         let (src_w, src_h) = rgba.dimensions();
-                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, bake_res);
+                        let eff_bake_res = crate::export::effective_chained_bake_res(&uri, bake_res);
+                        let res_tag = crate::export::bake_res_suffix(eff_bake_res);
+                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, eff_bake_res);
                         let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
                         let (w, h) = (tw as usize, th as usize);
                         let mut px = if (tw, th) != (src_w, src_h) {
@@ -2803,13 +2804,15 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                             m.normal_uri.as_deref().and_then(|nu| {
                                 let nimg = image::open(dir.join(nu)).ok()?.to_rgba8();
                                 let (snw, snh) = nimg.dimensions();
-                                let (tnw, tnh) = crate::export::bake_target_dims(snw, snh, bake_res);
+                                let eff_nrm_res = crate::export::effective_chained_bake_res(nu, bake_res);
+                                let nrm_res_tag = crate::export::bake_res_suffix(eff_nrm_res);
+                                let (tnw, tnh) = crate::export::bake_target_dims(snw, snh, eff_nrm_res);
                                 let raw = if (tnw, tnh) != (snw, snh) {
                                     crate::export::resize_normal_rgba(nimg.as_raw(), snw, snh, tnw, tnh)
                                 } else {
                                     nimg.into_raw()
                                 };
-                                Some((nu.to_string(), tnw as usize, tnh as usize, raw.clone(), raw))
+                                Some((nu.to_string(), nrm_res_tag, tnw as usize, tnh as usize, raw.clone(), raw))
                             })
                         } else {
                             None
@@ -2820,7 +2823,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                             let Some(uv2) = p.uvs.get(2) else { continue };
                             let uv_norm = (base_uv_idx != 0).then(|| p.uvs.first().map(Vec::as_slice)).flatten();
                             let bake_idx = unculled_indices.get(pi).map(Vec::as_slice).unwrap_or(&p.indices);
-                            let ntarget = norm_buf.as_mut().map(|(_, nw, nh, _, cur)| crate::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
+                            let ntarget = norm_buf.as_mut().map(|(_, _, nw, nh, _, cur)| crate::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
                             painted += crate::skinoverlay::bake_rgba_ex(&mut px, ntarget, w, h, true, uv_base, uv_norm, uv2, bake_idx, &zone_ovs, base_chromo, &game);
                         }
                         if painted > 0 {
@@ -2828,10 +2831,10 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                             if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
                                 m.base_color_uri = Some(baked_uri.clone());
                                 let mut baked_norm: Option<String> = None;
-                                if let Some((nu, nw, nh, orig_n, cur_n)) = norm_buf {
+                                if let Some((nu, nrm_res_tag, nw, nh, orig_n, cur_n)) = norm_buf {
                                     if cur_n != orig_n {
                                         if let Some(nstem) = nu.strip_suffix(".png") {
-                                            let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
+                                            let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}{nrm_res_tag}.png");
                                             if crate::texture::save_png(&dir.join(&n_uri), &cur_n, nw as u32, nh as u32).is_ok() {
                                                 m.normal_uri = Some(n_uri.clone());
                                                 baked_norm = Some(n_uri);
@@ -2867,7 +2870,6 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                     let fp = crate::hairtone::under_paint_fingerprint(&zone_under) as u32;
                     let raw_meta = if pz == 0 { crate::hairtone::export_under_layer_textures(&dir, &zone_under, &game) } else { Vec::new() };
                     let bake_res = crate::export::bake_res();
-                    let res_tag = crate::export::bake_res_suffix(bake_res);
                     for (mi, m) in b.materials.iter_mut().enumerate() {
                         let Some(uri) = m.base_color_uri.clone() else { continue };
                         let Some(stem) = uri.strip_suffix(".png") else { continue };
@@ -2879,7 +2881,9 @@ pub fn export_outfit_lod_complete_with_baked_skins(
                         let Ok(img) = image::open(dir.join(&uri)) else { continue };
                         let rgba = img.to_rgba8();
                         let (src_w, src_h) = rgba.dimensions();
-                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, bake_res);
+                        let eff_bake_res = crate::export::effective_chained_bake_res(&uri, bake_res);
+                        let res_tag = crate::export::bake_res_suffix(eff_bake_res);
+                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, eff_bake_res);
                         let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
                         let (w, h) = (tw as usize, th as usize);
                         let mut px = if (tw, th) != (src_w, src_h) {
