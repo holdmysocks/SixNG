@@ -1577,6 +1577,7 @@ impl Library {
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                         crate::model_view::tex_format_combo_ui(ui, "lib_char_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                         crate::model_view::bake_res_combo_ui(ui, "lib_char_export_bake_res", &mut mv.export_bake_res);
+                        crate::model_view::bake_detail_checkbox_ui(ui, &mut mv.export_bake_detail);
                         crate::model_view::tex_override_button_ui(ui, &mut mv.export_tex_override);
                         crate::model_view::outfit_export_options_ui(
                             ui,
@@ -1617,6 +1618,7 @@ impl Library {
                             .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                         crate::model_view::tex_format_combo_ui(ui, "lib_veh_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                         crate::model_view::bake_res_combo_ui(ui, "lib_veh_export_bake_res", &mut mv.export_bake_res);
+                        crate::model_view::bake_detail_checkbox_ui(ui, &mut mv.export_bake_detail);
                         crate::model_view::tex_override_button_ui(ui, &mut mv.export_tex_override);
                     });
                 } else {
@@ -1627,7 +1629,7 @@ impl Library {
                         );
                         if ui.button("🏠 Export Assembled Interior (GLB + props)").on_hover_text(hover).clicked() {
                             let arch = archive_of(id);
-                            let args = build_interior_export_args(
+                            let mut args = build_interior_export_args(
                                 &name,
                                 arch,
                                 out_root,
@@ -1635,6 +1637,12 @@ impl Library {
                                 self.interior_opts,
                                 self.export_obj,
                             );
+                            if let Some(br) = crate::model_view::bake_res_cli_arg(mv.export_bake_res) {
+                                args.extend(["--bake-res".into(), br.into()]);
+                            }
+                            if let Some(bd) = crate::model_view::bake_detail_cli_arg(mv.export_bake_detail) {
+                                args.push(bd.into());
+                            }
                             *act = Some(Action::Job(format!("export interior {name}"), args));
                         }
                         ui.checkbox(&mut self.interior_opts.all_entity_sets, "+ entity sets")
@@ -1687,6 +1695,9 @@ impl Library {
                         if let Some(br) = crate::model_view::bake_res_cli_arg(mv.export_bake_res) {
                             args.extend(["--bake-res".into(), br.into()]);
                         }
+                        if let Some(bd) = crate::model_view::bake_detail_cli_arg(mv.export_bake_detail) {
+                            args.push(bd.into());
+                        }
                         if let Some(ov) = crate::model_view::tex_override_cli_arg(&mv.export_tex_override) {
                             args.extend(["--tex-override".into(), ov.into()]);
                         }
@@ -1708,6 +1719,7 @@ impl Library {
                         .on_hover_text("Also save original unbaked mip-0 source textures into raw_textures/ beside the exported model (--raw-textures).");
                     crate::model_view::tex_format_combo_ui(ui, "lib_model_export_tex_fmt", &mut mv.export_tex_png, &mut mv.export_tex_dds);
                     crate::model_view::bake_res_combo_ui(ui, "lib_model_export_bake_res", &mut mv.export_bake_res);
+                    crate::model_view::bake_detail_checkbox_ui(ui, &mut mv.export_bake_detail);
                     crate::model_view::tex_override_button_ui(ui, &mut mv.export_tex_override);
                     if is_standalone_ped {
                         crate::model_view::rig_mode_combo_ui(

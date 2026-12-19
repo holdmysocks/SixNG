@@ -106,8 +106,12 @@ impl Cli {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// App settings (game and work folders); see `settings_path`.
-#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 struct AppSettings {
     game: Option<String>,
@@ -121,12 +125,32 @@ struct AppSettings {
     update_mode: updater::UpdateMode,
     /// whether the user has already chosen an update preference
     updates_prompted: bool,
-    /// persisted baked texture resolution (`0` = Auto, or `1024`/`2048`/`4096`/`8192`)
+    /// persisted baked texture resolution (`0` = Auto, `2`/`4`/`8` = `2×`/`4×`/`8×`, or `1024`/`2048`/`4096`/`8192`)
     #[serde(default)]
     export_bake_res: u32,
+    /// whether skin micro-detail, head micro-cavity, and fabric weave detail maps are baked on export (default `true`)
+    #[serde(default = "default_true")]
+    export_bake_detail: bool,
     /// optional folder of upscaled/edited `<hash>.png` source overrides (`--tex-override`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tex_override: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            game: None,
+            work: None,
+            out: None,
+            thumb_budget_mb: None,
+            setup_done: false,
+            update_mode: updater::UpdateMode::default(),
+            updates_prompted: false,
+            export_bake_res: 0,
+            export_bake_detail: true,
+            tex_override: None,
+        }
+    }
 }
 
 /// The exe's folder for portable installs; None inside a macOS .app bundle,
@@ -642,6 +666,7 @@ struct App {
     tex_png: bool,
     tex_dds: bool,
     bake_res: u32,
+    bake_detail: bool,
     /// Optional folder of upscaled/edited `<hash>.png` source maps (`--tex-override`).
     tex_override: String,
     /// Body shape for ped clothing exports (`gcweightbelly=0.5,...`).
@@ -744,6 +769,7 @@ impl App {
         let st = load_settings();
         let thumb_budget_mb = st.thumb_budget_mb.unwrap_or(512);
         let bake_res = sixng_core::export::normalize_bake_res(st.export_bake_res);
+        let bake_detail = st.export_bake_detail;
         let tex_override = st
             .tex_override
             .as_deref()
@@ -826,6 +852,7 @@ impl App {
             tex_png: true,
             tex_dds: false,
             bake_res,
+            bake_detail,
             tex_override,
             body_shape: String::new(),
             head_skin: 0,
@@ -833,6 +860,7 @@ impl App {
             extract_obj: false,
         };
         a.model.export_bake_res = a.bake_res;
+        a.model.export_bake_detail = a.bake_detail;
         a.model.export_tex_override = a.tex_override.clone();
         a.map3d.load_settings();
         a.refresh();
@@ -1139,6 +1167,7 @@ Optional layers not exported yet (the map works without them): {}.", opt.join(",
             tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default(),
         };
         let bake_res = self.bake_res;
+        let bake_detail = self.bake_detail;
         let tex_override = model_view::tex_override_cli_arg(&self.tex_override).map(PathBuf::from);
         self.start_task(
             &format!("Extracting {} entries", idxs.len()),
@@ -1148,10 +1177,12 @@ Optional layers not exported yet (the map works without them): {}.", opt.join(",
                 impl Drop for ResetExportGlobals {
                     fn drop(&mut self) {
                         export::set_bake_res(0);
+                        export::set_bake_detail(true);
                         export::set_tex_override_dir(None);
                     }
                 }
                 export::set_bake_res(bake_res);
+                export::set_bake_detail(bake_detail);
                 export::set_tex_override_dir(tex_override);
                 let _reset_export = ResetExportGlobals;
                 let sel: Vec<&Entry> = idxs.iter().map(|&i| &ix.entries[i]).collect();
@@ -1570,10 +1601,12 @@ impl App {
             Tab::Library => {
                 let out = self.out.clone();
                 let prev_bake = self.bake_res;
+                let prev_detail = self.bake_detail;
                 let prev_ov = self.tex_override.clone();
                 self.model.export_tex_png = self.tex_png;
                 self.model.export_tex_dds = self.tex_dds;
                 self.model.export_bake_res = self.bake_res;
+                self.model.export_bake_detail = self.bake_detail;
                 self.model.export_tex_override = self.tex_override.clone();
                 let mut act = None;
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -1582,8 +1615,9 @@ impl App {
                 self.tex_png = self.model.export_tex_png;
                 self.tex_dds = self.model.export_tex_dds;
                 self.bake_res = sixng_core::export::normalize_bake_res(self.model.export_bake_res);
+                self.bake_detail = self.model.export_bake_detail;
                 self.tex_override = self.model.export_tex_override.clone();
-                if self.bake_res != prev_bake || self.tex_override != prev_ov {
+                if self.bake_res != prev_bake || self.bake_detail != prev_detail || self.tex_override != prev_ov {
                     let _ = save_settings(&self.settings());
                 }
                 match act {
@@ -1635,18 +1669,21 @@ impl App {
         }
         if self.tab == Tab::Model {
             let prev_bake = self.bake_res;
+            let prev_detail = self.bake_detail;
             let prev_ov = self.tex_override.clone();
             self.model.out = self.out.clone();
             self.model.export_tex_png = self.tex_png;
             self.model.export_tex_dds = self.tex_dds;
             self.model.export_bake_res = self.bake_res;
+            self.model.export_bake_detail = self.bake_detail;
             self.model.export_tex_override = self.tex_override.clone();
             egui::CentralPanel::default().show(ui, |ui| self.model.ui(ui, render_state));
             self.tex_png = self.model.export_tex_png;
             self.tex_dds = self.model.export_tex_dds;
             self.bake_res = sixng_core::export::normalize_bake_res(self.model.export_bake_res);
+            self.bake_detail = self.model.export_bake_detail;
             self.tex_override = self.model.export_tex_override.clone();
-            if self.bake_res != prev_bake || self.tex_override != prev_ov {
+            if self.bake_res != prev_bake || self.bake_detail != prev_detail || self.tex_override != prev_ov {
                 let _ = save_settings(&self.settings());
             }
             if let Some(h) = self.model.view_texture.take() {
@@ -1803,11 +1840,13 @@ impl App {
                 ui.checkbox(&mut self.tex_dds, "DDS")
                     .on_hover_text("Write lossless native DX10 .dds textures on export (synced with the Tex: format selector in Library and Model viewer)");
                 let prev_bake = self.bake_res;
+                let prev_detail = self.bake_detail;
                 let prev_ov = self.tex_override.clone();
                 model_view::bake_res_combo_ui(ui, "archives_bake_res", &mut self.bake_res);
+                model_view::bake_detail_checkbox_ui(ui, &mut self.bake_detail);
                 model_view::tex_override_button_ui(ui, &mut self.tex_override);
                 self.bake_res = sixng_core::export::normalize_bake_res(self.bake_res);
-                if self.bake_res != prev_bake || self.tex_override != prev_ov {
+                if self.bake_res != prev_bake || self.bake_detail != prev_detail || self.tex_override != prev_ov {
                     let _ = save_settings(&self.settings());
                 }
                 ui.label("Body shape:").on_hover_text("Ped clothing: pose the shared ped skeleton with the game's body-shape rig, e.g. gcweightbelly=0.5,gcmusclechest=1 (gcweight* -1..1, gcmuscle* 0..1, gcbutt, gcbreasts, gcbreastheight, gcbreastspacing, gcchestheight, gccleavage, gchipheight, gchipwidth, gcbellyround, gcheadscale, gcmusclebiceps, gcmuscletriceps; allweight=v, allmuscle=v). Empty = neutral. Needs packs.rpf and anim.rpf indexed.");
@@ -3066,18 +3105,22 @@ mod gpu_loss_tests {
             setup_done: true,
             update_mode: updater::UpdateMode::Off,
             updates_prompted: true,
-            export_bake_res: 4096,
+            export_bake_res: 4,
+            export_bake_detail: false,
             tex_override: Some("/upscaled/textures".into()),
         };
         let raw = serde_json::to_vec(&s).expect("serialize AppSettings");
         let parsed: AppSettings = serde_json::from_slice(&raw).expect("deserialize AppSettings");
-        assert_eq!(parsed.export_bake_res, 4096);
+        assert_eq!(parsed.export_bake_res, 4);
+        assert!(!parsed.export_bake_detail);
         assert_eq!(parsed.tex_override.as_deref(), Some("/upscaled/textures"));
 
-        // Legacy settings JSON without the new fields defaults cleanly.
+        // Legacy settings JSON without the new fields defaults cleanly (`export_bake_detail == true`).
         let legacy: AppSettings = serde_json::from_str(r#"{"game":"/game","setup_done":true}"#)
             .expect("deserialize legacy AppSettings");
         assert_eq!(legacy.export_bake_res, 0);
+        assert!(legacy.export_bake_detail);
         assert_eq!(legacy.tex_override, None);
+        assert!(AppSettings::default().export_bake_detail);
     }
 }

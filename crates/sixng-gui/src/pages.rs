@@ -190,6 +190,7 @@ impl App {
             update_mode: self.update_mode,
             updates_prompted: self.updates_prompted,
             export_bake_res: sixng_core::export::normalize_bake_res(self.bake_res),
+            export_bake_detail: self.bake_detail,
             tex_override,
         }
     }
@@ -200,6 +201,7 @@ impl App {
         sixng_core::names::set_work_dir(Path::new(&self.work));
         self.model = crate::model_view::ModelView::new(&self.game, &self.work);
         self.model.export_bake_res = self.bake_res;
+        self.model.export_bake_detail = self.bake_detail;
         self.model.export_tex_override = self.tex_override.clone();
         self.map2d = crate::map2d::Map2D::new(&self.game, &self.work);
         self.map3d = crate::map3d::Map3D::new(&self.game, &self.work);
@@ -659,13 +661,15 @@ impl App {
                     ui.label("Bake resolution");
                     ui.horizontal(|ui| {
                         let prev_bake = self.bake_res;
+                        let prev_detail = self.bake_detail;
                         crate::model_view::bake_res_combo_ui(
                             ui,
                             "settings_bake_res",
                             &mut self.bake_res,
                         );
+                        crate::model_view::bake_detail_checkbox_ui(ui, &mut self.bake_detail);
                         self.bake_res = sixng_core::export::normalize_bake_res(self.bake_res);
-                        if self.bake_res != prev_bake {
+                        if self.bake_res != prev_bake || self.bake_detail != prev_detail {
                             let _ = save_settings(&self.settings());
                         }
                         if !ov.trim().is_empty() && ui.small_button("Clear override").clicked() {

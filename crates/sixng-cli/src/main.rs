@@ -159,12 +159,22 @@ struct OutArgs {
     /// subfolder with `manifest.json`.
     #[arg(long)]
     raw_textures: bool,
-    /// Minimum target resolution for baked diffuse, normal, MR, stitch, decal,
-    /// skin-overlay, and hair-underlayer textures: `auto` (default), `1k`,
-    /// `2k`, `4k`, or `8k` (also accepts `1024`/`2048`/`4096`/`8192`). Leaves
-    /// raw unbaked textures and lossless `.dds` exports untouched.
+    /// Target resolution or power-of-2 multiplier for baked diffuse, normal, MR,
+    /// stitch, decal, skin-overlay, and hair-underlayer textures: `auto` (default),
+    /// `2x`, `4x`, `8x` (power-of-2 scale capped at 8K), or `1k`, `2k`, `4k`, `8k`
+    /// (also accepts `1024`/`2048`/`4096`/`8192`). Leaves raw unbaked textures
+    /// and lossless `.dds` exports untouched.
     #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
     bake_res: u32,
+    /// Bake skin micro-detail pores, head micro-cavity contrast, and fabric weave
+    /// detail maps into exported textures (enabled by default; pass `--no-bake-detail`
+    /// to disable).
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_bake_detail")]
+    bake_detail: bool,
+    /// Disable baking skin micro-detail, head micro-cavity, and fabric weave
+    /// detail maps into exported textures.
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "bake_detail")]
+    no_bake_detail: bool,
     /// Optional directory of externally cleaned/upscaled `<hash16>.png` source
     /// textures (flat or under `base/`, `fabric/`, `tattoos/`, `overlays/`) to
     /// substitute before skin-detail, fabric, decal, and overlay baking.
@@ -242,6 +252,7 @@ struct OutArgs {
 impl OutArgs {
     fn opts(&self) -> ExportOptions {
         export::set_bake_res(self.bake_res);
+        export::set_bake_detail(!self.no_bake_detail);
         export::set_tex_override_dir(self.tex_override.clone());
         let tex = self.tex.trim().to_ascii_lowercase();
         ExportOptions {
@@ -632,6 +643,17 @@ enum Cmd {
         /// Drawable LOD level to export (e.g. `0`, `1`; omit for highest-detail LOD).
         #[arg(long)]
         lod: Option<String>,
+        /// Target resolution or power-of-2 multiplier for baked textures: `auto`
+        /// (default), `2x`, `4x`, `8x`, or `1k`, `2k`, `4k`, `8k`.
+        #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
+        bake_res: u32,
+        /// Bake detail maps into exported textures (enabled by default; pass
+        /// `--no-bake-detail` to disable).
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_bake_detail")]
+        bake_detail: bool,
+        /// Disable baking detail maps into exported textures.
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "bake_detail")]
+        no_bake_detail: bool,
         /// Output directory (required when exporting; optional with `--list` to also write catalog.json).
         #[arg(long, short)]
         out: Option<PathBuf>,
@@ -992,11 +1014,18 @@ enum Cmd {
         /// decals) into a `raw_textures/` subfolder beside the exported GLB.
         #[arg(long)]
         raw_textures: bool,
-        /// Minimum target resolution for baked diffuse, normal, and MR
-        /// textures: `auto` (default), `1k`, `2k`, `4k`, or `8k` (also accepts
-        /// `1024`/`2048`/`4096`/`8192`).
+        /// Target resolution or power-of-2 multiplier for baked diffuse, normal,
+        /// and MR textures: `auto` (default), `2x`, `4x`, `8x`, or `1k`, `2k`,
+        /// `4k`, `8k` (also accepts `1024`/`2048`/`4096`/`8192`).
         #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
         bake_res: u32,
+        /// Bake detail maps into exported textures (enabled by default; pass
+        /// `--no-bake-detail` to disable).
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_bake_detail")]
+        bake_detail: bool,
+        /// Disable baking detail maps into exported textures.
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "bake_detail")]
+        no_bake_detail: bool,
         /// Optional directory of externally cleaned/upscaled `<hash16>.png`
         /// source textures to substitute before baking.
         #[arg(long, value_name = "DIR")]
@@ -1055,11 +1084,18 @@ enum Cmd {
         /// `raw_textures/` subfolder beside the exported GLB.
         #[arg(long)]
         raw_textures: bool,
-        /// Minimum target resolution for baked diffuse, normal, and MR
-        /// textures: `auto` (default), `1k`, `2k`, `4k`, or `8k` (also accepts
-        /// `1024`/`2048`/`4096`/`8192`).
+        /// Target resolution or power-of-2 multiplier for baked diffuse, normal,
+        /// and MR textures: `auto` (default), `2x`, `4x`, `8x`, or `1k`, `2k`,
+        /// `4k`, `8k` (also accepts `1024`/`2048`/`4096`/`8192`).
         #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
         bake_res: u32,
+        /// Bake detail maps into exported textures (enabled by default; pass
+        /// `--no-bake-detail` to disable).
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_bake_detail")]
+        bake_detail: bool,
+        /// Disable baking detail maps into exported textures.
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "bake_detail")]
+        no_bake_detail: bool,
         /// Optional directory of externally cleaned/upscaled `<hash16>.png`
         /// source textures to substitute before baking.
         #[arg(long, value_name = "DIR")]
@@ -1960,11 +1996,21 @@ enum Cmd {
         /// fabric sources) into a `raw_textures/` subfolder beside the exported GLB.
         #[arg(long)]
         raw_textures: bool,
-        /// Minimum target resolution for baked diffuse, normal, MR, stitch,
-        /// decal, skin-overlay, and hair-underlayer textures: `auto` (default),
-        /// `1k`, `2k`, `4k`, or `8k` (also accepts `1024`/`2048`/`4096`/`8192`).
+        /// Target resolution or power-of-2 multiplier for baked diffuse, normal,
+        /// MR, stitch, decal, skin-overlay, and hair-underlayer textures: `auto`
+        /// (default), `2x`, `4x`, `8x`, or `1k`, `2k`, `4k`, `8k` (also accepts
+        /// `1024`/`2048`/`4096`/`8192`).
         #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
         bake_res: u32,
+        /// Bake skin micro-detail pores, head micro-cavity contrast, and fabric
+        /// weave detail maps into exported textures (enabled by default; pass
+        /// `--no-bake-detail` to disable).
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_bake_detail")]
+        bake_detail: bool,
+        /// Disable baking skin micro-detail, head micro-cavity, and fabric weave
+        /// detail maps into exported textures.
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "bake_detail")]
+        no_bake_detail: bool,
         /// Optional directory of externally cleaned/upscaled `<hash16>.png`
         /// source textures to substitute before skin-detail, fabric, decal, and
         /// overlay baking.
@@ -2762,8 +2808,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, shop_item, add_shop_item, part_state, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, tex_override } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, shop_item, add_shop_item, part_state, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, bake_detail, no_bake_detail, tex_override } => {
             export::set_bake_res(*bake_res);
+            export::set_bake_detail(!*no_bake_detail);
             export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             if hair_colour.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
@@ -3312,7 +3359,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
@@ -5192,8 +5239,13 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             collision_id,
             probes,
             lod,
+            bake_res,
+            bake_detail: _,
+            no_bake_detail,
             out: po,
         } => {
+            export::set_bake_res(*bake_res);
+            export::set_bake_detail(!*no_bake_detail);
             let a = ws.resolve(archive)?;
             let ix = ws.load_index(&a)?;
             let t = Instant::now();
@@ -5926,8 +5978,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let v = sixng_core::pso::export_handling(&a, &sel, &names, po)?;
             out.print(&json!({"ok": true, "archive": a.id, "stats": v, "seconds": t.elapsed().as_secs_f64()}));
         }
-        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps, raw_textures, bake_res, tex_override } => {
+        Cmd::Vehicle { name, out: glb, config, no_wheels, list, list_parts, with, without, data, livery, archive, tex, lod, obj, paint, rim, tyre, plate, plate_text, window_tint, finish, paint2, pearl, pearl_amount, wear, lamps, raw_textures, bake_res, bake_detail, no_bake_detail, tex_override } => {
             export::set_bake_res(*bake_res);
+            export::set_bake_detail(!*no_bake_detail);
             export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             let t = Instant::now();
@@ -5991,7 +6044,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left, livery_active) = match livery {
                 Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
@@ -6108,8 +6161,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&resp);
             }
         }
-        Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj, raw_textures, bake_res, tex_override } => {
+        Cmd::Weapon { name, out: glb, list, preset, with, without, finish, archive, tex, lod, obj, raw_textures, bake_res, bake_detail, no_bake_detail, tex_override } => {
             export::set_bake_res(*bake_res);
+            export::set_bake_detail(!*no_bake_detail);
             export::set_tex_override_dir(tex_override.clone());
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             let t = Instant::now();
@@ -6161,6 +6215,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 obj: *obj,
                 raw_textures: *raw_textures,
                 bake_res: *bake_res,
+                bake_detail: *bake_detail,
+                no_bake_detail: *no_bake_detail,
                 tex_override: tex_override.clone(),
                 rig: sixng_core::outfit::RigMode::Native,
                 variant: None,
@@ -8142,11 +8198,15 @@ mod tests {
     fn cli_parses_bake_res_across_export_subcommands() {
         let cases: &[(&[&str], u32)] = &[
             (&["sixng", "extract", "packs", "-o", "out"], 0),
+            (&["sixng", "extract", "packs", "-o", "out", "--bake-res", "2x"], 2),
             (&["sixng", "extract", "packs", "-o", "out", "--bake-res", "4k"], 4096),
             (&["sixng", "extract-category", "people", "-o", "out", "--bake-res", "2048"], 2048),
+            (&["sixng", "outfit", "demo", "-o", "out/demo.glb", "--bake-res", "4X"], 4),
             (&["sixng", "outfit", "demo", "-o", "out/demo.glb", "--bake-res", "8K"], 8192),
+            (&["sixng", "vehicle", "demo", "-o", "out/demo.glb", "--bake-res", "8x"], 8),
             (&["sixng", "vehicle", "demo", "-o", "out/demo.glb", "--bake-res", "1k"], 1024),
             (&["sixng", "weapon", "demo", "-o", "out/demo.glb", "--bake-res", "AUTO"], 0),
+            (&["sixng", "interior-export", "demo", "-o", "out", "--bake-res", "4x"], 4),
         ];
         for (argv, expected) in cases {
             let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed for {argv:?}: {e}"));
@@ -8154,12 +8214,43 @@ mod tests {
                 Cmd::Extract { out, .. } | Cmd::ExtractCategory { out, .. } => out.bake_res,
                 Cmd::Outfit { bake_res, .. }
                 | Cmd::Vehicle { bake_res, .. }
-                | Cmd::Weapon { bake_res, .. } => bake_res,
+                | Cmd::Weapon { bake_res, .. }
+                | Cmd::InteriorExport { bake_res, .. } => bake_res,
                 _ => panic!("unexpected command variant"),
             };
             assert_eq!(got, *expected, "argv={argv:?}");
         }
         assert!(Cli::try_parse_from(["sixng", "outfit", "demo", "-o", "out/demo.glb", "--bake-res", "16k"]).is_err());
+        assert!(Cli::try_parse_from(["sixng", "outfit", "demo", "-o", "out/demo.glb", "--bake-res", "3x"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_bake_detail_and_no_bake_detail_across_export_subcommands() {
+        let cases: &[(&[&str], bool)] = &[
+            (&["sixng", "extract", "packs", "-o", "out"], true),
+            (&["sixng", "extract", "packs", "-o", "out", "--no-bake-detail"], false),
+            (&["sixng", "extract", "packs", "-o", "out", "--no-bake-detail", "--bake-detail"], true),
+            (&["sixng", "extract", "packs", "-o", "out", "--bake-detail", "--no-bake-detail"], false),
+            (&["sixng", "extract-category", "people", "-o", "out", "--no-bake-detail"], false),
+            (&["sixng", "outfit", "demo", "-o", "out/demo.glb"], true),
+            (&["sixng", "outfit", "demo", "-o", "out/demo.glb", "--no-bake-detail"], false),
+            (&["sixng", "outfit", "demo", "-o", "out/demo.glb", "--bake-detail"], true),
+            (&["sixng", "vehicle", "demo", "-o", "out/demo.glb", "--no-bake-detail"], false),
+            (&["sixng", "weapon", "demo", "-o", "out/demo.glb", "--no-bake-detail"], false),
+            (&["sixng", "interior-export", "demo", "-o", "out", "--no-bake-detail"], false),
+        ];
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed for {argv:?}: {e}"));
+            let got = match cli.cmd.expect("parsed command") {
+                Cmd::Extract { out, .. } | Cmd::ExtractCategory { out, .. } => !out.no_bake_detail,
+                Cmd::Outfit { no_bake_detail, .. }
+                | Cmd::Vehicle { no_bake_detail, .. }
+                | Cmd::Weapon { no_bake_detail, .. }
+                | Cmd::InteriorExport { no_bake_detail, .. } => !no_bake_detail,
+                _ => panic!("unexpected command variant"),
+            };
+            assert_eq!(got, *expected, "argv={argv:?}");
+        }
     }
 
     #[test]

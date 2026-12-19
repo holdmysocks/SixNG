@@ -2123,9 +2123,13 @@ pub struct ModelView {
     pub export_tex_png: bool,
     /// Also write lossless native DX10 `.dds` textures when queueing GUI model exports (`--tex dds` / `both`).
     pub export_tex_dds: bool,
-    /// Minimum target resolution for baked diffuse/normal/MR/decal/overlay textures on export
-    /// (`0` = `Auto`, or `1024`/`2048`/`4096`/`8192` -> `--bake-res 1k|2k|4k|8k`).
+    /// Target resolution or power-of-2 multiplier for baked diffuse/normal/MR/decal/overlay
+    /// textures on export (`0` = `Auto`, `2`/`4`/`8` -> `--bake-res 2x|4x|8x`, or
+    /// `1024`/`2048`/`4096`/`8192` -> `--bake-res 1k|2k|4k|8k`).
     pub export_bake_res: u32,
+    /// Bake skin micro-detail pores, head micro-cavity contrast, and fabric weave
+    /// detail maps into exported textures (default `true`; `false` forwards `--no-bake-detail`).
+    pub export_bake_detail: bool,
     /// Optional folder of upscaled/edited `<hash>.png` source maps substituted
     /// before skin-detail, fabric, decal, or overlay baking (`--tex-override`).
     pub export_tex_override: String,
@@ -3002,6 +3006,9 @@ pub(crate) fn tex_format_combo_ui(
 pub(crate) fn bake_res_cli_arg(res: u32) -> Option<&'static str> {
     match sixng_core::export::normalize_bake_res(res) {
         0 => None,
+        2 => Some("2x"),
+        4 => Some("4x"),
+        8 => Some("8x"),
         1024 => Some("1k"),
         2048 => Some("2k"),
         4096 => Some("4k"),
@@ -3010,15 +3017,43 @@ pub(crate) fn bake_res_cli_arg(res: u32) -> Option<&'static str> {
     }
 }
 
+/// CLI flag for detail-map baking (`None` when enabled/default, `Some("--no-bake-detail")` when unchecked).
+pub(crate) fn bake_detail_cli_arg(enabled: bool) -> Option<&'static str> {
+    if enabled {
+        None
+    } else {
+        Some("--no-bake-detail")
+    }
+}
+
+fn bake_res_ui_label(res: u32) -> &'static str {
+    match sixng_core::export::normalize_bake_res(res) {
+        2 => "2×",
+        4 => "4×",
+        8 => "8×",
+        other => sixng_core::export::format_bake_res(other),
+    }
+}
+
 fn bake_res_hover(res: u32) -> &'static str {
     match sixng_core::export::normalize_bake_res(res) {
-        0 => "Auto (default): uses 2K for tiled fabric bakes and native dimensions for decals/overlays. Applies to baked diffuse/normal/MR textures on export; raw textures and lossless .dds stay untouched. Synced across Library, Model viewer, and Archives.",
-        1024 => "1K (1024 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (never downscales larger sources; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
-        2048 => "2K (2048 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (never downscales larger sources; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
-        4096 => "4K (4096 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (UDIM 2W×H clamped to 4096 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
-        8192 => "8K (8192 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (high RAM/export time; UDIM 2W×H clamped to 8192 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, and Archives.",
-        _ => "Minimum target resolution for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export.",
+        0 => "Auto (default): uses 2K for tiled fabric bakes and native dimensions for skin detail/decals/overlays. Applies to baked diffuse/normal/MR textures on export; raw textures and lossless .dds stay untouched. Synced across Library, Model viewer, Archives, and Settings.",
+        2 => "2× multiplier: multiply native texture resolution by 2× on export (e.g. 512×1024 → 1024×2048, capped at 8K) so fine skin pores and detail maps stay crisp while keeping aspect ratio. Synced across Library, Model viewer, Archives, and Settings.",
+        4 => "4× multiplier: multiply native texture resolution by 4× on export (e.g. 512×1024 → 2048×4096, capped at 8K) so high-frequency skin pores and detail maps bake cleanly without upscaling tiny maps unnecessarily. Synced across Library, Model viewer, Archives, and Settings.",
+        8 => "8× multiplier: multiply native texture resolution by 8× on export (e.g. 512×1024 → 4096×8192, capped at 8K; high RAM/export time). Leaves raw textures & .dds untouched. Synced across Library, Model viewer, Archives, and Settings.",
+        1024 => "1K (1024 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (never downscales larger sources; leaves raw textures & .dds untouched). Synced across Library, Model viewer, Archives, and Settings.",
+        2048 => "2K (2048 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (never downscales larger sources; leaves raw textures & .dds untouched). Synced across Library, Model viewer, Archives, and Settings.",
+        4096 => "4K (4096 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (UDIM 2W×H clamped to 4096 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, Archives, and Settings.",
+        8192 => "8K (8192 px minimum) for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export (high RAM/export time; UDIM 2W×H clamped to 8192 max edge; leaves raw textures & .dds untouched). Synced across Library, Model viewer, Archives, and Settings.",
+        _ => "Target resolution or multiplier for baked diffuse, normal, MR, stitch, decal, skin-overlay, and hair-underlayer textures on export.",
     }
+}
+
+/// Compact `Bake detail` toggle shared by Model Viewer, Library, Archives, and Settings.
+pub(crate) fn bake_detail_checkbox_ui(ui: &mut egui::Ui, bake_detail: &mut bool) {
+    ui.checkbox(bake_detail, "Bake detail").on_hover_text(
+        "Bake skin micro-detail pores, head micro-cavity contrast, and fabric weave normal detail into exported textures (on by default; uncheck to pass --no-bake-detail). Combine with Bake: 2× / 4× / 8× to preserve fine pores on low-res maps (e.g. 512×1024 × 4 → 2048×4096). Synced across Library, Model viewer, Archives, and Settings.",
+    );
 }
 
 /// CLI `--tex-override` argument value (`None` when unset/blank).
@@ -3069,8 +3104,8 @@ pub(crate) fn tex_override_button_ui(ui: &mut egui::Ui, dir: &mut String) {
     }
 }
 
-/// Compact `Bake:` combo box (`Auto` / `1K` / `2K` / `4K` / `8K`) shared by
-/// Model Viewer export bar, Library export rows, and Archives bar.
+/// Compact `Bake:` combo box (`Auto` / `2×` / `4×` / `8×` / `1K` / `2K` / `4K` / `8K`)
+/// shared by Model Viewer export bar, Library export rows, Archives bar, and Settings.
 pub(crate) fn bake_res_combo_ui(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -3079,14 +3114,14 @@ pub(crate) fn bake_res_combo_ui(
     let cur = sixng_core::export::normalize_bake_res(*bake_res);
     ui.label("Bake:");
     egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(sixng_core::export::format_bake_res(cur))
+        .selected_text(bake_res_ui_label(cur))
         .width(62.0)
         .show_ui(ui, |ui| {
             for &choice in sixng_core::export::BAKE_RES_PRESETS {
                 ui.selectable_value(
                     bake_res,
                     choice,
-                    sixng_core::export::format_bake_res(choice),
+                    bake_res_ui_label(choice),
                 )
                 .on_hover_text(bake_res_hover(choice));
             }
@@ -4545,6 +4580,7 @@ impl ModelView {
             export_tex_png: true,
             export_tex_dds: false,
             export_bake_res: 0,
+            export_bake_detail: true,
             export_tex_override: String::new(),
             export_rig_mode: sixng_core::outfit::RigMode::Native,
             export_cloth: false,
@@ -6568,6 +6604,9 @@ impl ModelView {
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
         }
+        if let Some(bd) = bake_detail_cli_arg(self.export_bake_detail) {
+            args.push(bd.into());
+        }
         if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
             args.extend(["--tex-override".into(), ov.into()]);
         }
@@ -7056,6 +7095,9 @@ impl ModelView {
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
         }
+        if let Some(bd) = bake_detail_cli_arg(self.export_bake_detail) {
+            args.push(bd.into());
+        }
         if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
             args.extend(["--tex-override".into(), ov.into()]);
         }
@@ -7146,6 +7188,9 @@ impl ModelView {
         }
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
+        }
+        if let Some(bd) = bake_detail_cli_arg(self.export_bake_detail) {
+            args.push(bd.into());
         }
         if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
             args.extend(["--tex-override".into(), ov.into()]);
@@ -7315,6 +7360,9 @@ impl ModelView {
         if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
             args.extend(["--bake-res".into(), br.into()]);
         }
+        if let Some(bd) = bake_detail_cli_arg(self.export_bake_detail) {
+            args.push(bd.into());
+        }
         if let Some(ov) = tex_override_cli_arg(&self.export_tex_override) {
             args.extend(["--tex-override".into(), ov.into()]);
         }
@@ -7353,7 +7401,7 @@ impl ModelView {
             .get(l.lod)
             .and_then(|p| lod_level(p))
             .unwrap_or_else(|| primary_lod(&l.info));
-        let args = crate::library::build_interior_export_args(
+        let mut args = crate::library::build_interior_export_args(
             name_tok,
             archive,
             out_root,
@@ -7361,6 +7409,12 @@ impl ModelView {
             crate::library::InteriorExportOptions::default(),
             obj,
         );
+        if let Some(br) = bake_res_cli_arg(self.export_bake_res) {
+            args.extend(["--bake-res".into(), br.into()]);
+        }
+        if let Some(bd) = bake_detail_cli_arg(self.export_bake_detail) {
+            args.push(bd.into());
+        }
         Some((name_tok.to_string(), args))
     }
 }
@@ -11132,6 +11186,7 @@ impl ModelView {
                 .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
             tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
             bake_res_combo_ui(ui, "mv_export_bake_res", &mut self.export_bake_res);
+            bake_detail_checkbox_ui(ui, &mut self.export_bake_detail);
             tex_override_button_ui(ui, &mut self.export_tex_override);
             if self.loaded.as_ref().is_some_and(Loaded::is_outfit) {
                 outfit_export_options_ui(
@@ -20894,32 +20949,48 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!((png, dds), (false, false));
 
-        // Bake resolution CLI mapping, outfit_export forwarding, and headless combo render.
+        // Bake resolution & bake-detail CLI mapping, outfit_export forwarding, and headless UI render.
         assert_eq!(super::bake_res_cli_arg(0), None);
+        assert_eq!(super::bake_res_cli_arg(2), Some("2x"));
+        assert_eq!(super::bake_res_cli_arg(4), Some("4x"));
+        assert_eq!(super::bake_res_cli_arg(8), Some("8x"));
         assert_eq!(super::bake_res_cli_arg(1024), Some("1k"));
         assert_eq!(super::bake_res_cli_arg(2048), Some("2k"));
         assert_eq!(super::bake_res_cli_arg(4096), Some("4k"));
         assert_eq!(super::bake_res_cli_arg(8192), Some("8k"));
         assert_eq!(super::bake_res_cli_arg(16384), Some("8k"));
+        assert_eq!(super::bake_detail_cli_arg(true), None);
+        assert_eq!(super::bake_detail_cli_arg(false), Some("--no-bake-detail"));
         fn bake_of(a: &[String]) -> Option<&str> {
             a.iter().position(|x| x == "--bake-res").map(|i| a[i + 1].as_str())
         }
         assert_eq!(bake_of(&args_png), None);
+        assert!(!args_png.iter().any(|x| x == "--no-bake-detail"));
+        mv.export_bake_res = 4;
+        mv.export_bake_detail = false;
+        let (_, args_4x) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
+        assert_eq!(bake_of(&args_4x), Some("4x"));
+        assert!(args_4x.iter().any(|x| x == "--no-bake-detail"));
         mv.export_bake_res = 4096;
+        mv.export_bake_detail = true;
         let (_, args_4k) = mv.outfit_export("packs.rpf#outfit:cs_ali", "/tmp/out", Some(0), false).unwrap();
         assert_eq!(bake_of(&args_4k), Some("4k"));
+        assert!(!args_4k.iter().any(|x| x == "--no-bake-detail"));
         for &preset in sixng_core::export::BAKE_RES_PRESETS {
             let ctx = eframe::egui::Context::default();
             let mut cur = preset;
+            let mut bd = true;
             let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
                 eframe::egui::CentralPanel::default().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         super::bake_res_combo_ui(ui, ("test_bake_res", preset), &mut cur);
+                        super::bake_detail_checkbox_ui(ui, &mut bd);
                     });
                 });
             });
             out.textures_delta.clear();
             assert_eq!(cur, preset);
+            assert!(bd);
         }
     }
 
