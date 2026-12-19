@@ -2624,6 +2624,114 @@ fn is_customizable_clothing_slot(slot: &str) -> bool {
     ) && !sixng_core::pedlook::is_skin_insert(slot)
 }
 
+/// Extract a representative sRGB colour swatch `[r, g, b]` for a catalog item,
+/// preferring its first resolved `preset_colours` slot and falling back to flat
+/// `styling.colour`.
+pub(crate) fn catalog_item_swatch_rgb(it: &sixng_core::shops::CatalogItem) -> Option<[u8; 3]> {
+    let st = it.styling.as_ref()?;
+    if let Some(rgb) = st.preset_colours.iter().copied().flatten().next() {
+        return Some(rgb);
+    }
+    st.colour.map(|[r, g, b, _]| [r, g, b])
+}
+
+/// Return a subtle colour tag suffix for a catalog row when `styling.colour_tag`
+/// is non-empty and not already mentioned in `it.label` (case-insensitive).
+pub(crate) fn catalog_item_colour_tag_suffix(it: &sixng_core::shops::CatalogItem) -> Option<&str> {
+    let tag = it
+        .styling
+        .as_ref()
+        .and_then(|st| st.colour_tag.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())?;
+    let lbl_low = it.label.to_ascii_lowercase();
+    let tag_low = tag.to_ascii_lowercase();
+    (!lbl_low.contains(&tag_low)).then_some(tag)
+}
+
+/// Plain-text display label for a catalog row (and `◀ / ▶` stepper), appending
+/// `· <colour_tag>` when the colour tag adds information beyond `it.label`.
+pub(crate) fn catalog_item_row_display_label(it: &sixng_core::shops::CatalogItem) -> String {
+    match catalog_item_colour_tag_suffix(it) {
+        Some(tag) => format!("{} · {tag}", it.label),
+        None => it.label.clone(),
+    }
+}
+
+/// Compact multi-state badge `(label, hover_tooltip)` for items with more than
+/// one retail wearable state (e.g. open/closed, rolled sleeves, tucked).
+pub(crate) fn catalog_item_states_badge(
+    it: &sixng_core::shops::CatalogItem,
+) -> Option<(String, String)> {
+    if it.states.len() <= 1 {
+        return None;
+    }
+    let badge = format!("{} states", it.states.len());
+    let list = it
+        .states
+        .iter()
+        .map(|s| format!("• {}", s.label))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tip = format!("{} wearable states:\n{list}", it.states.len());
+    Some((badge, tip))
+}
+
+/// Rich hover tooltip for a `Customize Outfit` catalog row.
+pub(crate) fn catalog_item_row_tooltip(it: &sixng_core::shops::CatalogItem) -> String {
+    let mut lines = vec![it.label.clone()];
+    let tag = it
+        .styling
+        .as_ref()
+        .and_then(|s| s.colour_tag.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let swatch = catalog_item_swatch_rgb(it);
+    match (tag, swatch) {
+        (Some(t), Some([r, g, b])) => lines.push(format!("Colour: {t} (#{r:02X}{g:02X}{b:02X})")),
+        (Some(t), None) => lines.push(format!("Colour: {t}")),
+        (None, Some([r, g, b])) => lines.push(format!("Colour: #{r:02X}{g:02X}{b:02X}")),
+        (None, None) => {}
+    }
+    lines.push(format!("Slot: {}", it.slot));
+    lines.push(format!(
+        "Drawable: {}",
+        it.drawable.as_deref().unwrap_or("(none)")
+    ));
+    if it.states.len() > 1 {
+        let names = it
+            .states
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("States ({}): {names}", it.states.len()));
+    }
+    lines.join("\n")
+}
+
+/// O(1) non-blocking check used when `ShopCatalog::get_if_loaded` returned
+/// `None`: returns `true` when an on-disk `shops_v1.json` exists from an older
+/// (or incompatible) schema version and should be updated.
+pub(crate) fn shops_index_needs_update(work: &Path) -> bool {
+    !work.as_os_str().is_empty() && sixng_core::shops::ShopCatalog::path(work).is_file()
+}
+
+/// Hint copy and button label for the `Customize Outfit` catalog build/update prompt.
+pub(crate) fn shops_index_prompt(work: &Path) -> (&'static str, &'static str) {
+    if shops_index_needs_update(work) {
+        (
+            "Your Shops & Catalog index is from an older schema version — update it once to browse and equip store clothes, states, accessories, and tattoos here.",
+            "Update Shops & Catalog Index",
+        )
+    } else {
+        (
+            "Build <work>/index/shops_v1.json once to browse and equip store clothes, accessories, and tattoos here.",
+            "Build Shops & Catalog Index",
+        )
+    }
+}
+
 pub(crate) type PedUsersSlot<K> = Arc<Mutex<Option<(K, Result<Vec<sixng_core::pedlook::PedUser>, String>)>>>;
 
 /// Monotonic generation-guarded async one-shot result slot.
@@ -8458,7 +8566,9 @@ impl ModelView {
                         if let Some(ref f) = char_fit {
                             if self.wardrobe.kind != CatalogKind::Tattoo {
                                 ui.checkbox(&mut self.wardrobe.match_fit, format!("Fit {f}"))
-                                    .on_hover_text("Only show garments compatible with this character's body fit");
+                                    .on_hover_text(
+                                        "Show only items fitting this character's body (and unisex accessories)",
+                                    );
                             }
                         }
                         let mut slots: Vec<String> = cat
@@ -8501,7 +8611,6 @@ impl ModelView {
                         search: (!search_arg.is_empty()).then_some(search_arg),
                     });
                     let total_matches = matches.len();
-                    let shown_limit = 80usize;
                     if total_matches == 0 {
                         ui.label(egui::RichText::new("No matching catalog items.").small().weak());
                     } else {
@@ -8529,7 +8638,11 @@ impl ModelView {
                                 step_equip = Some(matches[idx].id_hash);
                             }
                             let step_lbl = match active_match_idx {
-                                Some(i) => format!("#{}/{total_matches} · {}", i + 1, matches[i].label),
+                                Some(i) => format!(
+                                    "#{}/{total_matches} · {}",
+                                    i + 1,
+                                    catalog_item_row_display_label(matches[i])
+                                ),
                                 None => format!("Cycle {total_matches} item(s) with ◀ / ▶"),
                             };
                             ui.add(egui::Label::new(egui::RichText::new(step_lbl).small()).truncate());
@@ -8545,28 +8658,31 @@ impl ModelView {
                                 step_equip = Some(matches[idx].id_hash);
                             }
                         });
-                        if total_matches > shown_limit {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Showing {shown_limit} of {total_matches} items in list — narrow search or use ◀ / ▶"
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        }
                         let mut toggle_item: Option<(u32, bool)> = None;
+                        let row_h = ui.spacing().interact_size.y.max(20.0);
+                        let small_font = egui::TextStyle::Small.resolve(ui.style());
                         egui::ScrollArea::vertical()
                             .id_salt("mv_custom_shops_list")
                             .max_height(210.0)
-                            .show(ui, |ui| {
-                                for it in matches.iter().take(shown_limit) {
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_h, total_matches, |ui, range| {
+                                for idx in range {
+                                    let it = matches[idx];
                                     let equipped = self.outfit_custom.contains_shop_item(it.id_hash);
+                                    let row_tip = catalog_item_row_tooltip(it);
+                                    let swatch = catalog_item_swatch_rgb(it);
+                                    let badge = catalog_item_states_badge(it);
                                     ui.horizontal(|ui| {
+                                        ui.set_height(row_h);
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         let btn = if equipped { "✓" } else { "Equip" };
                                         let tip = if equipped {
                                             format!("Remove {} from outfit", it.label)
                                         } else {
-                                            format!("Equip {} ({}) onto this character (distinct layers stack automatically)", it.label, it.slot)
+                                            format!(
+                                                "Equip {} ({}) onto this character (distinct layers stack automatically)",
+                                                it.label, it.slot
+                                            )
                                         };
                                         if ui.small_button(btn).on_hover_text(tip).clicked() {
                                             toggle_item = Some((it.id_hash, false));
@@ -8583,18 +8699,74 @@ impl ModelView {
                                                 toggle_item = Some((it.id_hash, true));
                                             }
                                         }
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&it.label).small(),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{}\nSlot: {}\nDrawable: {}",
-                                            it.label,
-                                            it.slot,
-                                            it.drawable.as_deref().unwrap_or("(none)")
-                                        ));
+                                        if let Some([r, g, b]) = swatch {
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                egui::vec2(10.0, 10.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                2.5,
+                                                egui::Color32::from_rgb(r, g, b),
+                                            );
+                                            let stroke = egui::Stroke::new(
+                                                1.0,
+                                                ui.visuals()
+                                                    .widgets
+                                                    .noninteractive
+                                                    .fg_stroke
+                                                    .color
+                                                    .linear_multiply(0.45),
+                                            );
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                2.5,
+                                                stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            resp.on_hover_text(format!("Colour #{r:02X}{g:02X}{b:02X}"));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if let Some((badge_txt, badge_tip)) = &badge {
+                                                    ui.label(
+                                                        egui::RichText::new(badge_txt)
+                                                            .small()
+                                                            .weak(),
+                                                    )
+                                                    .on_hover_text(badge_tip);
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        let mut job = egui::text::LayoutJob::default();
+                                                        job.append(
+                                                            &it.label,
+                                                            0.0,
+                                                            egui::TextFormat::simple(
+                                                                small_font.clone(),
+                                                                ui.visuals().text_color(),
+                                                            ),
+                                                        );
+                                                        if let Some(tag) =
+                                                            catalog_item_colour_tag_suffix(it)
+                                                        {
+                                                            job.append(
+                                                                &format!(" · {tag}"),
+                                                                0.0,
+                                                                egui::TextFormat::simple(
+                                                                    small_font.clone(),
+                                                                    ui.visuals().weak_text_color(),
+                                                                ),
+                                                            );
+                                                        }
+                                                        ui.add(egui::Label::new(job).truncate())
+                                                            .on_hover_text(&row_tip);
+                                                    },
+                                                );
+                                            },
+                                        );
                                     });
                                 }
                             });
@@ -8627,17 +8799,12 @@ impl ModelView {
                             egui::RichText::new(format!("Shops index build failed: {err}")).small(),
                         );
                     }
-                    ui.label(
-                        egui::RichText::new(
-                            "Build <work>/index/shops_v1.json once to browse and equip store clothes, accessories, and tattoos here.",
-                        )
-                        .small()
-                        .weak(),
-                    );
+                    let (prompt_hint, prompt_btn) = shops_index_prompt(Path::new(&self.work));
+                    ui.label(egui::RichText::new(prompt_hint).small().weak());
                     if ui
                         .add_enabled(
                             !self.game.trim().is_empty(),
-                            egui::Button::new("Build Shops & Catalog Index"),
+                            egui::Button::new(prompt_btn),
                         )
                         .clicked()
                     {
@@ -25271,5 +25438,121 @@ mod vehicle_lamp_tests {
             off_of,
         );
         assert_eq!(sel_reverted, vec![0x100, 0x400]);
+    }
+
+    #[test]
+    fn customize_outfit_row_swatches_badges_and_stale_index_prompt() {
+        use sixng_core::shops::{CatalogItem, CatalogItemState, CatalogKind, ItemStyling};
+
+        let mk_item = |label: &str, styling: Option<ItemStyling>, states: Vec<CatalogItemState>| {
+            CatalogItem {
+                id: "11223344".into(),
+                id_hash: 0x1122_3344,
+                kind: CatalogKind::Clothing,
+                label: label.into(),
+                label_hash: None,
+                slot: "Tops".into(),
+                category: Some("jackets".into()),
+                fit: "male".into(),
+                drawable: Some("sample_jacket_mr1_000_o_long_full".into()),
+                asset_guid: None,
+                layer: None,
+                hides: Vec::new(),
+                hides_sub: Vec::new(),
+                rig_presets: Vec::new(),
+                rig_asset_guids: Vec::new(),
+                states,
+                texture: None,
+                textures: Vec::new(),
+                grooms: Vec::new(),
+                styling,
+                price: None,
+                stores: Vec::new(),
+                shop_types: Vec::new(),
+                menu_categories: Vec::new(),
+            }
+        };
+        let mk_state = |label: &str, drawable: &str| CatalogItemState {
+            state_id: "00000001".into(),
+            label: label.into(),
+            drawable: drawable.into(),
+            asset_guid: None,
+            layer: None,
+            hides: Vec::new(),
+            hides_sub: Vec::new(),
+            rig_presets: Vec::new(),
+            rig_asset_guids: Vec::new(),
+        };
+
+        // 1. Swatch extraction: skips leading None in preset_colours, falls back to flat colour, None when absent.
+        let it_preset = mk_item(
+            "Sample Blazer",
+            Some(ItemStyling {
+                preset_colours: vec![None, Some([176, 209, 203]), Some([10, 20, 30])],
+                colour: Some([255, 0, 0, 255]),
+                colour_tag: Some("green".into()),
+                ..Default::default()
+            }),
+            vec![
+                mk_state("Open · Long", "sample_jacket_mr1_000_o_long_full"),
+                mk_state("Open · Rolled / 3/4 Sleeves", "sample_jacket_mr1_000_o_mid_full"),
+                mk_state("Closed · Long", "sample_jacket_mr1_000_c_long_full"),
+            ],
+        );
+        assert_eq!(super::catalog_item_swatch_rgb(&it_preset), Some([176, 209, 203]));
+        assert_eq!(super::catalog_item_colour_tag_suffix(&it_preset), Some("green"));
+        assert_eq!(
+            super::catalog_item_row_display_label(&it_preset),
+            "Sample Blazer · green"
+        );
+        let (badge, badge_tip) = super::catalog_item_states_badge(&it_preset)
+            .expect("multi-state item produces states badge");
+        assert_eq!(badge, "3 states");
+        assert!(badge_tip.contains("3 wearable states:"));
+        assert!(badge_tip.contains("• Open · Rolled / 3/4 Sleeves"));
+        let row_tip = super::catalog_item_row_tooltip(&it_preset);
+        assert!(row_tip.contains("Colour: green (#B0D1CB)"));
+        assert!(row_tip.contains("States (3):"));
+
+        // Flat colour fallback + case-insensitive deduplication of colour_tag already in label + single-state has no badge.
+        let it_flat = mk_item(
+            "Green Sample Tee",
+            Some(ItemStyling {
+                colour: Some([12, 34, 56, 255]),
+                colour_tag: Some("green".into()),
+                ..Default::default()
+            }),
+            vec![mk_state("Default", "sample_tee_mr1_000_full")],
+        );
+        assert_eq!(super::catalog_item_swatch_rgb(&it_flat), Some([12, 34, 56]));
+        assert_eq!(super::catalog_item_colour_tag_suffix(&it_flat), None);
+        assert_eq!(super::catalog_item_row_display_label(&it_flat), "Green Sample Tee");
+        assert_eq!(super::catalog_item_states_badge(&it_flat), None);
+
+        // No styling -> None swatch, None tag, None badge.
+        let it_plain = mk_item("Plain Sample Item", None, Vec::new());
+        assert_eq!(super::catalog_item_swatch_rgb(&it_plain), None);
+        assert_eq!(super::catalog_item_colour_tag_suffix(&it_plain), None);
+        assert_eq!(super::catalog_item_states_badge(&it_plain), None);
+
+        // 2. Stale-index button detection (missing vs existing older-version shops_v1.json).
+        assert!(!super::shops_index_needs_update(std::path::Path::new("")));
+        let tmp = std::env::temp_dir().join(format!(
+            "sixng_stale_shops_prompt_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("index")).expect("create tmp index dir");
+        assert!(!super::shops_index_needs_update(&tmp));
+        assert_eq!(super::shops_index_prompt(&tmp).1, "Build Shops & Catalog Index");
+
+        std::fs::write(
+            sixng_core::shops::ShopCatalog::path(&tmp),
+            br#"{"version":1,"items":[]}"#,
+        )
+        .expect("write stale shops_v1.json");
+        assert!(super::shops_index_needs_update(&tmp));
+        assert_eq!(super::shops_index_prompt(&tmp).1, "Update Shops & Catalog Index");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
