@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// On-disk cache schema version (`<work>/index/shops_v1.json`).
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Maximum protected PSO size read while scanning the story archive for shop catalogs.
 const MAX_SHOP_PSO: u64 = 24 << 20;
@@ -345,7 +345,30 @@ pub struct CatalogItemState {
 pub fn garment_state_label(drawable: &str) -> String {
     let low = drawable_stem_key(drawable);
     let toks: Vec<&str> = low.split('_').collect();
-    let is_hat = toks.first().is_some_and(|w| w.starts_with("hat") || w.starts_with("cap"));
+    let garment_tok = toks
+        .iter()
+        .position(|t| is_body_fit_code(t))
+        .and_then(|fi| fi.checked_sub(1).and_then(|i| toks.get(i).copied()))
+        .or_else(|| toks.first().copied())
+        .unwrap_or("");
+    let is_hat = garment_tok.starts_with("hat") || garment_tok.starts_with("cap");
+    let is_sleeve_garment = [
+        "jacket",
+        "shirt",
+        "tshirt",
+        "hoodie",
+        "sweatshirt",
+        "blazer",
+        "coat",
+        "vest",
+        "polo",
+        "sweater",
+        "cardigan",
+        "top",
+        "blouse",
+    ]
+    .iter()
+    .any(|p| garment_tok.starts_with(p));
     let mut parts: Vec<&'static str> = Vec::new();
     for &t in &toks {
         let lbl = match t {
@@ -359,6 +382,7 @@ pub fn garment_state_label(drawable: &str) -> String {
             "ht" => Some("Half-Tucked"),
             "st" => Some("Side-Tucked"),
             "roll" | "rolled" => Some("Rolled Sleeves"),
+            "mid" if is_sleeve_garment => Some("Rolled / 3/4 Sleeves"),
             "mid" => Some("Mid"),
             "short" => Some("Short"),
             "long" => Some("Long"),
@@ -1171,9 +1195,17 @@ impl ShopCatalog {
         let slot_low = q.slot.map(|s| s.trim().to_ascii_lowercase());
         let fit_low = q.fit.map(|s| s.trim().to_ascii_lowercase());
         let search_low = q.search.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-        let search_hex = search_low.as_deref().map(|s| s.strip_prefix("0x").unwrap_or(s));
-        let search_hex_u32 = search_low.as_deref().and_then(parse_hex_id);
-        let search_dec_u32 = search_low.as_deref().and_then(|s| s.parse::<u32>().ok());
+        let search_tokens: Vec<(&str, &str, Option<u32>, Option<u32>)> = search_low
+            .as_deref()
+            .map(|s| {
+                s.split_ascii_whitespace()
+                    .map(|tok| {
+                        let tok_hex = tok.strip_prefix("0x").unwrap_or(tok);
+                        (tok, tok_hex, parse_hex_id(tok), tok.parse::<u32>().ok())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         self.items
             .iter()
@@ -1201,34 +1233,60 @@ impl ShopCatalog {
                     }
                 }
                 if let Some(ref fl) = fit_low {
-                    let want = match fl.as_str() {
-                        "f" | "female" => "female",
-                        "m" | "male" => "male",
-                        "u" | "unisex" => "unisex",
-                        other => other,
-                    };
-                    if it.fit != want {
-                        return false;
+                    if is_body_fit_code(fl) {
+                        let gender = if fl.starts_with('f') { "female" } else { "male" };
+                        let ok = match it.drawable.as_deref().and_then(drawable_fit_token) {
+                            Some(ref df) => df == fl,
+                            None => it.fit == "unisex" || it.fit == gender,
+                        };
+                        if !ok {
+                            return false;
+                        }
+                    } else {
+                        let want = match fl.as_str() {
+                            "f" | "female" => "female",
+                            "m" | "male" => "male",
+                            "u" | "unisex" => "unisex",
+                            other => other,
+                        };
+                        if it.fit != want {
+                            return false;
+                        }
                     }
                 }
-                if let Some(ref needle) = search_low {
-                    let needle_hex = search_hex.unwrap_or(needle.as_str());
-                    let hit = it.label.to_ascii_lowercase().contains(needle)
-                        || it.id.contains(needle_hex)
-                        || search_hex_u32.is_some_and(|h| it.id_hash == h)
-                        || search_dec_u32.is_some_and(|h| it.id_hash == h)
-                        || it.label_hash.as_deref().is_some_and(|lh| lh.contains(needle_hex))
-                        || it.drawable.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains(needle))
-                        || it.category.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains(needle))
-                        || it.slot.to_ascii_lowercase().contains(needle)
-                        || it.menu_categories.iter().any(|m| m.to_ascii_lowercase().contains(needle))
-                        || it.styling.as_ref().is_some_and(|st| {
-                            st.colour_tag.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains(needle))
-                                || st.preset.as_deref().is_some_and(|p| p.contains(needle_hex))
-                                || st.hair_preset.as_deref().is_some_and(|p| p.contains(needle_hex))
-                                || st.hair_colour_set.as_deref().is_some_and(|p| p.contains(needle_hex))
-                                || st.decorations.iter().any(|d| d.contains(needle_hex))
-                        });
+                if !search_tokens.is_empty() {
+                    let label_low = it.label.to_ascii_lowercase();
+                    let dr_low = it.drawable.as_deref().map(str::to_ascii_lowercase);
+                    let cat_low = it.category.as_deref().map(str::to_ascii_lowercase);
+                    let slot_l = it.slot.to_ascii_lowercase();
+                    let col_low = it
+                        .styling
+                        .as_ref()
+                        .and_then(|st| st.colour_tag.as_deref())
+                        .map(str::to_ascii_lowercase);
+                    let hit = search_tokens.iter().all(|&(tok, tok_hex, tok_hex_u32, tok_dec_u32)| {
+                        label_low.contains(tok)
+                            || it.id.contains(tok_hex)
+                            || tok_hex_u32.is_some_and(|h| it.id_hash == h)
+                            || tok_dec_u32.is_some_and(|h| it.id_hash == h)
+                            || it.label_hash.as_deref().is_some_and(|lh| lh.contains(tok_hex))
+                            || dr_low.as_deref().is_some_and(|d| d.contains(tok))
+                            || cat_low.as_deref().is_some_and(|c| c.contains(tok))
+                            || slot_l.contains(tok)
+                            || it.menu_categories.iter().any(|m| m.to_ascii_lowercase().contains(tok))
+                            || col_low.as_deref().is_some_and(|c| c.contains(tok))
+                            || it.styling.as_ref().is_some_and(|st| {
+                                st.preset.as_deref().is_some_and(|p| p.contains(tok_hex))
+                                    || st.hair_preset.as_deref().is_some_and(|p| p.contains(tok_hex))
+                                    || st.hair_colour_set.as_deref().is_some_and(|p| p.contains(tok_hex))
+                                    || st.decorations.iter().any(|d| d.contains(tok_hex))
+                            })
+                            || it.states.iter().any(|s| {
+                                s.label.to_ascii_lowercase().contains(tok)
+                                    || s.drawable.to_ascii_lowercase().contains(tok)
+                                    || s.state_id.contains(tok_hex)
+                            })
+                    });
                     if !hit {
                         return false;
                     }
@@ -2720,43 +2778,74 @@ fn ui_slot(kind: CatalogKind, cat: Option<&str>, drawable: Option<&str>) -> Stri
     "Accessories".into()
 }
 
+/// True when `s` is a 3-character body-fit code (`mr1`, `fr1`, `mb1`, `fb1`, etc.).
+fn is_body_fit_code(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 3
+        && matches!(b[0], b'f' | b'm')
+        && matches!(b[1], b'r' | b'b' | b'o' | b'c' | b'k' | b'i' | b'0')
+        && b[2].is_ascii_digit()
+}
+
+/// Extract the 3-character body-fit token (`mr1`, `fr1`, etc.) from a drawable name.
+pub(crate) fn drawable_fit_token(drawable: &str) -> Option<String> {
+    drawable
+        .split('_')
+        .map(str::to_ascii_lowercase)
+        .find(|t| is_body_fit_code(t))
+}
+
 /// Infer `"female"`, `"male"`, or `"unisex"` from drawable fit tokens (`fr1`/`mr1`/etc.).
 pub(crate) fn fit_bucket(drawable: Option<&str>) -> String {
-    let Some(d) = drawable else {
+    let Some(tok) = drawable.and_then(drawable_fit_token) else {
         return "unisex".into();
     };
-    for tok in d.to_ascii_lowercase().split('_') {
-        let b = tok.as_bytes();
-        if b.len() == 3
-            && matches!(b[1], b'r' | b'b' | b'o' | b'c' | b'k' | b'i' | b'0')
-            && b[2].is_ascii_digit()
-        {
-            if b[0] == b'f' {
-                return "female".into();
-            }
-            if b[0] == b'm' {
-                return "male".into();
-            }
-        }
+    if tok.starts_with('f') {
+        "female".into()
+    } else {
+        "male".into()
     }
-    "unisex".into()
 }
 
 /// Pretty fallback label from a drawable name when no game text-table string exists.
+///
+/// Anchors structurally on the body-fit token (`mr1`/`fr1`/etc.) so character- or
+/// story-prefixed garments keep their garment word instead of truncating to the
+/// leading prefix tokens.
 fn clean_drawable_label(drawable: &str) -> String {
     let stem = drawable_stem_key(drawable);
-    let parts: Vec<&str> = stem
-        .split('_')
-        .filter(|t| {
-            let b = t.as_bytes();
-            let is_fit = b.len() == 3
-                && matches!(b[0], b'f' | b'm')
-                && matches!(b[1], b'r' | b'b' | b'o' | b'c' | b'k' | b'i' | b'0')
-                && b[2].is_ascii_digit();
-            !t.is_empty() && !is_fit && *t != "full" && *t != "regular" && *t != "slim" && *t != "non"
-        })
-        .take(3)
-        .collect();
+    let toks: Vec<&str> = stem.split('_').filter(|t| !t.is_empty()).collect();
+    let keep_tok = |t: &&str| {
+        !is_body_fit_code(t)
+            && *t != "full"
+            && *t != "regular"
+            && *t != "slim"
+            && *t != "loose"
+            && *t != "non"
+    };
+    let parts: Vec<&str> = if let Some(fi) = toks.iter().position(|t| is_body_fit_code(t)) {
+        let mut out: Vec<&str> = Vec::new();
+        if fi > 0 {
+            let before = toks[fi - 1];
+            if !before.bytes().all(|b| b.is_ascii_digit())
+                && before != "player"
+                && before != "cs"
+                && before != "ig"
+                && !before.starts_with("story")
+            {
+                out.push(before);
+            }
+        }
+        for t in toks[fi + 1..].iter().copied().filter(keep_tok) {
+            if out.len() >= 3 {
+                break;
+            }
+            out.push(t);
+        }
+        out
+    } else {
+        toks.iter().copied().filter(keep_tok).take(3).collect()
+    };
     if parts.is_empty() {
         stem
     } else {
@@ -3338,6 +3427,7 @@ fn resolve_chain_states(
             }
         }
     }
+    let base_family = base_drawable.and_then(garment_base_key);
     let mut out: Vec<CatalogItemState> = Vec::new();
     let mut seen_drawables: HashSet<String> = HashSet::new();
     for &sk in &state_keys {
@@ -3355,6 +3445,14 @@ fn resolve_chain_states(
         let dr = dr_raw.to_ascii_lowercase();
         if dr.contains("_fp") || dr.contains("_cull") || dr.ends_with("_undertshirt") {
             continue;
+        }
+        // Reject stray cross-character or cross-garment states inherited from a
+        // shared parent `TemplateName` when both drawables have known base keys
+        // belonging to different garment families.
+        if let (Some(ref bf), Some(sf)) = (&base_family, garment_base_key(&dr)) {
+            if sf != *bf {
+                continue;
+            }
         }
         if !seen_drawables.insert(dr.clone()) {
             continue;
@@ -4320,5 +4418,307 @@ mod tests {
         assert_eq!(sibs.len(), 2);
         assert_eq!(sibs[0].label, "Hood Down");
         assert_eq!(sibs[1].label, "Hood Up");
+    }
+
+    #[test]
+    fn body_fit_filter_clean_labels_sleeve_states_and_multiword_search() {
+        // 1. Structural `clean_drawable_label` preserves garment word on prefixed story/character assets.
+        assert_eq!(
+            clean_drawable_label("hero_story999_01_tshirthenleydemo_mr1_000_regular_oc_un_mid_full"),
+            "tshirthenleydemo 000 oc"
+        );
+        assert_eq!(
+            clean_drawable_label("cs_demo_jacketsuitdemo_mr1_000_regular_o_hl_long_full"),
+            "jacketsuitdemo 000 o"
+        );
+        assert_eq!(
+            clean_drawable_label("hero_story999_01_mr1_piercingdemo_000"),
+            "piercingdemo 000"
+        );
+        assert_eq!(
+            clean_drawable_label("jacketsuitdemo_mr1_000_slim_o_hl_long_full"),
+            "jacketsuitdemo 000 o"
+        );
+
+        // 2. Sleeve garments label `_mid_` as `"Rolled / 3/4 Sleeves"`, while non-sleeve garments keep `"Mid"`.
+        assert_eq!(
+            garment_state_label("jacketsuitdemo_mr1_000_slim_o_hl_mid_full"),
+            "Open · Rolled / 3/4 Sleeves"
+        );
+        assert_eq!(
+            garment_state_label("hero_story999_01_tshirthenleydemo_mr1_000_regular_oc_un_mid_full"),
+            "Open Collar · Untucked · Rolled / 3/4 Sleeves"
+        );
+        assert_eq!(
+            garment_state_label("shortssportsdemo_mr1_000_regular_mw_mid_full"),
+            "Mid-Waist · Mid"
+        );
+        assert_eq!(
+            garment_state_label("hero_story999_01_hatcapdemo_mr1_000_regular_ws01_full"),
+            "Backwards"
+        );
+
+        // 3. `resolve_chain_states` filters stray cross-character / cross-garment parent states.
+        let mk_state = |state_name: u32, asset_guid: u64| RawWardrobeState {
+            state_name,
+            asset_guid,
+            albedo: 0,
+            normal: 0,
+            colour: None,
+            layer: 0x1111_2222,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+        };
+        let parent_raw = RawWardrobeItem {
+            id: 10,
+            parent: 0,
+            category: 0,
+            preset: 0,
+            palette: 0,
+            tints: [255; 3],
+            tags: vec![],
+            asset_guid: 0x2001,
+            albedo: 0,
+            normal: 0,
+            colour: None,
+            layer: 0x1111_2222,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+            raw_states: vec![
+                mk_state(0x0000_0001, 0x2001),
+                mk_state(0x0000_0002, 0x2002),
+                mk_state(0x0000_0003, 0x2003),
+                mk_state(0x0000_0004, 0x2004),
+                mk_state(0x0000_0005, 0x2005), // stray cross-character template state
+            ],
+        };
+        let mut gmap = HashMap::new();
+        gmap.insert(0x2001, "jacketsuitdemo_mr1_000_slim_o_hl_long_full".into());
+        gmap.insert(0x2002, "jacketsuitdemo_mr1_000_slim_c_hl_long_full".into());
+        gmap.insert(0x2003, "jacketsuitdemo_mr1_000_slim_o_hl_mid_full".into());
+        gmap.insert(0x2004, "jacketsuitdemo_mr1_000_slim_c_hl_mid_full".into());
+        gmap.insert(0x2005, "cs_other_jacketsuitdemo_mr1_000_regular_o_hl_long_full".into());
+        let resolved = resolve_chain_states(
+            &[&parent_raw],
+            &gmap,
+            Some("jacketsuitdemo_mr1_000_slim_o_hl_long_full"),
+            &Some("11112222".into()),
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(resolved.len(), 4, "stray cross-character state must be dropped");
+        assert!(resolved.iter().all(|s| !s.drawable.starts_with("cs_other_")));
+        assert_eq!(resolved[0].label, "Open · Long");
+        assert_eq!(resolved[1].label, "Closed · Long");
+        assert_eq!(resolved[2].label, "Open · Rolled / 3/4 Sleeves");
+        assert_eq!(resolved[3].label, "Closed · Rolled / 3/4 Sleeves");
+
+        // 4. Body-fit code filtering (`mr1`/`fr1`) + multi-word AND search across states & colour_tag.
+        let mut cat = ShopCatalog {
+            version: VERSION,
+            items: vec![
+                CatalogItem {
+                    id: "00002001".into(),
+                    id_hash: 0x0000_2001,
+                    kind: CatalogKind::Clothing,
+                    label: "Single Breasted Blazer".into(),
+                    label_hash: Some("11110001".into()),
+                    slot: "Tops".into(),
+                    category: Some("jackets".into()),
+                    fit: "male".into(),
+                    drawable: Some("jacketsuitdemo_mr1_000_slim_o_hl_long_full".into()),
+                    asset_guid: None,
+                    styling: Some(ItemStyling {
+                        colour_tag: Some("green".into()),
+                        ..Default::default()
+                    }),
+                    grooms: vec![],
+                    texture: None,
+                    textures: vec![],
+                    price: Some(450),
+                    stores: vec![],
+                    shop_types: vec![],
+                    menu_categories: vec![],
+                    layer: Some("11112222".into()),
+                    hides: vec![],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    states: resolved,
+                },
+                CatalogItem {
+                    id: "00002002".into(),
+                    id_hash: 0x0000_2002,
+                    kind: CatalogKind::Clothing,
+                    label: "Henley Top".into(),
+                    label_hash: Some("11110002".into()),
+                    slot: "Tops".into(),
+                    category: Some("shirts".into()),
+                    fit: "male".into(),
+                    drawable: Some("hero_story999_01_tshirthenleydemo_mr1_000_regular_oc_un_mid_full".into()),
+                    asset_guid: None,
+                    styling: Some(ItemStyling {
+                        colour_tag: Some("cream".into()),
+                        ..Default::default()
+                    }),
+                    grooms: vec![],
+                    texture: None,
+                    textures: vec![],
+                    price: Some(85),
+                    stores: vec![],
+                    shop_types: vec![],
+                    menu_categories: vec![],
+                    layer: Some("33334444".into()),
+                    hides: vec![],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    states: vec![],
+                },
+                CatalogItem {
+                    id: "00002003".into(),
+                    id_hash: 0x0000_2003,
+                    kind: CatalogKind::Clothing,
+                    label: "Heavy Work Jacket".into(),
+                    label_hash: None,
+                    slot: "Tops".into(),
+                    category: Some("jackets".into()),
+                    fit: "male".into(),
+                    drawable: Some("jacketworkdemo_mb1_000_regular_o_hl_long_full".into()),
+                    asset_guid: None,
+                    styling: None,
+                    grooms: vec![],
+                    texture: None,
+                    textures: vec![],
+                    price: None,
+                    stores: vec![],
+                    shop_types: vec![],
+                    menu_categories: vec![],
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    states: vec![],
+                },
+                CatalogItem {
+                    id: "00002004".into(),
+                    id_hash: 0x0000_2004,
+                    kind: CatalogKind::Clothing,
+                    label: "Tailored Blazer".into(),
+                    label_hash: None,
+                    slot: "Tops".into(),
+                    category: Some("jackets".into()),
+                    fit: "female".into(),
+                    drawable: Some("jacketsuitdemo_fr1_000_slim_o_hl_long_full".into()),
+                    asset_guid: None,
+                    styling: None,
+                    grooms: vec![],
+                    texture: None,
+                    textures: vec![],
+                    price: None,
+                    stores: vec![],
+                    shop_types: vec![],
+                    menu_categories: vec![],
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    states: vec![],
+                },
+                CatalogItem {
+                    id: "00002005".into(),
+                    id_hash: 0x0000_2005,
+                    kind: CatalogKind::Clothing,
+                    label: "Round Sunglasses".into(),
+                    label_hash: None,
+                    slot: "Accessories".into(),
+                    category: Some("glasses".into()),
+                    fit: "unisex".into(),
+                    drawable: Some("glassesrounddemo_000_full".into()),
+                    asset_guid: None,
+                    styling: None,
+                    grooms: vec![],
+                    texture: None,
+                    textures: vec![],
+                    price: None,
+                    stores: vec![],
+                    shop_types: vec![],
+                    menu_categories: vec![],
+                    layer: None,
+                    hides: vec![],
+                    hides_sub: vec![],
+                    rig_presets: vec![],
+                    rig_asset_guids: vec![],
+                    states: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        cat = cat.indexed();
+
+        // Body-fit `mr1` includes `mr1` clothing + unisex accessories, excludes `mb1` and `fr1`.
+        let mr1_ids: Vec<&str> = cat
+            .filter(&ShopQuery { fit: Some("mr1"), ..Default::default() })
+            .into_iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(mr1_ids, vec!["00002001", "00002002", "00002005"]);
+
+        // Body-fit `fr1` includes `fr1` clothing + unisex accessories, excludes `mr1` and `mb1`.
+        let fr1_ids: Vec<&str> = cat
+            .filter(&ShopQuery { fit: Some("fr1"), ..Default::default() })
+            .into_iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(fr1_ids, vec!["00002004", "00002005"]);
+
+        // Legacy gender bucket `male` still returns all `male` items (`mr1` + `mb1`, excluding unisex).
+        let male_ids: Vec<&str> = cat
+            .filter(&ShopQuery { fit: Some("male"), ..Default::default() })
+            .into_iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(male_ids, vec!["00002001", "00002002", "00002003"]);
+
+        // Multi-word AND search across label, drawable, colour_tag, and states!
+        assert_eq!(
+            cat.filter(&ShopQuery { fit: Some("mr1"), search: Some("green blazer"), ..Default::default() })
+                .into_iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["00002001"]
+        );
+        assert_eq!(
+            cat.filter(&ShopQuery { fit: Some("mr1"), search: Some("suit jacket"), ..Default::default() })
+                .into_iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["00002001"]
+        );
+        assert_eq!(
+            cat.filter(&ShopQuery { fit: Some("mr1"), search: Some("rolled blazer"), ..Default::default() })
+                .into_iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["00002001"]
+        );
+        assert_eq!(
+            cat.filter(&ShopQuery { fit: Some("mr1"), search: Some("cream henley"), ..Default::default() })
+                .into_iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["00002002"]
+        );
+        assert!(cat
+            .filter(&ShopQuery { fit: Some("mr1"), search: Some("red blazer"), ..Default::default() })
+            .is_empty());
     }
 }
