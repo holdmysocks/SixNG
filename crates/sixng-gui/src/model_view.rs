@@ -6414,16 +6414,18 @@ impl ModelView {
         };
         let custom_pass = self.outfit_custom.clone();
         std::thread::spawn(move || {
-            let r = load_query_with_standalone_fx(
-                &ws,
-                &cache,
-                &q,
-                lod,
-                &idx,
-                fx_pass.as_ref().map(|(l, f)| (l.as_str(), f)),
-                &custom_pass,
-            )
-            .map_err(|e| format!("{e:#}"));
+            let r = run_load_catching(|| {
+                load_query_with_standalone_fx(
+                    &ws,
+                    &cache,
+                    &q,
+                    lod,
+                    &idx,
+                    fx_pass.as_ref().map(|(l, f)| (l.as_str(), f)),
+                    &custom_pass,
+                )
+                .map_err(|e| format!("{e:#}"))
+            });
             finish_load(&slot, &latest, gen, r);
             ctx.request_repaint();
         });
@@ -6456,17 +6458,19 @@ impl ModelView {
         let idx = self.indexes.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let empty_custom = OutfitCustomize::default();
-            let r = load_query_with_standalone_fx(
-                &ws,
-                &cache,
-                &base_q,
-                lod,
-                &idx,
-                fx_opt.as_ref().map(|(l, f)| (l.as_str(), f)),
-                &empty_custom,
-            )
-            .map_err(|e| format!("{e:#}"));
+            let r = run_load_catching(|| {
+                let empty_custom = OutfitCustomize::default();
+                load_query_with_standalone_fx(
+                    &ws,
+                    &cache,
+                    &base_q,
+                    lod,
+                    &idx,
+                    fx_opt.as_ref().map(|(l, f)| (l.as_str(), f)),
+                    &empty_custom,
+                )
+                .map_err(|e| format!("{e:#}"))
+            });
             finish_load(&slot, &latest, gen, r);
             ctx.request_repaint();
         });
@@ -8068,6 +8072,7 @@ impl ModelView {
             }
         }
 
+        let reload_keep_parts = state_reload_query(&self.query, &base_no_parts);
         let mut reload: Option<String> = None;
         let custom_n = self.outfit_custom.count();
         let header_title = if custom_n > 0 {
@@ -8277,9 +8282,12 @@ impl ModelView {
                             });
                             if let Some(si) = picked_st {
                                 let chosen = self.wardrobe.part_states[si].clone();
+                                if self.outfit_custom_base.is_none() {
+                                    self.outfit_custom_base = outfit_base_key(&base_no_parts);
+                                }
                                 self.outfit_custom.set_part_state(&edit_dr, &chosen);
                                 self.wardrobe.editing_part = Some(chosen.drawable.clone());
-                                reload = Some(base_no_parts.clone());
+                                reload = Some(reload_keep_parts.clone());
                             }
                         }
                         // Async non-blocking `drawable_variants` lookup for the chosen worn garment.
@@ -8606,14 +8614,17 @@ impl ModelView {
             self.outfit_custom.remove_shop_item_if_present(sh, dr);
             reload = Some(base_no_parts);
         } else if let Some(dr) = remove_state {
+            if self.outfit_custom_base.is_none() {
+                self.outfit_custom_base = outfit_base_key(&base_no_parts);
+            }
             self.outfit_custom.clear_part_state(&dr);
-            reload = Some(base_no_parts);
+            reload = Some(reload_keep_parts.clone());
         } else if let Some(dr) = remove_var {
             self.outfit_custom.set_part_variant(&dr, None);
-            reload = Some(self.query.clone());
+            reload = Some(reload_keep_parts.clone());
         } else if let Some(dr) = remove_col {
             self.outfit_custom.set_part_colour(&dr, None);
-            reload = Some(self.query.clone());
+            reload = Some(reload_keep_parts);
         }
         reload
     }
@@ -8913,25 +8924,27 @@ impl ModelView {
         let (gen, latest) = self.next_load();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = glb::load(&p, &root)
-                .map(|model| Loaded {
-                    model,
-                    lods,
-                    lod,
-                    out_root: root,
-                    source,
-                    info,
-                    parts,
-                    selected,
-                    base,
-                    fur: None,
-                    fur_skin: Default::default(),
-                    garment_skins,
-                    look,
-                    standalone_hair,
-                    hair_bounds: None,
-                })
-                .map_err(|e| format!("{e:#}"));
+            let r = run_load_catching(|| {
+                glb::load(&p, &root)
+                    .map(|model| Loaded {
+                        model,
+                        lods,
+                        lod,
+                        out_root: root,
+                        source,
+                        info,
+                        parts,
+                        selected,
+                        base,
+                        fur: None,
+                        fur_skin: Default::default(),
+                        garment_skins,
+                        look,
+                        standalone_hair,
+                        hair_bounds: None,
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            });
             finish_load(&slot, &latest, gen, r);
             ctx.request_repaint();
         });
@@ -13726,7 +13739,7 @@ fn load_query_with_standalone_fx(
     let (q_clean, want_variant) = split_variant(q_no_shop);
     let (q_clean, sel) = split_parts(q_clean);
     let shop_fx = want_shop.and_then(|h| {
-        let cat = sixng_core::shops::ShopCatalog::get_cached(&ws.game)?;
+        let cat = sixng_core::shops::ShopCatalog::get_if_loaded(&ws.work)?;
         let item = cat.get(h)?;
         let st = item.styling.as_ref().filter(|s| s.has_visual_override())?;
         let dname = item.drawable.as_deref().unwrap_or("");
@@ -16869,13 +16882,16 @@ fn load_query_sel(
                 // Apply per-part retail garment state overrides (`--part-state`)
                 // BEFORE `cull_twins` so opening/closing/tucking a garment swaps
                 // both its drawable AND its state-accurate `layer`/`hides`/`rig_presets`.
-                if !custom.part_states.is_empty() {
-                    let all_dr_names: std::collections::HashSet<String> = ix
-                        .entries
+                let all_dr_names: std::collections::HashSet<String> = if !custom.part_states.is_empty() {
+                    ix.entries
                         .iter()
                         .filter(|e| e.rtype.as_deref() == Some("dr"))
                         .filter_map(|e| e.name.as_deref().map(|n| n.to_ascii_lowercase()))
-                        .collect();
+                        .collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
+                if !custom.part_states.is_empty() {
                     for (base_dr, (target_dr, _)) in &custom.part_states {
                         for p in effective_parts.iter_mut().filter(|p| !p.strands) {
                             if !sixng_core::pedlook::same_or_cull_twin_name(&p.drawable, base_dr)
@@ -16883,29 +16899,7 @@ fn load_query_sel(
                             {
                                 continue;
                             }
-                            let avail = match shops_cat_loaded {
-                                Some(sc) => sc.states_for_drawable_with_fallback(&p.drawable, all_dr_names.iter()),
-                                None => sixng_core::shops::sibling_drawable_states(&p.drawable, all_dr_names.iter()),
-                            };
-                            if let Some(st) = sixng_core::shops::find_state_in(&avail, target_dr) {
-                                p.drawable = st.drawable.clone();
-                                p.slot = sixng_core::pedlook::slot_of(&st.drawable);
-                                if st.asset_guid.is_some() {
-                                    p.guid = st.asset_guid.clone();
-                                }
-                                if st.layer.is_some() {
-                                    p.layer = st.layer.clone();
-                                }
-                                if !st.hides.is_empty() || st.state_id != "00000000" {
-                                    p.hides = st.hides.clone();
-                                    p.hides_sub = st.hides_sub.clone();
-                                    p.rig_presets = st.rig_presets.clone();
-                                    p.rig_asset_guids = st.rig_asset_guids.clone();
-                                }
-                            } else if all_dr_names.contains(target_dr) {
-                                p.drawable = target_dr.clone();
-                                p.slot = sixng_core::pedlook::slot_of(target_dr);
-                            }
+                            apply_state_to_look_part(p, target_dr, shops_cat_loaded, &all_dr_names);
                         }
                     }
                 }
@@ -16916,9 +16910,35 @@ fn load_query_sel(
                     let in_alt_head = look.other_variations.iter().any(|o| {
                         o.parts.iter().any(|p| !p.strands && matches!(p.slot.as_str(), "head" | "eyes") && p.drawable == n)
                     });
-                    (in_outfits || in_effective || in_alt_head).then_some((n, e))
+                    let in_part_states = custom
+                        .part_states
+                        .iter()
+                        .any(|(base, (tgt, _))| base == &n || tgt == &n);
+                    (in_outfits || in_effective || in_alt_head || in_part_states).then_some((n, e))
                 }));
                 let packs = sixng_core::packparts::get(&ws.game);
+                // When the user manually picked parts via the Parts panel (`sel = Some(...)`),
+                // rewrite any selected part whose retail state was switched via `State:`
+                // (`custom.part_states`) to its target state drawable's archive offset BEFORE
+                // building `active_parts` and `cull_twins`.
+                if let (Some(ref mut sel_offs), false) = (&mut sel, custom.part_states.is_empty()) {
+                    let name_of = |off: u64| -> Option<String> {
+                        let e = if sixng_core::packparts::is_pack_key(off) {
+                            packs.entries.iter().find(|e| e.off == off)
+                        } else {
+                            ix.entries.iter().find(|e| e.off == off)
+                        };
+                        e.and_then(|e| e.name.as_deref()).map(|n| n.to_ascii_lowercase())
+                    };
+                    rewrite_sel_offs_for_part_states(
+                        sel_offs,
+                        &custom.part_states,
+                        shops_cat_loaded,
+                        &all_dr_names,
+                        name_of,
+                        |tgt| by_name.get(tgt).map(|e| e.off),
+                    );
+                }
                 // When the user manually hid/swapped parts via the Parts panel
                 // (`sel = Some(...)`), resolve `active_parts` for hide masks,
                 // `_cull_00` / `_undertshirt` twins, and accessory rig controls
@@ -16934,16 +16954,6 @@ fn load_query_sel(
                         e.and_then(|e| e.name.as_deref()).map(|n| n.to_ascii_lowercase())
                     };
                     let sel_names: Vec<String> = sel_offs.iter().filter_map(|&o| name_of(o)).collect();
-                    let mut active: Vec<sixng_core::pedlook::LookPart> = effective_parts
-                        .iter()
-                        .filter(|p| {
-                            p.strands
-                                || sel_names
-                                    .iter()
-                                    .any(|n| sixng_core::pedlook::same_or_cull_twin_name(n, &p.drawable))
-                        })
-                        .cloned()
-                        .collect();
                     let all_worn: Vec<&sixng_core::pedlook::LookPart> = look
                         .outfits
                         .iter()
@@ -16951,25 +16961,14 @@ fn load_query_sel(
                         .flat_map(|o| &o.parts)
                         .filter(|p| !p.strands)
                         .collect();
-                    for n in &sel_names {
-                        if active
-                            .iter()
-                            .any(|p| !p.strands && sixng_core::pedlook::same_or_cull_twin_name(n, &p.drawable))
-                        {
-                            continue;
-                        }
-                        if let Some(p) = all_worn
-                            .iter()
-                            .find(|p| sixng_core::pedlook::same_or_cull_twin_name(n, &p.drawable))
-                        {
-                            let mut q = (*p).clone();
-                            q.drawable = n.clone();
-                            q.hides.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
-                            q.hides_sub.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
-                            active.push(q);
-                        }
-                    }
-                    active
+                    build_active_parts_for_sel(
+                        &effective_parts,
+                        &all_worn,
+                        &sel_names,
+                        &custom.part_states,
+                        shops_cat_loaded,
+                        &all_dr_names,
+                    )
                 } else {
                     effective_parts.clone()
                 };
@@ -18149,69 +18148,73 @@ fn load_query_sel(
     }
     // Standalone clothing-with-fur drawables (e.g. animal costumes, novelty
     // tails/masks/gloves/shoes, fuzzy sliders): resolve attached `hairlink`
-    // grooms (`part == "other"`) and capture `GarmentSurface::from_model(&model)`
-    // so both default and outfit-Variation previews render live-colored fur that
-    // tracks body-shape, pose, and animation skinning via `FurRig`.
+    // grooms (`part == "other"`) strictly for skinned `packs.rpf` drawables via
+    // non-blocking `hairlink::get_if_loaded` so opening world props/buildings in
+    // `levels.rpf` or cold `packs.rpf` entries never stalls on `groom::catalog`
+    // or `hairlink::build`.
     let mut garment_skins: HashMap<String, GarmentSurface> = HashMap::new();
     let mut standalone_hair: Vec<HairPick> = Vec::new();
     let mut standalone_hair_bounds: Option<Arc<sixng_core::hairsim::LiveBoundRig>> = None;
-    if !name.is_empty() && !is_animal_entry && veh_opts.is_empty() {
+    if should_probe_standalone_garment_fur(
+        &a.id,
+        e.rtype.as_deref(),
+        name,
+        is_animal_entry,
+        !veh_opts.is_empty(),
+        !model.joints.is_empty(),
+    ) {
         let name_lo = name.to_ascii_lowercase();
-        if let Ok((pa, pix)) = index_for(ws, "packs", idx) {
-            if let Ok(t) = sixng_core::hairlink::get(&ws.work, &pa, &pix.entries) {
-                if let Some(l) = t
-                    .by_placeholder(&name_lo)
-                    .filter(|l| l.part == "other" && l.confidence >= 0.5 && !l.grooms.is_empty())
-                {
-                    let grooms = t.uncontested(l);
-                    if !grooms.is_empty() {
-                        let mut gs = GarmentSurface::from_model(&model);
-                        gs.mesh_range = Some(0..model.meshes.len());
-                        garment_skins.insert(l.placeholder.to_ascii_lowercase(), gs);
-                        let asset_sets = sixng_core::hairsets::get(&ws.work, &pa, &pix.entries);
-                        let slot = sixng_core::pedlook::slot_of(&l.placeholder);
-                        let asset = asset_sets.of(sixng_core::meta7a::asset_id(&l.placeholder));
-                        let tone = asset.filter(|s| s.colour != 0 || s.param != 0).map(|s| {
-                            let white = sixng_core::hairtone::Preset {
-                                a: [255, 255, 255],
-                                b: [255, 255, 255],
-                                texture: 0,
-                                flag: false,
-                                values: Default::default(),
-                            };
-                            HairTone {
-                                name: s.colour,
-                                set: s.colour,
-                                slot: slot.clone(),
-                                param: s.param,
-                                variants: [white.clone(), white.clone(), white.clone(), white],
-                            }
-                        });
-                        standalone_hair.push(HairPick {
-                            slot,
-                            placeholder: l.placeholder.clone(),
-                            confidence: l.confidence,
-                            exact: t.exact,
-                            grooms,
-                            off_head: 0,
-                            shown: true,
-                            colour: None,
-                            tone,
-                            mat_map_preset: None,
-                            garment_fur: true,
-                        });
-                        if !model.joints.is_empty() {
-                            let sex = if sixng_core::pedskel::is_female_name(&name_lo) { "female" } else { "male" };
-                            let pieces = body_bound_pieces(
-                                &pa,
-                                &pix.entries,
-                                &format!("char_bipedbounds_{sex}_{name_lo}"),
-                                &model.joints,
-                            );
-                            if !pieces.is_empty() {
-                                standalone_hair_bounds = Some(Arc::new(sixng_core::hairsim::LiveBoundRig { pieces }));
-                            }
+        if let Some(t) = sixng_core::hairlink::get_if_loaded(&ws.work, &a) {
+            if let Some(l) = t
+                .by_placeholder(&name_lo)
+                .filter(|l| l.part == "other" && l.confidence >= 0.5 && !l.grooms.is_empty())
+            {
+                let grooms = t.uncontested(l);
+                if !grooms.is_empty() {
+                    let mut gs = GarmentSurface::from_model(&model);
+                    gs.mesh_range = Some(0..model.meshes.len());
+                    garment_skins.insert(l.placeholder.to_ascii_lowercase(), gs);
+                    let asset_sets = sixng_core::hairsets::get(&ws.work, &a, &ix.entries);
+                    let slot = sixng_core::pedlook::slot_of(&l.placeholder);
+                    let asset = asset_sets.of(sixng_core::meta7a::asset_id(&l.placeholder));
+                    let tone = asset.filter(|s| s.colour != 0 || s.param != 0).map(|s| {
+                        let white = sixng_core::hairtone::Preset {
+                            a: [255, 255, 255],
+                            b: [255, 255, 255],
+                            texture: 0,
+                            flag: false,
+                            values: Default::default(),
+                        };
+                        HairTone {
+                            name: s.colour,
+                            set: s.colour,
+                            slot: slot.clone(),
+                            param: s.param,
+                            variants: [white.clone(), white.clone(), white.clone(), white],
                         }
+                    });
+                    standalone_hair.push(HairPick {
+                        slot,
+                        placeholder: l.placeholder.clone(),
+                        confidence: l.confidence,
+                        exact: t.exact,
+                        grooms,
+                        off_head: 0,
+                        shown: true,
+                        colour: None,
+                        tone,
+                        mat_map_preset: None,
+                        garment_fur: true,
+                    });
+                    let sex = if sixng_core::pedskel::is_female_name(&name_lo) { "female" } else { "male" };
+                    let pieces = body_bound_pieces(
+                        &a,
+                        &ix.entries,
+                        &format!("char_bipedbounds_{sex}_{name_lo}"),
+                        &model.joints,
+                    );
+                    if !pieces.is_empty() {
+                        standalone_hair_bounds = Some(Arc::new(sixng_core::hairsim::LiveBoundRig { pieces }));
                     }
                 }
             }
@@ -22235,6 +22238,233 @@ impl HairHeadCache {
 
 /// Hand a finished load to the viewer, unless a newer request was made
 /// meanwhile.
+/// Choose the reload query for in-place garment overrides (`State:`, `Variation:`,
+/// `Solid colour`): preserves both `#look=N` and any active `#parts=...` from the
+/// Parts panel, falling back to `base_no_parts` only when `current_query` is empty.
+fn state_reload_query(current_query: &str, base_no_parts: &str) -> String {
+    if current_query.trim().is_empty() {
+        base_no_parts.to_string()
+    } else {
+        current_query.to_string()
+    }
+}
+
+/// Apply a retail garment state (`target_dr`) onto `p`, updating its drawable,
+/// slot, asset GUID, layer, hide masks, and rig presets while preserving all
+/// base styling (skins, garment preset, tint, colour, decorations, tex_remap).
+fn apply_state_to_look_part(
+    p: &mut sixng_core::pedlook::LookPart,
+    target_dr: &str,
+    shops_cat: Option<&sixng_core::shops::ShopCatalog>,
+    all_dr_names: &std::collections::HashSet<String>,
+) -> bool {
+    let avail = match shops_cat {
+        Some(sc) => sc.states_for_drawable_with_fallback(&p.drawable, all_dr_names.iter()),
+        None => sixng_core::shops::sibling_drawable_states(&p.drawable, all_dr_names.iter()),
+    };
+    if let Some(st) = sixng_core::shops::find_state_in(&avail, target_dr) {
+        p.drawable = st.drawable.clone();
+        p.slot = sixng_core::pedlook::slot_of(&st.drawable);
+        if st.asset_guid.is_some() {
+            p.guid = st.asset_guid.clone();
+        }
+        if st.layer.is_some() {
+            p.layer = st.layer.clone();
+        }
+        if !st.hides.is_empty() || st.state_id != "00000000" {
+            p.hides = st.hides.clone();
+            p.hides_sub = st.hides_sub.clone();
+            p.rig_presets = st.rig_presets.clone();
+            p.rig_asset_guids = st.rig_asset_guids.clone();
+        }
+        true
+    } else if all_dr_names.contains(target_dr) {
+        p.drawable = target_dr.to_string();
+        p.slot = sixng_core::pedlook::slot_of(target_dr);
+        true
+    } else {
+        false
+    }
+}
+
+/// Rewrite manual `#parts=...` archive offsets (`sel_offs`) whenever a selected
+/// garment has an active `State:` override (`base_dr -> target_dr`), handling
+/// `_cull_00` twins and chained state switches (`A -> B -> C`) even after
+/// intermediate Parts-panel edits.
+fn rewrite_sel_offs_for_part_states<FName, FOff>(
+    sel_offs: &mut [u64],
+    part_states: &std::collections::BTreeMap<String, (String, String)>,
+    shops_cat: Option<&sixng_core::shops::ShopCatalog>,
+    all_dr_names: &std::collections::HashSet<String>,
+    name_of: FName,
+    off_of: FOff,
+) where
+    FName: Fn(u64) -> Option<String>,
+    FOff: Fn(&str) -> Option<u64>,
+{
+    if part_states.is_empty() {
+        return;
+    }
+    for off in sel_offs.iter_mut() {
+        let Some(cur_name) = name_of(*off) else { continue };
+        for (base_dr, (target_dr, _)) in part_states {
+            let direct = sixng_core::pedlook::same_or_cull_twin_name(&cur_name, base_dr)
+                || sixng_core::pedlook::same_or_cull_twin_name(&cur_name, target_dr);
+            let same_family = if direct {
+                true
+            } else {
+                let avail = match shops_cat {
+                    Some(sc) => sc.states_for_drawable_with_fallback(base_dr, all_dr_names.iter()),
+                    None => sixng_core::shops::sibling_drawable_states(base_dr, all_dr_names.iter()),
+                };
+                sixng_core::shops::find_state_in(&avail, &cur_name).is_some()
+            };
+            if same_family {
+                if let Some(target_off) = off_of(target_dr) {
+                    *off = target_off;
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn minimal_look_part(drawable: &str) -> sixng_core::pedlook::LookPart {
+    sixng_core::pedlook::LookPart {
+        slot: sixng_core::pedlook::slot_of(drawable),
+        drawable: drawable.to_string(),
+        item: String::new(),
+        strands: false,
+        guid: None,
+        tint: None,
+        colour: None,
+        colour_tag: None,
+        hair_preset: None,
+        hair_colour_set: None,
+        material_map_preset: None,
+        layer_set: None,
+        preset_colours: Vec::new(),
+        preset: None,
+        tex_remap: Vec::new(),
+        skins: Vec::new(),
+        found_by: "parts",
+        skin_from: None,
+        category: None,
+        layer: None,
+        hides: Vec::new(),
+        hides_sub: Vec::new(),
+        hair_state: None,
+        state_guids: Vec::new(),
+        decorations: Vec::new(),
+        skin_tone: None,
+        skin_overlays: Vec::new(),
+        rig_presets: Vec::new(),
+        rig_asset_guids: Vec::new(),
+    }
+}
+
+/// Build `active_parts` for a manual `#parts=...` selection (`sel_names`),
+/// carrying base retail styling from `all_worn` by `base_dr` (or `target_dr`,
+/// or synthesizing a minimal `LookPart` for Parts-only garments) and applying
+/// state metadata (`drawable`, `slot`, `guid`, `layer`, `hides`, `rig_presets`).
+fn build_active_parts_for_sel(
+    effective_parts: &[sixng_core::pedlook::LookPart],
+    all_worn: &[&sixng_core::pedlook::LookPart],
+    sel_names: &[String],
+    part_states: &std::collections::BTreeMap<String, (String, String)>,
+    shops_cat: Option<&sixng_core::shops::ShopCatalog>,
+    all_dr_names: &std::collections::HashSet<String>,
+) -> Vec<sixng_core::pedlook::LookPart> {
+    let mut active: Vec<sixng_core::pedlook::LookPart> = effective_parts
+        .iter()
+        .filter(|p| {
+            p.strands
+                || sel_names
+                    .iter()
+                    .any(|n| sixng_core::pedlook::same_or_cull_twin_name(n, &p.drawable))
+        })
+        .cloned()
+        .collect();
+    for n in sel_names {
+        if active
+            .iter()
+            .any(|p| !p.strands && sixng_core::pedlook::same_or_cull_twin_name(n, &p.drawable))
+        {
+            continue;
+        }
+        let state_pair = part_states.iter().find(|(_, (tgt, _))| {
+            sixng_core::pedlook::same_or_cull_twin_name(n, tgt)
+        });
+        let base_match = state_pair
+            .and_then(|(base_dr, _)| {
+                all_worn
+                    .iter()
+                    .find(|p| sixng_core::pedlook::same_or_cull_twin_name(base_dr, &p.drawable))
+            })
+            .or_else(|| {
+                all_worn
+                    .iter()
+                    .find(|p| sixng_core::pedlook::same_or_cull_twin_name(n, &p.drawable))
+            });
+        if let Some(p) = base_match {
+            let mut q = (*p).clone();
+            q.hides.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
+            q.hides_sub.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
+            if let Some((_, (target_dr, _))) = state_pair {
+                apply_state_to_look_part(&mut q, target_dr, shops_cat, all_dr_names);
+            } else {
+                q.drawable = n.clone();
+            }
+            active.push(q);
+        } else if let Some((base_dr, (target_dr, _))) = state_pair {
+            let mut q = minimal_look_part(base_dr);
+            apply_state_to_look_part(&mut q, target_dr, shops_cat, all_dr_names);
+            active.push(q);
+        }
+    }
+    active
+}
+
+/// Standalone clothing-with-fur drawables live exclusively in `packs.rpf` as
+/// skinned `dr` entries (e.g. novelty masks/gloves/tails/shoes). World props,
+/// buildings, vehicles, animals, and unskinned meshes can never carry
+/// standalone garment fur and must never touch `packs.rpf` or `hairlink`.
+fn should_probe_standalone_garment_fur(
+    archive_id: &str,
+    rtype: Option<&str>,
+    name: &str,
+    is_animal_entry: bool,
+    has_veh_opts: bool,
+    has_joints: bool,
+) -> bool {
+    !name.is_empty()
+        && !is_animal_entry
+        && !has_veh_opts
+        && has_joints
+        && rtype == Some("dr")
+        && (archive_id.eq_ignore_ascii_case("packs.rpf") || archive_id.eq_ignore_ascii_case("packs"))
+}
+
+/// Run a model-loader closure inside `catch_unwind` so an unexpected panic
+/// produces a clean `Err` and clears `ModelView::loading` instead of leaving
+/// the viewer stuck on a spinner forever.
+fn run_load_catching<F>(f: F) -> Result<Loaded, String>
+where
+    F: FnOnce() -> Result<Loaded, String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unexpected panic");
+            Err(format!("model load panicked: {msg}"))
+        }
+    }
+}
+
 fn finish_load(slot: &Pending, latest: &std::sync::atomic::AtomicU64, gen: u64, r: Result<Loaded, String>) {
     let mut s = slot.lock().unwrap();
     if latest.load(std::sync::atomic::Ordering::SeqCst) == gen {
@@ -24761,5 +24991,214 @@ mod vehicle_lamp_tests {
         assert_eq!(fx_map[&2].layer, 2);
 
         let _ = std::fs::remove_dir_all(&tmp_cat);
+    }
+
+    #[test]
+    fn standalone_garment_fur_gate_and_load_panic_recovery() {
+        // World props, buildings, unskinned drawables, fragments, animals, vehicles,
+        // and unnamed entries must never probe `packs.rpf` / `hairlink`.
+        assert!(!super::should_probe_standalone_garment_fur(
+            "levels.rpf",
+            Some("dr"),
+            "sample_prop_chair_01",
+            false,
+            false,
+            true,
+        ));
+        assert!(!super::should_probe_standalone_garment_fur(
+            "packs.rpf",
+            Some("dr"),
+            "sample_mr1_000_hat_full",
+            false,
+            false,
+            false,
+        ));
+        assert!(!super::should_probe_standalone_garment_fur(
+            "packs.rpf",
+            Some("ft"),
+            "sample_mr1_000_hat_full",
+            false,
+            false,
+            true,
+        ));
+        assert!(!super::should_probe_standalone_garment_fur(
+            "packs.rpf",
+            Some("dr"),
+            "sample_mr1_000_hat_full",
+            true,
+            false,
+            true,
+        ));
+        assert!(!super::should_probe_standalone_garment_fur(
+            "packs.rpf",
+            Some("dr"),
+            "sample_mr1_000_hat_full",
+            false,
+            true,
+            true,
+        ));
+        assert!(!super::should_probe_standalone_garment_fur(
+            "packs.rpf",
+            Some("dr"),
+            "",
+            false,
+            false,
+            true,
+        ));
+        // Only skinned `dr` drawables in `packs.rpf` probe cached `hair_links.json`.
+        assert!(super::should_probe_standalone_garment_fur(
+            "packs.rpf",
+            Some("dr"),
+            "sample_mr1_000_hat_full",
+            false,
+            false,
+            true,
+        ));
+
+        // Panic inside a load worker turns into a clean Err instead of stranding `loading = true`.
+        let err = super::run_load_catching(|| -> Result<super::Loaded, String> {
+            panic!("synthetic worker boom");
+        })
+        .err()
+        .expect("panic must produce Err");
+        assert!(err.contains("synthetic worker boom"), "{err}");
+    }
+
+    #[test]
+    fn clothing_state_reload_preserves_look_and_parts_across_chained_switches() {
+        // (a) #look=N + State: keeps Preset N (and never drops back to Preset 0).
+        assert_eq!(
+            super::state_reload_query(
+                "packs.rpf#outfit:sample_ped#look=4",
+                "packs.rpf#outfit:sample_ped#look=4",
+            ),
+            "packs.rpf#outfit:sample_ped#look=4"
+        );
+        // (b) #parts=... + State: preserves #parts=... instead of resetting to base_no_parts.
+        assert_eq!(
+            super::state_reload_query(
+                "packs.rpf#outfit:sample_ped#look=4#parts=100,200",
+                "packs.rpf#outfit:sample_ped#look=4",
+            ),
+            "packs.rpf#outfit:sample_ped#look=4#parts=100,200"
+        );
+        assert_eq!(
+            super::state_reload_query(
+                "packs.rpf#outfit:sample_ped#parts=100,200",
+                "packs.rpf#outfit:sample_ped",
+            ),
+            "packs.rpf#outfit:sample_ped#parts=100,200"
+        );
+        // Empty self.query falls back cleanly to base_no_parts.
+        assert_eq!(
+            super::state_reload_query("", "packs.rpf#outfit:sample_ped#look=2"),
+            "packs.rpf#outfit:sample_ped#look=2"
+        );
+
+        // (c) Chained state switch A -> B -> C + revert C -> A with manual #parts= selection:
+        //     rewrites sel_offs to the active state offset and preserves base retail styling.
+        let dr_a = "shirtcamp_mr1_001_o_un_short_full";
+        let dr_b = "shirtcamp_mr1_001_h_un_short_full";
+        let dr_c = "shirtcamp_mr1_001_c_tu_short_full";
+        let mk_state = |dr: &str, lbl: &str, layer: &str| sixng_core::shops::CatalogItemState {
+            state_id: "11223344".into(),
+            label: lbl.into(),
+            drawable: dr.into(),
+            asset_guid: Some("0000000000001234".into()),
+            layer: Some(layer.into()),
+            hides: vec![("aaaa1111".into(), "0f".into())],
+            hides_sub: Vec::new(),
+            rig_presets: Vec::new(),
+            rig_asset_guids: Vec::new(),
+        };
+        let all_drs: std::collections::HashSet<String> =
+            [dr_a, dr_b, dr_c].into_iter().map(String::from).collect();
+        let name_of = |off: u64| match off {
+            0x100 => Some(dr_a.to_string()),
+            0x200 => Some(dr_b.to_string()),
+            0x300 => Some(dr_c.to_string()),
+            0x400 => Some("pantsjeans_mr1_001_full".to_string()),
+            _ => None,
+        };
+        let off_of = |name: &str| match name {
+            n if n == dr_a => Some(0x100),
+            n if n == dr_b => Some(0x200),
+            n if n == dr_c => Some(0x300),
+            _ => None,
+        };
+
+        let mut custom = super::OutfitCustomize::default();
+        custom.set_part_state(dr_a, &mk_state(dr_b, "Half-Open · Untucked", "bbbb2222"));
+        let mut sel_offs = vec![0x100, 0x400];
+        super::rewrite_sel_offs_for_part_states(
+            &mut sel_offs,
+            &custom.part_states,
+            None,
+            &all_drs,
+            name_of,
+            off_of,
+        );
+        assert_eq!(sel_offs, vec![0x200, 0x400]);
+
+        // Chain B -> C (even when sel_offs already holds B's offset 0x200 after a Parts edit).
+        custom.set_part_state(dr_b, &mk_state(dr_c, "Closed · Tucked", "cccc3333"));
+        assert_eq!(
+            custom.part_states.get(dr_a).map(|(t, _)| t.as_str()),
+            Some(dr_c)
+        );
+        let mut sel_from_b = vec![0x200, 0x400];
+        super::rewrite_sel_offs_for_part_states(
+            &mut sel_from_b,
+            &custom.part_states,
+            None,
+            &all_drs,
+            name_of,
+            off_of,
+        );
+        assert_eq!(sel_from_b, vec![0x300, 0x400]);
+
+        // Base styling from `all_worn` (by `base_dr`) is carried onto `target_dr` (`dr_c`),
+        // and Parts-only garments without `all_worn` entries still materialize in `active_parts`.
+        let mut base_worn = super::minimal_look_part(dr_a);
+        base_worn.preset = Some("deadbeef".into());
+        base_worn.decorations = vec!["12345678".into()];
+        let all_worn = vec![&base_worn];
+        let active = super::build_active_parts_for_sel(
+            &[],
+            &all_worn,
+            &[dr_c.to_string()],
+            &custom.part_states,
+            None,
+            &all_drs,
+        );
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].drawable, dr_c);
+        assert_eq!(active[0].preset.as_deref(), Some("deadbeef"));
+        assert_eq!(active[0].decorations, vec!["12345678".to_string()]);
+
+        let active_parts_only = super::build_active_parts_for_sel(
+            &[],
+            &[],
+            &[dr_c.to_string()],
+            &custom.part_states,
+            None,
+            &all_drs,
+        );
+        assert_eq!(active_parts_only.len(), 1);
+        assert_eq!(active_parts_only[0].drawable, dr_c);
+
+        // Revert C -> A via clear_part_state leaves original sel_offs (0x100) untouched.
+        custom.clear_part_state(dr_c);
+        assert!(custom.part_states.is_empty());
+        let mut sel_reverted = vec![0x100, 0x400];
+        super::rewrite_sel_offs_for_part_states(
+            &mut sel_reverted,
+            &custom.part_states,
+            None,
+            &all_drs,
+            name_of,
+            off_of,
+        );
+        assert_eq!(sel_reverted, vec![0x100, 0x400]);
     }
 }

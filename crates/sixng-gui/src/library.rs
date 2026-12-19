@@ -313,6 +313,25 @@ fn cat_label(c: Cat) -> &'static str {
     CATS.iter().find(|x| x.0 == c).map(|x| x.1).unwrap_or("?")
 }
 
+/// True when selecting a standalone Library item should query
+/// `pedlook::peds_using_drawable` ("Used by …"). World props and unnamed
+/// entries outside `packs.rpf` are skipped so browsing `levels.rpf` never
+/// triggers `ped_models.json` / `ped_usage.json` builds on `packs.rpf`.
+pub(crate) fn should_lookup_ped_users(id: &str, name: &str, cat: Option<Cat>) -> bool {
+    if id.contains("#outfit:") || name.is_empty() {
+        return false;
+    }
+    if cat == Some(Cat::People) {
+        return true;
+    }
+    let arch = archive_of(id);
+    let in_packs = arch.eq_ignore_ascii_case("packs.rpf") || arch.eq_ignore_ascii_case("packs");
+    if !in_packs {
+        return false;
+    }
+    sixng_core::outfit::is_ped_part(name) || name.to_ascii_lowercase().starts_with("p_")
+}
+
 /// The archive part of an entry id: "levels.rpf@1a2b" → "levels.rpf".
 fn archive_of(id: &str) -> &str {
     id.split('@').next().unwrap_or(id)
@@ -1701,11 +1720,7 @@ impl Library {
                 }
             });
         });
-        if !id.contains("#outfit:")
-            && !mv.game.is_empty()
-            && !name.is_empty()
-            && it.is_none_or(|i| matches!(i.cat, Cat::People | Cat::Props | Cat::Unnamed))
-        {
+        if !mv.game.is_empty() && should_lookup_ped_users(id, &name, it.map(|i| i.cat)) {
             if let Some((done_key, res)) = self.ped_users_slot.lock().unwrap().take() {
                 if done_key == name {
                     self.ped_users = Some(res);
@@ -2161,5 +2176,17 @@ mod query_tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn ped_users_lookup_skips_world_props_and_unnamed_entries() {
+        assert!(!should_lookup_ped_users("levels.rpf@1234", "prop_chair_01", Some(Cat::Props)));
+        assert!(!should_lookup_ped_users("levels.rpf@5678", "int_wall_01", Some(Cat::Unnamed)));
+        assert!(!should_lookup_ped_users("levels.rpf@9abc", "prop_chair_01", None));
+        assert!(!should_lookup_ped_users("packs.rpf#outfit:sample", "sample", Some(Cat::People)));
+        assert!(!should_lookup_ped_users("packs.rpf@1234", "", Some(Cat::People)));
+        assert!(should_lookup_ped_users("packs.rpf@1234", "sample_mr1_000_jacket_full", Some(Cat::People)));
+        assert!(should_lookup_ped_users("packs.rpf@2345", "p_head_001", Some(Cat::Props)));
+        assert!(should_lookup_ped_users("packs.rpf@3456", "sample_mr1_000_top_full", None));
     }
 }

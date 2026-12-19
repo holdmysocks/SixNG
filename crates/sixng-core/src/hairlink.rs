@@ -204,20 +204,107 @@ impl HairLinks {
     }
 }
 
+struct HairLinksCache {
+    /// Cached loaded table keyed by `(work_dir, archive_id)`.
+    loaded: Option<(std::path::PathBuf, String, &'static HairLinks)>,
+    /// Last non-blocking probe miss `(work_dir, archive_id, cache_mtime, ixp_mtime)`
+    /// so missing/stale/corrupt `hair_links.json` is not re-read on every load.
+    probe_miss: Option<(
+        std::path::PathBuf,
+        String,
+        Option<std::time::SystemTime>,
+        Option<std::time::SystemTime>,
+    )>,
+    /// Last blocking build failure `(work_dir, archive_id, ixp_mtime, error)` so a
+    /// failing scan is not repeated from scratch on every subsequent model load.
+    last_err: Option<(
+        std::path::PathBuf,
+        String,
+        Option<std::time::SystemTime>,
+        String,
+    )>,
+}
+
+fn hair_links_cache() -> &'static Mutex<HairLinksCache> {
+    static CACHE: std::sync::OnceLock<Mutex<HairLinksCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(HairLinksCache {
+            loaded: None,
+            probe_miss: None,
+            last_err: None,
+        })
+    })
+}
+
+fn file_mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Strictly non-blocking lookup of `<work>/index/hair_links.json`:
+/// - Uses `try_lock()` so callers never stall behind a background hair-link build.
+/// - Reads an already-cached, `CACHE_VERSION`-current, mtime-fresh `hair_links.json`
+///   from disk if present, caching both hits and misses in memory.
+/// - Never scans `packs.rpf`, never builds `grooms_packs.json`, and never runs
+///   `build_exact` or `build_inferred`.
+pub fn get_if_loaded(work: &Path, a: &crate::game::ArchiveInfo) -> Option<&'static HairLinks> {
+    let mut guard = hair_links_cache().try_lock().ok()?;
+    if let Some((ref cw, ref ca, t)) = guard.loaded {
+        if cw == work && ca == &a.id {
+            return Some(t);
+        }
+    }
+    let cache = work.join("index").join("hair_links.json");
+    let ixp = crate::scan::index_path(&work.join("index"), &a.id);
+    let cache_mtime = file_mtime(&cache);
+    let ixp_mtime = file_mtime(&ixp);
+    if cache_mtime.is_none() || (ixp_mtime.is_some() && cache_mtime < ixp_mtime) {
+        guard.probe_miss = Some((work.to_path_buf(), a.id.clone(), cache_mtime, ixp_mtime));
+        return None;
+    }
+    if let Some((ref mw, ref ma, mc, mi)) = guard.probe_miss {
+        if mw == work && ma == &a.id && mc == cache_mtime && mi == ixp_mtime {
+            return None;
+        }
+    }
+    let loaded = std::fs::read(&cache)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<HairLinks>(&b).ok())
+        .filter(|t| t.version == CACHE_VERSION);
+    match loaded {
+        Some(t) => {
+            let leaked: &'static HairLinks = Box::leak(Box::new(t));
+            guard.loaded = Some((work.to_path_buf(), a.id.clone(), leaked));
+            guard.probe_miss = None;
+            guard.last_err = None;
+            Some(leaked)
+        }
+        None => {
+            guard.probe_miss = Some((work.to_path_buf(), a.id.clone(), cache_mtime, ixp_mtime));
+            None
+        }
+    }
+}
+
 /// The table (built on first use, then cached in the work directory). A
 /// cached inferred table is a fallback, not an answer: each run tries the
 /// stored link again first and replaces the cache when it can be read
 /// (a table inferred once, by a version or on a setup that could not read
 /// it, would otherwise stay in use).
 pub fn get(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry]) -> Result<&'static HairLinks, String> {
-    static T: Mutex<Option<&'static HairLinks>> = Mutex::new(None);
-    let mut guard = T.lock().unwrap();
-    if let Some(t) = *guard {
-        return Ok(t);
+    let mut guard = hair_links_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ref cw, ref ca, t)) = guard.loaded {
+        if cw == work && ca == &a.id {
+            return Ok(t);
+        }
     }
     let cache = work.join("index").join("hair_links.json");
     let ixp = crate::scan::index_path(&work.join("index"), &a.id);
-    let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let ixp_mtime = file_mtime(&ixp);
+    if let Some((ref ew, ref ea, ei, ref err)) = guard.last_err {
+        if ew == work && ea == &a.id && ei == ixp_mtime {
+            return Err(err.clone());
+        }
+    }
     let save = |t: &HairLinks| {
         if let Ok(b) = serde_json::to_vec(t) {
             let _ = crate::atomic::write(&cache, b);
@@ -225,7 +312,7 @@ pub fn get(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry]
     };
     let loaded = if let Ok(b) = std::fs::read(&cache) {
         if let Ok(t) = serde_json::from_slice::<HairLinks>(&b) {
-            if t.version == CACHE_VERSION && stamp(&cache) >= stamp(&ixp) {
+            if t.version == CACHE_VERSION && file_mtime(&cache) >= ixp_mtime {
                 if t.exact {
                     Some(t)
                 } else {
@@ -248,14 +335,22 @@ pub fn get(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry]
     };
     let t = match loaded {
         Some(t) => t,
-        None => {
-            let t = build(work, a, all).map_err(|e| e.to_string())?;
-            save(&t);
-            t
-        }
+        None => match build(work, a, all) {
+            Ok(t) => {
+                save(&t);
+                t
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                guard.last_err = Some((work.to_path_buf(), a.id.clone(), ixp_mtime, msg.clone()));
+                return Err(msg);
+            }
+        },
     };
     let leaked: &'static HairLinks = Box::leak(Box::new(t));
-    *guard = Some(leaked);
+    guard.loaded = Some((work.to_path_buf(), a.id.clone(), leaked));
+    guard.probe_miss = None;
+    guard.last_err = None;
     Ok(leaked)
 }
 
@@ -965,6 +1060,11 @@ pub fn build(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::scan::Entr
 /// The stored link: placeholder name -> GUID, piece table, file ids of the
 /// table of contents.
 pub fn build_exact(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::scan::Entry]) -> Result<HairLinks> {
+    // Check cipher + archive TOC availability FIRST (<1 ms) so non-TOC installs
+    // never spend 50+ seconds scanning `packs.rpf` grooms before failing.
+    let mut cipher = crate::gamecipher::open(&game_root(a))?;
+    let mut f = std::fs::File::open(&a.path)?;
+    let ids = crate::rpf9toc::file_ids(cipher.as_mut(), &mut f)?;
     let cat: Vec<GroomInfo> = crate::groom::catalog_cached(work, a, all)?;
     if cat.is_empty() {
         return Err(anyhow!("no grooms in {}", a.id));
@@ -973,9 +1073,6 @@ pub fn build_exact(work: &Path, a: &crate::game::ArchiveInfo, all: &[crate::scan
     if table.is_empty() {
         return Err(anyhow!("groom piece table not found in {}", a.id));
     }
-    let mut cipher = crate::gamecipher::open(&game_root(a))?;
-    let mut f = std::fs::File::open(&a.path)?;
-    let ids = crate::rpf9toc::file_ids(cipher.as_mut(), &mut f)?;
     let grooms: HashSet<u64> = cat.iter().map(|g| g.off).collect();
     let file = |id: &u64| ids.get(id).into_iter().flatten().copied().find(|o| grooms.contains(o));
     let starts: HashSet<u64> = table.values().flatten().filter_map(file).collect();
@@ -2020,5 +2117,114 @@ mod tests {
             .collect();
         assert!(bones_compatible(&["BM_pelvis".into(), "MH_L_Butt".into()], &human));
         assert!(!bones_compatible(&["SKEL_Neck6".into(), "SKEL_Neck7".into()], &human));
+    }
+
+    #[test]
+    fn get_if_loaded_is_nonblocking_and_build_exact_short_circuits_without_cipher() {
+        let base = std::env::temp_dir().join(format!(
+            "sixng_hairlink_nonblock_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work_missing = base.join("missing");
+        let work_valid = base.join("valid");
+        let work_stale = base.join("stale");
+        let game_dir = base.join("game");
+        std::fs::create_dir_all(work_missing.join("index")).unwrap();
+        std::fs::create_dir_all(work_valid.join("index")).unwrap();
+        std::fs::create_dir_all(work_stale.join("index")).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        let archive = crate::game::ArchiveInfo {
+            id: "packs.rpf".into(),
+            path: game_dir.join("packs.rpf"),
+            size: 0,
+            container: "rpf9".into(),
+        };
+
+        // 1. Missing hair_links.json -> None immediately, never creates files.
+        assert!(get_if_loaded(&work_missing, &archive).is_none());
+        assert!(!work_missing.join("index").join("hair_links.json").exists());
+        assert!(!work_missing.join("index").join("grooms_packs.json").exists());
+
+        // 2. build_exact fails immediately without cipher before touching groom catalog.
+        let t0 = std::time::Instant::now();
+        assert!(build_exact(&work_missing, &archive, &[]).is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!work_missing.join("index").join("grooms_packs.json").exists());
+
+        // 3. Valid CACHE_VERSION hair_links.json -> Some immediately without archive I/O.
+        let sample = HairLinks {
+            version: CACHE_VERSION,
+            note: "synthetic".into(),
+            exact: false,
+            links: BTreeMap::from([(
+                "0000000000000001".into(),
+                vec![Link {
+                    placeholder: "sample_mr1_000_hat_full".into(),
+                    fit: "mr1".into(),
+                    part: "other".into(),
+                    confidence: 1.0,
+                    grooms: vec![0x1000],
+                    chains: vec![vec![0x1000]],
+                    shared: vec![],
+                    listed: 1,
+                    missing: 0,
+                    rivals: 0,
+                }],
+            )]),
+            lods: vec![],
+        };
+        let sample_bytes = serde_json::to_vec(&sample).unwrap();
+        std::fs::write(
+            work_valid.join("index").join("hair_links.json"),
+            &sample_bytes,
+        )
+        .unwrap();
+
+        // 4. Mutex contention -> get_if_loaded returns None immediately via try_lock().
+        {
+            let _held = hair_links_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(get_if_loaded(&work_valid, &archive).is_none());
+        }
+
+        let loaded = get_if_loaded(&work_valid, &archive).expect("loads cached v7 hair_links.json");
+        assert!(loaded.by_placeholder("sample_mr1_000_hat_full").is_some());
+
+        // 5. Wrong cache version -> None immediately (no rebuild).
+        let mut bad = sample;
+        bad.version = CACHE_VERSION - 1;
+        std::fs::write(
+            work_stale.join("index").join("hair_links.json"),
+            serde_json::to_vec(&bad).unwrap(),
+        )
+        .unwrap();
+        assert!(get_if_loaded(&work_stale, &archive).is_none());
+
+        // 6. Stale mtime (hair_links.json older than packs.json) -> None immediately.
+        let work_older = base.join("older");
+        std::fs::create_dir_all(work_older.join("index")).unwrap();
+        let hl_old = work_older.join("index").join("hair_links.json");
+        std::fs::write(&hl_old, &sample_bytes).unwrap();
+        let older_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&hl_old)
+            .unwrap()
+            .set_modified(older_time)
+            .unwrap();
+        let ixp = crate::scan::index_path(&work_older.join("index"), &archive.id);
+        std::fs::write(&ixp, b"{}").unwrap();
+        assert!(get_if_loaded(&work_older, &archive).is_none());
+
+        // 7. get() caches a failed build error for the same (work, archive, ixp_mtime).
+        let first_err = get(&work_missing, &archive, &[]).expect_err("empty archive fails");
+        let second_err = get(&work_missing, &archive, &[]).expect_err("cached error returns immediately");
+        assert_eq!(first_err, second_err);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
