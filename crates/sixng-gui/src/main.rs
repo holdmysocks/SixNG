@@ -134,6 +134,9 @@ struct AppSettings {
     /// optional folder of upscaled/edited `<hash>.png` source overrides (`--tex-override`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tex_override: Option<String>,
+    /// preferred wgpu graphics backend (`""` = Auto, `"dx12"`, `"vulkan"`, `"metal"`, `"gl"`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    gpu_backend: String,
 }
 
 impl Default for AppSettings {
@@ -149,6 +152,7 @@ impl Default for AppSettings {
             export_bake_res: 0,
             export_bake_detail: true,
             tex_override: None,
+            gpu_backend: String::new(),
         }
     }
 }
@@ -375,13 +379,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.split_once('x'))
         .and_then(|(w, h)| Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?]))
         .unwrap_or([1400.0, 860.0]);
+    let startup_settings = load_settings();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(size)
             .with_title("SixNG Extractor")
             .with_icon(app_icon()),
         renderer: eframe::Renderer::Wgpu,
-        wgpu_options: wgpu_options(cli.has("no-vsync"), cli.get("gpu").map(|s| s.to_string())),
+        wgpu_options: wgpu_options(
+            cli.has("no-vsync"),
+            cli.get("gpu").map(|s| s.to_string()),
+            cli.get("backend"),
+            Some(startup_settings.gpu_backend.as_str()),
+        ),
         ..Default::default()
     };
     GPU_LOST_DIALOG.store(!cli.has("exit"), std::sync::atomic::Ordering::Relaxed);
@@ -390,10 +400,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "SixNG Extractor",
         opts,
         Box::new(move |cc| {
+            let mut active_gpu_backend: Option<String> = None;
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                let info = rs.adapter.get_info();
+                eprintln!("[gpu] backend: {:?} ({})", info.backend, info.name);
+                active_gpu_backend = Some(format!(
+                    "{} ({})",
+                    backend_display_name(info.backend),
+                    info.name
+                ));
                 watch_gpu_loss(&rs.device);
             }
-            Ok(Box::new(App::new(cli)))
+            Ok(Box::new(App::new(cli, active_gpu_backend)))
         }),
     )?;
     Ok(())
@@ -498,18 +516,215 @@ fn gpu_error(e: eframe::egui_wgpu::wgpu::Error) {
     }
 }
 
+/// Normalize a saved or CLI graphics backend string into its canonical token:
+/// `""` (Auto), `"dx12"`, `"vulkan"`, `"metal"`, or `"gl"`.
+pub(crate) fn normalize_gpu_backend(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "default" => String::new(),
+        "dx12" | "d3d12" | "directx12" | "directx 12" => "dx12".to_string(),
+        "vulkan" | "vk" => "vulkan".to_string(),
+        "metal" | "mtl" => "metal".to_string(),
+        "gl" | "opengl" | "gles" => "gl".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Human-readable label for a canonical `gpu_backend` setting value.
+pub(crate) fn gpu_backend_label(code: &str) -> &'static str {
+    match normalize_gpu_backend(code).as_str() {
+        "dx12" => "DirectX 12",
+        "vulkan" => "Vulkan",
+        "metal" => "Metal",
+        "gl" => "OpenGL",
+        _ => {
+            if cfg!(target_os = "windows") {
+                "Auto (DirectX 12)"
+            } else if cfg!(target_os = "macos") {
+                "Auto (Metal)"
+            } else {
+                "Auto"
+            }
+        }
+    }
+}
+
+/// Platform-appropriate `(canonical_value, label)` options for Settings → Graphics Backend.
+pub(crate) fn gpu_backend_choices() -> &'static [(&'static str, &'static str)] {
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            ("", "Auto (DirectX 12)"),
+            ("dx12", "DirectX 12"),
+            ("vulkan", "Vulkan"),
+            ("gl", "OpenGL"),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[("", "Auto (Metal)"), ("metal", "Metal")]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[("", "Auto"), ("vulkan", "Vulkan"), ("gl", "OpenGL")]
+    }
+}
+
+fn backend_display_name(b: eframe::egui_wgpu::wgpu::Backend) -> &'static str {
+    use eframe::egui_wgpu::wgpu::Backend;
+    match b {
+        Backend::Dx12 => "DirectX 12",
+        Backend::Vulkan => "Vulkan",
+        Backend::Metal => "Metal",
+        Backend::Gl => "OpenGL",
+        Backend::BrowserWebGpu => "WebGPU",
+        Backend::Noop => "Noop",
+    }
+}
+
+fn parse_gpu_backend_flag(raw: &str) -> Option<eframe::egui_wgpu::wgpu::Backends> {
+    use eframe::egui_wgpu::wgpu::Backends;
+    match normalize_gpu_backend(raw).as_str() {
+        "dx12" => Some(Backends::DX12),
+        "vulkan" => Some(Backends::VULKAN),
+        "metal" => Some(Backends::METAL),
+        "gl" => Some(Backends::GL),
+        _ => None,
+    }
+}
+
+/// Resolve the `wgpu::Backends` mask with explicit precedence:
+/// `WGPU_BACKEND` env > `--backend` CLI flag > `AppSettings::gpu_backend` > platform default.
+///
+/// On Windows, `Auto` selects `Backends::DX12` when a hardware DX12 adapter is
+/// available (avoiding `vulkan-1.dll`, vendor Vulkan ICDs, and global implicit
+/// Vulkan layers on startup) and falls back to `PRIMARY | GL` only if none exists.
+fn resolve_wgpu_backends(
+    env_backend: Option<&str>,
+    cli_backend: Option<&str>,
+    settings_backend: Option<&str>,
+    is_windows: bool,
+    has_dx12_hw: bool,
+) -> eframe::egui_wgpu::wgpu::Backends {
+    use eframe::egui_wgpu::wgpu::Backends;
+    let default_backends = if is_windows && has_dx12_hw {
+        Backends::DX12
+    } else {
+        Backends::PRIMARY | Backends::GL
+    };
+    if let Some(env) = env_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = Backends::from_comma_list(env);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(cli) = cli_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(b) = parse_gpu_backend_flag(cli) {
+            return b;
+        }
+        if matches!(cli.to_ascii_lowercase().as_str(), "auto" | "default") {
+            return default_backends;
+        }
+    }
+    if let Some(saved) = settings_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(b) = parse_gpu_backend_flag(saved) {
+            return b;
+        }
+    }
+    default_backends
+}
+
+/// Probe for at least one non-CPU DirectX 12 adapter on Windows without loading
+/// `vulkan-1.dll` or any Vulkan ICD/layers.
+#[cfg(target_os = "windows")]
+fn has_hardware_dx12_adapter() -> bool {
+    use eframe::egui_wgpu::wgpu;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let inst = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        flags: wgpu::InstanceFlags::empty(),
+        backend_options: wgpu::BackendOptions::from_env_or_default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
+    let mut fut = std::pin::pin!(inst.enumerate_adapters(wgpu::Backends::DX12));
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(adapters) => adapters
+            .iter()
+            .any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu),
+        Poll::Pending => true,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn has_hardware_dx12_adapter() -> bool {
+    false
+}
+
+/// Decide whether to enable `wgpu::Features::EXPERIMENTAL_RAY_QUERY` on `adapter`.
+///
+/// On Windows AMD Vulkan (`vendor == 0x1002`), require explicit opt-in via
+/// `SIXNG_RT_SHADOWS=1` so Vulkan users on AMD RDNA drivers fall back safely to
+/// CSM shadows instead of hitting experimental `VK_KHR_ray_query` driver crashes.
+fn allow_experimental_ray_query(
+    is_windows: bool,
+    backend: eframe::egui_wgpu::wgpu::Backend,
+    vendor_id: u32,
+    rt_env: Option<&str>,
+) -> bool {
+    use eframe::egui_wgpu::wgpu::Backend;
+    const AMD_VENDOR_ID: u32 = 0x1002;
+    let env_trimmed = rt_env.map(str::trim);
+    if env_trimmed.is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    }) {
+        return false;
+    }
+    if is_windows && backend == Backend::Vulkan && vendor_id == AMD_VENDOR_ID {
+        return env_trimmed.is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        });
+    }
+    true
+}
+
 /// Default wgpu setup plus BC texture compression where the adapter has it
 /// (the 3D map stores its textures block-compressed).
 /// `gpu`: use the adapter whose name contains this text (`--gpu radeon`, to
 /// keep the viewer off the card something else is using); the first adapter
 /// that matches is taken, and the default choice when none does.
-fn wgpu_options(no_vsync: bool, gpu: Option<String>) -> eframe::egui_wgpu::WgpuConfiguration {
+fn wgpu_options(
+    no_vsync: bool,
+    gpu: Option<String>,
+    cli_backend: Option<&str>,
+    settings_backend: Option<&str>,
+) -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{wgpu, WgpuConfiguration, WgpuSetup};
     let mut o = WgpuConfiguration::default();
     if no_vsync {
         o.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
     }
     if let WgpuSetup::CreateNew(c) = &mut o.wgpu_setup {
+        let env_backend = std::env::var("WGPU_BACKEND").ok();
+        let needs_dx12_probe = cfg!(target_os = "windows")
+            && env_backend
+                .as_deref()
+                .map(|s| wgpu::Backends::from_comma_list(s.trim()).is_empty())
+                .unwrap_or(true)
+            && cli_backend.and_then(parse_gpu_backend_flag).is_none()
+            && (cli_backend
+                .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "auto" | "default"))
+                .unwrap_or(false)
+                || settings_backend.and_then(parse_gpu_backend_flag).is_none());
+        let has_dx12_hw = needs_dx12_probe && has_hardware_dx12_adapter();
+        c.instance_descriptor.backends = resolve_wgpu_backends(
+            env_backend.as_deref(),
+            cli_backend,
+            settings_backend,
+            cfg!(target_os = "windows"),
+            has_dx12_hw,
+        );
         let base = c.device_descriptor.clone();
         c.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut d = base(adapter);
@@ -528,11 +743,18 @@ fn wgpu_options(no_vsync: bool, gpu: Option<String>) -> eframe::egui_wgpu::WgpuC
                     .max(adapter.limits().max_binding_array_elements_per_shader_stage.min(crate::gpu_draw::ARRAYS));
             }
             // optional hardware ray-traced sun shadows (gpu_rt.rs): requested only
-            // when the adapter advertises EXPERIMENTAL_RAY_QUERY (Vulkan/Metal/DX12-DXC);
-            // non-RT adapters fall back to 4-cascade CSM automatically.
-            let rt_disabled = std::env::var("SIXNG_RT_SHADOWS")
-                .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "FALSE" | "OFF"));
-            if !rt_disabled && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            // when the adapter advertises EXPERIMENTAL_RAY_QUERY (Vulkan/Metal/DX12-DXC)
+            // and is allowed by the platform/driver guard; non-RT adapters fall back
+            // to 4-cascade CSM automatically.
+            let info = adapter.get_info();
+            let rt_env = std::env::var("SIXNG_RT_SHADOWS").ok();
+            let rt_allowed = allow_experimental_ray_query(
+                cfg!(target_os = "windows"),
+                info.backend,
+                info.vendor,
+                rt_env.as_deref(),
+            );
+            if rt_allowed && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
                 let al = adapter.limits();
                 d.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
                 // SAFETY: EXPERIMENTAL_RAY_QUERY is guarded by adapter.features() above
@@ -709,10 +931,13 @@ struct App {
     update_confirm_restart: Option<PathBuf>,
     update_apply_err: Option<String>,
     update_self_replace_status: Result<(), String>,
+    gpu_backend: String,
+    gpu_backend_initial: String,
+    active_gpu_backend: Option<String>,
 }
 
 impl App {
-    fn new(cli: Cli) -> Self {
+    fn new(cli: Cli, active_gpu_backend: Option<String>) -> Self {
         let game = default_game();
         let work = default_work();
         let _ = std::fs::create_dir_all(&work);
@@ -770,6 +995,8 @@ impl App {
         let thumb_budget_mb = st.thumb_budget_mb.unwrap_or(512);
         let bake_res = sixng_core::export::normalize_bake_res(st.export_bake_res);
         let bake_detail = st.export_bake_detail;
+        let gpu_backend = normalize_gpu_backend(&st.gpu_backend);
+        let gpu_backend_initial = gpu_backend.clone();
         let tex_override = st
             .tex_override
             .as_deref()
@@ -814,6 +1041,9 @@ impl App {
             update_apply_err: None,
             update_self_replace_status: updater::can_self_replace_current()
                 .map_err(|e| format!("{e:#}")),
+            gpu_backend,
+            gpu_backend_initial,
+            active_gpu_backend,
             model: model_view::ModelView::new(&game, &work),
             map2d: map2d::Map2D::new(&game, &work),
             map3d: map3d::Map3D::new(&game, &work),
@@ -3108,19 +3338,104 @@ mod gpu_loss_tests {
             export_bake_res: 4,
             export_bake_detail: false,
             tex_override: Some("/upscaled/textures".into()),
+            gpu_backend: "vulkan".into(),
         };
         let raw = serde_json::to_vec(&s).expect("serialize AppSettings");
         let parsed: AppSettings = serde_json::from_slice(&raw).expect("deserialize AppSettings");
         assert_eq!(parsed.export_bake_res, 4);
         assert!(!parsed.export_bake_detail);
         assert_eq!(parsed.tex_override.as_deref(), Some("/upscaled/textures"));
+        assert_eq!(parsed.gpu_backend, "vulkan");
 
-        // Legacy settings JSON without the new fields defaults cleanly (`export_bake_detail == true`).
+        // Legacy settings JSON without the new fields defaults cleanly (`export_bake_detail == true`, `gpu_backend == ""`).
         let legacy: AppSettings = serde_json::from_str(r#"{"game":"/game","setup_done":true}"#)
             .expect("deserialize legacy AppSettings");
         assert_eq!(legacy.export_bake_res, 0);
         assert!(legacy.export_bake_detail);
         assert_eq!(legacy.tex_override, None);
+        assert_eq!(legacy.gpu_backend, "");
         assert!(AppSettings::default().export_bake_detail);
+        assert_eq!(AppSettings::default().gpu_backend, "");
+    }
+
+    #[test]
+    fn wgpu_backend_resolution_precedence_and_windows_dx12_default() {
+        use eframe::egui_wgpu::wgpu::Backends;
+
+        assert_eq!(normalize_gpu_backend(""), "");
+        assert_eq!(normalize_gpu_backend("auto"), "");
+        assert_eq!(normalize_gpu_backend("DirectX 12"), "dx12");
+        assert_eq!(normalize_gpu_backend("D3D12"), "dx12");
+        assert_eq!(normalize_gpu_backend("VK"), "vulkan");
+        assert_eq!(normalize_gpu_backend("Metal"), "metal");
+        assert_eq!(normalize_gpu_backend("OpenGL"), "gl");
+        assert_eq!(normalize_gpu_backend("unknown_backend"), "");
+
+        // 1. Platform defaults: Windows with DX12 HW -> DX12; Windows without DX12 HW -> PRIMARY | GL; non-Windows -> PRIMARY | GL.
+        assert_eq!(
+            resolve_wgpu_backends(None, None, None, true, true),
+            Backends::DX12
+        );
+        assert_eq!(
+            resolve_wgpu_backends(None, None, None, true, false),
+            Backends::PRIMARY | Backends::GL
+        );
+        assert_eq!(
+            resolve_wgpu_backends(None, None, None, false, false),
+            Backends::PRIMARY | Backends::GL
+        );
+
+        // 2. AppSettings overrides platform default.
+        assert_eq!(
+            resolve_wgpu_backends(None, None, Some("vulkan"), true, true),
+            Backends::VULKAN
+        );
+        assert_eq!(
+            resolve_wgpu_backends(None, None, Some("dx12"), false, false),
+            Backends::DX12
+        );
+
+        // 3. CLI `--backend` overrides AppSettings (including `--backend auto` overriding saved `vulkan`).
+        assert_eq!(
+            resolve_wgpu_backends(None, Some("gl"), Some("vulkan"), true, true),
+            Backends::GL
+        );
+        assert_eq!(
+            resolve_wgpu_backends(None, Some("auto"), Some("vulkan"), true, true),
+            Backends::DX12
+        );
+
+        // 4. `WGPU_BACKEND` env var has highest precedence over CLI, AppSettings, and platform default.
+        assert_eq!(
+            resolve_wgpu_backends(Some("vulkan"), Some("dx12"), Some("gl"), true, true),
+            Backends::VULKAN
+        );
+        assert_eq!(
+            resolve_wgpu_backends(Some("dx12,vulkan"), Some("gl"), Some("gl"), true, true),
+            Backends::DX12 | Backends::VULKAN
+        );
+    }
+
+    #[test]
+    fn windows_amd_vulkan_requires_explicit_opt_in_for_experimental_ray_query() {
+        use eframe::egui_wgpu::wgpu::Backend;
+        const AMD: u32 = 0x1002;
+        const NVIDIA: u32 = 0x10DE;
+
+        // Windows + AMD + Vulkan defaults OFF (falls back safely to CSM) unless explicitly opted in.
+        assert!(!allow_experimental_ray_query(true, Backend::Vulkan, AMD, None));
+        assert!(!allow_experimental_ray_query(true, Backend::Vulkan, AMD, Some("")));
+        assert!(!allow_experimental_ray_query(true, Backend::Vulkan, AMD, Some("0")));
+        assert!(allow_experimental_ray_query(true, Backend::Vulkan, AMD, Some("1")));
+        assert!(allow_experimental_ray_query(true, Backend::Vulkan, AMD, Some("true")));
+        assert!(allow_experimental_ray_query(true, Backend::Vulkan, AMD, Some("ON")));
+
+        // Windows + NVIDIA + Vulkan, Windows + AMD + DX12, and Linux + AMD + Vulkan keep default ON unless explicitly disabled.
+        assert!(allow_experimental_ray_query(true, Backend::Vulkan, NVIDIA, None));
+        assert!(allow_experimental_ray_query(true, Backend::Dx12, AMD, None));
+        assert!(allow_experimental_ray_query(false, Backend::Vulkan, AMD, None));
+        assert!(!allow_experimental_ray_query(true, Backend::Vulkan, NVIDIA, Some("0")));
+        assert!(!allow_experimental_ray_query(false, Backend::Vulkan, AMD, Some("false")));
+        assert!(!allow_experimental_ray_query(true, Backend::Metal, 0x106B, Some("off")));
     }
 }

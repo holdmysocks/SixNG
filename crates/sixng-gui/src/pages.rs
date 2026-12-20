@@ -192,6 +192,7 @@ impl App {
             export_bake_res: sixng_core::export::normalize_bake_res(self.bake_res),
             export_bake_detail: self.bake_detail,
             tex_override,
+            gpu_backend: crate::normalize_gpu_backend(&self.gpu_backend),
         }
     }
 
@@ -689,6 +690,44 @@ impl App {
                             crate::human(self.library.thumbs.used),
                             Path::new(&self.work).join("thumbs").display()
                         ));
+                    });
+                    ui.end_row();
+                    ui.label("Graphics backend");
+                    ui.horizontal_wrapped(|ui| {
+                        let prev_backend = self.gpu_backend.clone();
+                        egui::ComboBox::from_id_salt("settings_gpu_backend")
+                            .selected_text(crate::gpu_backend_label(&self.gpu_backend))
+                            .show_ui(ui, |ui| {
+                                for &(code, label) in crate::gpu_backend_choices() {
+                                    ui.selectable_value(
+                                        &mut self.gpu_backend,
+                                        code.to_string(),
+                                        label,
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Preferred wgpu graphics API (takes effect on restart; overridden by WGPU_BACKEND or --backend)",
+                            );
+                        if self.gpu_backend != prev_backend {
+                            let _ = save_settings(&self.settings());
+                        }
+                        if let Some(active) = &self.active_gpu_backend {
+                            ui.weak(format!("Active: {active}"));
+                        }
+                        if self.gpu_backend != self.gpu_backend_initial {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(245, 190, 95),
+                                "Restart required to apply.",
+                            );
+                        } else if std::env::var("WGPU_BACKEND")
+                            .ok()
+                            .is_some_and(|v| !v.trim().is_empty())
+                            || self.cli.get("backend").is_some()
+                        {
+                            ui.weak("(overridden for this session by WGPU_BACKEND / --backend)");
+                        }
                     });
                     ui.end_row();
                 });
