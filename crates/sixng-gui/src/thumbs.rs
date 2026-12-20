@@ -32,6 +32,7 @@ pub struct Thumbs {
     frame: u64,
     busy: Option<String>,
     loaded: Arc<Mutex<Option<(String, Result<glb::Model, String>)>>>,
+    pub(crate) warm: crate::render3d::Warm,
     renderer: Option<Renderer3D>,
     failed_ids: HashSet<String>,
     pub rendered: usize,
@@ -72,6 +73,7 @@ impl Thumbs {
             busy: None,
             loaded: Arc::new(Mutex::new(None)),
             renderer: None,
+            warm: None,
             failed_ids,
             rendered: 0,
         }
@@ -120,7 +122,7 @@ impl Thumbs {
                 .insert(id.to_string(), Slot::Ready(hnd.clone(), self.frame));
             return Some(hnd);
         }
-        if request_on_miss && !self.want.iter().any(|w| w == id) {
+        if request_on_miss && !self.is_pending(id) {
             self.want.push(id.to_string());
         }
         None
@@ -162,6 +164,11 @@ impl Thumbs {
         }
 
         let Some(rs) = rs else { return };
+        // the window stays usable: thumbnails wait for their renderer
+        if self.warm.as_ref().is_some_and(|t| !t.is_finished()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
         let done = self.loaded.lock().unwrap().take();
         if let Some((id, r)) = done {
             self.busy = None;
@@ -238,7 +245,7 @@ impl Thumbs {
         if model.meshes.is_empty() {
             return None;
         }
-        let ren = self.renderer.get_or_insert_with(|| Renderer3D::new(rs));
+        let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new));
         let g = ren.upload(rs, model, &[]);
         let mut cam = Camera::default();
         cam.frame_bbox(g.bbox[0], g.bbox[1]);
