@@ -611,7 +611,7 @@ impl Jobs {
                 ui.add_space(8.0);
                 let missing: Vec<&str> = c.fields.iter().enumerate().filter(|(k, f)| f.required && f.value.is_some() && self.form[*k].trim().is_empty()).map(|(_, f)| f.name.as_str()).collect();
                 let args = self.form_args(c);
-                ui.label(egui::RichText::new(format!("sixng {}", args.join(" "))).monospace().small());
+                ui.label(egui::RichText::new(format_cli_command(&args)).monospace().small());
                 ui.add_enabled_ui(missing.is_empty(), |ui| {
                     if ui.button("▶ Queue job").clicked() {
                         let id = self.enqueue(&c.name, args.clone());
@@ -718,7 +718,7 @@ impl Jobs {
             return;
         };
         ui.label(
-            egui::RichText::new(format!("sixng {}", j.args.join(" ")))
+            egui::RichText::new(format_cli_command(&j.args))
                 .monospace()
                 .small(),
         );
@@ -789,6 +789,29 @@ fn index_summary(r: &serde_json::Value) -> Option<Vec<(String, String, String, f
             })
             .collect(),
     )
+}
+
+/// Format a `sixng <args...>` command line for display/copy-paste, quoting
+/// arguments that contain whitespace or double quotes so pasted commands run
+/// directly in a shell.
+pub(crate) fn format_cli_command(args: &[String]) -> String {
+    let mut out = String::from("sixng");
+    for a in args {
+        out.push(' ');
+        if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '"') {
+            out.push('"');
+            for ch in a.chars() {
+                if ch == '"' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+        } else {
+            out.push_str(a);
+        }
+    }
+    out
 }
 
 pub(crate) fn format_job_progress_text(stage: &str, pct: f32, done: u64, total: u64) -> String {
@@ -865,6 +888,22 @@ mod tests {
         assert_eq!(
             format_job_progress_text("exporting hair", 50.0, 1, 2),
             "exporting hair 1/2 (50.0 %)"
+        );
+    }
+
+    #[test]
+    fn format_cli_command_quotes_arguments_with_whitespace() {
+        let args: Vec<String> = vec![
+            "outfit".into(),
+            "sample_ped".into(),
+            "--hair-slots".into(),
+            "hair,lashes,other beard".into(),
+            "-o".into(),
+            "C:\\My Exports\\ped.glb".into(),
+        ];
+        assert_eq!(
+            format_cli_command(&args),
+            "sixng outfit sample_ped --hair-slots \"hair,lashes,other beard\" -o \"C:\\My Exports\\ped.glb\""
         );
     }
 }

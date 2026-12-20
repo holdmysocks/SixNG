@@ -3135,10 +3135,11 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     if loaded_scat.is_none() {
                         loaded_scat = sixng_core::shops::ShopCatalog::load_or_build(&ws.game, &ws.work).ok();
                     }
+                    let mut cached_char_look: Option<Option<sixng_core::pedlook::Look>> = None;
                     for spec in part_state {
                         let (part_q, state_q) = parse_part_override_spec("--part-state", spec)?;
                         let cur_worn: Vec<String> = offs.iter().filter_map(|&o| name_of(o)).collect();
-                        let targets = resolve_part_target_drawables(part_q, &cur_worn);
+                        let targets = resolve_part_state_targets(part_q, state_q, &cur_worn);
                         if targets.is_empty() {
                             bail!("--part-state {spec:?}: no worn drawable or slot matches {part_q:?}");
                         }
@@ -3151,6 +3152,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 .find(|sit| {
                                     sit.drawable.as_deref().is_some_and(|d| {
                                         sixng_core::pedlook::same_or_cull_twin_name(d, &dname)
+                                            || sixng_core::pedlook::same_or_cull_twin_name(d, part_q)
                                             || state_swaps.get(&d.to_ascii_lowercase()).is_some_and(|sw| sw == &dname)
                                     })
                                 })
@@ -3198,21 +3200,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 if name_of(*off).as_deref() == Some(dname.as_str()) {
                                     for lp in look_parts.iter_mut().filter(|lp| lp.0 == *off) {
                                         lp.0 = new_off;
-                                        lp.1.drawable = resolved.drawable.clone();
-                                        if let Some(ref g) = resolved.asset_guid {
-                                            lp.1.guid = Some(g.clone());
-                                        }
-                                        if let Some(ref l) = resolved.layer {
-                                            lp.1.layer = Some(l.clone());
-                                        }
-                                        if !resolved.hides.is_empty() || !resolved.hides_sub.is_empty() {
-                                            lp.1.hides = resolved.hides.clone();
-                                            lp.1.hides_sub = resolved.hides_sub.clone();
-                                        }
-                                        if !resolved.rig_presets.is_empty() || !resolved.rig_asset_guids.is_empty() {
-                                            lp.1.rig_presets = resolved.rig_presets.clone();
-                                            lp.1.rig_asset_guids = resolved.rig_asset_guids.clone();
-                                        }
+                                        apply_state_metadata_to_look_part(&mut lp.1, &resolved);
                                     }
                                     *off = new_off;
                                 }
@@ -3220,56 +3208,52 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             let mut updated_all = false;
                             for lp in all.iter_mut() {
                                 if sixng_core::pedlook::same_or_cull_twin_name(&lp.drawable, &dname) {
-                                    lp.drawable = resolved.drawable.clone();
-                                    if let Some(ref g) = resolved.asset_guid {
-                                        lp.guid = Some(g.clone());
-                                    }
-                                    if let Some(ref l) = resolved.layer {
-                                        lp.layer = Some(l.clone());
-                                    }
-                                    if !resolved.hides.is_empty() || !resolved.hides_sub.is_empty() {
-                                        lp.hides = resolved.hides.clone();
-                                        lp.hides_sub = resolved.hides_sub.clone();
-                                    }
-                                    if !resolved.rig_presets.is_empty() || !resolved.rig_asset_guids.is_empty() {
-                                        lp.rig_presets = resolved.rig_presets.clone();
-                                        lp.rig_asset_guids = resolved.rig_asset_guids.clone();
-                                    }
+                                    apply_state_metadata_to_look_part(lp, &resolved);
                                     updated_all = true;
                                 }
                             }
-                            if !updated_all && (resolved.layer.is_some() || !resolved.hides.is_empty()) {
-                                all.push(sixng_core::pedlook::LookPart {
-                                    slot: sixng_core::pedlook::slot_of(&resolved.drawable),
-                                    drawable: resolved.drawable.clone(),
-                                    item: String::new(),
-                                    strands: false,
-                                    guid: resolved.asset_guid.clone(),
-                                    tint: None,
-                                    colour: None,
-                                    colour_tag: None,
-                                    hair_preset: None,
-                                    hair_colour_set: None,
-                                    material_map_preset: None,
-                                    layer_set: None,
-                                    preset_colours: Vec::new(),
-                                    preset: None,
-                                    tex_remap: Vec::new(),
-                                    skins: Vec::new(),
-                                    found_by: "state",
-                                    skin_from: None,
-                                    category: None,
-                                    layer: resolved.layer.clone(),
-                                    hides: resolved.hides.clone(),
-                                    hides_sub: resolved.hides_sub.clone(),
-                                    hair_state: None,
-                                    state_guids: Vec::new(),
-                                    decorations: Vec::new(),
-                                    skin_tone: None,
-                                    skin_overlays: Vec::new(),
-                                    rig_presets: resolved.rig_presets.clone(),
-                                    rig_asset_guids: resolved.rig_asset_guids.clone(),
-                                });
+                            if !updated_all {
+                                let part_fam = garment_base_family(part_q).or_else(|| garment_base_family(&dname));
+                                let match_base = |p: &&sixng_core::pedlook::LookPart| -> bool {
+                                    !p.strands
+                                        && (sixng_core::pedlook::same_or_cull_twin_name(&p.drawable, part_q)
+                                            || sixng_core::pedlook::same_or_cull_twin_name(&p.drawable, &dname)
+                                            || part_fam.as_ref().is_some_and(|f| {
+                                                garment_base_family(&p.drawable).as_deref() == Some(f.as_str())
+                                            }))
+                                };
+                                let mut base_lp: Option<sixng_core::pedlook::LookPart> =
+                                    look_outfit.iter().find(match_base).cloned();
+                                if base_lp.is_none() {
+                                    let char_look = cached_char_look.get_or_insert_with(|| {
+                                        sixng_core::pedlook::look(&ws.game, &a, &ix, &prefix).ok()
+                                    });
+                                    if let Some(l) = char_look.as_ref() {
+                                        if let Some(mut found) = l
+                                            .outfits
+                                            .iter()
+                                            .chain(&l.other_variations)
+                                            .flat_map(|o| &o.parts)
+                                            .find(match_base)
+                                            .cloned()
+                                        {
+                                            found.hides.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
+                                            found.hides_sub.retain(|h| h.0 != sixng_core::pedlook::SELF_HIDE_LAYER);
+                                            base_lp = Some(found);
+                                        }
+                                    }
+                                }
+                                if base_lp.is_some()
+                                    || resolved.layer.is_some()
+                                    || !resolved.hides.is_empty()
+                                    || !resolved.hides_sub.is_empty()
+                                {
+                                    all.push(build_state_look_part(base_lp.as_ref(), &resolved));
+                                }
+                            }
+                            let part_q_low = part_q.trim().to_ascii_lowercase();
+                            if !part_q_low.is_empty() {
+                                state_swaps.insert(part_q_low, resolved.drawable.clone());
                             }
                             state_swaps.insert(dname, resolved.drawable);
                         }
@@ -3529,7 +3513,16 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             for sit in &applied_shop_items {
                 if let Some(dr) = sit.drawable.as_deref() {
                     let dr_low = dr.to_ascii_lowercase();
-                    let active = state_swaps.get(&dr_low).map(String::as_str).unwrap_or(&dr_low);
+                    let active = state_swaps
+                        .get(&dr_low)
+                        .or_else(|| {
+                            state_swaps
+                                .iter()
+                                .find(|(k, _)| sixng_core::pedlook::same_or_cull_twin_name(k, &dr_low))
+                                .map(|(_, v)| v)
+                        })
+                        .map(String::as_str)
+                        .unwrap_or(&dr_low);
                     let key = hide_twins.get(active).map(String::as_str).unwrap_or(active);
                     apply_shop_item_to_export_opts(&mut eo, &ws.game, &ws.work, key, sit);
                 }
@@ -7660,6 +7653,123 @@ fn resolve_part_target_drawables(query: &str, worn: &[String]) -> Vec<String> {
     worn.iter().filter(|d| d.contains(&q)).cloned().collect()
 }
 
+/// Extract the `<prefix_><word>_<fit>_<num>` garment family key shared by
+/// alternate states of the same garment drawable.
+fn garment_base_family(drawable: &str) -> Option<String> {
+    let mut low = drawable.trim().to_ascii_lowercase();
+    for suf in ["_undertshirt", "_full", "_cull"] {
+        if let Some(s) = low.strip_suffix(suf) {
+            low = s.to_string();
+        }
+    }
+    if let Some((head, tail)) = low.rsplit_once("_cull_") {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            low = head.to_string();
+        }
+    }
+    let toks: Vec<&str> = low.split('_').collect();
+    let fi = toks.iter().position(|t| sixng_core::outfit::is_fit(t))?;
+    if fi == 0 || fi + 1 >= toks.len() || !toks[fi + 1].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(toks[..=fi + 1].join("_"))
+}
+
+/// Resolve worn drawable targets for `--part-state <part_q>=<state_q>`.
+///
+/// Tries `part_q` first, then falls back to `state_q` (when `--parts` already
+/// carries the target state drawable or its `_cull_00`/`_undertshirt` twin)
+/// and finally to any worn sibling sharing the same garment base family.
+fn resolve_part_state_targets(part_q: &str, state_q: &str, worn: &[String]) -> Vec<String> {
+    let direct = resolve_part_target_drawables(part_q, worn);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let at_target = resolve_part_target_drawables(state_q, worn);
+    if !at_target.is_empty() {
+        return at_target;
+    }
+    if let Some(fam) = garment_base_family(part_q) {
+        let sibs: Vec<String> = worn
+            .iter()
+            .filter(|d| garment_base_family(d).as_deref() == Some(fam.as_str()))
+            .cloned()
+            .collect();
+        if !sibs.is_empty() {
+            return sibs;
+        }
+    }
+    Vec::new()
+}
+
+fn apply_state_metadata_to_look_part(
+    lp: &mut sixng_core::pedlook::LookPart,
+    resolved: &sixng_core::shops::CatalogItemState,
+) {
+    lp.drawable = resolved.drawable.clone();
+    lp.slot = sixng_core::pedlook::slot_of(&resolved.drawable);
+    if let Some(ref g) = resolved.asset_guid {
+        lp.guid = Some(g.clone());
+    }
+    if let Some(ref l) = resolved.layer {
+        lp.layer = Some(l.clone());
+    }
+    if !resolved.hides.is_empty() || !resolved.hides_sub.is_empty() {
+        lp.hides = resolved.hides.clone();
+        lp.hides_sub = resolved.hides_sub.clone();
+    }
+    if !resolved.rig_presets.is_empty() || !resolved.rig_asset_guids.is_empty() {
+        lp.rig_presets = resolved.rig_presets.clone();
+        lp.rig_asset_guids = resolved.rig_asset_guids.clone();
+    }
+}
+
+/// Build a state-switched `LookPart`, cloning base retail styling (`preset`,
+/// `preset_colours`, `tint`, `colour`, `skins`, `decorations`, `tex_remap`)
+/// from `base_source` when available before overlaying `resolved`'s state
+/// metadata (`drawable`, `layer`, `hides`, `rig_presets`).
+fn build_state_look_part(
+    base_source: Option<&sixng_core::pedlook::LookPart>,
+    resolved: &sixng_core::shops::CatalogItemState,
+) -> sixng_core::pedlook::LookPart {
+    let mut lp = match base_source {
+        Some(src) => src.clone(),
+        None => sixng_core::pedlook::LookPart {
+            slot: sixng_core::pedlook::slot_of(&resolved.drawable),
+            drawable: resolved.drawable.clone(),
+            item: String::new(),
+            strands: false,
+            guid: resolved.asset_guid.clone(),
+            tint: None,
+            colour: None,
+            colour_tag: None,
+            hair_preset: None,
+            hair_colour_set: None,
+            material_map_preset: None,
+            layer_set: None,
+            preset_colours: Vec::new(),
+            preset: None,
+            tex_remap: Vec::new(),
+            skins: Vec::new(),
+            found_by: "state",
+            skin_from: None,
+            category: None,
+            layer: resolved.layer.clone(),
+            hides: resolved.hides.clone(),
+            hides_sub: resolved.hides_sub.clone(),
+            hair_state: None,
+            state_guids: Vec::new(),
+            decorations: Vec::new(),
+            skin_tone: None,
+            skin_overlays: Vec::new(),
+            rig_presets: resolved.rig_presets.clone(),
+            rig_asset_guids: resolved.rig_asset_guids.clone(),
+        },
+    };
+    apply_state_metadata_to_look_part(&mut lp, resolved);
+    lp
+}
+
 fn clear_part_style_overrides(eo: &mut ExportOptions, key_low: &str) {
     eo.part_colours.remove(key_low);
     eo.part_presets.remove(key_low);
@@ -8499,6 +8609,83 @@ mod tests {
         assert_eq!(resolve_part_target_drawables("bottom", &worn), vec!["pants_mr1_000_full"]);
         assert_eq!(resolve_part_target_drawables("pants_mr1", &worn), vec!["pants_mr1_000_full"]);
         assert!(resolve_part_target_drawables("hat", &worn).is_empty());
+
+        // `--part-state` target fallback when `--parts` already supplies the target state
+        // (or its `_cull_00` twin) or a sibling state in the same garment family.
+        let worn_swapped = vec![
+            "shirtdemo_mr1_000_slim_c_oc_tu_long_cull_00".to_string(),
+            "pantsdemo_mr1_000_slim_mw_long_full".to_string(),
+        ];
+        assert_eq!(
+            resolve_part_state_targets(
+                "shirtdemo_mr1_000_slim_h_oc_un_long_cull_00",
+                "shirtdemo_mr1_000_slim_c_oc_tu_long_full",
+                &worn_swapped
+            ),
+            vec!["shirtdemo_mr1_000_slim_c_oc_tu_long_cull_00"]
+        );
+        assert_eq!(
+            resolve_part_state_targets(
+                "shirtdemo_mr1_000_slim_h_oc_un_long_full",
+                "open",
+                &worn_swapped
+            ),
+            vec!["shirtdemo_mr1_000_slim_c_oc_tu_long_cull_00"]
+        );
+        assert!(resolve_part_state_targets("hatdemo_mr1_000_ws00_full", "hatdemo_mr1_000_ws01_full", &worn_swapped).is_empty());
+
+        // Base styling preservation when building a state-switched `LookPart`.
+        let base_lp = sixng_core::pedlook::LookPart {
+            slot: "top".into(),
+            drawable: "shirtdemo_mr1_000_slim_h_oc_un_long_full".into(),
+            item: "11223344".into(),
+            strands: false,
+            guid: Some("0000000000001111".into()),
+            tint: None,
+            colour: Some([255, 180, 210, 200]),
+            colour_tag: Some("green".into()),
+            hair_preset: None,
+            hair_colour_set: None,
+            material_map_preset: None,
+            layer_set: None,
+            preset_colours: vec![Some([180, 210, 200])],
+            preset: Some("aabbccdd".into()),
+            tex_remap: vec![("1111".into(), "2222".into())],
+            skins: vec![("3333".into(), "4444".into())],
+            found_by: "test",
+            skin_from: None,
+            category: None,
+            layer: Some("11111111".into()),
+            hides: vec![("aaaa0000".into(), "0001".into())],
+            hides_sub: vec![],
+            hair_state: None,
+            state_guids: vec![],
+            decorations: vec!["deadbeef".into()],
+            skin_tone: None,
+            skin_overlays: vec![],
+            rig_presets: vec!["11110000".into()],
+            rig_asset_guids: vec![],
+        };
+        let target_state = sixng_core::shops::CatalogItemState {
+            state_id: "00000002".into(),
+            label: "Closed · Tucked".into(),
+            drawable: "shirtdemo_mr1_000_slim_c_oc_tu_long_full".into(),
+            asset_guid: Some("0000000000002222".into()),
+            layer: Some("22222222".into()),
+            hides: vec![("bbbb0000".into(), "00ff".into())],
+            hides_sub: vec![],
+            rig_presets: vec!["22220000".into()],
+            rig_asset_guids: vec![],
+        };
+        let built = build_state_look_part(Some(&base_lp), &target_state);
+        assert_eq!(built.drawable, "shirtdemo_mr1_000_slim_c_oc_tu_long_full");
+        assert_eq!(built.preset.as_deref(), Some("aabbccdd"));
+        assert_eq!(built.preset_colours, vec![Some([180, 210, 200])]);
+        assert_eq!(built.skins, vec![("3333".into(), "4444".into())]);
+        assert_eq!(built.decorations, vec!["deadbeef".to_string()]);
+        assert_eq!(built.layer.as_deref(), Some("22222222"));
+        assert_eq!(built.hides, vec![("bbbb0000".into(), "00ff".into())]);
+        assert_eq!(built.rig_presets, vec!["22220000".to_string()]);
     }
 
     #[test]

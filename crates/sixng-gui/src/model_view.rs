@@ -6743,6 +6743,7 @@ impl ModelView {
         // removing clothes to export only the body and head), forward the exact
         // selected drawables so `sixng outfit` exports only those parts and
         // does not apply hide masks from removed garments.
+        let mut emitted_parts = false;
         if let Some(l) = self.loaded.as_ref().filter(|l| l.base.split("#look=").next() == Some(id)) {
             if !l.parts.is_empty() && !l.selected.is_empty() {
                 let mut def_offs: Vec<u64> = l.parts.iter().filter(|o| o.default).map(|o| o.off).collect();
@@ -6772,6 +6773,7 @@ impl ModelView {
                         .collect();
                     if !pats.is_empty() {
                         args.extend(["--parts".into(), pats.join(",")]);
+                        emitted_parts = true;
                     }
                 }
             }
@@ -6889,13 +6891,17 @@ impl ModelView {
                 }
             }
             for (base_dr, (target_dr, _)) in &self.outfit_custom.part_states {
-                if worn_drawables.is_empty()
-                    || worn_drawables.iter().any(|w| {
-                        sixng_core::pedlook::same_or_cull_twin_name(w, target_dr)
-                            || sixng_core::pedlook::same_or_cull_twin_name(w, base_dr)
-                    })
-                {
-                    args.extend(["--part-state".into(), format!("{base_dr}={target_dr}")]);
+                let matched_worn = worn_drawables.iter().find(|w| {
+                    sixng_core::pedlook::same_or_cull_twin_name(w, target_dr)
+                        || sixng_core::pedlook::same_or_cull_twin_name(w, base_dr)
+                });
+                if worn_drawables.is_empty() || matched_worn.is_some() {
+                    let state_lhs = if emitted_parts {
+                        matched_worn.map(String::as_str).unwrap_or(base_dr.as_str())
+                    } else {
+                        base_dr.as_str()
+                    };
+                    args.extend(["--part-state".into(), format!("{state_lhs}={target_dr}")]);
                 }
             }
             for (dname, &var_num) in &self.outfit_custom.part_variants {
@@ -25554,5 +25560,114 @@ mod vehicle_lamp_tests {
         assert!(super::shops_index_needs_update(&tmp));
         assert_eq!(super::shops_index_prompt(&tmp).1, "Update Shops & Catalog Index");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outfit_export_aligns_part_state_lhs_when_parts_emitted() {
+        let mut mv = super::ModelView::new("", "");
+        mv.outfit_custom_base = Some("packs.rpf#outfit:sample_ped#look=0".into());
+        let st_tucked = sixng_core::shops::CatalogItemState {
+            state_id: "00000002".into(),
+            label: "Closed · Tucked".into(),
+            drawable: "shirtdemo_mr1_000_slim_c_oc_tu_long_full".into(),
+            asset_guid: None,
+            layer: None,
+            hides: Vec::new(),
+            hides_sub: Vec::new(),
+            rig_presets: Vec::new(),
+            rig_asset_guids: Vec::new(),
+        };
+        mv.outfit_custom
+            .set_part_state("shirtdemo_mr1_000_slim_h_oc_un_long_cull_00", &st_tucked);
+
+        let mk_loaded = |selected: Vec<u64>| super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::from("model.glb"),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                joints: Vec::new(),
+                images: Vec::new(),
+                bbox: [[0.0; 3], [1.0; 3]],
+                triangles: 0,
+                vertices: 0,
+                extras: serde_json::json!({}),
+            },
+            lods: vec![std::path::PathBuf::from("model.glb")],
+            lod: 0,
+            out_root: std::path::PathBuf::from("."),
+            source: "sample_ped (outfit, 2 parts)".into(),
+            info: serde_json::json!({}),
+            parts: vec![
+                crate::assemble::PartOpt {
+                    off: 100,
+                    id: "packs.rpf@64".into(),
+                    name: "shirtdemo_mr1_000_slim_c_oc_tu_long_cull_00".into(),
+                    group: "top".into(),
+                    label: "shirtdemo_mr1_000_slim_c_oc_tu_long_cull_00".into(),
+                    default: true,
+                },
+                crate::assemble::PartOpt {
+                    off: 200,
+                    id: "packs.rpf@c8".into(),
+                    name: "pantsdemo_mr1_000_slim_mw_long_full".into(),
+                    group: "bottom".into(),
+                    label: "pantsdemo_mr1_000_slim_mw_long_full".into(),
+                    default: true,
+                },
+                crate::assemble::PartOpt {
+                    off: 300,
+                    id: "packs.rpf@12c".into(),
+                    name: "jacketdemo_mr1_000_regular_o_hl_long_full".into(),
+                    group: "outer".into(),
+                    label: "jacketdemo_mr1_000_regular_o_hl_long_full".into(),
+                    default: false,
+                },
+            ],
+            selected,
+            base: "packs.rpf#outfit:sample_ped".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: std::sync::Arc::new(std::collections::HashMap::new()),
+            look: Some(super::LookInfo {
+                model: "sample_ped".into(),
+                fit: Some("mr1".into()),
+                labels: vec!["default".into()],
+                current: 0,
+                ..Default::default()
+            }),
+            standalone_hair: Vec::new(),
+            hair_bounds: None,
+        };
+
+        // Case 1: No manual Parts edits (`selected == defaults`) -> no `--parts`, emits `<base_dr>=<target_dr>`.
+        mv.loaded = Some(mk_loaded(vec![100, 200]));
+        let (_, args_default) = mv
+            .outfit_export("packs.rpf#outfit:sample_ped", "/tmp/out", Some(0), false)
+            .expect("outfit_export default");
+        assert!(!args_default.iter().any(|a| a == "--parts"), "{args_default:?}");
+        assert!(
+            args_default.windows(2).any(|w| {
+                w[0] == "--part-state"
+                    && w[1]
+                        == "shirtdemo_mr1_000_slim_h_oc_un_long_cull_00=shirtdemo_mr1_000_slim_c_oc_tu_long_full"
+            }),
+            "{args_default:?}"
+        );
+
+        // Case 2: Manual Parts edit (`selected != defaults`, emitting `--parts` with the already-swapped `_cull_00` twin)
+        // -> `--part-state` LHS aligns to the worn drawable in `--parts` so CLI never rejects it.
+        mv.loaded = Some(mk_loaded(vec![100, 200, 300]));
+        let (_, args_parts) = mv
+            .outfit_export("packs.rpf#outfit:sample_ped", "/tmp/out", Some(0), false)
+            .expect("outfit_export with parts");
+        assert!(args_parts.iter().any(|a| a == "--parts"), "{args_parts:?}");
+        assert!(
+            args_parts.windows(2).any(|w| {
+                w[0] == "--part-state"
+                    && w[1]
+                        == "shirtdemo_mr1_000_slim_c_oc_tu_long_cull_00=shirtdemo_mr1_000_slim_c_oc_tu_long_full"
+            }),
+            "{args_parts:?}"
+        );
     }
 }
