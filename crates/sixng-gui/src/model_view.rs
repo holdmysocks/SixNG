@@ -1931,6 +1931,7 @@ pub struct ModelView {
     loading: bool,
     pub loaded: Option<Loaded>,
     gpu: Option<GpuModel>,
+    pub(crate) warm: crate::render3d::Warm,
     pub renderer: Option<Renderer3D>,
     pub cam: Camera,
     pub look: Look,
@@ -3162,6 +3163,28 @@ pub(crate) fn bake_detail_checkbox_ui(ui: &mut egui::Ui, bake_detail: &mut bool)
     ui.checkbox(bake_detail, "Bake detail").on_hover_text(
         "Bake skin micro-detail pores, head micro-cavity contrast, and fabric weave normal detail into exported textures (on by default; uncheck to pass --no-bake-detail). Combine with Bake: 2× / 4× / 8× to preserve fine pores on low-res maps (e.g. 512×1024 × 4 → 2048×4096). Synced across Library, Model viewer, Archives, and Settings.",
     );
+}
+
+fn subheading(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(title).strong());
+}
+
+/// A clickable section heading; true while the section is open.
+fn section(ui: &mut egui::Ui, key: &str, title: &str, default_open: bool) -> bool {
+    let id = ui.make_persistent_id(("section", key));
+    let mut open = ui.data_mut(|d| *d.get_temp_mut_or(id, default_open));
+    let arrow = if open { "⏷" } else { "⏵" };
+    let text = egui::RichText::new(format!("{arrow}  {title}")).heading();
+    ui.add_space(4.0);
+    let bar = egui::Button::new(text)
+        .fill(ui.visuals().widgets.inactive.weak_bg_fill)
+        .min_size(egui::vec2(ui.available_width(), 30.0));
+    if ui.add(bar).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    open
 }
 
 /// CLI `--tex-override` argument value (`None` when unset/blank).
@@ -4586,6 +4609,7 @@ impl ModelView {
             loaded: None,
             gpu: None,
             renderer: None,
+            warm: None,
             cam: Camera::default(),
             look: Look::default(),
             tod: 13.0,
@@ -4825,7 +4849,7 @@ impl ModelView {
             self.hair.loading = false;
             match r {
                 Ok((built, tables)) => {
-                    let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+                    let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
                     // strands are lit with the game's hair tables
                     if let Some(note) = ren.load_hair_luts(rs, std::path::Path::new(&self.game)) {
                         eprintln!("[hair] {note}");
@@ -7896,8 +7920,14 @@ impl ModelView {
             }
             ui.label(egui::RichText::new("A clip of anim.rpf on this skeleton: pick a dictionary (type words of its name to narrow the list), then a clip in it; greyed clips store their animation data elsewhere and do not play. ✏ takes a typed or pasted name, also a cutscene: cin@<scene> plays this character's clip of that scene. The Pose angles are added on top.").weak().small());
         });
-        for n in &look.notes {
-            ui.label(egui::RichText::new(n).weak().small());
+        if !look.notes.is_empty() {
+            egui::CollapsingHeader::new(format!("ℹ How this was built ({})", look.notes.len()))
+                .id_salt("look_notes")
+                .show(ui, |ui| {
+                    for n in &look.notes {
+                        ui.label(egui::RichText::new(n).weak().small());
+                    }
+                });
         }
         if !look.hair.is_empty() {
             let shops_cat = sixng_core::shops::ShopCatalog::get_if_loaded(Path::new(&self.work));
@@ -9204,7 +9234,7 @@ impl ModelView {
                         .as_ref()
                         .map(|o| o.source == l.source)
                         .unwrap_or(false);
-                let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+                let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
                 let mut g = ren.upload(rs, &l.model, &[]);
                 ren.ensure_edges(rs, &mut g, &l.model);
                 if !keep_cam {
@@ -9886,7 +9916,7 @@ impl ModelView {
     fn update_brakes(&mut self, rs: &egui_wgpu::RenderState, ctx: &egui::Context) {
         if let Some(ls) = self.brake_pending.lock().unwrap().take() {
             self.brake_loading = false;
-            let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+            let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
             self.brakes = ls.iter().map(|(disc, on, l)| (*disc, *on, ren.upload(rs, &l.model, &[]))).collect();
         }
         let spots: Vec<(String, Vec3, f32)> = self
@@ -10221,7 +10251,7 @@ impl ModelView {
             }
         }
         self.part_look_done = Some((l.model.path.clone(), idx));
-        let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+        let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
         let mut g = ren.upload(rs, &l.model, &[]);
         ren.ensure_edges(rs, &mut g, &l.model);
         self.gpu = Some(g);
@@ -10386,7 +10416,7 @@ impl ModelView {
             return;
         }
         let (Some(l), Some(g)) = (&self.loaded, self.gpu.as_mut()) else { return };
-        let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+        let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
         let parts: Vec<String> = l.info["assembled_from"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let key = crate::livery::vehicle_key(&crate::vehicle_db::model_key(&l.source));
         // the fitted rim and tyre, drawn apart from the vehicle: a tyre's
@@ -10536,7 +10566,7 @@ impl ModelView {
             }
             let c = self.rim_colour;
             self.rim_applied = c;
-            let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+            let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
             self.wheels = self
                 .wheel_src
                 .iter()
@@ -11330,7 +11360,7 @@ impl ModelView {
                             .is_some_and(|s| s.contains('@'))
                 });
             if ui
-                .add_enabled(can_export, egui::Button::new("⬇ Export"))
+                .add_enabled(can_export, egui::Button::new(egui::RichText::new("⬇ Export").strong()).fill(ui.visuals().selection.bg_fill))
                 .on_hover_text(format!(
                     "Queue export of the currently viewed model (at its active LOD with all viewer customizations) to {out_root}"
                 ))
@@ -11353,27 +11383,34 @@ impl ModelView {
                     }
                 }
             }
-            ui.checkbox(&mut self.export_obj, "+OBJ")
-                .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
-            ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
-                .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
-            tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
-            bake_res_combo_ui(ui, "mv_export_bake_res", &mut self.export_bake_res);
-            bake_detail_checkbox_ui(ui, &mut self.export_bake_detail);
-            tex_override_button_ui(ui, &mut self.export_tex_override);
-            if self.loaded.as_ref().is_some_and(Loaded::is_outfit) {
-                outfit_export_options_ui(
-                    ui,
-                    "mv_export",
-                    &mut self.export_rig_mode,
-                    &mut self.export_cloth,
-                    &mut self.export_hair_abc,
-                );
-            } else if self.loaded.as_ref().is_some_and(Loaded::is_ped_piece) {
-                rig_mode_combo_ui(ui, "mv_standalone_rig_mode", &mut self.export_rig_mode);
-                if self.loaded.as_ref().is_some_and(|l| !l.standalone_hair.is_empty()) {
-                    ui.checkbox(&mut self.export_hair_abc, "+Hair .abc")
-                        .on_hover_text("Export with `--hair-abc`: also write companion `.hair.abc` UE5 / MetaHuman Groom v1.5 Alembic alongside `.hair.glb` for this garment's fur.");
+            let id = ui.make_persistent_id("mv_export_options");
+            let mut open = ui.data_mut(|d| *d.get_temp_mut_or(id, false));
+            if ui.toggle_value(&mut open, "⚙ Export options").changed() {
+                ui.data_mut(|d| d.insert_temp(id, open));
+            }
+            if open {
+                ui.checkbox(&mut self.export_obj, "+OBJ")
+                    .on_hover_text("Also write Wavefront .obj + .mtl beside the exported .glb");
+                ui.checkbox(&mut self.export_raw_textures, "+Raw tex")
+                    .on_hover_text("Export with `--raw-textures`: also save original unbaked mip-0 source textures (base maps, decals/tattoos, scalp/body hair under-layers, skin overlays, and fabric sources) into a `raw_textures/` subfolder beside the exported model");
+                tex_format_combo_ui(ui, "mv_export_tex_fmt", &mut self.export_tex_png, &mut self.export_tex_dds);
+                bake_res_combo_ui(ui, "mv_export_bake_res", &mut self.export_bake_res);
+                bake_detail_checkbox_ui(ui, &mut self.export_bake_detail);
+                tex_override_button_ui(ui, &mut self.export_tex_override);
+                if self.loaded.as_ref().is_some_and(Loaded::is_outfit) {
+                    outfit_export_options_ui(
+                        ui,
+                        "mv_export",
+                        &mut self.export_rig_mode,
+                        &mut self.export_cloth,
+                        &mut self.export_hair_abc,
+                    );
+                } else if self.loaded.as_ref().is_some_and(Loaded::is_ped_piece) {
+                    rig_mode_combo_ui(ui, "mv_standalone_rig_mode", &mut self.export_rig_mode);
+                    if self.loaded.as_ref().is_some_and(|l| !l.standalone_hair.is_empty()) {
+                        ui.checkbox(&mut self.export_hair_abc, "+Hair .abc")
+                            .on_hover_text("Export with `--hair-abc`: also write companion `.hair.abc` UE5 / MetaHuman Groom v1.5 Alembic alongside `.hair.glb` for this garment's fur.");
+                    }
                 }
             }
         });
@@ -11632,7 +11669,7 @@ impl ModelView {
             );
             (veh_ctr, ground_y)
         });
-        let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+        let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
         if let Some(g) = &self.gpu {
             if !skin.is_empty() {
                 ren.set_joints(rs, g, &skin);
@@ -11889,7 +11926,7 @@ impl ModelView {
         self.anim_phys.reset_requested = false;
         self.update_hair(rs, &ctx);
         let viewer_sky = self.viewer_sky();
-        let ren = self.renderer.get_or_insert_with(|| Renderer3D::new_viewer(rs));
+        let ren = self.renderer.get_or_insert_with(|| crate::render3d::warmed(&mut self.warm, rs, Renderer3D::new_viewer));
         let is_char = self.loaded.as_ref().is_some_and(|l| l.look.is_some());
         let char_head = self.loaded.as_ref().filter(|l| l.look.is_some()).map(|l| {
             let head_idx = l.model.joints.iter().position(|j| j.name == "SKEL_Head");
@@ -12555,451 +12592,469 @@ impl ModelView {
             });
             ui.separator();
         }
-        ui.heading("View");
-        egui::ComboBox::from_label("mode")
-            .selected_text(MODES[self.look.mode as usize])
-            .show_ui(ui, |ui| {
-                for (k, m) in MODES.iter().enumerate() {
-                    ui.selectable_value(&mut self.look.mode, k as u32, *m);
-                }
-            });
-        if self.look.mode == 4 {
-            egui::ComboBox::from_label("slot")
-                .selected_text(SLOTS[self.look.slot as usize])
+        if section(ui, "view", "View", true) {
+            egui::ComboBox::from_label("mode")
+                .selected_text(MODES[self.look.mode as usize])
                 .show_ui(ui, |ui| {
-                    for (k, m) in SLOTS.iter().enumerate() {
-                        ui.selectable_value(&mut self.look.slot, k as u32, *m);
+                    for (k, m) in MODES.iter().enumerate() {
+                        ui.selectable_value(&mut self.look.mode, k as u32, *m);
                     }
                 });
-        }
-        egui::ComboBox::from_label("packed RMA order")
-            .selected_text(RMA_ORDERS[self.look.rma_order as usize])
-            .show_ui(ui, |ui| {
-                for (k, m) in RMA_ORDERS.iter().enumerate() {
-                    ui.selectable_value(&mut self.look.rma_order, k as u32, *m);
+            if self.look.mode == 4 {
+                egui::ComboBox::from_label("slot")
+                    .selected_text(SLOTS[self.look.slot as usize])
+                    .show_ui(ui, |ui| {
+                        for (k, m) in SLOTS.iter().enumerate() {
+                            ui.selectable_value(&mut self.look.slot, k as u32, *m);
+                        }
+                    });
+            }
+            egui::ComboBox::from_label("packed RMA order")
+                .selected_text(RMA_ORDERS[self.look.rma_order as usize])
+                .show_ui(ui, |ui| {
+                    for (k, m) in RMA_ORDERS.iter().enumerate() {
+                        ui.selectable_value(&mut self.look.rma_order, k as u32, *m);
+                    }
+                });
+            egui::Grid::new("view_toggles").spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.checkbox(&mut self.look.wire, "wireframe");
+                if caps.tint {
+                    ui.checkbox(&mut self.look.tint, "tint").on_hover_text("Multiply the model's tint palette colour into the base colour (the game's per-model colour variation; GLB COLOR_0)");
                 }
+                ui.checkbox(&mut self.show_normals, "normals");
+                if caps.decals {
+                    ui.checkbox(&mut self.decal_bias, "decal bias").on_hover_text("Draw decal-bucket materials (markings, grime, signage, terrain blend layers) after opaque surfaces with a depth bias, by layer order");
+                }
+                ui.end_row();
+                if caps.joints {
+                    ui.checkbox(&mut self.show_skeleton, "skeleton");
+                    ui.checkbox(&mut self.joint_labels, "labels");
+                }
+                ui.checkbox(&mut self.cam.fly, "fly camera");
             });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.look.wire, "wireframe");
-            if caps.tint {
-                ui.checkbox(&mut self.look.tint, "tint").on_hover_text("Multiply the model's tint palette colour into the base colour (the game's per-model colour variation; GLB COLOR_0)");
-            }
-            ui.checkbox(&mut self.show_normals, "normals");
-            if caps.decals {
-                ui.checkbox(&mut self.decal_bias, "decal bias").on_hover_text("Draw decal-bucket materials (markings, grime, signage, terrain blend layers) after opaque surfaces with a depth bias, by layer order");
-            }
-        });
-        ui.horizontal(|ui| {
-            if caps.joints {
-                ui.checkbox(&mut self.show_skeleton, "skeleton");
-                ui.checkbox(&mut self.joint_labels, "labels");
-            }
-            ui.checkbox(&mut self.cam.fly, "fly camera");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Camera:");
-            for preset in CameraPreset::ALL {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Camera:");
+                for preset in CameraPreset::ALL {
+                    if ui
+                        .button(preset.label())
+                        .on_hover_text(format!("{} view (key {})", preset.label(), preset.hotkey_hint()))
+                        .clicked()
+                    {
+                        self.cam.apply_preset(preset);
+                    }
+                }
                 if ui
-                    .small_button(preset.label())
-                    .on_hover_text(format!("{} view (key {})", preset.label(), preset.hotkey_hint()))
+                    .button("Fit")
+                    .on_hover_text("Frame the model bounds (key F or double-click)")
                     .clicked()
                 {
-                    self.cam.apply_preset(preset);
+                    if let Some(g) = &self.gpu {
+                        self.cam.fly = false;
+                        self.cam.frame_bbox(g.bbox[0], g.bbox[1]);
+                        self.ped_clip.travel = Vec3::ZERO;
+                    }
                 }
-            }
-            if ui
-                .small_button("Fit")
-                .on_hover_text("Frame the model bounds (key F or double-click)")
-                .clicked()
-            {
-                if let Some(g) = &self.gpu {
-                    self.cam.fly = false;
-                    self.cam.frame_bbox(g.bbox[0], g.bbox[1]);
+                if ui
+                    .button("Reset")
+                    .on_hover_text("Reset to 3/4 view and frame the model (key 0)")
+                    .clicked()
+                {
+                    let bbox = self.gpu.as_ref().map(|g| g.bbox);
+                    self.cam.reset_view(bbox);
                     self.ped_clip.travel = Vec3::ZERO;
                 }
+            });
+        }
+        if section(ui, "light", "Light", false) {
+            ui.horizontal_wrapped(|ui| {
+                for preset in LIGHTING_PRESETS {
+                    let active = self.weather == preset.weather
+                        && self.game_sky == preset.game_sky
+                        && (self.tod - preset.tod).abs() < 0.25;
+                    if ui
+                        .selectable_label(active, preset.label)
+                        .on_hover_text(preset.tip)
+                        .clicked()
+                    {
+                        self.apply_lighting_preset(preset);
+                    }
+                }
+            });
+            let mut relight = ui
+                .add(egui::Slider::new(&mut self.tod, 0.0..=24.0).text("time of day (h)"))
+                .changed();
+            let prev_weather = self.weather.clone();
+            relight |= self.weather_ui(ui);
+            if self.weather != prev_weather {
+                self.game_sky = !self.weather.is_empty();
             }
+            if relight {
+                self.apply_light();
+            }
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.game_sky, "in-game sky & IBL")
+                    .on_hover_text("Render the game's physical atmosphere sky dome, volumetric clouds, sun/moon discs, and 6-face sky/ground IBL reflections (atmo.rs).");
+                if let Some(ren) = &self.renderer {
+                    if ren.rt_supported() {
+                        let (blases, insts, _) = ren.rt_stats();
+                        ui.checkbox(&mut self.rt_lighting, "RT shadows & reflections")
+                            .on_hover_text(format!(
+                                "Hardware ray-traced soft sun shadows, real ground shadows, 3D self-reflection occlusion, and hemisphere AO ({blases} BLAS · {insts} inst)."
+                            ));
+                    }
+                }
+            });
+            let mut turn = self.look.sun_turn;
             if ui
-                .small_button("Reset")
-                .on_hover_text("Reset to 3/4 view and frame the model (key 0)")
-                .clicked()
+                .add(egui::Slider::new(&mut turn, -180.0..=180.0).suffix("°").text("sun direction"))
+                .on_hover_text("Turns the sun (or moon) around the model, at the height the time of day gives it.")
+                .changed()
             {
-                let bbox = self.gpu.as_ref().map(|g| g.bbox);
-                self.cam.reset_view(bbox);
-                self.ped_clip.travel = Vec3::ZERO;
+                self.look.turn_sun(turn);
             }
-        });
-        ui.separator();
-        ui.heading("Light");
-        ui.horizontal_wrapped(|ui| {
-            for preset in LIGHTING_PRESETS {
-                let active = self.weather == preset.weather
-                    && self.game_sky == preset.game_sky
-                    && (self.tod - preset.tod).abs() < 0.25;
-                if ui
-                    .selectable_label(active, preset.label)
-                    .on_hover_text(preset.tip)
-                    .clicked()
-                {
-                    self.apply_lighting_preset(preset);
+            ui.add(
+                egui::Slider::new(&mut self.look.exposure, 0.2..=4.0)
+                    .logarithmic(true)
+                    .text("exposure"),
+            );
+            ui.add(egui::Slider::new(&mut self.look.ambient, 0.0..=2.0).text("sky / ambient"));
+            ui.add(egui::Slider::new(&mut self.look.emissive, 0.0..=12.0).text("emissive"));
+            ui.add(egui::Slider::new(&mut self.look.bloom, 0.0..=1.5).text("bloom"))
+                .on_hover_text("HDR emissive glare & highlight bloom (ACES 1.3 RGC) on vehicle lamps, sirens, neons and interior lights.");
+            ui.add(egui::Slider::new(&mut self.look.wet, 0.0..=1.0).text("wet"));
+        }
+        if !self.is_vehicle() || section(ui, "vehicle", "Vehicle & wear", true) {
+            if self.is_vehicle() {
+                ui.toggle_value(&mut self.livery.ed.open, "🎨 Liveries")
+                    .on_hover_text("Place stickers (logos, lettering) on this vehicle by hand: pictures from the game's sticker textures or your own PNG files, on the panels you choose. Saved per vehicle.");
+            }
+            self.vehicle_ui(ui);
+            if self.part_ramp_done.is_some() && self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| m.ramp.is_some() && m.ramp_u.is_some())) {
+                if self.look.wear_levels {
+                    ui.checkbox(&mut self.look.wear_from_config, "wear from the configuration")
+                        .on_hover_text("Each part shows wear as the game works it out: the vehicle's configuration gives the part a wear level (0 new to 5 worn out), which picks a wear preset. Its age record sets the wear amount, and the preset's control intensities and rust windows say how much of each channel of the game's tiling wear mask turns to the worn layer (the game's packing of these values is read from its code). Not read: a per-part random sample and the vertex colours the game also multiplies in, and the per-vehicle pick within the age record's range (the middle is taken).");
+                }
+                if self.look.wear_levels && self.look.wear_from_config {
+                    ui.add(egui::Slider::new(&mut self.look.primer_amount, 0.0..=1.0).text("primer amount"))
+                        .on_hover_text("The game's second wear layer, the primer, drawn by its rules: its mask texture scaled per channel by the wear preset's primer intensities, summed, times this amount, and windowed by primerStart / primerEnd, where the first layer is not. The game takes the amount per vehicle while it runs (from the spawn data, or from a file that is not shipped), so it is yours to set; 0 (the default) turns the layer off. Its colour is the part's primer palette row, read at the column the summed mask gives through the preset's primerGradientStart / primerGradientEnd.");
+                    ui.add(egui::Slider::new(&mut self.look.primer_set, 0..=2).text("primer set"))
+                        .on_hover_text("Which of the three primer colours a part takes when its configuration allows several (primerSets): the game picks one per vehicle at random. Parts allowed only one keep it.");
+                }
+                if !(self.look.wear_levels && self.look.wear_from_config) {
+                    ui.add(egui::Slider::new(&mut self.look.wear, 0.0..=1.0).text("wear"))
+                        .on_hover_text("Shows the second layer of the vehicle's surfaces (rust under paint, grey under bare metal), which the game's files give for every surface. Where it shows is taken from the blue channel of the parts' detail texture; how much the game shows is not known, so the amount is yours to set.");
                 }
             }
-        });
-        let mut relight = ui
-            .add(egui::Slider::new(&mut self.tod, 0.0..=24.0).text("time of day (h)"))
-            .changed();
-        let prev_weather = self.weather.clone();
-        relight |= self.weather_ui(ui);
-        if self.weather != prev_weather {
-            self.game_sky = !self.weather.is_empty();
-        }
-        if relight {
-            self.apply_light();
-        }
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.game_sky, "in-game sky & IBL")
-                .on_hover_text("Render the game's physical atmosphere sky dome, volumetric clouds, sun/moon discs, and 6-face sky/ground IBL reflections (atmo.rs).");
-            if let Some(ren) = &self.renderer {
-                if ren.rt_supported() {
-                    let (blases, insts, _) = ren.rt_stats();
-                    ui.checkbox(&mut self.rt_lighting, "RT shadows & reflections")
-                        .on_hover_text(format!(
-                            "Hardware ray-traced soft sun shadows, real ground shadows, 3D self-reflection occlusion, and hemisphere AO ({blases} BLAS · {insts} inst)."
-                        ));
-                }
+            if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| m.glass.is_some() && (m.primer_mask.is_some() || m.dust_mask.is_some()))) {
+                ui.add(egui::Slider::new(&mut self.look.glass_dirt, 0.0..=1.0).text("glass dirt (wiper arc)"))
+                    .on_hover_text("Retail windshield wiper-arc mud/dirt/splatter map (f151c063): heavy road mud cleared inside the twin wiper sweep fans, residual wiper streaks, and outer mud ridges.");
+                ui.add(egui::Slider::new(&mut self.look.glass_scratch, 0.0..=1.0).text("glass scratches / haze"))
+                    .on_hover_text("Retail vehicle glass micro-scratch and dust haze map (815bad47 / 84d22f74): coarse and fine hairline scratches plus uniform dust haze.");
             }
-        });
-        let mut turn = self.look.sun_turn;
-        if ui
-            .add(egui::Slider::new(&mut turn, -180.0..=180.0).suffix("°").text("sun direction"))
-            .on_hover_text("Turns the sun (or moon) around the model, at the height the time of day gives it.")
-            .changed()
-        {
-            self.look.turn_sun(turn);
-        }
-        ui.add(
-            egui::Slider::new(&mut self.look.exposure, 0.2..=4.0)
-                .logarithmic(true)
-                .text("exposure"),
-        );
-        ui.add(egui::Slider::new(&mut self.look.ambient, 0.0..=2.0).text("sky / ambient"));
-        ui.add(egui::Slider::new(&mut self.look.emissive, 0.0..=12.0).text("emissive"));
-        ui.add(egui::Slider::new(&mut self.look.bloom, 0.0..=1.5).text("bloom"))
-            .on_hover_text("HDR emissive glare & highlight bloom (ACES 1.3 RGC) on vehicle lamps, sirens, neons and interior lights.");
-        ui.add(egui::Slider::new(&mut self.look.wet, 0.0..=1.0).text("wet"));
-        ui.separator();
-        if self.is_vehicle() {
-            ui.toggle_value(&mut self.livery.ed.open, "🎨 Liveries")
-                .on_hover_text("Place stickers (logos, lettering) on this vehicle by hand: pictures from the game's sticker textures or your own PNG files, on the panels you choose. Saved per vehicle.");
-        }
-        self.vehicle_ui(ui);
-        if self.part_ramp_done.is_some() && self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| m.ramp.is_some() && m.ramp_u.is_some())) {
-            if self.look.wear_levels {
-                ui.checkbox(&mut self.look.wear_from_config, "wear from the configuration")
-                    .on_hover_text("Each part shows wear as the game works it out: the vehicle's configuration gives the part a wear level (0 new to 5 worn out), which picks a wear preset. Its age record sets the wear amount, and the preset's control intensities and rust windows say how much of each channel of the game's tiling wear mask turns to the worn layer (the game's packing of these values is read from its code). Not read: a per-part random sample and the vertex colours the game also multiplies in, and the per-vehicle pick within the age record's range (the middle is taken).");
-            }
-            if self.look.wear_levels && self.look.wear_from_config {
-                ui.add(egui::Slider::new(&mut self.look.primer_amount, 0.0..=1.0).text("primer amount"))
-                    .on_hover_text("The game's second wear layer, the primer, drawn by its rules: its mask texture scaled per channel by the wear preset's primer intensities, summed, times this amount, and windowed by primerStart / primerEnd, where the first layer is not. The game takes the amount per vehicle while it runs (from the spawn data, or from a file that is not shipped), so it is yours to set; 0 (the default) turns the layer off. Its colour is the part's primer palette row, read at the column the summed mask gives through the preset's primerGradientStart / primerGradientEnd.");
-                ui.add(egui::Slider::new(&mut self.look.primer_set, 0..=2).text("primer set"))
-                    .on_hover_text("Which of the three primer colours a part takes when its configuration allows several (primerSets): the game picks one per vehicle at random. Parts allowed only one keep it.");
-            }
-            if !(self.look.wear_levels && self.look.wear_from_config) {
-                ui.add(egui::Slider::new(&mut self.look.wear, 0.0..=1.0).text("wear"))
-                    .on_hover_text("Shows the second layer of the vehicle's surfaces (rust under paint, grey under bare metal), which the game's files give for every surface. Where it shows is taken from the blue channel of the parts' detail texture; how much the game shows is not known, so the amount is yours to set.");
-            }
-        }
-        if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| m.glass.is_some() && (m.primer_mask.is_some() || m.dust_mask.is_some()))) {
-            ui.add(egui::Slider::new(&mut self.look.glass_dirt, 0.0..=1.0).text("glass dirt (wiper arc)"))
-                .on_hover_text("Retail windshield wiper-arc mud/dirt/splatter map (f151c063): heavy road mud cleared inside the twin wiper sweep fans, residual wiper streaks, and outer mud ridges.");
-            ui.add(egui::Slider::new(&mut self.look.glass_scratch, 0.0..=1.0).text("glass scratches / haze"))
-                .on_hover_text("Retail vehicle glass micro-scratch and dust haze map (815bad47 / 84d22f74): coarse and fine hairline scratches plus uniform dust haze.");
         }
         if caps.paint {
-            ui.heading("Car paint");
-            ui.horizontal(|ui| {
-                ui.label("primary");
-                ui.color_edit_button_rgb(&mut self.look.paint);
-                ui.label("secondary");
-                ui.color_edit_button_rgb(&mut self.look.paint2nd);
-                ui.label("pearl");
-                ui.color_edit_button_rgb(&mut self.look.pearl);
-            });
-            ui.add(egui::Slider::new(&mut self.look.pearl_amount, 0.0..=1.0).text("pearl amount"));
-            egui::ComboBox::from_label("finish")
-                .selected_text(FINISHES.get(self.look.finish as usize).copied().unwrap_or(FINISHES[0]))
-                .show_ui(ui, |ui| {
-                    for (k, m) in FINISHES.iter().enumerate() {
-                        if ui.selectable_value(&mut self.look.finish, k as u32, *m).clicked() {
-                            self.finish_auto = false;
-                        }
-                    }
+            if section(ui, "paint", "Car paint", true) {
+                ui.horizontal(|ui| {
+                    ui.label("primary");
+                    ui.color_edit_button_rgb(&mut self.look.paint);
+                    ui.label("secondary");
+                    ui.color_edit_button_rgb(&mut self.look.paint2nd);
+                    ui.label("pearl");
+                    ui.color_edit_button_rgb(&mut self.look.pearl);
                 });
+                ui.add(egui::Slider::new(&mut self.look.pearl_amount, 0.0..=1.0).text("pearl amount"));
+                egui::ComboBox::from_label("finish")
+                    .selected_text(FINISHES.get(self.look.finish as usize).copied().unwrap_or(FINISHES[0]))
+                    .show_ui(ui, |ui| {
+                        for (k, m) in FINISHES.iter().enumerate() {
+                            if ui.selectable_value(&mut self.look.finish, k as u32, *m).clicked() {
+                                self.finish_auto = false;
+                            }
+                        }
+                    });
+            }
         }
         if self.loaded.is_some() {
             if caps.wheels || caps.doors || caps.mounts {
-                ui.separator();
-                ui.heading("Rig");
-                if caps.wheels {
-                    ui.add(egui::Slider::new(&mut self.wheel_spin, -3.14..=3.14).text("wheel spin"));
-                    ui.add(egui::Slider::new(&mut self.suspension_raise, -0.12..=0.15).suffix(" m").text("ride height"))
-                        .on_hover_text("Suspension ride-height offset relative to the wheels (initialized from fSuspensionRaise in data.rpf handling). Negative lowers the chassis; positive lifts it.");
-                    let mut camb_deg = self.wheel_camber.to_degrees();
-                    ui.add(egui::Slider::new(&mut camb_deg, -10.0..=4.0).suffix("°").text("camber"))
-                        .on_hover_text("Wheel & brake camber angle (negative tilts the top of the wheels inward for lowered stance).");
-                    self.wheel_camber = camb_deg.to_radians();
-                }
-                if !self.spoiler_bones.is_empty() {
-                    ui.add(egui::Slider::new(&mut self.spoiler_deploy, 0.0..=1.0).text("active spoiler"))
-                        .on_hover_text("Deploys active rear aero wings/spoilers (wing / spoiler bones).");
-                }
-                if !self.wiper_bones.is_empty() {
-                    ui.add(egui::Slider::new(&mut self.wiper_sweep, 0.0..=1.0).text("wipers"))
-                        .on_hover_text("Sweeps windshield wiper arms (wiper_arm_lf / wiper_arm_rf).");
-                }
-                if caps.doors {
-                    ui.add(egui::Slider::new(&mut self.door_open, 0.0..=1.3).text("doors open"));
-                    let doors: Vec<usize> = self.hinges.iter().filter(|(_, h)| matches!(h.0, 0 | 3)).map(|(i, _)| *i).collect();
-                    self.panel_boxes(ui, doors);
-                }
-                if self.hinges.values().any(|h| h.0 == 1) {
-                    ui.add(egui::Slider::new(&mut self.bonnet_open, 0.0..=1.1).text("bonnet open"));
-                    let bonnet: Vec<usize> = self.hinges.iter().filter(|(_, h)| h.0 == 1).map(|(i, _)| *i).collect();
-                    self.panel_boxes(ui, bonnet);
-                }
-                if let Some(l) = self.loaded.as_ref().filter(|l| l.model.joints.iter().any(|j| is_steer_bone(&j.name))) {
-                    let _ = l;
-                    let mut deg = self.steer.to_degrees();
-                    let lock = self.steer_lock.to_degrees();
-                    ui.add(egui::Slider::new(&mut deg, -lock..=lock).text("steering (degrees)")).on_hover_text(format!(
-                        "Turns the wheel_turn bones (front wheels, a motorcycle's fork) about the vertical and what is fitted to them, up to the vehicle's steering lock: {}. The steering wheel turns {STEERING_RATIO:.0} x steerWheelMult ({:.2}) as far (an estimate). Both wheels take the same angle; a fork turns about the vertical, not its own rake.",
-                        if self.steer_lock_known { format!("{lock:.1} degrees (fSteeringLock of its handling record)") } else { format!("{lock:.0} degrees (a default: no handling record was found for this model)") },
-                        self.steer_mult
-                    ));
-                    self.steer = deg.to_radians();
-                }
-                if !self.gear.is_empty() {
-                    ui.add(egui::Slider::new(&mut self.gear_up, 0.0..=1.0).text("landing gear up")).on_hover_text("Folds the landing gear of aircraft that have gear doors. The game's files hold no clip or angles for it, so the fold is worked out from the model: each leg (gear_f, gear_rl, gear_rr ...) swings a quarter turn up about its bone towards the bay its doors mark (the nose leg forwards and the main legs inwards where the doors do not say), and the doors, which are modelled open, close over the last part of the travel. Struts do not compress and a leg may not sit exactly in its bay.");
-                }
-                if !self.air.is_empty() {
-                    let has = |k: AirKind| self.air.iter().any(|p| p.kind == k);
-                    let note = "Aircraft parts are found by their bones. The axis of each is taken from the shape of its mesh (a rotor turns about its thin direction, a control surface about its long one) and the direction from where the mesh lies; the angles are the sliders', not limits read from the files.";
-                    if has(AirKind::Spin) {
-                        ui.add(egui::Slider::new(&mut self.rotor_speed, 0.0..=1.0).text("rotor / propeller speed")).on_hover_text(format!("Turns the rotor_main, rotor_rear and prop_N bones. Below half speed the still blades are shown, from half speed the game's blurred blades (the _fast meshes). {note}"));
+                if section(ui, "rig", "Rig", false) {
+                    if caps.wheels {
+                        subheading(ui, "Wheels & stance");
+                        ui.add(egui::Slider::new(&mut self.wheel_spin, -3.14..=3.14).text("wheel spin"));
+                        ui.add(egui::Slider::new(&mut self.suspension_raise, -0.12..=0.15).suffix(" m").text("ride height"))
+                            .on_hover_text("Suspension ride-height offset relative to the wheels (initialized from fSuspensionRaise in data.rpf handling). Negative lowers the chassis; positive lifts it.");
+                        let mut camb_deg = self.wheel_camber.to_degrees();
+                        ui.add(egui::Slider::new(&mut camb_deg, -10.0..=4.0).suffix("°").text("camber"))
+                            .on_hover_text("Wheel & brake camber angle (negative tilts the top of the wheels inward for lowered stance).");
+                        self.wheel_camber = camb_deg.to_radians();
                     }
-                    let deg = |ui: &mut egui::Ui, v: &mut f32, lo: f32, hi: f32, text: &str| {
-                        let mut d = v.to_degrees();
-                        ui.add(egui::Slider::new(&mut d, lo..=hi).text(text)).on_hover_text(note);
-                        *v = d.to_radians();
-                    };
-                    if has(AirKind::Flap) {
-                        deg(ui, &mut self.flaps, 0.0, 40.0, "flaps (degrees down)");
+                    if !self.spoiler_bones.is_empty() {
+                        ui.add(egui::Slider::new(&mut self.spoiler_deploy, 0.0..=1.0).text("active spoiler"))
+                            .on_hover_text("Deploys active rear aero wings/spoilers (wing / spoiler bones).");
                     }
-                    if has(AirKind::Aileron) {
-                        deg(ui, &mut self.ailerons, -25.0, 25.0, "ailerons (left down, right up)");
+                    if !self.wiper_bones.is_empty() {
+                        ui.add(egui::Slider::new(&mut self.wiper_sweep, 0.0..=1.0).text("wipers"))
+                            .on_hover_text("Sweeps windshield wiper arms (wiper_arm_lf / wiper_arm_rf).");
                     }
-                    if has(AirKind::Elevator) {
-                        deg(ui, &mut self.elevators, -25.0, 25.0, "elevators (degrees down)");
+                    if caps.doors {
+                        subheading(ui, "Doors & windows");
                     }
-                    if has(AirKind::Rudder) {
-                        deg(ui, &mut self.rudder, -30.0, 30.0, "rudder (degrees)");
+                    if caps.doors {
+                        ui.add(egui::Slider::new(&mut self.door_open, 0.0..=1.3).text("doors open"));
+                        let doors: Vec<usize> = self.hinges.iter().filter(|(_, h)| matches!(h.0, 0 | 3)).map(|(i, _)| *i).collect();
+                        self.panel_boxes(ui, doors);
                     }
-                    if has(AirKind::Airbrake) {
-                        deg(ui, &mut self.airbrakes, 0.0, 60.0, "air brakes (degrees up)");
+                    if self.hinges.values().any(|h| h.0 == 1) {
+                        ui.add(egui::Slider::new(&mut self.bonnet_open, 0.0..=1.1).text("bonnet open"));
+                        let bonnet: Vec<usize> = self.hinges.iter().filter(|(_, h)| h.0 == 1).map(|(i, _)| *i).collect();
+                        self.panel_boxes(ui, bonnet);
                     }
-                }
-                if !self.window_movers.is_empty() {
-                    ui.add(egui::Slider::new(&mut self.windows_down, 0.0..=1.0).text("windows down")).on_hover_text("Lowers each side window by its mover bone (window_lf_mover ...): the glass is drawn down to its bottom edge, so its top edge drops to the sill. The bones are the game's; the path the game moves the glass along inside the door is not read from the files, so the glass is shortened instead of slid.");
-                    let windows: Vec<usize> = self.window_movers.iter().map(|w| w.0).collect();
-                    self.panel_boxes(ui, windows);
-                }
-                if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| glb::is_vehicle_window_shader(&m.shader_hash) && m.alpha_mode == "BLEND")) {
-                    let count = self.plate_catalog.as_ref().map(|c| c.window_tints.len()).filter(|&n| n > 0).unwrap_or(Self::DEFAULT_WINDOW_TINTS.len());
-                    let cur_label = self
-                        .plate_catalog
-                        .as_ref()
-                        .and_then(|c| c.window_tints.get(self.window_tint))
-                        .map(|t| t.label.as_str())
-                        .or_else(|| Self::DEFAULT_WINDOW_TINTS.get(self.window_tint).map(|x| x.0))
-                        .unwrap_or("Stock / Clear");
-                    egui::ComboBox::from_label("window tint")
-                        .selected_text(cur_label)
-                        .show_ui(ui, |ui| {
-                            for i in 0..count {
-                                let lbl = self
-                                    .plate_catalog
-                                    .as_ref()
-                                    .and_then(|c| c.window_tints.get(i))
-                                    .map(|t| t.label.as_str())
-                                    .or_else(|| Self::DEFAULT_WINDOW_TINTS.get(i).map(|x| x.0))
-                                    .unwrap_or("Tint");
-                                ui.selectable_value(&mut self.window_tint, i, lbl);
-                            }
-                        })
-                        .response
-                        .on_hover_text("Retail GTA VI vehicle window tints (ef71c095 in data.rpf), rendered via analytical Beer-Lambert dual-source absorption while preserving opaque ceramic frit borders.");
-                }
-                if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| glb::is_vehicle_plate_shader(&m.shader_hash))) {
-                    let selected_label = if self.plate_idx == 0 {
-                        "Blank".to_string()
-                    } else if let Some(cat) = &self.plate_catalog {
-                        cat.plates.get(self.plate_idx - 1).map(|p| p.label.clone()).unwrap_or_else(|| "Leonida".into())
-                    } else {
-                        "Loading plates...".to_string()
-                    };
-                    egui::ComboBox::from_label("license plate")
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.plate_idx, 0, "Blank");
-                            if let Some(cat) = &self.plate_catalog {
-                                for (i, p) in cat.plates.iter().enumerate() {
-                                    ui.selectable_value(&mut self.plate_idx, i + 1, &p.label);
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Retail GTA VI license plates (95 af8b78f0 designs + 14 47cb0e95 SDF text layouts + 7 085e175b format masks). Also preserved when exporting the vehicle to GLB/OBJ.");
-                    if self.plate_idx > 0 {
-                        ui.horizontal(|ui| {
-                            ui.label("plate text");
-                            ui.add(egui::TextEdit::singleline(&mut self.plate_text).char_limit(8).desired_width(96.0).hint_text("auto"));
-                        });
+                    if let Some(l) = self.loaded.as_ref().filter(|l| l.model.joints.iter().any(|j| is_steer_bone(&j.name))) {
+                        let _ = l;
+                        let mut deg = self.steer.to_degrees();
+                        let lock = self.steer_lock.to_degrees();
+                        ui.add(egui::Slider::new(&mut deg, -lock..=lock).text("steering (degrees)")).on_hover_text(format!(
+                            "Turns the wheel_turn bones (front wheels, a motorcycle's fork) about the vertical and what is fitted to them, up to the vehicle's steering lock: {}. The steering wheel turns {STEERING_RATIO:.0} x steerWheelMult ({:.2}) as far (an estimate). Both wheels take the same angle; a fork turns about the vertical, not its own rake.",
+                            if self.steer_lock_known { format!("{lock:.1} degrees (fSteeringLock of its handling record)") } else { format!("{lock:.0} degrees (a default: no handling record was found for this model)") },
+                            self.steer_mult
+                        ));
+                        self.steer = deg.to_radians();
                     }
-                }
-                if !self.brakes.is_empty() {
-                    ui.add(egui::Slider::new(&mut self.brake_heat, 0.0..=1.0).text("brake glow")).on_hover_text("Makes the brake discs glow as if hot, from dull red to orange. A viewer effect on the fitted disc models: how the game heats and lights its discs is not read from the files.");
-                }
-                if self.has_lamps {
-                    let l = &mut self.lamps;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("lights");
-                        ui.checkbox(&mut l.head, "head");
-                        ui.checkbox(&mut l.high, "high beam");
-                        ui.checkbox(&mut l.day, "daytime");
-                        ui.checkbox(&mut l.fog, "fog / aux");
-                        ui.checkbox(&mut l.tail, "tail");
-                        ui.checkbox(&mut l.brake, "brake");
-                        ui.checkbox(&mut l.reverse, "reversing");
-                        ui.checkbox(&mut l.left, "indicator left");
-                        ui.checkbox(&mut l.right, "indicator right");
-                        ui.checkbox(&mut l.hazard, "hazards");
-                        ui.checkbox(&mut l.interior, "interior / dash");
-                        ui.checkbox(&mut l.nav, "nav / taxi");
-                    })
-                    .response
-                    .on_hover_text("Lamps are found by their retail bones (headlight_*, foglight_*, auxlight_*, taillight*, platelight*, brakelight*/breaklight*, reversinglight*/reverselight*, indicator*/mirrorindicator*, dashglow*/dials/interiorlight*/doorlight*/bootlight*, navlight*/taxi*/neon*, plus *_glass lenses). A lit lamp glows in its retail light-set colour (or kind default), and LED meshes (standard_vehicle_emissive_animated_bones) light up their colour map.");
-                }
-                if !self.sirens.is_empty() {
-                    let label = |i: usize, s: &[Siren]| if i == 0 { "off".to_string() } else { s[i - 1].label.clone() };
-                    egui::ComboBox::from_label("siren lights")
-                        .selected_text(label(self.siren, &self.sirens))
-                        .show_ui(ui, |ui| {
-                            for i in 0..=self.sirens.len() {
-                                ui.selectable_value(&mut self.siren, i, label(i, &self.sirens));
-                            }
-                        })
-                        .response
-                        .on_hover_text("The vehicle's light patterns that reach its siren and strobe bones. Read from the game's files: which lamps a pattern uses, each lamp's phase offset (texture-time seconds) and track number, the pattern's speed, the lamp's light-set colour, and the pattern's light-animation waveform-and-colour atlas (texture64, 12 px per track from the bottom, 30 px/s at speed 1.0, multiplying the lamp's colour). Patterns marked 'pack' are in the vehicle's light pack without a part of this configuration linking them.");
-                }
-                if !self.sirens.is_empty() {
-                    let s = &mut self.siren_sound;
-                    let label = |i: usize| if i == 0 { "off" } else { crate::siren_sound::SOUNDS[i - 1].0 };
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_label("siren sound")
-                            .selected_text(label(s.want))
+                    if !self.gear.is_empty() {
+                        ui.add(egui::Slider::new(&mut self.gear_up, 0.0..=1.0).text("landing gear up")).on_hover_text("Folds the landing gear of aircraft that have gear doors. The game's files hold no clip or angles for it, so the fold is worked out from the model: each leg (gear_f, gear_rl, gear_rr ...) swings a quarter turn up about its bone towards the bay its doors mark (the nose leg forwards and the main legs inwards where the doors do not say), and the doors, which are modelled open, close over the last part of the travel. Struts do not compress and a leg may not sit exactly in its bay.");
+                    }
+                    if !self.air.is_empty() {
+                        let has = |k: AirKind| self.air.iter().any(|p| p.kind == k);
+                        let note = "Aircraft parts are found by their bones. The axis of each is taken from the shape of its mesh (a rotor turns about its thin direction, a control surface about its long one) and the direction from where the mesh lies; the angles are the sliders', not limits read from the files.";
+                        if has(AirKind::Spin) {
+                            ui.add(egui::Slider::new(&mut self.rotor_speed, 0.0..=1.0).text("rotor / propeller speed")).on_hover_text(format!("Turns the rotor_main, rotor_rear and prop_N bones. Below half speed the still blades are shown, from half speed the game's blurred blades (the _fast meshes). {note}"));
+                        }
+                        let deg = |ui: &mut egui::Ui, v: &mut f32, lo: f32, hi: f32, text: &str| {
+                            let mut d = v.to_degrees();
+                            ui.add(egui::Slider::new(&mut d, lo..=hi).text(text)).on_hover_text(note);
+                            *v = d.to_radians();
+                        };
+                        if has(AirKind::Flap) {
+                            deg(ui, &mut self.flaps, 0.0, 40.0, "flaps (degrees down)");
+                        }
+                        if has(AirKind::Aileron) {
+                            deg(ui, &mut self.ailerons, -25.0, 25.0, "ailerons (left down, right up)");
+                        }
+                        if has(AirKind::Elevator) {
+                            deg(ui, &mut self.elevators, -25.0, 25.0, "elevators (degrees down)");
+                        }
+                        if has(AirKind::Rudder) {
+                            deg(ui, &mut self.rudder, -30.0, 30.0, "rudder (degrees)");
+                        }
+                        if has(AirKind::Airbrake) {
+                            deg(ui, &mut self.airbrakes, 0.0, 60.0, "air brakes (degrees up)");
+                        }
+                    }
+                    if !self.window_movers.is_empty() {
+                        ui.add(egui::Slider::new(&mut self.windows_down, 0.0..=1.0).text("windows down")).on_hover_text("Lowers each side window by its mover bone (window_lf_mover ...): the glass is drawn down to its bottom edge, so its top edge drops to the sill. The bones are the game's; the path the game moves the glass along inside the door is not read from the files, so the glass is shortened instead of slid.");
+                        let windows: Vec<usize> = self.window_movers.iter().map(|w| w.0).collect();
+                        self.panel_boxes(ui, windows);
+                    }
+                    if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| glb::is_vehicle_window_shader(&m.shader_hash) && m.alpha_mode == "BLEND")) {
+                        let count = self.plate_catalog.as_ref().map(|c| c.window_tints.len()).filter(|&n| n > 0).unwrap_or(Self::DEFAULT_WINDOW_TINTS.len());
+                        let cur_label = self
+                            .plate_catalog
+                            .as_ref()
+                            .and_then(|c| c.window_tints.get(self.window_tint))
+                            .map(|t| t.label.as_str())
+                            .or_else(|| Self::DEFAULT_WINDOW_TINTS.get(self.window_tint).map(|x| x.0))
+                            .unwrap_or("Stock / Clear");
+                        egui::ComboBox::from_label("window tint")
+                            .selected_text(cur_label)
                             .show_ui(ui, |ui| {
-                                for i in 0..=crate::siren_sound::SOUNDS.len() {
-                                    ui.selectable_value(&mut s.want, i, label(i));
+                                for i in 0..count {
+                                    let lbl = self
+                                        .plate_catalog
+                                        .as_ref()
+                                        .and_then(|c| c.window_tints.get(i))
+                                        .map(|t| t.label.as_str())
+                                        .or_else(|| Self::DEFAULT_WINDOW_TINTS.get(i).map(|x| x.0))
+                                        .unwrap_or("Tint");
+                                    ui.selectable_value(&mut self.window_tint, i, lbl);
                                 }
                             })
                             .response
-                            .on_hover_text("Loops one of the game's resident siren waves from audio.rpf (RESIDENT_VEHICLES_SIREN_WAIL_01 ..., _QUICK_01 ..., _FIRETRUCK_WAIL_01). Per-vehicle chassis sirens (cls=112) synthesize their primary tones in real time via ModularSynth, so the wave choice is yours. Needs audio.rpf's banks scanned (open the Audio page once).");
-                        if s.update(&self.game, &self.work) {
-                            ui.spinner();
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                        }
-                    });
-                    if let Some(e) = &s.error {
-                        ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
+                            .on_hover_text("Retail GTA VI vehicle window tints (ef71c095 in data.rpf), rendered via analytical Beer-Lambert dual-source absorption while preserving opaque ceramic frit borders.");
                     }
-                }
-                if (self.has_lamps || !self.sirens.is_empty() || caps.mounts) && !self.game.is_empty() {
-                    let h = &mut self.horn_sound;
-                    let n = h.variant_count();
-                    ui.horizontal(|ui| {
-                        let btn = if h.playing { "stop horn" } else { "horn" };
-                        if ui.button(btn).on_hover_text("Plays this vehicle's own horn sound from audio.rpf (GameObjects cls=168['horn'] -> cls=113 -> Sounds wave). Needs audio.rpf's banks scanned (open the Audio page once).").clicked() {
-                            if h.playing {
-                                h.stop();
-                            } else {
+                    if self.loaded.as_ref().is_some_and(|l| l.model.materials.iter().any(|m| glb::is_vehicle_plate_shader(&m.shader_hash))) {
+                        let selected_label = if self.plate_idx == 0 {
+                            "Blank".to_string()
+                        } else if let Some(cat) = &self.plate_catalog {
+                            cat.plates.get(self.plate_idx - 1).map(|p| p.label.clone()).unwrap_or_else(|| "Leonida".into())
+                        } else {
+                            "Loading plates...".to_string()
+                        };
+                        egui::ComboBox::from_label("license plate")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.plate_idx, 0, "Blank");
+                                if let Some(cat) = &self.plate_catalog {
+                                    for (i, p) in cat.plates.iter().enumerate() {
+                                        ui.selectable_value(&mut self.plate_idx, i + 1, &p.label);
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Retail GTA VI license plates (95 af8b78f0 designs + 14 47cb0e95 SDF text layouts + 7 085e175b format masks). Also preserved when exporting the vehicle to GLB/OBJ.");
+                        if self.plate_idx > 0 {
+                            ui.horizontal(|ui| {
+                                ui.label("plate text");
+                                ui.add(egui::TextEdit::singleline(&mut self.plate_text).char_limit(8).desired_width(96.0).hint_text("auto"));
+                            });
+                        }
+                    }
+                    if !self.brakes.is_empty() {
+                        ui.add(egui::Slider::new(&mut self.brake_heat, 0.0..=1.0).text("brake glow")).on_hover_text("Makes the brake discs glow as if hot, from dull red to orange. A viewer effect on the fitted disc models: how the game heats and lights its discs is not read from the files.");
+                    }
+                    if self.has_lamps {
+                        subheading(ui, "Lights");
+                    }
+                    if self.has_lamps {
+                        let l = &mut self.lamps;
+                        egui::Grid::new("lamp_toggles").spacing([16.0, 6.0]).show(ui, |ui| {
+                            ui.checkbox(&mut l.head, "head");
+                            ui.checkbox(&mut l.high, "high beam");
+                            ui.checkbox(&mut l.day, "daytime");
+                            ui.end_row();
+                            ui.checkbox(&mut l.fog, "fog / aux");
+                            ui.checkbox(&mut l.tail, "tail");
+                            ui.checkbox(&mut l.brake, "brake");
+                            ui.end_row();
+                            ui.checkbox(&mut l.reverse, "reversing");
+                            ui.checkbox(&mut l.left, "indicator left");
+                            ui.checkbox(&mut l.right, "indicator right");
+                            ui.end_row();
+                            ui.checkbox(&mut l.hazard, "hazards");
+                            ui.checkbox(&mut l.interior, "interior / dash");
+                            ui.checkbox(&mut l.nav, "nav / taxi");
+                            ui.end_row();
+                        })
+                        .response
+                        .on_hover_text("Lamps are found by their retail bones (headlight_*, foglight_*, auxlight_*, taillight*, platelight*, brakelight*/breaklight*, reversinglight*/reverselight*, indicator*/mirrorindicator*, dashglow*/dials/interiorlight*/doorlight*/bootlight*, navlight*/taxi*/neon*, plus *_glass lenses). A lit lamp glows in its retail light-set colour (or kind default), and LED meshes (standard_vehicle_emissive_animated_bones) light up their colour map.");
+                    }
+                    if !self.sirens.is_empty() {
+                        subheading(ui, "Sirens & horn");
+                    }
+                    if !self.sirens.is_empty() {
+                        let label = |i: usize, s: &[Siren]| if i == 0 { "off".to_string() } else { s[i - 1].label.clone() };
+                        egui::ComboBox::from_label("siren lights")
+                            .selected_text(label(self.siren, &self.sirens))
+                            .show_ui(ui, |ui| {
+                                for i in 0..=self.sirens.len() {
+                                    ui.selectable_value(&mut self.siren, i, label(i, &self.sirens));
+                                }
+                            })
+                            .response
+                            .on_hover_text("The vehicle's light patterns that reach its siren and strobe bones. Read from the game's files: which lamps a pattern uses, each lamp's phase offset (texture-time seconds) and track number, the pattern's speed, the lamp's light-set colour, and the pattern's light-animation waveform-and-colour atlas (texture64, 12 px per track from the bottom, 30 px/s at speed 1.0, multiplying the lamp's colour). Patterns marked 'pack' are in the vehicle's light pack without a part of this configuration linking them.");
+                    }
+                    if !self.sirens.is_empty() {
+                        let s = &mut self.siren_sound;
+                        let label = |i: usize| if i == 0 { "off" } else { crate::siren_sound::SOUNDS[i - 1].0 };
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_label("siren sound")
+                                .selected_text(label(s.want))
+                                .show_ui(ui, |ui| {
+                                    for i in 0..=crate::siren_sound::SOUNDS.len() {
+                                        ui.selectable_value(&mut s.want, i, label(i));
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Loops one of the game's resident siren waves from audio.rpf (RESIDENT_VEHICLES_SIREN_WAIL_01 ..., _QUICK_01 ..., _FIRETRUCK_WAIL_01). Per-vehicle chassis sirens (cls=112) synthesize their primary tones in real time via ModularSynth, so the wave choice is yours. Needs audio.rpf's banks scanned (open the Audio page once).");
+                            if s.update(&self.game, &self.work) {
+                                ui.spinner();
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                            }
+                        });
+                        if let Some(e) = &s.error {
+                            ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
+                        }
+                    }
+                    if (self.has_lamps || !self.sirens.is_empty() || caps.mounts) && !self.game.is_empty() {
+                        let h = &mut self.horn_sound;
+                        let n = h.variant_count();
+                        ui.horizontal(|ui| {
+                            let btn = if h.playing { "stop horn" } else { "horn" };
+                            if ui.button(btn).on_hover_text("Plays this vehicle's own horn sound from audio.rpf (GameObjects cls=168['horn'] -> cls=113 -> Sounds wave). Needs audio.rpf's banks scanned (open the Audio page once).").clicked() {
+                                if h.playing {
+                                    h.stop();
+                                } else {
+                                    h.trigger(&self.game, &self.work);
+                                }
+                            }
+                            if n > 1 && ui.button(format!("variant {}/{}", (h.variant % n) + 1, n)).clicked() {
+                                h.variant = (h.variant + 1) % n;
                                 h.trigger(&self.game, &self.work);
                             }
-                        }
-                        if n > 1 && ui.button(format!("variant {}/{}", (h.variant % n) + 1, n)).clicked() {
-                            h.variant = (h.variant + 1) % n;
-                            h.trigger(&self.game, &self.work);
-                        }
-                        if h.update() {
-                            ui.spinner();
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                        }
-                    });
-                    if let Some(e) = &h.error {
-                        ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
-                    }
-                }
-                if self.hinges.values().any(|h| h.0 == 2) {
-                    ui.add(egui::Slider::new(&mut self.boot_open, 0.0..=1.1).text("boot open"));
-                    let boot: Vec<usize> = self.hinges.iter().filter(|(_, h)| h.0 == 2).map(|(i, _)| *i).collect();
-                    self.panel_boxes(ui, boot);
-                }
-                for (a, p) in self.clips.iter().zip(self.clip_pos.iter_mut()) {
-                    let n = a.name.rsplit('/').next().unwrap_or(&a.name).trim_end_matches("_anim").replace('_', " ");
-                    ui.add(egui::Slider::new(p, 0.0..=1.0).text(n)).on_hover_text(format!("plays the vehicle's clip {} ({:.1} s)", a.name, a.duration));
-                }
-                if caps.roof || self.roof_anim.1.is_some() {
-                    match &self.roof_anim.1 {
-                        Some(a) => {
-                            ui.add(egui::Slider::new(&mut self.roof_fold, 0.0..=1.0).text("roof fold")).on_hover_text(format!("plays the car's own roof clip ({}, {:.1} s): 0 = roof up, 1 = stowed", a.name, a.duration));
-                        }
-                        None => {
-                            ui.checkbox(&mut self.roof_down, "roof down").on_hover_text("no roof clip was found for this car: hides the soft top and its frame (everything under the convertible_roof bone except the roof cover)");
+                            if h.update() {
+                                ui.spinner();
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                            }
+                        });
+                        if let Some(e) = &h.error {
+                            ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
                         }
                     }
-                }
-                if caps.mounts {
-                    ui.checkbox(&mut self.wheels_on, "fit shared wheels at the wheel mounts");
-                    ui.horizontal(|ui| {
-                        ui.label("rim");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.wheel_rim).desired_width(140.0),
-                        );
-                        ui.color_edit_button_rgb(&mut self.rim_colour)
-                            .on_hover_text("rim colour. The game sets it per vehicle while it runs and it is not in the decoded vehicle data, so every car opens with a plain alloy");
-                        if ui.small_button("alloy").on_hover_text("back to the plain alloy").clicked() {
-                            self.rim_colour = RIM_ALLOY;
+                    if self.hinges.values().any(|h| h.0 == 2) {
+                        ui.add(egui::Slider::new(&mut self.boot_open, 0.0..=1.1).text("boot open"));
+                        let boot: Vec<usize> = self.hinges.iter().filter(|(_, h)| h.0 == 2).map(|(i, _)| *i).collect();
+                        self.panel_boxes(ui, boot);
+                    }
+                    for (a, p) in self.clips.iter().zip(self.clip_pos.iter_mut()) {
+                        let n = a.name.rsplit('/').next().unwrap_or(&a.name).trim_end_matches("_anim").replace('_', " ");
+                        ui.add(egui::Slider::new(p, 0.0..=1.0).text(n)).on_hover_text(format!("plays the vehicle's clip {} ({:.1} s)", a.name, a.duration));
+                    }
+                    if caps.roof || self.roof_anim.1.is_some() {
+                        match &self.roof_anim.1 {
+                            Some(a) => {
+                                ui.add(egui::Slider::new(&mut self.roof_fold, 0.0..=1.0).text("roof fold")).on_hover_text(format!("plays the car's own roof clip ({}, {:.1} s): 0 = roof up, 1 = stowed", a.name, a.duration));
+                            }
+                            None => {
+                                ui.checkbox(&mut self.roof_down, "roof down").on_hover_text("no roof clip was found for this car: hides the soft top and its frame (everything under the convertible_roof bone except the roof cover)");
+                            }
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("tyre");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.wheel_tyre).desired_width(140.0),
-                        );
-                    });
-                    ui.checkbox(&mut self.rim_auto, "rim size from the configuration").on_hover_text("The configuration's wheel fitment record stores rim radius / tyre radius (0.82 on a sports car, 0.65 on a truck). Two-wheelers have no such record: there wheelScale is the rim radius and is used instead. The tyre's outer radius comes from the wheel's collision disc. Offsets that other parts add to the fitment are not applied.");
-                    ui.add_enabled_ui(!self.rim_auto, |ui| {
-                        ui.add(egui::Slider::new(&mut self.rim_ratio, 0.0..=0.95).text("rim / tyre radius")).on_hover_text("0 = the proportions of the tyre model");
-                    });
-                    ui.checkbox(&mut self.wheel_auto, "size the wheels from the vehicle's data").on_hover_text(format!("scale = {WHEEL_FACTOR:.0} x wheelScale (front / rear): wheelScale is the rim radius in metres and the shared rims have radius 0.5. The tyre is scaled with the rim; used only where the vehicle stores no wheel size. Most do: each wheel has a collision disc with the tyre's radius and width, and the wheel is sized and placed to it. Without one, the wheel is sized to fill its arch and narrowed to fit the fork (estimates)."));
-                    ui.add_enabled_ui(!self.wheel_auto, |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.wheel_scale, 0.1..=1.2)
-                                .text("front wheel scale"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.wheel_scale_rear, 0.1..=1.2)
-                                .text("rear wheel scale"),
-                        );
-                    });
+                    }
+                    if caps.mounts {
+                        subheading(ui, "Wheel fitment");
+                    }
+                    if caps.mounts {
+                        ui.checkbox(&mut self.wheels_on, "fit shared wheels at the wheel mounts");
+                        ui.horizontal(|ui| {
+                            ui.label("rim");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wheel_rim).desired_width(140.0),
+                            );
+                            ui.color_edit_button_rgb(&mut self.rim_colour)
+                                .on_hover_text("rim colour. The game sets it per vehicle while it runs and it is not in the decoded vehicle data, so every car opens with a plain alloy");
+                            if ui.small_button("alloy").on_hover_text("back to the plain alloy").clicked() {
+                                self.rim_colour = RIM_ALLOY;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("tyre");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wheel_tyre).desired_width(140.0),
+                            );
+                        });
+                        ui.checkbox(&mut self.rim_auto, "rim size from the configuration").on_hover_text("The configuration's wheel fitment record stores rim radius / tyre radius (0.82 on a sports car, 0.65 on a truck). Two-wheelers have no such record: there wheelScale is the rim radius and is used instead. The tyre's outer radius comes from the wheel's collision disc. Offsets that other parts add to the fitment are not applied.");
+                        ui.add_enabled_ui(!self.rim_auto, |ui| {
+                            ui.add(egui::Slider::new(&mut self.rim_ratio, 0.0..=0.95).text("rim / tyre radius")).on_hover_text("0 = the proportions of the tyre model");
+                        });
+                        ui.checkbox(&mut self.wheel_auto, "size the wheels from the vehicle's data").on_hover_text(format!("scale = {WHEEL_FACTOR:.0} x wheelScale (front / rear): wheelScale is the rim radius in metres and the shared rims have radius 0.5. The tyre is scaled with the rim; used only where the vehicle stores no wheel size. Most do: each wheel has a collision disc with the tyre's radius and width, and the wheel is sized and placed to it. Without one, the wheel is sized to fill its arch and narrowed to fit the fork (estimates)."));
+                        ui.add_enabled_ui(!self.wheel_auto, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.wheel_scale, 0.1..=1.2)
+                                    .text("front wheel scale"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.wheel_scale_rear, 0.1..=1.2)
+                                    .text("rear wheel scale"),
+                            );
+                        });
+                    }
                 }
             }
         }
@@ -13044,171 +13099,172 @@ impl ModelView {
             return;
         }
         let Some(l) = &self.loaded else { return };
-        ui.heading(format!("Materials ({})", l.model.materials.len()));
-        let mut toggle: Option<(usize, bool)> = None;
-        let mut second: Option<(usize, bool)> = None;
-        let mut solo: Option<Option<usize>> = None;
-        let mut view_tex: Option<u64> = None;
-        for (k, m) in l.model.materials.iter().enumerate() {
-            let col = match m.gap.as_str() {
-                "flat" => egui::Color32::from_rgb(230, 70, 70),
-                "lowmip" => egui::Color32::from_rgb(240, 190, 40),
-                "no colour texture" => egui::Color32::from_rgb(170, 170, 170),
-                _ => egui::Color32::from_rgb(90, 200, 110),
-            };
-            let visible = self
-                .gpu
-                .as_ref()
-                .map(|g| {
-                    g.meshes
-                        .iter()
-                        .filter(|me| me.material == k)
-                        .all(|me| me.visible)
-                })
-                .unwrap_or(true);
-            ui.horizontal(|ui| {
-                let mut v = visible;
-                if ui.checkbox(&mut v, "").changed() {
-                    toggle = Some((k, v));
-                }
-                if m.class == "car_paint" {
-                    let mut sec = self
-                        .gpu
-                        .as_ref()
-                        .map(|g| Renderer3D::is_secondary(g, k))
-                        .unwrap_or(false);
-                    if ui
-                        .checkbox(&mut sec, "2nd")
-                        .on_hover_text("use the secondary paint colour")
-                        .changed()
-                    {
-                        second = Some((k, sec));
-                    }
-                }
-                let sel = self.material_sel == Some(k);
-                // "shader07_<hash>" -> "shader07 standard_vehicle" when the name is known
-                let shown = match sixng_core::names::shader(&m.shader_hash) {
-                    Some(n) => format!("{} {n}", m.name.split('_').next().unwrap_or("")),
-                    None => m.name.clone(),
+        if section(ui, "materials", &format!("Materials ({})", l.model.materials.len()), false) {
+            let mut toggle: Option<(usize, bool)> = None;
+            let mut second: Option<(usize, bool)> = None;
+            let mut solo: Option<Option<usize>> = None;
+            let mut view_tex: Option<u64> = None;
+            for (k, m) in l.model.materials.iter().enumerate() {
+                let col = match m.gap.as_str() {
+                    "flat" => egui::Color32::from_rgb(230, 70, 70),
+                    "lowmip" => egui::Color32::from_rgb(240, 190, 40),
+                    "no colour texture" => egui::Color32::from_rgb(170, 170, 170),
+                    _ => egui::Color32::from_rgb(90, 200, 110),
                 };
-                if ui
-                    .selectable_label(
-                        sel,
-                        egui::RichText::new(format!(
-                            "{} · {} · {}{}",
-                            shown,
-                            m.class,
-                            m.alpha_mode,
-                            if m.gap == "no colour texture" {
-                                " · no colour texture (shown white)"
-                            } else {
-                                ""
-                            }
-                        ))
-                        .color(col),
-                    )
-                    .clicked()
-                {
-                    self.material_sel = if sel { None } else { Some(k) };
-                }
-            });
-            if self.material_sel == Some(k) {
-                ui.indent(k, |ui| {
-                    ui.label(format!(
-                        "shader {} ({}) · gaps: {}",
-                        sixng_core::names::shader(&m.shader_hash)
-                            .unwrap_or_else(|| "name unknown".into()),
-                        m.shader_hash,
-                        m.gap
-                    ));
-                    for s in &m.slots {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} {} {}x{} {} — {}{}",
-                                    s.role,
-                                    sixng_core::names::param(&s.param_hash)
-                                        .unwrap_or_else(|| s.param_hash.clone()),
-                                    s.size[0],
-                                    s.size[1],
-                                    s.format,
-                                    s.status,
-                                    if s.mip > 0 {
-                                        format!(" (mip {})", s.mip)
-                                    } else {
-                                        String::new()
-                                    }
-                                ))
-                                .small(),
-                            )
-                            .on_hover_text(format!("parameter hash {}", s.param_hash));
-                            if let Ok(h) = u64::from_str_radix(&s.hash, 16) {
-                                if ui
-                                    .small_button("view")
-                                    .on_hover_text(format!(
-                                        "open texture {} in the Textures tab",
-                                        s.hash
-                                    ))
-                                    .clicked()
-                                {
-                                    view_tex = Some(h);
-                                }
-                            }
-                        });
+                let visible = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| {
+                        g.meshes
+                            .iter()
+                            .filter(|me| me.material == k)
+                            .all(|me| me.visible)
+                    })
+                    .unwrap_or(true);
+                ui.horizontal(|ui| {
+                    let mut v = visible;
+                    if ui.checkbox(&mut v, "").changed() {
+                        toggle = Some((k, v));
                     }
-                    if ui.small_button("solo").clicked() {
-                        solo = Some(Some(k));
+                    if m.class == "car_paint" {
+                        let mut sec = self
+                            .gpu
+                            .as_ref()
+                            .map(|g| Renderer3D::is_secondary(g, k))
+                            .unwrap_or(false);
+                        if ui
+                            .checkbox(&mut sec, "2nd")
+                            .on_hover_text("use the secondary paint colour")
+                            .changed()
+                        {
+                            second = Some((k, sec));
+                        }
+                    }
+                    let sel = self.material_sel == Some(k);
+                    // "shader07_<hash>" -> "shader07 standard_vehicle" when the name is known
+                    let shown = match sixng_core::names::shader(&m.shader_hash) {
+                        Some(n) => format!("{} {n}", m.name.split('_').next().unwrap_or("")),
+                        None => m.name.clone(),
+                    };
+                    if ui
+                        .selectable_label(
+                            sel,
+                            egui::RichText::new(format!(
+                                "{} · {} · {}{}",
+                                shown,
+                                m.class,
+                                m.alpha_mode,
+                                if m.gap == "no colour texture" {
+                                    " · no colour texture (shown white)"
+                                } else {
+                                    ""
+                                }
+                            ))
+                            .color(col),
+                        )
+                        .clicked()
+                    {
+                        self.material_sel = if sel { None } else { Some(k) };
+                    }
+                });
+                if self.material_sel == Some(k) {
+                    ui.indent(k, |ui| {
+                        ui.label(format!(
+                            "shader {} ({}) · gaps: {}",
+                            sixng_core::names::shader(&m.shader_hash)
+                                .unwrap_or_else(|| "name unknown".into()),
+                            m.shader_hash,
+                            m.gap
+                        ));
+                        for s in &m.slots {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {} {}x{} {} — {}{}",
+                                        s.role,
+                                        sixng_core::names::param(&s.param_hash)
+                                            .unwrap_or_else(|| s.param_hash.clone()),
+                                        s.size[0],
+                                        s.size[1],
+                                        s.format,
+                                        s.status,
+                                        if s.mip > 0 {
+                                            format!(" (mip {})", s.mip)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ))
+                                    .small(),
+                                )
+                                .on_hover_text(format!("parameter hash {}", s.param_hash));
+                                if let Ok(h) = u64::from_str_radix(&s.hash, 16) {
+                                    if ui
+                                        .small_button("view")
+                                        .on_hover_text(format!(
+                                            "open texture {} in the Textures tab",
+                                            s.hash
+                                        ))
+                                        .clicked()
+                                    {
+                                        view_tex = Some(h);
+                                    }
+                                }
+                            });
+                        }
+                        if ui.small_button("solo").clicked() {
+                            solo = Some(Some(k));
+                        }
+                    });
+                }
+            }
+            if ui.small_button("show all").clicked() {
+                solo = Some(None);
+            }
+            if view_tex.is_some() {
+                self.view_texture = view_tex;
+            }
+            if let Some(g) = &mut self.gpu {
+                if let Some((k, v)) = toggle {
+                    for me in g.meshes.iter_mut().filter(|me| me.material == k) {
+                        me.visible = v;
+                    }
+                }
+                if let (Some((k, on)), Some(ren)) = (second, &self.renderer) {
+                    ren.set_material_secondary(rs, g, k, on);
+                }
+                if let Some(s) = solo {
+                    for me in g.meshes.iter_mut() {
+                        me.visible = s.map(|k| me.material == k).unwrap_or(true);
+                    }
+                }
+            }
+            if !l.model.joints.is_empty() {
+                ui.collapsing(format!("Joints ({})", l.model.joints.len()), |ui| {
+                    for j in &l.model.joints {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  ← {}",
+                                j.name,
+                                j.parent
+                                    .map(|p| l.model.joints[p].name.as_str())
+                                    .unwrap_or("-")
+                            ))
+                            .small(),
+                        );
                     }
                 });
             }
-        }
-        if ui.small_button("show all").clicked() {
-            solo = Some(None);
-        }
-        if view_tex.is_some() {
-            self.view_texture = view_tex;
-        }
-        if let Some(g) = &mut self.gpu {
-            if let Some((k, v)) = toggle {
-                for me in g.meshes.iter_mut().filter(|me| me.material == k) {
-                    me.visible = v;
+            ui.collapsing("model.json", |ui| {
+                let mut cache = self.model_json_cache.borrow_mut();
+                let need_rebuild = cache.as_ref().is_none_or(|(k, _)| k != &l.source);
+                if need_rebuild {
+                    *cache = Some((l.source.clone(), format_model_json_preview(&l.info)));
                 }
-            }
-            if let (Some((k, on)), Some(ren)) = (second, &self.renderer) {
-                ren.set_material_secondary(rs, g, k, on);
-            }
-            if let Some(s) = solo {
-                for me in g.meshes.iter_mut() {
-                    me.visible = s.map(|k| me.material == k).unwrap_or(true);
-                }
-            }
-        }
-        if !l.model.joints.is_empty() {
-            ui.collapsing(format!("Joints ({})", l.model.joints.len()), |ui| {
-                for j in &l.model.joints {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}  ← {}",
-                            j.name,
-                            j.parent
-                                .map(|p| l.model.joints[p].name.as_str())
-                                .unwrap_or("-")
-                        ))
-                        .small(),
-                    );
+                if let Some((_, pretty)) = cache.as_ref() {
+                    model_json_viewer_ui(ui, pretty);
                 }
             });
         }
-        ui.collapsing("model.json", |ui| {
-            let mut cache = self.model_json_cache.borrow_mut();
-            let need_rebuild = cache.as_ref().is_none_or(|(k, _)| k != &l.source);
-            if need_rebuild {
-                *cache = Some((l.source.clone(), format_model_json_preview(&l.info)));
-            }
-            if let Some((_, pretty)) = cache.as_ref() {
-                model_json_viewer_ui(ui, pretty);
-            }
-        });
     }
 }
 

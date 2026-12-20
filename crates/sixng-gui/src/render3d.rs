@@ -6502,3 +6502,16 @@ mod cull_tests {
         assert!(super::strand_width_factor(&base, 0, 0).is_finite());
     }
 }
+
+/// A renderer being built on its own thread.
+pub(crate) type Warm = Option<std::thread::JoinHandle<Renderer3D>>;
+
+pub(crate) fn warm_up(rs: &egui_wgpu::RenderState, make: fn(&egui_wgpu::RenderState) -> Renderer3D) -> std::thread::JoinHandle<Renderer3D> {
+    let rs = rs.clone();
+    std::thread::spawn(move || make(&rs))
+}
+
+/// The warmed-up renderer (waiting for it if need be), else a new one.
+pub(crate) fn warmed(warm: &mut Warm, rs: &egui_wgpu::RenderState, make: fn(&egui_wgpu::RenderState) -> Renderer3D) -> Renderer3D {
+    warm.take().and_then(|t| t.join().ok()).unwrap_or_else(|| make(rs))
+}

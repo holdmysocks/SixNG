@@ -411,10 +411,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ));
                 watch_gpu_loss(&rs.device);
             }
-            Ok(Box::new(App::new(cli, active_gpu_backend)))
+            apply_style(&cc.egui_ctx);
+            let mut app = App::new(cli, active_gpu_backend);
+            // compiling the 3D shaders takes seconds: do it before it is needed
+            if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                app.model.warm = Some(render3d::warm_up(rs, render3d::Renderer3D::new_viewer));
+                app.library.thumbs.warm = Some(render3d::warm_up(rs, render3d::Renderer3D::new));
+            }
+            Ok(Box::new(app))
         }),
     )?;
     Ok(())
+}
+
+/// Roomier, rounded controls with one accent colour, for dark and light.
+fn apply_style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.spacing.interact_size.y = 24.0;
+        let accent = egui::Color32::from_rgb(56, 110, 190);
+        let v = &mut s.visuals;
+        v.selection.bg_fill = accent;
+        v.selection.stroke.color = egui::Color32::WHITE;
+        v.slider_trailing_fill = true;
+        v.menu_corner_radius = 8.into();
+        v.window_corner_radius = 10.into();
+        for w in [
+            &mut v.widgets.noninteractive,
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            // small, or the checkboxes look like radio buttons
+            w.corner_radius = 3.into();
+        }
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
+    });
 }
 
 /// Set once the GPU device is lost (a driver reset, or out of memory).
@@ -725,6 +759,14 @@ fn wgpu_options(
             cfg!(target_os = "windows"),
             has_dx12_hw,
         );
+        // Direct3D 12's default compiler (FXC) is very slow on the 3D shaders;
+        // use DXC when dxcompiler.dll lies next to the program
+        let dxc = std::env::current_exe().ok().map(|p| p.with_file_name("dxcompiler.dll")).filter(|p| p.is_file());
+        if let Some(p) = &dxc {
+            c.instance_descriptor.backend_options.dx12.shader_compiler =
+                wgpu::Dx12Compiler::DynamicDxc { dxc_path: p.display().to_string() };
+        }
+        let dxc = dxc.is_some();
         let base = c.device_descriptor.clone();
         c.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut d = base(adapter);
@@ -754,6 +796,8 @@ fn wgpu_options(
                 info.vendor,
                 rt_env.as_deref(),
             );
+            // naga's HLSL writer panics on the ray query shaders
+            let rt_allowed = rt_allowed && !(dxc && info.backend == wgpu::Backend::Dx12);
             if rt_allowed && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
                 let al = adapter.limits();
                 d.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
