@@ -1350,14 +1350,27 @@ fn shaders_at(r: &Resource, arr: usize) -> Vec<Shader> {
                     for i in 0..np {
                         let Some(t) = r.sys_off(r.u64(ta + 8 * i)) else { continue };
                         let Some(tr) = r.sys_off(r.u64(t + 0x30)) else { continue };
-                        if r.u32(tr + 0x10) != 6 {
+                        // In RAGE 9, each external texture reference block is 0x20 bytes:
+                        //   tr - 0x10: u32 tag == 6
+                        //   tr - 0x08: u32 hash32
+                        //   tr + 0x00: sys ptr (name / empty string)
+                        //   tr + 0x08: u64 hash64 (TTPF store key)
+                        // Checking `tr + 0x10 == 6` accidentally inspected the *next* entry's tag,
+                        // shifting `hash32` by one entry and silently dropping the last texture
+                        // slot (e.g. `bumptex` / `speculartex2` / vehicle mask pack). Keep
+                        // `tr + 0x10 == 6` only as a fallback if `tr - 0x10 != 6`.
+                        let hash32 = if tr >= 0x10 && r.u32(tr - 0x10) == 6 {
+                            r.u32(tr - 0x08)
+                        } else if r.u32(tr + 0x10) == 6 {
+                            r.u32(tr + 0x18)
+                        } else {
                             continue;
-                        }
+                        };
                         sh.textures.push(TexRef {
                             param: i,
                             param_hash: sh.param_hashes[i].clone(),
                             hash64: format!("{:016x}", r.u64(tr + 8)),
-                            hash32: format!("{:08x}", r.u32(tr + 0x18)),
+                            hash32: format!("{:08x}", hash32),
                         });
                     }
                 }
@@ -1696,7 +1709,7 @@ mod dictionary_tests {
             r.sys[base + 0xc1] = 1;
             r.sys[base + 0xc8..base + 0xcc].copy_from_slice(&0x12345678u32.to_le_bytes());
             put64(&mut r, base + 0xe0, 0x5000_0000 | (base + 0x100) as u64);
-            put64(&mut r, base + 0x130, 0x5000_0000 | (base + 0x140) as u64);
+            put64(&mut r, base + 0x130, 0x5000_0000 | (base + 0x160) as u64);
             r.sys[base + 0x150..base + 0x154].copy_from_slice(&6u32.to_le_bytes());
             r.sys[base + 0x158..base + 0x15c].copy_from_slice(&crate::meta7a::joaat(texture).to_le_bytes());
         }
@@ -1935,5 +1948,51 @@ mod meshlet_tests {
 
         let (flipped, _) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
         assert_eq!(flipped, 0, "degree-3 non-manifold edge must not be traversed by BFS");
+    }
+
+    #[test]
+    fn shaders_at_keeps_last_texref_slot_with_preceding_tag6() {
+        let mut r = Resource { sys: vec![0; 0x800], gfx: vec![], gfx_base: 0 };
+        let put32 = |r: &mut Resource, o: usize, v: u32| r.sys[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |r: &mut Resource, o: usize, v: u64| r.sys[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Shader pointer array at 0x100 -> shader record at 0x200
+        put64(&mut r, 0x100, 0x5000_0200);
+        // Shader record ("atem") at 0x200: ta at 0x300, pt at 0x380
+        put32(&mut r, 0x200, 0xbcf0_3fc1);
+        r.sys[0x204..0x208].copy_from_slice(b"atem");
+        put64(&mut r, 0x210, 0x5000_0300);
+        put64(&mut r, 0x220, 0x5000_0380);
+
+        // Param table at 0x380: 2 texture params (diffusetex, bumptex)
+        r.sys[0x381] = 2;
+        put32(&mut r, 0x388, 0xc8e8_c282);
+        put32(&mut r, 0x390, 0x1e77_bf4c);
+
+        // Texture pointer array at 0x300 -> grcTextureReference structs at 0x400, 0x450
+        put64(&mut r, 0x300, 0x5000_0400);
+        put64(&mut r, 0x308, 0x5000_0450);
+        put64(&mut r, 0x430, 0x5000_0510);
+        put64(&mut r, 0x480, 0x5000_0530);
+
+        // TexRef 0 at 0x500..0x520 (tr = 0x510)
+        put32(&mut r, 0x500, 6);
+        put32(&mut r, 0x508, 0x1111_2222);
+        put64(&mut r, 0x518, 0x1111_2222_3333_4444);
+        // TexRef 1 (LAST slot) at 0x520..0x540 (tr = 0x530); followed by unrelated pointer at 0x540
+        put32(&mut r, 0x520, 6);
+        put32(&mut r, 0x528, 0x3333_4444);
+        put64(&mut r, 0x538, 0x5555_6666_7777_8888);
+        put64(&mut r, 0x540, 0x5000_0700);
+
+        let shaders = shaders_at(&r, 0x100);
+        assert_eq!(shaders.len(), 1);
+        assert_eq!(shaders[0].textures.len(), 2);
+        assert_eq!(shaders[0].textures[0].param_hash, "c8e8c282");
+        assert_eq!(shaders[0].textures[0].hash64, "1111222233334444");
+        assert_eq!(shaders[0].textures[0].hash32, "11112222");
+        assert_eq!(shaders[0].textures[1].param_hash, "1e77bf4c");
+        assert_eq!(shaders[0].textures[1].hash64, "5555666677778888");
+        assert_eq!(shaders[0].textures[1].hash32, "33334444");
     }
 }

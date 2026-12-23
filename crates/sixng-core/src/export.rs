@@ -5991,6 +5991,23 @@ pub(crate) fn head_needs_spec_or_normal_fill(s: &crate::drawable::Shader, has_te
         || !has_slot(crate::skinspec::SLOT_SPEC2)
 }
 
+/// True when a `ped_standard_*muv*` shader has no stored (`> 8x8`) core PBR
+/// slots (`diffusetex` / albedo, `bumptex`, `speculartex`, `speculartex2`).
+/// Auxiliary mask slots (such as `8adb8480`) may be stored on otherwise
+/// placeholder MUV wearables and must not suppress `part_skins` / `clothskin`
+/// material injection.
+pub(crate) fn is_all_placeholder_muv_shader(
+    s: &crate::drawable::Shader,
+    has_albedo: impl Fn(&crate::drawable::Shader) -> bool,
+    slot_is_placeholder: impl Fn(&crate::drawable::Shader, &str) -> bool,
+) -> bool {
+    crate::fabric::is_muv_shader(&s.name_hash)
+        && !has_albedo(s)
+        && slot_is_placeholder(s, "1e77bf4c")
+        && slot_is_placeholder(s, crate::skinspec::SLOT_SPEC)
+        && slot_is_placeholder(s, crate::skinspec::SLOT_SPEC2)
+}
+
 /// Ped heads bind no textures: add the face (albedo and normal map) chosen
 /// by `headskin` to their texture-less shaders, with the choice record for
 /// model.json. None when not a head.
@@ -6044,10 +6061,6 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         let low_name = name.to_ascii_lowercase();
         let has_preset = o.part_presets.contains_key(&low_name);
         if any_muv && !shaders.iter().any(|s| crate::skinspec::is_skin_shader(&s.name_hash)) {
-            let is_all_placeholder_muv = |s: &crate::drawable::Shader| {
-                crate::fabric::is_muv_shader(&s.name_hash) && !s.textures.iter().any(stored)
-            };
-            let any_placeholder_muv = shaders.iter().any(is_all_placeholder_muv);
             let slot_is_placeholder = |s: &crate::drawable::Shader, param: &str| {
                 s.textures
                     .iter()
@@ -6056,6 +6069,10 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     .and_then(|h| set.get(h))
                     .is_none_or(|(_, t)| t.width <= 8 && t.height <= 8)
             };
+            let is_all_placeholder_muv = |s: &crate::drawable::Shader| {
+                is_all_placeholder_muv_shader(s, &has_albedo, &slot_is_placeholder)
+            };
+            let any_placeholder_muv = shaders.iter().any(is_all_placeholder_muv);
             let is_srgb_painted_tex = |h: u64| {
                 !crate::clothskin::is_placeholder_albedo(h)
                     && set.get(h).is_some_and(|(_, t)| {
@@ -6318,9 +6335,6 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
     //   `speculartex`/`bumptex`): apply `cloth_skins` when the catalog entry
     //   carries a ready-painted sRGB albedo, injecting `diffusetex` and
     //   exposing `muv_pbr_spec` without overwriting non-placeholder shader slots.
-    let is_all_placeholder_muv = |s: &crate::drawable::Shader| {
-        crate::fabric::is_muv_shader(&s.name_hash) && !s.textures.iter().any(stored)
-    };
     let can_srgb_muv = |s: &crate::drawable::Shader| {
         crate::fabric::is_muv_shader(&s.name_hash) && !has_albedo(s)
     };
@@ -6331,6 +6345,9 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
             .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
             .and_then(|h| set.get(h))
             .is_none_or(|(_, t)| t.width <= 8 && t.height <= 8)
+    };
+    let is_all_placeholder_muv = |s: &crate::drawable::Shader| {
+        is_all_placeholder_muv_shader(s, &has_albedo, &slot_is_placeholder)
     };
     let low_name = name.to_ascii_lowercase();
     let has_outfit_style = o.part_presets.contains_key(name)
@@ -10261,5 +10278,63 @@ mod dictionary_tests {
         assert_eq!(j_clean.len(), 2);
         assert!(!j_clean.iter().any(|j| j.name == "PH_R_Hand"));
         assert!(maybe_simplify_lod_rig(&[], &ped_joints, RigMode::Native).is_none());
+    }
+
+    #[test]
+    fn is_all_placeholder_muv_ignores_stored_auxiliary_mask_slot() {
+        let mk_tex = |ph: &str, h: &str| crate::drawable::TexRef {
+            param: 0,
+            param_hash: ph.into(),
+            hash64: h.into(),
+            hash32: String::new(),
+        };
+        // MUV wearable whose core PBR slots are missing/<=8px placeholders, while
+        // the recovered auxiliary mask slot `8adb8480` is a stored 512x512 texture.
+        let muv_aux_only = crate::drawable::Shader {
+            index: 0,
+            record_off: 0,
+            name_hash: "d5ed50f4".into(),
+            flags: vec![0; 8],
+            param_hashes: vec![],
+            textures: vec![
+                mk_tex("1e77bf4c", "0000000000000001"), // unstored placeholder
+                mk_tex("c6f46e79", "0000000000000002"), // 4x4 placeholder stub
+                mk_tex("739e3d0d", "0000000000000003"), // unstored placeholder
+                mk_tex("8adb8480", "0000000000000004"), // stored 512x512 mask
+            ],
+            constants: vec![],
+        };
+        let dims = |h: &str| -> Option<(u32, u32)> {
+            match h {
+                "0000000000000002" => Some((4, 4)),
+                "0000000000000004" => Some((512, 512)),
+                "0000000000000005" => Some((1024, 1024)),
+                _ => None,
+            }
+        };
+        let has_alb = |s: &crate::drawable::Shader| {
+            s.textures.iter().any(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && dims(&t.hash64).is_some())
+        };
+        let is_ph = |s: &crate::drawable::Shader, param: &str| {
+            s.textures
+                .iter()
+                .find(|t| t.param_hash == param)
+                .and_then(|t| dims(&t.hash64))
+                .is_none_or(|(w, h)| w <= 8 && h <= 8)
+        };
+        assert!(
+            is_all_placeholder_muv_shader(&muv_aux_only, has_alb, is_ph),
+            "stored 8adb8480 mask alone must not disqualify placeholder MUV injection"
+        );
+
+        // Once a real (>8x8) core PBR slot (e.g. bumptex) is stored, it is no longer all-placeholder.
+        let mut muv_with_real_bump = muv_aux_only.clone();
+        muv_with_real_bump.textures[0].hash64 = "0000000000000005".into();
+        assert!(!is_all_placeholder_muv_shader(&muv_with_real_bump, has_alb, is_ph));
+
+        // Non-MUV shaders always return false.
+        let mut non_muv = muv_aux_only;
+        non_muv.name_hash = "bcf03fc1".into();
+        assert!(!is_all_placeholder_muv_shader(&non_muv, has_alb, is_ph));
     }
 }
