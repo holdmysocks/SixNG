@@ -53,7 +53,7 @@ pub const PED_MUV_ALPHA_SHADERS: &[&str] = &[
 /// multi-UV shader variants).
 pub const PED_MUV_OPAQUE_SHADERS: &[&str] = &[
     "d5ed50f4", // ped_standard_muv
-    "dd5f5fb4", // ped_standard_muv_secmo
+    "39ddb9ca", // ped_standard_muv_secmo
     "73055d06", // ped_standard_muv_blendshape
     "ea8d09d0", // ped_standard_lod_muv
 ];
@@ -3182,15 +3182,40 @@ mod tests {
 
     #[test]
     fn is_muv_shader_recognises_opaque_cutout_and_alpha_variants() {
-        for h in PED_MUV_OPAQUE_SHADERS {
-            assert!(is_muv_shader(h), "opaque MUV hash {h} must match");
+        let opaque_names = [
+            "ped_standard_muv",
+            "ped_standard_muv_secmo",
+            "ped_standard_muv_blendshape",
+            "ped_standard_lod_muv",
+        ];
+        let cutout_names = [
+            "ped_standard_muv_cutout",
+            "ped_standard_muv_cutout_secmo",
+            "ped_standard_lod_muv_cutout",
+            "ped_standard_muv_blendshape_cutout",
+        ];
+        let alpha_names = [
+            "ped_standard_muv_alpha",
+            "ped_standard_muv_alpha_secmo",
+            "ped_standard_muv_alpha_blendshape",
+            "ped_standard_lod_muv_alpha",
+        ];
+        assert_eq!(PED_MUV_OPAQUE_SHADERS.len(), opaque_names.len());
+        assert_eq!(PED_MUV_CUTOUT_SHADERS.len(), cutout_names.len());
+        assert_eq!(PED_MUV_ALPHA_SHADERS.len(), alpha_names.len());
+        for (&h, name) in PED_MUV_OPAQUE_SHADERS.iter().zip(opaque_names) {
+            assert_eq!(h, format!("{:08x}", crate::meta7a::joaat(name)), "opaque MUV hash mismatch for {name}");
+            assert!(is_muv_shader(h), "opaque MUV hash {h} ({name}) must match");
         }
-        for h in PED_MUV_CUTOUT_SHADERS {
-            assert!(is_muv_shader(h), "cutout MUV hash {h} must match");
+        for (&h, name) in PED_MUV_CUTOUT_SHADERS.iter().zip(cutout_names) {
+            assert_eq!(h, format!("{:08x}", crate::meta7a::joaat(name)), "cutout MUV hash mismatch for {name}");
+            assert!(is_muv_shader(h), "cutout MUV hash {h} ({name}) must match");
         }
-        for h in PED_MUV_ALPHA_SHADERS {
-            assert!(is_muv_shader(h), "alpha MUV hash {h} must match");
+        for (&h, name) in PED_MUV_ALPHA_SHADERS.iter().zip(alpha_names) {
+            assert_eq!(h, format!("{:08x}", crate::meta7a::joaat(name)), "alpha MUV hash mismatch for {name}");
+            assert!(is_muv_shader(h), "alpha MUV hash {h} ({name}) must match");
         }
+        assert!(!is_muv_shader("dd5f5fb4"), "stale non-joaat secmo hash must not be listed");
         assert!(!is_muv_shader("00000000"));
         assert!(!is_muv_shader("d00219c7")); // ped_skin
     }
