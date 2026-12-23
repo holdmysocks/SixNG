@@ -4418,6 +4418,113 @@ fn anim_physics_bar_ui(
     }
 }
 
+/// Snapshot of active hair export settings used by standalone groom exports
+/// (`Export N shown groom(s)`) so polygon mesh modes (`Ribbons`, `Crossed`,
+/// `Tubes`) work 1:1 with character exports.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StandaloneGroomExportCfg {
+    /// `Some(density)` when exporting grown strands (`full strands`), `None` for guide strands only.
+    pub full_density: Option<f32>,
+    /// Also write UE5 / MetaHuman Groom v1.5 `.abc`.
+    pub abc: bool,
+    /// `Some(style)` when exporting 3D polygon hair meshes, `None` for `LINE_STRIP` curves.
+    pub mesh_style: Option<sixng_core::hairexport::HairMeshStyle>,
+    /// Explicit ribbon half-width / tube radius in metres (`None` = automatic density-aware width).
+    pub half_width_m: Option<f32>,
+    /// Maximum strands per piece (`0` = automatic triangle budget guard).
+    pub max_strands: usize,
+    /// Resampled points per strand (`0` = as stored).
+    pub points_per_strand: usize,
+    /// Omit extra guide-strand overlays (`--hair-no-guides`).
+    pub no_guides: bool,
+}
+
+/// Build a standalone 3D polygon hair-mesh GLB (ribbons, crossed cards, or closed
+/// tapered tubes) for one groom when `cfg.mesh_style` is `Some(style)`. Returns
+/// `None` when exporting curves (`cfg.mesh_style.is_none()`) or if the groom
+/// produced no triangles.
+pub(crate) fn build_standalone_groom_mesh_glb(
+    g: &sixng_core::groom::Groom,
+    name: &str,
+    cfg: &StandaloneGroomExportCfg,
+    mat_map: Option<&sixng_core::groom::MatMap>,
+    head: Option<&sixng_core::hairexport::HeadUvs>,
+    mut extras: serde_json::Value,
+) -> Option<Vec<u8>> {
+    let style = cfg.mesh_style?;
+    let o = sixng_core::hairexport::Options {
+        density: cfg.full_density.unwrap_or(0.0),
+        max_strands: cfg.max_strands,
+        points: cfg.points_per_strand,
+        guides: !cfg.no_guides,
+        settle: false,
+    };
+    sixng_core::hairexport::tag_uv_set(g, head, &mut extras);
+    let ribbon = sixng_core::hairexport::RibbonOptions {
+        half_width_m: cfg.half_width_m,
+        style,
+        max_triangles: 0,
+        skeleton: &[],
+        fallback_bones: &[],
+        skeleton_has_pose: false,
+    };
+    let (_, tri_prim, _) = sixng_core::hairexport::piece_with_ribbons(
+        g,
+        name,
+        &o,
+        None,
+        None,
+        None,
+        None,
+        None,
+        mat_map,
+        None,
+        Some(&ribbon),
+        extras.clone(),
+    );
+    let tp = tri_prim?;
+    if tp.positions.is_empty() || tp.indices.is_empty() {
+        return None;
+    }
+    Some(sixng_core::hairexport::ribbons_glb_with_style(
+        name,
+        vec![tp],
+        &[],
+        style,
+        extras,
+    ))
+}
+
+/// Compact reusable `Hair:` export-preset ComboBox synced 1:1 between the Model
+/// Viewer Export bar and the Hair panel.
+pub(crate) fn hair_export_preset_combo_ui(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    hair: &mut Hair,
+    label: &str,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    ui.label(label);
+    let mut chosen = hair.export_preset;
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(chosen.label())
+        .width(width)
+        .show_ui(ui, |ui| {
+            for p in HairExportPreset::ALL {
+                ui.selectable_value(&mut chosen, p, p.label())
+                    .on_hover_text(p.hover());
+            }
+        })
+        .response
+        .on_hover_text(chosen.hover());
+    if chosen != hair.export_preset {
+        hair.apply_export_preset(chosen);
+        changed = true;
+    }
+    changed
+}
+
 impl Hair {
     /// Apply a character `--hair` export preset to the export settings.
     pub fn apply_export_preset(&mut self, preset: HairExportPreset) {
@@ -4477,6 +4584,23 @@ impl Hair {
             if self.export_ribbon_width_mm > 0.0 {
                 args.extend(["--hair-ribbons".into(), format!("{:.2}", self.export_ribbon_width_mm)]);
             }
+        }
+    }
+
+    /// Snapshot the active hair export configuration for standalone groom exports
+    /// (`Export N shown groom(s)`), honoring the selected polygon mesh topology
+    /// (`Curves`, `Ribbons`, `Crossed`, or `Tubes(3..=8)`), width/radius, density,
+    /// strand cap, resampled point count, and guide toggle.
+    pub(crate) fn standalone_export_cfg(&self) -> StandaloneGroomExportCfg {
+        StandaloneGroomExportCfg {
+            full_density: self.export_full.then_some(self.density.clamp(0.05, 1.0)),
+            abc: self.export_abc,
+            mesh_style: self.export_ribbons.then_some(self.export_mesh_style),
+            half_width_m: (self.export_ribbon_width_mm > 0.0)
+                .then_some(self.export_ribbon_width_mm / 1000.0),
+            max_strands: self.export_max_strands,
+            points_per_strand: self.export_points,
+            no_guides: self.export_no_guides,
         }
     }
 
@@ -5577,8 +5701,7 @@ impl ModelView {
         self.hair.export_status.clear();
         let ws = Workspace::new(&self.game, &self.work);
         let (idx, sel, slot, ctx) = (self.indexes.clone(), self.hair.selected.clone(), self.hair.export_done.clone(), ctx.clone());
-        let full = self.hair.export_full.then_some(self.hair.density.clamp(0.05, 1.0));
-        let abc = self.hair.export_abc;
+        let cfg = self.hair.standalone_export_cfg();
         let (shown, cache): (Vec<u64>, PathBuf) = (self.loaded.as_ref().map_or_else(Vec::new, |l| l.selected.clone()), self.cache_dir());
         let head_target: Option<(u64, String, String)> = self.loaded.as_ref().and_then(|l| {
             let head_off = l.selected.iter().copied().find(|off| {
@@ -5671,21 +5794,215 @@ impl ModelView {
                     }
                     false
                 };
-                let (written, errors) = sixng_core::groom::export_grooms_with_conform(
-                    &a,
-                    &ix.entries,
-                    &sel,
-                    &out,
-                    false,
-                    None,
-                    full,
-                    head.as_ref(),
-                    abc.then(sixng_core::alembic::AbcOptions::default),
-                    (head_conforms.is_some() || !wardrobe_mat_maps.is_empty()).then_some(&conform_hook as &(dyn Fn(u64, &mut sixng_core::groom::Groom) -> bool + Sync)),
-                    sixng_core::export::no_progress(),
-                )?;
                 let dir = out.join("grooms").join("packs");
-                Ok(format!("{written} groom(s) written to {}{}{}{}", dir.display(), if full.is_some() { " with the full strand set and a growth.json each" } else { " (guide strands)" }, if abc { " + UE5 Groom .abc" } else { "" }, if errors > 0 { format!("; {errors} failed") } else { String::new() }))
+                if let Some(style) = cfg.mesh_style {
+                    use rayon::prelude::*;
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    let cat = match sixng_core::names::work_dir() {
+                        Some(w) => sixng_core::groom::catalog_cached(&w, &a, &ix.entries)?,
+                        None => sixng_core::groom::catalog(&a, &ix.entries)?,
+                    };
+                    let sel_infos: Vec<&sixng_core::groom::GroomInfo> =
+                        cat.iter().filter(|g| sel.contains(&g.off)).collect();
+                    let by_off: std::collections::HashMap<u64, &sixng_core::scan::Entry> =
+                        ix.entries.iter().map(|e| (e.off, e)).collect();
+                    std::fs::create_dir_all(&dir)?;
+                    let written = AtomicUsize::new(0);
+                    let errors = AtomicUsize::new(0);
+                    let has_conform = head_conforms.is_some() || !wardrobe_mat_maps.is_empty();
+                    let mut rows: Vec<(u64, String)> = sel_infos
+                        .par_iter()
+                        .filter_map(|info| {
+                            let e = by_off.get(&info.off)?;
+                            let mut g = match sixng_core::resource::Resource::load(&a.path, e)
+                                .map_err(|x| x.to_string())
+                                .and_then(|r| sixng_core::groom::parse(&r).map_err(|x| x.to_string()))
+                            {
+                                Ok(g) => g,
+                                Err(msg) => {
+                                    errors.fetch_add(1, Ordering::Relaxed);
+                                    return Some((
+                                        e.off,
+                                        serde_json::json!({"id": info.id, "error": msg}).to_string(),
+                                    ));
+                                }
+                            };
+                            let conformed = has_conform && conform_hook(e.off, &mut g);
+                            let mat_map = sixng_core::groom::MatMap::load(
+                                &sixng_core::export::game_root(&a),
+                                g.mat_map,
+                            );
+                            let name = format!("groom_{:x}", e.off);
+                            let mut extras = serde_json::json!({
+                                "source": e.id,
+                                "groom": format!("{:x}", e.off),
+                                "strands": g.strands,
+                                "points_per_strand": g.points_per_strand,
+                                "bones": info.bones,
+                                "category": info.category,
+                                "chain": info.chain,
+                                "lod": info.lod,
+                                "coordinate_system": "model space (Z-up metres) converted to glTF Y-up (x, z, -y)"
+                            });
+                            if conformed {
+                                extras["head_conformed"] = serde_json::json!(true);
+                            }
+                            if g.mat_map != 0 {
+                                extras["mat_map"] = serde_json::json!(format!("{:016x}", g.mat_map));
+                            }
+                            if cfg.full_density.is_some()
+                                && sixng_core::atomic::write(
+                                    dir.join(format!("{:x}.growth.json", e.off)),
+                                    g.growth_json().to_string(),
+                                )
+                                .is_err()
+                            {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let bytes = match build_standalone_groom_mesh_glb(
+                                &g,
+                                &name,
+                                &cfg,
+                                mat_map.as_ref(),
+                                head.as_ref(),
+                                extras.clone(),
+                            ) {
+                                Some(b) => b,
+                                None => {
+                                    let o = sixng_core::hairexport::Options {
+                                        density: cfg.full_density.unwrap_or(0.0),
+                                        max_strands: cfg.max_strands,
+                                        points: cfg.points_per_strand,
+                                        guides: !cfg.no_guides,
+                                        settle: false,
+                                    };
+                                    let (prims, _) =
+                                        sixng_core::hairexport::piece_with_skin_and_mat_map(
+                                            &g,
+                                            &name,
+                                            &o,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            mat_map.as_ref(),
+                                            extras.clone(),
+                                        );
+                                    sixng_core::gltf::strands_glb(&name, &prims, extras)
+                                }
+                            };
+                            let file = dir.join(format!("{:x}.glb", e.off));
+                            if sixng_core::atomic::write(&file, bytes).is_err() {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                                return None;
+                            }
+                            if cfg.abc {
+                                let has_coat = cfg.full_density.is_some() && g.stored_strands() > 0;
+                                let o = sixng_core::hairexport::Options {
+                                    density: cfg.full_density.unwrap_or(0.0),
+                                    max_strands: cfg.max_strands,
+                                    points: cfg.points_per_strand,
+                                    guides: has_coat && !cfg.no_guides,
+                                    settle: false,
+                                };
+                                let mut ex = serde_json::json!({
+                                    "source": e.id,
+                                    "groom": format!("{:x}", e.off),
+                                    "bones": info.bones,
+                                    "slot": info.category,
+                                });
+                                if g.mat_map != 0 {
+                                    ex["mat_map"] = serde_json::json!(format!("{:016x}", g.mat_map));
+                                }
+                                sixng_core::hairexport::tag_uv_set(&g, head.as_ref(), &mut ex);
+                                let (abc_prims, _) =
+                                    sixng_core::hairexport::piece_with_skin_and_mat_map(
+                                        &g,
+                                        &name,
+                                        &o,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        mat_map.as_ref(),
+                                        ex,
+                                    );
+                                let abc_bytes = sixng_core::alembic::strands_abc_with(
+                                    &name,
+                                    &abc_prims,
+                                    sixng_core::alembic::AbcOptions::default(),
+                                );
+                                if sixng_core::atomic::write(
+                                    dir.join(format!("{:x}.abc", e.off)),
+                                    abc_bytes,
+                                )
+                                .is_err()
+                                {
+                                    errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            written.fetch_add(1, Ordering::Relaxed);
+                            let len: f32 = g.lengths.iter().sum();
+                            Some((
+                                e.off,
+                                serde_json::json!({
+                                    "id": e.id,
+                                    "file": format!("{:x}.glb", e.off),
+                                    "hair_mesh_style": style.as_str(),
+                                    "hair_mesh_sides": style.sides(),
+                                    "strands": g.strands,
+                                    "points_per_strand": g.points_per_strand,
+                                    "stored_strands": g.stored_strands(),
+                                    "strand_width_m": g.width,
+                                    "root_triangles": g.roots.len(),
+                                    "total_length_m": (len * 1000.0).round() / 1000.0,
+                                    "bones": info.bones,
+                                    "category": info.category,
+                                    "chain": info.chain,
+                                    "lod": info.lod,
+                                })
+                                .to_string(),
+                            ))
+                        })
+                        .collect();
+                    rows.sort_by_key(|r| r.0);
+                    let index_text: String = rows.into_iter().map(|(_, s)| s + "\n").collect();
+                    let _ = sixng_core::atomic::write(dir.join("grooms.jsonl"), index_text);
+                    let w = written.load(Ordering::Relaxed);
+                    let err_n = errors.load(Ordering::Relaxed);
+                    Ok(format!(
+                        "{w} groom(s) written as {} 3D mesh to {}{}{}",
+                        style.as_str(),
+                        dir.display(),
+                        if cfg.abc { " + UE5 Groom .abc" } else { "" },
+                        if err_n > 0 { format!("; {err_n} failed") } else { String::new() }
+                    ))
+                } else {
+                    let (written, errors) = sixng_core::groom::export_grooms_with_conform(
+                        &a,
+                        &ix.entries,
+                        &sel,
+                        &out,
+                        false,
+                        None,
+                        cfg.full_density,
+                        head.as_ref(),
+                        cfg.abc.then(sixng_core::alembic::AbcOptions::default),
+                        (head_conforms.is_some() || !wardrobe_mat_maps.is_empty()).then_some(
+                            &conform_hook as &(dyn Fn(u64, &mut sixng_core::groom::Groom) -> bool + Sync),
+                        ),
+                        sixng_core::export::no_progress(),
+                    )?;
+                    Ok(format!(
+                        "{written} groom(s) written to {}{}{}{}",
+                        dir.display(),
+                        if cfg.full_density.is_some() { " with the full strand set and a growth.json each" } else { " (guide strands)" },
+                        if cfg.abc { " + UE5 Groom .abc" } else { "" },
+                        if errors > 0 { format!("; {errors} failed") } else { String::new() }
+                    ))
+                }
             })()
             .unwrap_or_else(|e| format!("export failed: {e:#}"));
             *slot.lock().unwrap() = Some(r);
@@ -5972,7 +6289,11 @@ impl ModelView {
             if !self.hair.selected.is_empty() {
                 ui.horizontal(|ui| {
                     let n = self.hair.selected.len();
-                    if ui.add_enabled(!self.hair.exporting, egui::Button::new(format!("Export {n} shown groom(s)"))).on_hover_text("Writes each shown groom as a GLB of line strips (strand width as _WIDTH), in model space so it sits on the exported model, to <work>/out/hair/<model>/grooms/packs/<offset>.glb. Same as `sixng grooms --only ...`.").clicked() {
+                    if ui
+                        .add_enabled(!self.hair.exporting, egui::Button::new(format!("Export {n} shown groom(s)")))
+                        .on_hover_text("Writes each shown groom in the active Hair export mode (curves, ribbons, crossed cards, or 3D polygon tubes) to <out>/hair/<model>/grooms/packs/<offset>.glb.")
+                        .clicked()
+                    {
                         let ctx = ui.ctx().clone();
                         self.start_hair_export(&ctx);
                     }
@@ -5987,22 +6308,13 @@ impl ModelView {
                     ui.label(egui::RichText::new(&self.hair.export_status).weak().small());
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Character export:");
-                    let mut chosen = self.hair.export_preset;
-                    egui::ComboBox::from_id_salt("hair_export_preset")
-                        .selected_text(chosen.label())
-                        .width(142.0)
-                        .show_ui(ui, |ui| {
-                            for p in HairExportPreset::ALL {
-                                ui.selectable_value(&mut chosen, p, p.label())
-                                    .on_hover_text(p.hover());
-                            }
-                        })
-                        .response
-                        .on_hover_text(chosen.hover());
-                    if chosen != self.hair.export_preset {
-                        self.hair.apply_export_preset(chosen);
-                    }
+                    hair_export_preset_combo_ui(
+                        ui,
+                        "hair_export_preset",
+                        &mut self.hair,
+                        "Hair export:",
+                        142.0,
+                    );
                 });
                 if self.hair.export_preset != HairExportPreset::FullCurves {
                     use sixng_core::hairexport::HairMeshStyle;
@@ -7390,6 +7702,16 @@ impl ModelView {
             }
         }
         extra
+    }
+
+    /// True when the currently loaded model has hair or fur grooms that can be
+    /// exported (used to surface the compact `Hair:` mesh-style selector directly
+    /// in the Model Viewer Export bar).
+    pub(crate) fn has_exportable_hair(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| {
+            (l.is_outfit() && (!l.hair_picks().is_empty() || !self.hair.selected.is_empty()))
+                || (l.is_ped_piece() && !l.standalone_hair.is_empty())
+        })
     }
 
     /// Build a Jobs export command for the model currently shown in Model Viewer
@@ -11369,11 +11691,27 @@ impl ModelView {
                     &mut self.export_cloth,
                     &mut self.export_hair_abc,
                 );
+                if self.has_exportable_hair() {
+                    hair_export_preset_combo_ui(
+                        ui,
+                        "mv_export_hair_preset",
+                        &mut self.hair,
+                        "Hair:",
+                        132.0,
+                    );
+                }
             } else if self.loaded.as_ref().is_some_and(Loaded::is_ped_piece) {
                 rig_mode_combo_ui(ui, "mv_standalone_rig_mode", &mut self.export_rig_mode);
                 if self.loaded.as_ref().is_some_and(|l| !l.standalone_hair.is_empty()) {
                     ui.checkbox(&mut self.export_hair_abc, "+Hair .abc")
                         .on_hover_text("Export with `--hair-abc`: also write companion `.hair.abc` UE5 / MetaHuman Groom v1.5 Alembic alongside `.hair.glb` for this garment's fur.");
+                    hair_export_preset_combo_ui(
+                        ui,
+                        "mv_export_hair_preset",
+                        &mut self.hair,
+                        "Hair:",
+                        132.0,
+                    );
                 }
             }
         });
@@ -25669,5 +26007,147 @@ mod vehicle_lamp_tests {
             }),
             "{args_parts:?}"
         );
+    }
+
+    #[test]
+    fn hair_export_preset_sync_export_bar_and_standalone_mesh_glb() {
+        use sixng_core::hairexport::HairMeshStyle;
+
+        // 1. Hair preset sync between Export bar ComboBox and Hair panel ComboBox + standalone config snapshot.
+        let mut mv = super::ModelView::new("", "");
+        assert!(!mv.has_exportable_hair());
+
+        // Headless render of both synced combo boxes without panicking.
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
+                super::hair_export_preset_combo_ui(
+                    ui,
+                    "mv_export_hair_preset",
+                    &mut mv.hair,
+                    "Hair:",
+                    132.0,
+                );
+                super::hair_export_preset_combo_ui(
+                    ui,
+                    "hair_export_preset",
+                    &mut mv.hair,
+                    "Hair export:",
+                    142.0,
+                );
+            });
+        });
+        out.textures_delta.clear();
+
+        let cfg_curves = mv.hair.standalone_export_cfg();
+        assert_eq!(cfg_curves.mesh_style, None);
+        assert!(cfg_curves.full_density.is_some());
+
+        mv.hair.apply_export_preset(super::HairExportPreset::GameRibbons);
+        let cfg_rib = mv.hair.standalone_export_cfg();
+        assert_eq!(cfg_rib.mesh_style, Some(HairMeshStyle::Ribbons));
+        assert_eq!(cfg_rib.max_strands, 12_000);
+        assert_eq!(cfg_rib.points_per_strand, 4);
+        assert!(cfg_rib.no_guides);
+        assert_eq!(cfg_rib.half_width_m, None);
+
+        mv.hair.apply_export_preset(super::HairExportPreset::CrossedCards);
+        assert_eq!(mv.hair.standalone_export_cfg().mesh_style, Some(HairMeshStyle::Crossed));
+
+        mv.hair.apply_export_preset(super::HairExportPreset::PolyTubes);
+        let cfg_tubes = mv.hair.standalone_export_cfg();
+        assert_eq!(cfg_tubes.mesh_style, Some(HairMeshStyle::Tubes(3)));
+        assert_eq!(cfg_tubes.max_strands, 8_000);
+
+        mv.hair.export_preset = super::HairExportPreset::Custom;
+        mv.hair.export_mesh_style = HairMeshStyle::Tubes(6);
+        mv.hair.export_ribbon_width_mm = 1.25;
+        let cfg_t6 = mv.hair.standalone_export_cfg();
+        assert_eq!(cfg_t6.mesh_style, Some(HairMeshStyle::Tubes(6)));
+        assert!((cfg_t6.half_width_m.unwrap() - 0.00125).abs() < 1e-6);
+
+        // 2. End-to-end synthetic standalone groom mesh GLB builder across curves / ribbons / crossed / tubes.
+        let groom = sixng_core::groom::Groom {
+            strands: 3,
+            points_per_strand: 4,
+            points: vec![
+                [0.00, 0.00, 0.00], [0.00, 0.00, 0.03], [0.00, 0.01, 0.06], [0.00, 0.02, 0.09],
+                [0.02, 0.00, 0.00], [0.02, 0.00, 0.03], [0.02, 0.01, 0.06], [0.02, 0.02, 0.09],
+                [0.01, 0.02, 0.00], [0.01, 0.02, 0.03], [0.01, 0.03, 0.06], [0.01, 0.04, 0.09],
+            ],
+            w: vec![1.0; 12],
+            roots: vec![[0, 1, 2]],
+            lengths: vec![0.09, 0.09, 0.09],
+            root_uv: vec![[0.1, 0.1], [0.2, 0.1], [0.15, 0.2]],
+            bones: Vec::new(),
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            root_box: [[0.0, 0.0, 0.0], [0.02, 0.04, 0.09]],
+            group_box: None,
+            tri_counts: vec![[4, 0, 0, 0]],
+            width: 0.0004,
+            taper: [255; 16],
+            tint_weight: 1.0,
+            pick_steps: Vec::new(),
+            seed: 42,
+            length_var: [0.0, 1.0],
+            curl: Default::default(),
+            head: Vec::new(),
+            corners: Vec::new(),
+            clump_scale: [1.0, 1.0],
+            styles: Vec::new(),
+            clump_type: 0,
+            guide_tri: vec![0, 0, 0],
+            twist: Vec::new(),
+            style_steps: Vec::new(),
+            cull_groups: vec![0],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            sim: None,
+        };
+        assert!(super::build_standalone_groom_mesh_glb(
+            &groom,
+            "sample_groom",
+            &cfg_curves,
+            None,
+            None,
+            serde_json::json!({}),
+        )
+        .is_none());
+
+        for (style, expected_name, expected_sides, expected_double_sided) in [
+            (HairMeshStyle::Ribbons, "ribbons", 1u64, true),
+            (HairMeshStyle::Crossed, "crossed", 2u64, true),
+            (HairMeshStyle::Tubes(3), "tubes", 3u64, false),
+            (HairMeshStyle::Tubes(6), "tubes6", 6u64, false),
+        ] {
+            let mut cfg = cfg_tubes.clone();
+            cfg.mesh_style = Some(style);
+            cfg.half_width_m = Some(0.001);
+            let glb = super::build_standalone_groom_mesh_glb(
+                &groom,
+                "sample_groom",
+                &cfg,
+                None,
+                None,
+                serde_json::json!({"synthetic": true}),
+            )
+            .expect("mesh GLB bytes");
+            assert_eq!(&glb[0..4], b"glTF");
+            let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+            let doc: serde_json::Value =
+                serde_json::from_slice(&glb[20..20 + json_len]).expect("parse GLB JSON");
+            assert_eq!(doc["scenes"][0]["extras"]["hair_mesh_style"], expected_name);
+            assert_eq!(doc["scenes"][0]["extras"]["hair_mesh_sides"], expected_sides);
+            assert_eq!(doc["materials"][0]["extras"]["hair_mesh_style"], expected_name);
+            assert_eq!(doc["materials"][0]["doubleSided"], expected_double_sided);
+            let prim = &doc["meshes"][0]["primitives"][0];
+            assert!(prim["indices"].is_number(), "triangle mesh must be indexed");
+            assert_ne!(prim["mode"].as_u64(), Some(3), "must not be LINE_STRIP");
+        }
     }
 }
