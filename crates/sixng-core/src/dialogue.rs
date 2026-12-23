@@ -53,6 +53,27 @@ pub struct LinkedAudio {
     pub wave: Option<String>,
 }
 
+/// Metadata-only ambient speech link derived from Schema 18 (`Speech`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbientSpeechMeta {
+    /// Post-redirect canonical voice hash (8-digit hex).
+    pub voice_hash: String,
+    /// Unavalanched context hash from Schema 18 (8-digit hex).
+    pub ctx_unav: String,
+    /// Finalized context hash (`joaat_finalize(ctx_unav)`, 8-digit hex).
+    pub ctx_hash: String,
+    /// 1-based variation index.
+    pub variation: u32,
+    /// Audio bank container hash from Schema 18 (8-digit hex).
+    pub container_hash: String,
+    /// Matched localized text-table filename when `--text-table` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_table: Option<String>,
+    /// True when resolved via a Schema 18 VCM (`ExchangeRule`) redirect.
+    #[serde(default)]
+    pub redirected: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DialogueLink {
     /// Text label hash (the key in `sixng text` tables).
@@ -68,6 +89,9 @@ pub struct DialogueLink {
     pub mission: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    /// Ambient speech metadata (set by `sixng dialogue-links --ambient`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient: Option<AmbientSpeechMeta>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -151,6 +175,9 @@ pub fn summary(l: &DialogueLink) -> serde_json::Value {
         if let Some(x) = f {
             v[k] = x.clone().into();
         }
+    }
+    if let Some(amb) = &l.ambient {
+        v["ambient"] = serde_json::to_value(amb).unwrap_or(serde_json::Value::Null);
     }
     v
 }
@@ -331,6 +358,7 @@ mod tests {
             text: Some("Hello.".into()),
             mission: None,
             scene: None,
+            ambient: None,
         }
     }
 

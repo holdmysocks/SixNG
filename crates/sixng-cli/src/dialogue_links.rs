@@ -6,8 +6,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sixng_core::audio::{StemWindow, StreamAddress};
 use sixng_core::audiometa::{BankContainers, Voices};
-use sixng_core::dialogue::{self, DialogueLink, DialogueLinks, LinkedAudio, Speaker};
+use sixng_core::dialogue::{self, AmbientSpeechMeta, DialogueLink, DialogueLinks, LinkedAudio, Speaker};
 use sixng_core::export::Workspace;
+use sixng_core::speechmeta::{self, DecodedSpeechFile, VcmIndex};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -218,17 +219,204 @@ fn link_lines(
             text: None,
             mission: None,
             scene: None,
+            ambient: None,
         });
     }
     (links, audio, by_voice, speakers)
 }
 
+/// Derive closed-form ambient speech links from decoded Schema 18 files of one archive.
+///
+/// For each `(voice_hash, ctx_unav, variation)` take:
+/// 1. Applies any Schema 18 VCM (`ExchangeRule`) redirect (`joaat("%u_%u_VCM")`),
+/// 2. Computes `subtitle_key = joaat(format!("{combined:X}_{variation:02}"))` (unpadded hex),
+/// 3. Computes `stream_id = joaat_finalize(joaat_step(ctx_unav, "_{variation:02}")) & 0x1FFF_FFFF`,
+/// 4. Resolves the AWC stream in the voice context's bank container.
+fn link_ambient_files(
+    archive: &str,
+    decoded: &[DecodedSpeechFile],
+    source: &AudioSource,
+    containers: &BankContainers,
+) -> (Vec<DialogueLink>, Value) {
+    let all_exchanges: Vec<_> = decoded.iter().flat_map(|f| f.exchanges.iter().cloned()).collect();
+    let vcm = VcmIndex::from_rules(&all_exchanges);
+
+    // (voice_hash, ctx_unav) -> container_hash for post-redirect container lookup.
+    let mut voice_ctx_container: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut voice_count = 0usize;
+    for f in decoded {
+        for v in &f.voices {
+            let Ok(vh) = u32::from_str_radix(&v.voice_hash, 16) else { continue };
+            voice_count += 1;
+            for ctx in &v.contexts {
+                let (Ok(cu), Ok(ch)) = (
+                    u32::from_str_radix(&ctx.context_hash, 16),
+                    u32::from_str_radix(&ctx.container_hash, 16),
+                ) else {
+                    continue;
+                };
+                voice_ctx_container.entry((vh, cu)).or_insert(ch);
+            }
+        }
+    }
+
+    // container_hash -> sorted bank offsets that hold it.
+    let mut container_banks: HashMap<u32, Vec<u64>> = HashMap::new();
+    for (&bank_off, cmap) in containers {
+        for &ch in cmap.keys() {
+            container_banks.entry(ch).or_default().push(bank_off);
+        }
+    }
+    for banks in container_banks.values_mut() {
+        banks.sort_unstable();
+        banks.dedup();
+    }
+
+    // (bank_offset, stream_id) -> stream_index for fast O(1) resolution.
+    let mut bank_stream_idx: HashMap<(u64, u32), usize> = HashMap::new();
+    for b in &source.index.banks {
+        for (i, st) in b.streams.iter().enumerate() {
+            if st.exportable() && st.layout != "music" {
+                bank_stream_idx.entry((b.off, st.id)).or_insert(i);
+            }
+        }
+    }
+
+    let mut seen: HashSet<(u32, u32, u32, u32)> = HashSet::new();
+    let mut unique_keys: HashSet<u32> = HashSet::new();
+    let mut links = Vec::new();
+    let mut takes_total = 0usize;
+    let mut redirected_count = 0usize;
+    let mut resolved_streams = 0usize;
+    let mut missing_container = 0usize;
+    let mut missing_stream = 0usize;
+
+    for f in decoded {
+        for v in &f.voices {
+            let Ok(vh) = u32::from_str_radix(&v.voice_hash, 16) else { continue };
+            for ctx in &v.contexts {
+                let (Ok(cu), Ok(orig_ch)) = (
+                    u32::from_str_radix(&ctx.context_hash, 16),
+                    u32::from_str_radix(&ctx.container_hash, 16),
+                ) else {
+                    continue;
+                };
+                for var in 1..=u32::from(ctx.takes) {
+                    takes_total += 1;
+                    let res = vcm.resolve(vh, cu, var);
+                    if !seen.insert((res.subtitle_key, res.voice_hash, res.ctx_unav, res.variation)) {
+                        continue;
+                    }
+                    if res.redirected {
+                        redirected_count += 1;
+                    }
+                    unique_keys.insert(res.subtitle_key);
+                    let container_hash = if res.redirected {
+                        voice_ctx_container.get(&(res.voice_hash, res.ctx_unav)).copied().unwrap_or(orig_ch)
+                    } else {
+                        orig_ch
+                    };
+
+                    let audio = match container_banks.get(&container_hash) {
+                        None => {
+                            missing_container += 1;
+                            None
+                        }
+                        Some(banks) => {
+                            let hit = banks.iter().find_map(|&boff| {
+                                bank_stream_idx.get(&(boff, res.stream_id)).map(|&si| (boff, si))
+                            });
+                            match hit {
+                                Some((bank_offset, stream_index)) => {
+                                    let target = AudioTarget {
+                                        archive: archive.to_string(),
+                                        bank_offset,
+                                        stream_index,
+                                        stream_id: res.stream_id,
+                                        stem: None,
+                                    };
+                                    match source.resolve(&target).and_then(|v| Ok(serde_json::from_value::<StreamAddress>(v)?)) {
+                                        Ok(address) => {
+                                            resolved_streams += 1;
+                                            Some(LinkedAudio { address, stem: None, wave: None })
+                                        }
+                                        Err(_) => {
+                                            missing_stream += 1;
+                                            None
+                                        }
+                                    }
+                                }
+                                None => {
+                                    missing_stream += 1;
+                                    None
+                                }
+                            }
+                        }
+                    };
+
+                    links.push(DialogueLink {
+                        subtitle_key: res.subtitle_key,
+                        speaker: Some(Speaker {
+                            label: format!("{:08x}", res.voice_hash),
+                            hash: Some(res.voice_hash),
+                        }),
+                        audio,
+                        text: None,
+                        mission: None,
+                        scene: None,
+                        ambient: Some(AmbientSpeechMeta {
+                            voice_hash: format!("{:08x}", res.voice_hash),
+                            ctx_unav: format!("{:08x}", res.ctx_unav),
+                            ctx_hash: format!("{:08x}", res.ctx_hash),
+                            variation: res.variation,
+                            container_hash: format!("{container_hash:08x}"),
+                            text_table: None,
+                            redirected: res.redirected,
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    let summary = json!({
+        "archive": archive,
+        "voices": voice_count,
+        "takes": takes_total,
+        "links": links.len(),
+        "unique_subtitle_keys": unique_keys.len(),
+        "resolved_streams": resolved_streams,
+        "redirected": redirected_count,
+        "missing_container": missing_container,
+        "missing_stream": missing_stream,
+    });
+    (links, summary)
+}
+
+fn derive_ambient(
+    ws: &Workspace,
+    archive: &str,
+    sources: &mut HashMap<String, Result<AudioSource, String>>,
+) -> Result<(Vec<DialogueLink>, Value)> {
+    let a = ws.resolve(archive)?;
+    let (_summary, decoded, _wave_manifests) = speechmeta::extract_from_archive(&ws.work, &a)?;
+    sources.entry(a.id.clone()).or_insert_with(|| AudioSource::open(&ws.work, &a).map_err(|e| format!("{e:#}")));
+    let source = match sources.get(&a.id) {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => bail!("{e}"),
+        None => bail!("audio index missing for {}", a.id),
+    };
+    let containers = sixng_core::audiometa::load_containers(&ws.work, &a.id).unwrap_or_default();
+    Ok(link_ambient_files(&a.id, &decoded, source, &containers))
+}
+
 /// Build `dialogue_links.json` from the conversation files of `conversations`
-/// (archives) and from a local address table. A table row for a subtitle
-/// that the conversation files already link is compared with it and only
-/// fills a stream they give none.
-pub fn generate(ws: &Workspace, addresses: Option<&Path>, conversations: &[String], tables: &[PathBuf], output: &Path) -> Result<Value> {
-    ensure!(addresses.is_some() || !conversations.is_empty(), "give --addresses, --conversations or both");
+/// (archives), Schema 18 ambient speech metadata of `ambient` (archives),
+/// and/or a local address table. A table row for a subtitle that the
+/// conversation files already link is compared with it and only fills a
+/// stream they give none.
+pub fn generate(ws: &Workspace, addresses: Option<&Path>, conversations: &[String], ambient: &[String], tables: &[PathBuf], output: &Path) -> Result<Value> {
+    ensure!(addresses.is_some() || !conversations.is_empty() || !ambient.is_empty(), "give --addresses, --conversations, --ambient or a combination");
     let archives: HashMap<_, _> = ws.archives().into_iter().map(|a| (a.id.clone(), a)).collect();
     let mut sources: HashMap<String, Result<AudioSource, String>> = HashMap::new();
     let mut reasons: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
@@ -246,6 +434,12 @@ pub fn generate(ws: &Workspace, addresses: Option<&Path>, conversations: &[Strin
         let (l, summary) = derive(ws, archive, &mut sources, &mut reject)?;
         links.extend(l);
         derived.push(summary);
+    }
+    let mut ambient_derived = Vec::new();
+    for archive in ambient {
+        let (l, summary) = derive_ambient(ws, archive, &mut sources)?;
+        links.extend(l);
+        ambient_derived.push(summary);
     }
     let derived_keys: HashMap<u32, Vec<usize>> = links.iter().enumerate().fold(HashMap::new(), |mut m, (i, l)| {
         m.entry(l.subtitle_key).or_default().push(i);
@@ -310,7 +504,7 @@ pub fn generate(ws: &Workspace, addresses: Option<&Path>, conversations: &[Strin
             if speaker.is_none() && audio.is_none() {
                 continue;
             }
-            links.push(DialogueLink { subtitle_key, speaker, audio, text: None, mission: some(cols.get(r, "mission_id")), scene: some(cols.get(r, "scene")) });
+            links.push(DialogueLink { subtitle_key, speaker, audio, text: None, mission: some(cols.get(r, "mission_id")), scene: some(cols.get(r, "scene")), ambient: None });
         }
     }
     ensure!(!links.is_empty(), "nothing to link");
@@ -334,21 +528,37 @@ pub fn generate(ws: &Workspace, addresses: Option<&Path>, conversations: &[Strin
     for n in &table_names {
         namer.offer("address_table", n);
     }
+    let mut ambient_tables_matched: BTreeSet<String> = BTreeSet::new();
     if !tables.is_empty() {
         let wanted: HashSet<u32> = links.iter().map(|l| l.subtitle_key).collect();
         let mut texts: HashMap<u32, HashSet<String>> = HashMap::new();
+        let mut table_of: HashMap<u32, BTreeSet<String>> = HashMap::new();
         for path in tables {
             let table: TextTable = read_json(path)?;
+            let table_label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.display().to_string());
             for (hash, text) in table.strings {
                 namer.offer_words("subtitles", &text);
                 let key = hex32(&hash).with_context(|| format!("invalid text key in {}", path.display()))?;
                 if wanted.contains(&key) && !text.trim().is_empty() {
                     texts.entry(key).or_default().insert(text);
+                    table_of.entry(key).or_default().insert(table_label.clone());
                 }
             }
         }
         for l in &mut links {
             l.text = texts.get(&l.subtitle_key).filter(|v| v.len() == 1).and_then(|v| v.iter().next().cloned());
+            if let Some(amb) = l.ambient.as_mut() {
+                if let Some(tset) = table_of.get(&l.subtitle_key) {
+                    if let Some(first) = tset.iter().next() {
+                        amb.text_table = Some(first.clone());
+                        ambient_tables_matched.insert(first.clone());
+                    }
+                }
+            }
         }
     }
     let speaker_names = namer.apply(&mut links);
@@ -359,7 +569,7 @@ pub fn generate(ws: &Workspace, addresses: Option<&Path>, conversations: &[Strin
     dialogue::save(output, &DialogueLinks { schema_version: dialogue::SCHEMA_VERSION, links })?;
     let tally: BTreeMap<_, _> = tally.into_iter().map(|(k, t)| (k, json!({"linked": t.linked, "rejected": t.rejected}))).collect();
     let rejected: Vec<Value> = reasons.into_iter().map(|(why, (n, at))| json!({"reason": why, "count": n, "first": at})).collect();
-    Ok(json!({"ok": true, "file": output, "conversations": derived, "rows": rows.len(), "links": count, "speakers": speakers, "speaker_names": speaker_names,
+    Ok(json!({"ok": true, "file": output, "conversations": derived, "ambient": ambient_derived, "ambient_tables_matched": ambient_tables_matched.len(), "rows": rows.len(), "links": count, "speakers": speakers, "speaker_names": speaker_names,
         "audio_links": audio_links, "with_text": with_text, "rows_without_subtitle_key": no_key,
         "wave_names_dropped": wave_mismatch, "audio": tally, "table_check": check, "rejected": rejected}))
 }
@@ -572,7 +782,7 @@ mod tests {
             let table = root.join("en.json");
             std::fs::write(&table, r#"{"strings":{"00000003":"Hello.","00000008":"Who is there?"}}"#)?;
             let out = ws.work.join(dialogue::LINKS_FILE);
-            let summary = generate(&ws, Some(&tsv), &[], &[table], &out)?;
+            let summary = generate(&ws, Some(&tsv), &[], &[], &[table], &out)?;
             assert_eq!(summary["rows"], 7);
             assert_eq!(summary["links"], 5);
             assert_eq!(summary["audio_links"], 2);
@@ -688,7 +898,7 @@ mod tests {
             wave: None,
         };
         let derived = |key: u32, speaker: u32, audio: Option<LinkedAudio>| DialogueLink {
-            subtitle_key: key, speaker: Some(Speaker { label: format!("{speaker:08x}"), hash: Some(speaker) }), audio, text: None, mission: None, scene: None };
+            subtitle_key: key, speaker: Some(Speaker { label: format!("{speaker:08x}"), hash: Some(speaker) }), audio, text: None, mission: None, scene: None, ambient: None };
         let mut links = vec![derived(1, 100, Some(address(4096))), derived(2, 200, None)];
         let characters: HashSet<u32> = [100, 200].into();
         let mut check = BTreeMap::new();
@@ -705,11 +915,11 @@ mod tests {
     #[test]
     fn speakers_are_named_by_hash_from_one_distinct_name() {
         let j = sixng_core::meta7a::joaat;
-        let link = |h: u32| DialogueLink { subtitle_key: h, speaker: Some(Speaker { label: format!("{h:08x}"), hash: Some(h) }), audio: None, text: None, mission: None, scene: None };
+        let link = |h: u32| DialogueLink { subtitle_key: h, speaker: Some(Speaker { label: format!("{h:08x}"), hash: Some(h) }), audio: None, text: None, mission: None, scene: None, ambient: None };
         let (guide, bret, twin) = (j("guide_fx"), j("bret_vogel"), j("fx"));
         let mut links = vec![link(guide), link(bret), link(twin), link(j("nobody_fx")),
             // a table speaker keeps its own label
-            DialogueLink { subtitle_key: 9, speaker: Some(Speaker { label: "visitor".into(), hash: Some(j("visitor")) }), audio: None, text: None, mission: None, scene: None }];
+            DialogueLink { subtitle_key: 9, speaker: Some(Speaker { label: "visitor".into(), hash: Some(j("visitor")) }), audio: None, text: None, mission: None, scene: None, ambient: None }];
         let mut namer = Namer::new(&links);
         namer.offer_words("subtitles", "~sl:0:1~Hey, Guide FX! I'm here.");
         namer.offer_parts("ped_models", "cs_bret_vogel_01");
@@ -725,5 +935,148 @@ mod tests {
         assert_eq!(report["named"], json!({"ped_models": 1, "subtitles": 1}));
         assert_eq!(report["several_names"], 1);
         assert_eq!(report["speakers"], 4);
+    }
+
+    #[test]
+    fn ambient_links_resolve_closed_form_streams_subtitles_and_vcm_redirects() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("sixng-ambient-links-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let result = (|| {
+            let ws = Workspace::new(root.join("game"), root.join("work"));
+            std::fs::create_dir_all(&ws.game)?;
+            sixng_core::atomic::write(ws.game.join("fixture.rpf"), [0; 8192])?;
+
+            let v_a_unav = speechmeta::joaat_step(0, b"synth_ped_a");
+            let v_a = speechmeta::joaat_finalize(v_a_unav);
+            let v_b_unav = speechmeta::joaat_step(0, b"synth_ped_b");
+            let v_b = speechmeta::joaat_finalize(v_b_unav);
+            let ctx_greet_unav = speechmeta::joaat_step(0, b"synth_greet");
+            let ctx_reply_unav = speechmeta::joaat_step(0, b"synth_reply");
+
+            let sid_greet_1 = speechmeta::ambient_wave_stream_id(ctx_greet_unav, 1);
+            let sid_greet_2 = speechmeta::ambient_wave_stream_id(ctx_greet_unav, 2);
+            let sid_reply_3 = speechmeta::ambient_wave_stream_id(ctx_reply_unav, 3);
+
+            let index: AudioIndex = serde_json::from_value(json!({
+                "version": audio::INDEX_VERSION, "archive": "fixture.rpf", "archive_size": 8192, "note": "",
+                "banks": [
+                    {"off": 4096, "size": 768, "flags": 0, "streams": [
+                        [sid_greet_1, 48, 48000, 0, 1, 4, 128, 128],
+                        [sid_greet_2, 48, 48000, 0, 1, 4, 256, 128]
+                    ]},
+                    {"off": 6144, "size": 768, "flags": 0, "streams": [
+                        [sid_reply_3, 48, 48000, 0, 1, 4, 128, 128]
+                    ]}
+                ]
+            }))?;
+            audio::save_index(&ws.work, &index)?;
+            let a = ws.archives().into_iter().find(|x| x.id == "fixture.rpf").context("fixture archive")?;
+            let source = AudioSource::open(&ws.work, &a)?;
+
+            let containers = BankContainers::from([
+                (4096, [(0x1111_0001, 1)].into()),
+                (6144, [(0x2222_0002, 1)].into()),
+            ]);
+            let vcm_kh = speechmeta::vcm_key_hash(v_a, ctx_greet_unav);
+            let decoded = vec![DecodedSpeechFile {
+                report: speechmeta::SpeechFileReport {
+                    archive: "fixture.rpf".into(),
+                    entry_id: "fixture.rpf@100".into(),
+                    offset: "100".into(),
+                    total_objects: 3,
+                    bank_refs: 2,
+                    voices: 2,
+                    extended_voices: 0,
+                    voice_contexts: 2,
+                    voice_ext_entries: 0,
+                    voice_total_takes: 5,
+                    context_voice_lists: 0,
+                    variation_sets: 0,
+                    variation_targets: 0,
+                    exchange_rules: 1,
+                    exchange_targets: 1,
+                    ref_lists: 0,
+                    offset_tables: vec![],
+                    other_objects: 0,
+                },
+                bank_refs: vec![],
+                voices: vec![
+                    speechmeta::VoiceTable {
+                        archive: "fixture.rpf".into(),
+                        file_offset: "100".into(),
+                        voice_hash: format!("{v_a:08x}"),
+                        context_count: 1,
+                        ext_count: 0,
+                        total_takes: 2,
+                        contexts: vec![speechmeta::VoiceContext {
+                            context_hash: format!("{ctx_greet_unav:08x}"),
+                            bank_ref: 0,
+                            container_hash: "11110001".into(),
+                            takes: 2,
+                        }],
+                        ext_entries: vec![],
+                    },
+                    speechmeta::VoiceTable {
+                        archive: "fixture.rpf".into(),
+                        file_offset: "100".into(),
+                        voice_hash: format!("{v_b:08x}"),
+                        context_count: 1,
+                        ext_count: 0,
+                        total_takes: 3,
+                        contexts: vec![speechmeta::VoiceContext {
+                            context_hash: format!("{ctx_reply_unav:08x}"),
+                            bank_ref: 1,
+                            container_hash: "22220002".into(),
+                            takes: 3,
+                        }],
+                        ext_entries: vec![],
+                    },
+                ],
+                context_lists: vec![],
+                variations: vec![],
+                exchanges: vec![speechmeta::ExchangeRule {
+                    archive: "fixture.rpf".into(),
+                    file_offset: "200".into(),
+                    key_hash: format!("{vcm_kh:08x}"),
+                    src_voice_hash: format!("{v_a_unav:08x}"),
+                    src_context_hash: format!("{ctx_greet_unav:08x}"),
+                    targets: vec![speechmeta::SpeechTarget {
+                        voice_hash: format!("{v_b_unav:08x}"),
+                        context_hash: format!("{ctx_reply_unav:08x}"),
+                        variation: 3,
+                    }],
+                }],
+                ref_lists: vec![],
+            }];
+
+            let (links, summary) = link_ambient_files("fixture.rpf", &decoded, &source, &containers);
+            assert_eq!(summary["voices"], 2);
+            assert_eq!(summary["takes"], 5);
+            assert_eq!(summary["redirected"], 1);
+            // v_a var 1 redirects to (v_b, ctx_reply, 3) -> bank 6144; v_a var 2 -> bank 4096; v_b vars 1..=2 missing, var 3 deduped!
+            assert_eq!(summary["resolved_streams"], 2);
+            assert_eq!(links.len(), 4);
+
+            // Check redirected link landed in v_b's bank 6144 with redirected == true and container 22220002
+            let (_, exp_redir_key) = speechmeta::ambient_subtitle_key(v_a, v_b, ctx_reply_unav, 3);
+            let redir = links.iter().find(|l| l.subtitle_key == exp_redir_key).unwrap();
+            let amb = redir.ambient.as_ref().unwrap();
+            assert!(amb.redirected);
+            assert_eq!(amb.voice_hash, format!("{v_b:08x}"));
+            assert_eq!(amb.container_hash, "22220002");
+            assert_eq!(amb.variation, 3);
+            assert_eq!(redir.audio.as_ref().unwrap().address.bank_offset, 6144);
+            assert_eq!(redir.audio.as_ref().unwrap().address.stream_id, sid_reply_3);
+
+            // Check unredirected link (v_a, ctx_greet, 2) landed in bank 4096
+            let (_, exp_direct_key) = speechmeta::ambient_subtitle_key(v_a, v_a, ctx_greet_unav, 2);
+            let direct = links.iter().find(|l| l.subtitle_key == exp_direct_key).unwrap();
+            assert!(!direct.ambient.as_ref().unwrap().redirected);
+            assert_eq!(direct.audio.as_ref().unwrap().address.bank_offset, 4096);
+            assert_eq!(direct.audio.as_ref().unwrap().address.stream_id, sid_greet_2);
+            Ok(())
+        })();
+        let cleanup = std::fs::remove_dir_all(&root);
+        result.and_then(|()| Ok(cleanup?))
     }
 }

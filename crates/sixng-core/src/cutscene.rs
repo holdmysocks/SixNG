@@ -2004,7 +2004,7 @@ mod tests {
         // a line of the slot's section is on the master's bank clock; the other is not
         let bt = BankTime { master: "a.rpf@40".into(), time: 10.5 };
         assert_eq!(all[1].subtitles.iter().map(|x| (x.label.as_str(), x.bank_times.clone())).collect::<Vec<_>>(), vec![("OTHER_2", vec![]), ("OTHER_1", vec![bt])]);
-        let link = |label: &str, sp: Option<(&str, u32)>, text: &str| DialogueLink { subtitle_key: joaat(label), speaker: sp.map(|(l, h)| Speaker { label: l.into(), hash: Some(h) }), audio: None, text: Some(text.into()), mission: None, scene: None };
+        let link = |label: &str, sp: Option<(&str, u32)>, text: &str| DialogueLink { subtitle_key: joaat(label), speaker: sp.map(|(l, h)| Speaker { label: l.into(), hash: Some(h) }), audio: None, text: Some(text.into()), mission: None, scene: None, ambient: None };
         let links = DialogueLinks {
             schema_version: 0,
             links: vec![
