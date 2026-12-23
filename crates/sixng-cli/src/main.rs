@@ -2226,6 +2226,9 @@ enum Cmd {
         /// Archives whose conversation files to derive links from (e.g. pack/shared_minigame000/shared_minigame000); needs its audio index; waves it lacks are looked up in the other archives with an audio index (story lines also play from audio.rpf). Repeat for several.
         #[arg(long)]
         conversations: Vec<String>,
+        /// Derive closed-form ambient speech links from Schema 18 metadata (defaults to `audio`; repeat or pass `--ambient <archive>` for other archives). Resolves `voice_hash`, `ctx_unav`, `ctx_hash`, `variation`, `container_hash`, AWC `bank_offset` + `stream_id`, and `subtitle_key` (with VCM redirects) without transcribing audio.
+        #[arg(long, num_args = 0..=1, default_missing_value = "audio")]
+        ambient: Vec<String>,
         /// A JSON table from `sixng text --out`, for the subtitle text. Repeat for tables in one locale.
         #[arg(long)]
         text_table: Vec<PathBuf>,
@@ -4851,9 +4854,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let default = ws.work.join("scene_dialogue.json");
             out.print(&scene_dialogue::generate(&ws, input, text_table, path.as_deref().unwrap_or(&default))?);
         }
-        Cmd::DialogueLinks { addresses, conversations, text_table, out: path } => {
+        Cmd::DialogueLinks { addresses, conversations, ambient, text_table, out: path } => {
             let default = sixng_core::dialogue::links_path(&ws.work);
-            out.print(&dialogue_links::generate(&ws, addresses.as_deref(), conversations, text_table, path.as_deref().unwrap_or(&default))?);
+            out.print(&dialogue_links::generate(&ws, addresses.as_deref(), conversations, ambient, text_table, path.as_deref().unwrap_or(&default))?);
         }
         Cmd::Ttpf { store, hash, first, mip, tex, all_slices, float, all, out: tout } => {
             let tex_lc = tex.trim().to_ascii_lowercase();
