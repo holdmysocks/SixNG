@@ -223,14 +223,18 @@ struct OutArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "0")]
     hair_ribbons: Option<f32>,
     /// With `--hair` (or alone): polygon cross-section style for skinned `.hair.glb`
-    /// meshes (`ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`). Combine with
-    /// `--hair-ribbons <MM>` to set an explicit half-width / tube radius in mm.
+    /// meshes (`ribbons`, `cards`, `crossed`, `tubes`, or `tubes3`..`tubes8`).
+    /// `cards` merges hair clumps into low-poly textured alpha hair-card sheets
+    /// (`< 10K-15K` tris, `u16`-safe vertex count, embedded RGBA albedo + normal
+    /// atlas). Combine with `--hair-ribbons <MM>` to set an explicit half-width
+    /// or tube radius in mm.
     #[arg(long, value_parser = sixng_core::hairexport::HairMeshStyle::parse, value_name = "STYLE")]
     hair_mesh: Option<sixng_core::hairexport::HairMeshStyle>,
     /// With `--hair` / `--hair-abc`: share of stored strands to write (0 to 1).
     #[arg(long, default_value_t = 1.0)]
     hair_density: f32,
-    /// With `--hair`: maximum strands per piece (0 = no cap).
+    /// With `--hair`: maximum strands per piece (or maximum cards per piece
+    /// with `--hair-mesh cards`; 0 = automatic default).
     #[arg(long, default_value_t = 0)]
     hair_max: usize,
     /// With `--hair`: resampled points per strand (0 = as stored).
@@ -1902,15 +1906,18 @@ enum Cmd {
         #[arg(long, num_args = 0..=1, default_missing_value = "0.0", value_name = "MM")]
         hair_ribbons: Option<f32>,
         /// With --hair (or alone): polygon cross-section style for skinned
-        /// `.hair.glb` meshes (`ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`).
-        /// Combine with `--hair-ribbons <MM>` to set an explicit half-width / tube
-        /// radius in mm.
+        /// `.hair.glb` meshes (`ribbons`, `cards`, `crossed`, `tubes`, or
+        /// `tubes3`..`tubes8`). `cards` merges hair clumps into low-poly
+        /// textured alpha hair-card sheets (`< 10K-15K` tris, `u16`-safe vertex
+        /// count, embedded RGBA albedo + normal atlas). Combine with
+        /// `--hair-ribbons <MM>` to set an explicit half-width or tube radius in mm.
         #[arg(long, value_parser = sixng_core::hairexport::HairMeshStyle::parse, value_name = "STYLE")]
         hair_mesh: Option<sixng_core::hairexport::HairMeshStyle>,
         /// With --hair / --hair-abc: share of the stored strands to write, 0 to 1.
         #[arg(long, default_value_t = 1.0)]
         hair_density: f32,
-        /// With --hair: at most this many strands per piece (0 = no cap).
+        /// With --hair: at most this many strands per piece (or at most this
+        /// many cards per piece with `--hair-mesh cards`; 0 = automatic default).
         #[arg(long, default_value_t = 0)]
         hair_max: usize,
         /// With --hair: points per strand, resampled along its length (0 =
@@ -4329,6 +4336,11 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         );
                         let size = bytes.len();
                         sixng_core::atomic::write(&file, bytes)?;
+                        if style == sixng_core::hairexport::HairMeshStyle::Cards {
+                            if let Some(sidecars) = write_hair_card_sidecar_textures(&file, tex)? {
+                                rep["card_textures"] = sidecars;
+                            }
+                        }
                         rep["file"] = json!(file);
                         rep["bytes"] = json!(size);
                         rep["format"] = json!(style.as_str());
@@ -7782,6 +7794,32 @@ fn clear_part_style_overrides(eo: &mut ExportOptions, key_low: &str) {
     eo.part_decorations.remove(key_low);
 }
 
+/// Write sidecar `hair_cards_albedo.png` and `hair_cards_normal.png` into the
+/// `<hair_glb_dir>/textures/` directory when `--tex` includes PNG output, so
+/// users targeting RAGE 8 / RDR2 `.ytd` packaging have direct PNG files
+/// alongside the self-contained embedded `.hair.glb`.
+fn write_hair_card_sidecar_textures(hair_glb: &std::path::Path, tex_mode: &str) -> Result<Option<serde_json::Value>> {
+    let mode = tex_mode.trim().to_ascii_lowercase();
+    if mode != "png" && mode != "both" {
+        return Ok(None);
+    }
+    let parent = hair_glb
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let tdir = parent.join("textures");
+    std::fs::create_dir_all(&tdir)?;
+    let (albedo_png, normal_png) = sixng_core::hairexport::haircards::default_hair_card_atlas();
+    let albedo_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_ALBEDO_URI);
+    let normal_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_NORMAL_URI);
+    sixng_core::atomic::write(&albedo_path, albedo_png)?;
+    sixng_core::atomic::write(&normal_path, normal_png)?;
+    Ok(Some(json!({
+        "albedo": albedo_path,
+        "normal": normal_path,
+    })))
+}
+
 fn export_standalone_hair(
     ws: &export::Workspace,
     a: &sixng_core::game::ArchiveInfo,
@@ -8060,6 +8098,11 @@ fn export_standalone_hair(
             );
             let size = bytes.len();
             sixng_core::atomic::write(&file, bytes)?;
+            if style == sixng_core::hairexport::HairMeshStyle::Cards {
+                if let Some(sidecars) = write_hair_card_sidecar_textures(&file, &oa.tex)? {
+                    rep["card_textures"] = sidecars;
+                }
+            }
             rep["file"] = json!(file);
             rep["bytes"] = json!(size);
             rep["format"] = json!(style.as_str());
@@ -8456,6 +8499,8 @@ mod tests {
         use sixng_core::hairexport::HairMeshStyle;
         for (val, exp) in [
             ("ribbons", HairMeshStyle::Ribbons),
+            ("cards", HairMeshStyle::Cards),
+            ("alpha-cards", HairMeshStyle::Cards),
             ("crossed", HairMeshStyle::Crossed),
             ("tubes", HairMeshStyle::Tubes(3)),
             ("tubes4", HairMeshStyle::Tubes(4)),

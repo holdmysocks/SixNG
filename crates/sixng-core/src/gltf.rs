@@ -497,6 +497,90 @@ pub(crate) fn pack(doc: &Value, mut bin: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Inline matching external PNG `images[].uri` entries directly into a packed
+/// GLB's BIN chunk (`bufferView` + `mimeType: "image/png"`), making the GLB
+/// self-contained without changing any `Material` or `GlbOptions` struct.
+///
+/// Repeated references to the same URI share a single `bufferView`; images
+/// whose URI is not present in `blobs` are left untouched.
+pub fn embed_glb_images(glb: &[u8], blobs: &[(&str, &[u8])]) -> Vec<u8> {
+    if blobs.is_empty() || glb.len() < 20 || &glb[0..4] != b"glTF" {
+        return glb.to_vec();
+    }
+    let jlen = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    if &glb[16..20] != b"JSON" || 20 + jlen > glb.len() {
+        return glb.to_vec();
+    }
+    let Ok(mut doc) = serde_json::from_slice::<Value>(&glb[20..20 + jlen]) else {
+        return glb.to_vec();
+    };
+    let bin_hdr = 20 + jlen;
+    let mut bin: Vec<u8> = if bin_hdr + 8 <= glb.len() && &glb[bin_hdr + 4..bin_hdr + 8] == b"BIN\0" {
+        let blen = u32::from_le_bytes([glb[bin_hdr], glb[bin_hdr + 1], glb[bin_hdr + 2], glb[bin_hdr + 3]]) as usize;
+        let end = (bin_hdr + 8 + blen).min(glb.len());
+        glb[bin_hdr + 8..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let Some(img_count) = doc.get("images").and_then(|v| v.as_array()).map(Vec::len) else {
+        return glb.to_vec();
+    };
+    let blob_map: std::collections::HashMap<&str, &[u8]> = blobs.iter().copied().collect();
+    let mut uri_to_bv: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut changed = false;
+
+    for i in 0..img_count {
+        let uri_opt = doc["images"][i]["uri"].as_str().map(str::to_string);
+        let Some(uri) = uri_opt else { continue };
+        let Some(&png) = blob_map.get(uri.as_str()) else { continue };
+        let bv_idx = if let Some(&existing) = uri_to_bv.get(&uri) {
+            existing
+        } else {
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let off = bin.len();
+            bin.extend_from_slice(png);
+            let bvs = doc
+                .as_object_mut()
+                .expect("glTF root is object")
+                .entry("bufferViews")
+                .or_insert_with(|| json!([]));
+            let arr = bvs.as_array_mut().expect("bufferViews is array");
+            let idx = arr.len();
+            arr.push(json!({"buffer": 0, "byteOffset": off, "byteLength": png.len()}));
+            uri_to_bv.insert(uri.clone(), idx);
+            idx
+        };
+        if let Some(obj) = doc["images"][i].as_object_mut() {
+            obj.remove("uri");
+            obj.insert("bufferView".into(), json!(bv_idx));
+            obj.insert("mimeType".into(), json!("image/png"));
+            obj.entry("name").or_insert_with(|| json!(uri));
+            changed = true;
+        }
+    }
+    if !changed {
+        return glb.to_vec();
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let bufs = doc
+        .as_object_mut()
+        .expect("glTF root is object")
+        .entry("buffers")
+        .or_insert_with(|| json!([{}]));
+    if let Some(arr) = bufs.as_array_mut() {
+        if arr.is_empty() {
+            arr.push(json!({"byteLength": bin.len()}));
+        } else {
+            arr[0]["byteLength"] = json!(bin.len());
+        }
+    }
+    pack(&doc, bin)
+}
+
 /// Build a triangle-mesh GLB: a root node, one child node per group, and
 /// one node + mesh per primitive under it. Materials are double-sided.
 pub fn mesh_glb(name: &str, groups: &[NodeGroup], materials: &[Material], skeleton: &[Joint], extras: Value) -> Vec<u8> {
@@ -573,6 +657,9 @@ pub fn mesh_glb_with(name: &str, groups: &[NodeGroup], materials: &[Material], s
             if let Some(uri) = &m.normal_uri {
                 images.push(json!({"uri": uri}));
                 textures.push(json!({"source": images.len() - 1}));
+                if m.extras["clamp"] == true {
+                    textures.last_mut().unwrap()["sampler"] = json!(1);
+                }
                 mat["normalTexture"] = json!({"index": textures.len() - 1});
             }
             if let Some(o) = m.gltf.as_object() {
@@ -1782,5 +1869,80 @@ mod tests {
         assert_eq!(w.indices, vec![0, 1, 2, 1, 3, 2]);
         assert_eq!(w.regions.as_ref().unwrap().len(), 4);
         assert_eq!(w.morphs[0].1.len(), 4);
+    }
+
+    #[test]
+    fn embed_glb_images_inlines_matching_pngs_and_deduplicates_views() {
+        let prim = TriPrim {
+            name: "card".into(),
+            positions: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.0, 0.1]],
+            normals: Some(vec![[0.0, -1.0, 0.0]; 3]),
+            tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 3]),
+            uvs: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: Some(0),
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let mats = vec![
+            Material {
+                name: "mat0".into(),
+                base_color_uri: Some("albedo.png".into()),
+                normal_uri: Some("normal.png".into()),
+                gltf: json!({"alphaMode": "MASK", "alphaCutoff": 0.35}),
+                extras: json!({"clamp": true}),
+            },
+            Material {
+                name: "mat1".into(),
+                base_color_uri: Some("albedo.png".into()),
+                normal_uri: Some("external.png".into()),
+                gltf: json!({}),
+                extras: json!({}),
+            },
+        ];
+        let raw = mesh_glb("m", &[NodeGroup { name: "g".into(), prims: vec![prim] }], &mats, &[], json!({}));
+        let png_a: &[u8] = b"\x89PNG\r\n\x1a\nALBEDO_PAYLOAD";
+        let png_n: &[u8] = b"\x89PNG\r\n\x1a\nNORMAL_PAYLOAD_123";
+        let embedded = embed_glb_images(&raw, &[("albedo.png", png_a), ("normal.png", png_n)]);
+        assert!(embedded.starts_with(b"glTF"));
+
+        let jlen = u32::from_le_bytes(embedded[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&embedded[20..20 + jlen]).unwrap();
+        let b_hdr = 20 + jlen;
+        let blen = u32::from_le_bytes(embedded[b_hdr..b_hdr + 4].try_into().unwrap()) as usize;
+        let bin = &embedded[b_hdr + 8..b_hdr + 8 + blen];
+        assert_eq!(doc["buffers"][0]["byteLength"].as_u64().unwrap() as usize, bin.len());
+
+        let imgs = doc["images"].as_array().unwrap();
+        assert_eq!(imgs.len(), 4);
+        // images[0] & images[2] both referenced "albedo.png" -> share the exact same bufferView!
+        let bv_a0 = imgs[0]["bufferView"].as_u64().unwrap() as usize;
+        let bv_n = imgs[1]["bufferView"].as_u64().unwrap() as usize;
+        let bv_a1 = imgs[2]["bufferView"].as_u64().unwrap() as usize;
+        assert_eq!(bv_a0, bv_a1);
+        assert_ne!(bv_a0, bv_n);
+        assert!(imgs[0]["uri"].is_null());
+        assert_eq!(imgs[0]["mimeType"], "image/png");
+        assert_eq!(imgs[0]["name"], "albedo.png");
+        // images[3] was not in blobs -> remains external URI
+        assert_eq!(imgs[3]["uri"], "external.png");
+        assert!(imgs[3]["bufferView"].is_null());
+
+        let slice_of = |bv_i: usize| {
+            let bv = &doc["bufferViews"][bv_i];
+            let off = bv["byteOffset"].as_u64().unwrap() as usize;
+            let len = bv["byteLength"].as_u64().unwrap() as usize;
+            assert_eq!(off % 4, 0, "bufferView byteOffset must be 4-byte aligned");
+            &bin[off..off + len]
+        };
+        assert_eq!(slice_of(bv_a0), png_a);
+        assert_eq!(slice_of(bv_n), png_n);
     }
 }
