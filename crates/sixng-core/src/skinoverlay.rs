@@ -56,11 +56,11 @@ pub const SKIN_BASE: u32 = 0x2452_6cbf;
 /// Struct hash of the skin tone record (`8a7e7db827a7a4ef`).
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Bake algorithm version mixed into [`fingerprint`] so changes to compositing
 /// math refresh baked `*_skinov_<fp>.png` caches without rebuilding
 /// `<work>/index/skin_overlays.json` when the JSON schema is unchanged.
-const BAKE_VERSION: u32 = 7;
+const BAKE_VERSION: u32 = 8;
 
 fn one_f32() -> f32 {
     1.0
@@ -190,18 +190,25 @@ fn bool_field(v: &Value, key: &str, hash: u32, default: bool) -> bool {
 
 fn uv_xform(v: &Value) -> ([f32; 2], [f32; 2], f32) {
     let u = v.get("upassengerNormals").or_else(|| v.get(field_name(0x7051_a291))).unwrap_or(&Value::Null);
-    let pair = |k: &str, def: f32| -> [f32; 2] {
-        let a = u.get(k).and_then(Value::as_array);
+    let pair = |k: &str, hash: u32, def: f32| -> [f32; 2] {
+        let a = u
+            .get(k)
+            .or_else(|| u.get(field_name(hash)))
+            .or_else(|| u.get(&format!("{hash:08x}")))
+            .and_then(Value::as_array);
         let x = a.and_then(|a| a.first()).and_then(Value::as_f64).map_or(def, |v| v as f32);
         let y = a.and_then(|a| a.get(1)).and_then(Value::as_f64).map_or(def, |v| v as f32);
         [x, y]
     };
     let rot = u.get("rotation").and_then(Value::as_f64).map_or(0.0, |v| v as f32);
-    (pair("scale", 1.0), pair("offset", 0.0), rot)
+    (pair("scale", 0x993e_0367, 1.0), pair("offset", 0xa13c_79ef, 0.0), rot)
 }
 
-fn is_identity_xform(scale: [f32; 2], offset: [f32; 2], rot: f32) -> bool {
-    (scale[0] - 1.0).abs() < 1e-6 && (scale[1] - 1.0).abs() < 1e-6 && offset[0].abs() < 1e-6 && offset[1].abs() < 1e-6 && rot.abs() < 1e-6
+fn compose_uv_xform(
+    a: ([f32; 2], [f32; 2], f32),
+    b: ([f32; 2], [f32; 2], f32),
+) -> ([f32; 2], [f32; 2], f32) {
+    ([a.0[0] * b.0[0], a.0[1] * b.0[1]], [a.1[0] + b.1[0], a.1[1] + b.1[1]], a.2 + b.2)
 }
 
 fn read_inks(v: &Value) -> ([u32; 3], f32, f32) {
@@ -241,7 +248,11 @@ impl Table {
             let Some(name) = t["name"].as_u64() else { continue };
             let base_id = u32_field(t, "ec99182d", 0xec99_182d, 0);
             let base = bases.get(&base_id).copied().unwrap_or(DEFAULT_CHROMOPHORE);
-            let o = &t["offsets"];
+            let o = t
+                .get("offsets")
+                .or_else(|| t.get(field_name(0xd293_61d0)))
+                .or_else(|| t.get("d29361d0"))
+                .unwrap_or(&Value::Null);
             let mel = (base[0] + f32_field(o, "56e18aa8", 0x56e1_8aa8, 0.0)).clamp(0.0, 1.0);
             let blend = (base[1] + f32_field(o, "ca2645cc", 0xca26_45cc, 0.0)).clamp(0.0, 1.0);
             let hem = (base[2] + f32_field(o, "d0f032b0", 0xd0f0_32b0, 0.0)).clamp(0.0, 1.0);
@@ -257,7 +268,11 @@ impl Table {
             let Some(name) = pr["name"].as_u64() else { continue };
             let zone = u32_field(pr, "229ac1bf", 0x229a_c1bf, 0) as u8;
             let mut out_layers = Vec::new();
-            let arr = pr.get("LAYERS").or_else(|| pr.get(field_name(0x76b2_c49c))).and_then(Value::as_array);
+            let arr = pr
+                .get("LAYERS")
+                .or_else(|| pr.get(field_name(0x0bcb_f2cf)))
+                .or_else(|| pr.get("0bcbf2cf"))
+                .and_then(Value::as_array);
             for lref in arr.into_iter().flatten() {
                 if !bool_field(lref, "enable", 0x9105_3a31, true) {
                     continue;
@@ -274,30 +289,26 @@ impl Table {
 
                 // Mask: per-preset override (a5690cb7) wins when enabled, else layer Mask.
                 let ov_mask = lref.get("a5690cb7").map(tex_ref_hash).unwrap_or(0);
-                let la_mask = la.get("Mask").or_else(|| la.get(field_name(0x528d_002a))).map(tex_ref_hash).unwrap_or(0);
+                let la_mask = la
+                    .get("Mask")
+                    .or_else(|| la.get(field_name(0xfaf8_f32f)))
+                    .or_else(|| la.get("faf8f32f"))
+                    .map(tex_ref_hash)
+                    .unwrap_or(0);
                 let mask = if ov_mask != 0 { ov_mask } else { la_mask };
 
                 let tile = mat.get("tile").map(tex_ref_hash).unwrap_or(0);
                 let normal = mat.get("ee3ef19c").map(tex_ref_hash).unwrap_or(0);
 
-                // Tile UV transform: 18a74dd2.upassengerNormals composed with 9b5a0392
-                // per-preset transform (falling back to aa690696 when mat is identity).
-                let (mut scale, mut offset, mut rotation_deg) = uv_xform(mat);
-                let (s3, o3, r3) = uv_xform(lref);
-                if is_identity_xform(scale, offset, rotation_deg) {
-                    let (s2, o2, r2) = uv_xform(la);
-                    if !is_identity_xform(s2, o2, r2) {
-                        (scale, offset, rotation_deg) = (s2, o2, r2);
-                    }
-                }
-                if !is_identity_xform(s3, o3, r3) {
-                    scale = [scale[0] * s3[0], scale[1] * s3[1]];
-                    offset = [offset[0] + o3[0], offset[1] + o3[1]];
-                    rotation_deg += r3;
-                }
+                // Tile UV transform: compose all three levels (`18a74dd2` material
+                // -> `aa690696` layer -> `9b5a0392` per-preset override) so layer
+                // scale/offset/rotation are preserved even when the material has
+                // its own non-identity transform.
+                let (scale, offset, rotation_deg) =
+                    compose_uv_xform(compose_uv_xform(uv_xform(mat), uv_xform(la)), uv_xform(lref));
 
-                let mask_scale = f32_field(la, "saturation", 0x9b5a_2d4c, 1.0);
-                let tile_scale = f32_field(mat, "saturation", 0x9b5a_2d4c, 1.0);
+                let mask_scale = f32_field(la, "saturation", 0x19ce_1201, 1.0);
+                let tile_scale = f32_field(mat, "saturation", 0x19ce_1201, 1.0);
                 let w_bias = f32_field(la, "8ee22d6b", 0x8ee2_2d6b, 0.0);
                 let w_scale = f32_field(la, "9a39b1a3", 0x9a39_b1a3, 1.0);
                 let pow_exp = w_scale;
@@ -310,9 +321,9 @@ impl Table {
                 let use_gradient = bool_field(mat, "02e58abf", 0x02e5_8abf, false);
                 let override_tint = bool_field(lref, "f60ed35e", 0xf60e_d35e, false);
                 let tint = if override_tint {
-                    u32_field(lref, "4ea8ce5c", 0x4ea8_ce5c, u32_field(mat, "tint", 0x0e01_f30c, 0))
+                    u32_field(lref, "4ea8ce5c", 0x4ea8_ce5c, u32_field(mat, "tint", 0xeb47_44c3, 0))
                 } else {
-                    u32_field(mat, "tint", 0x0e01_f30c, 0)
+                    u32_field(mat, "tint", 0xeb47_44c3, 0)
                 };
                 let tint_amount = f32_field(mat, "tintAmount", 0x5c36_d2fa, 0.5);
                 let use_threshold = bool_field(la, "useThreshold", 0x76b1_a19d, false);
@@ -2331,5 +2342,194 @@ mod tests {
         assert!(n90[0].abs_diff(128) <= 2 && n90[1] < 100, "+90 deg tile rotation must map +X normal to -Y, got {n90:?}");
         let n45 = run(45.0);
         assert!(n45[0] > 150 && n45[1] < 105, "+45 deg tile rotation must map +X normal to (+X, -Y), got {n45:?}");
+    }
+
+    #[test]
+    fn table_add_composes_mat_layer_and_preset_uv_transforms() {
+        let pso = serde_json::json!({
+            "objects": {
+                "322dfbfa18a74dd2": [
+                    {
+                        "name": 0x1111_0001u32,
+                        "e05dc473": 5,
+                        "1b4c7b84": 1.0,
+                        "c4aa266e": 0.10,
+                        "a26a90a6": -0.50,
+                        "ec8428de": 0.25,
+                        "saturation": 1.5,
+                        "9c9664f5": 0.0,
+                        "02e58abf": false,
+                        "tint": 0xff00_0000u32,
+                        "tintAmount": 0.5,
+                        "tile": { "enable": true, "name": "aaaabbbb00000001" },
+                        "upassengerNormals": {
+                            "scale": [2.5, 2.5, 2.5, 2.5],
+                            "offset": [0.2, -0.1, 0.2, 0.2],
+                            "rotation": 10.0
+                        }
+                    },
+                    {
+                        "name": 0x1111_0002u32,
+                        "e05dc473": 5,
+                        "1b4c7b84": 1.0,
+                        "saturation": 1.0,
+                        "tile": { "enable": true, "name": "aaaabbbb00000001" },
+                        "upassengerNormals": {
+                            "scale": [1.0, 1.0, 1.0, 1.0],
+                            "offset": [0.0, 0.0, 0.0, 0.0],
+                            "rotation": 0.0
+                        }
+                    }
+                ],
+                "5371d339aa690696": [
+                    {
+                        "name": 0x2222_0001u32,
+                        "229ac1bf": 1,
+                        "e05dc473": 5,
+                        "d0d034f7": 0x1111_0001u32,
+                        "Mask": { "enable": true, "name": "aaaabbbb00000002" },
+                        "upassengerNormals": {
+                            "scale": [3.4, 2.0, 3.4, 3.4],
+                            "offset": [-0.3, 0.5, -0.3, -0.3],
+                            "rotation": 45.0
+                        }
+                    },
+                    {
+                        "name": 0x2222_0002u32,
+                        "229ac1bf": 1,
+                        "e05dc473": 5,
+                        "d0d034f7": 0x1111_0002u32,
+                        "Mask": { "enable": true, "name": "aaaabbbb00000002" },
+                        "upassengerNormals": {
+                            "scale": [2.0, 2.0, 2.0, 2.0],
+                            "offset": [0.25, -0.25, 0.25, 0.25],
+                            "rotation": 90.0
+                        }
+                    }
+                ],
+                "047633d98a641355": [{
+                    "name": 0x3333_0001u32,
+                    "229ac1bf": 1,
+                    "LAYERS": [
+                        {
+                            // Case A: mat + layer non-identity, preset override identity.
+                            "enable": true,
+                            "name": 0x2222_0001u32,
+                            "d467ec33": 15,
+                            "opacity": 0.8,
+                            "upassengerNormals": {
+                                "scale": [1.0, 1.0, 1.0, 1.0],
+                                "offset": [0.0, 0.0, 0.0, 0.0],
+                                "rotation": 0.0
+                            }
+                        },
+                        {
+                            // Case B: all three levels (mat + layer + preset override) non-identity.
+                            "enable": true,
+                            "name": 0x2222_0001u32,
+                            "d467ec33": 16,
+                            "opacity": 0.9,
+                            "upassengerNormals": {
+                                "scale": [0.5, 1.5, 0.5, 0.5],
+                                "offset": [0.4, -0.2, 0.4, 0.4],
+                                "rotation": 30.0
+                            }
+                        },
+                        {
+                            // Case C: mat identity, layer non-identity, preset override identity.
+                            "enable": true,
+                            "name": 0x2222_0002u32,
+                            "d467ec33": 17,
+                            "opacity": 1.0,
+                            "upassengerNormals": {
+                                "scale": [1.0, 1.0, 1.0, 1.0],
+                                "offset": [0.0, 0.0, 0.0, 0.0],
+                                "rotation": 0.0
+                            }
+                        }
+                    ]
+                }]
+            }
+        });
+        let mut t = Table { version: VERSION, ..Default::default() };
+        t.add(&pso);
+        let res = t.resolve(0x3333_0001);
+        assert_eq!(res.len(), 3);
+
+        // Case A: mat (2.5, 2.5) * layer (3.4, 2.0) = (8.5, 5.0), offset (-0.1, 0.4), rot 55.0
+        let la = &res[0].1;
+        assert!((la.scale[0] - 8.5).abs() < 1e-4 && (la.scale[1] - 5.0).abs() < 1e-4, "case A scale: {:?}", la.scale);
+        assert!((la.offset[0] - (-0.1)).abs() < 1e-4 && (la.offset[1] - 0.4).abs() < 1e-4, "case A offset: {:?}", la.offset);
+        assert!((la.rotation_deg - 55.0).abs() < 1e-4, "case A rot: {}", la.rotation_deg);
+
+        // Case B: (8.5, 5.0) * (0.5, 1.5) = (4.25, 7.5), offset (0.3, 0.2), rot 85.0
+        let lb = &res[1].1;
+        assert!((lb.scale[0] - 4.25).abs() < 1e-4 && (lb.scale[1] - 7.5).abs() < 1e-4, "case B scale: {:?}", lb.scale);
+        assert!((lb.offset[0] - 0.3).abs() < 1e-4 && (lb.offset[1] - 0.2).abs() < 1e-4, "case B offset: {:?}", lb.offset);
+        assert!((lb.rotation_deg - 85.0).abs() < 1e-4, "case B rot: {}", lb.rotation_deg);
+
+        // Case C: identity mat * layer (2.0, 2.0), offset (0.25, -0.25), rot 90.0
+        let lc = &res[2].1;
+        assert!((lc.scale[0] - 2.0).abs() < 1e-4 && (lc.scale[1] - 2.0).abs() < 1e-4, "case C scale: {:?}", lc.scale);
+        assert!((lc.offset[0] - 0.25).abs() < 1e-4 && (lc.offset[1] - (-0.25)).abs() < 1e-4, "case C offset: {:?}", lc.offset);
+        assert!((lc.rotation_deg - 90.0).abs() < 1e-4, "case C rot: {}", lc.rotation_deg);
+
+        // Raw-hash PSO JSON (when optional `work/names` dictionary is not loaded) must parse identically.
+        let pso_raw = serde_json::json!({
+            "objects": {
+                "322dfbfa18a74dd2": [{
+                    "name": 0x4444_0001u32,
+                    "e05dc473": 5,
+                    "1b4c7b84": 1.0,
+                    "19ce1201": 1.5,
+                    "eb4744c3": 0xff11_2233u32,
+                    "tile": { "91053a31": true, "name": "aaaabbbb00000001" },
+                    "upassengerNormals": {
+                        "scale": [2.5, 2.5, 2.5, 2.5],
+                        "a13c79ef": [0.2, -0.1, 0.2, 0.2],
+                        "rotation": 10.0
+                    }
+                }],
+                "5371d339aa690696": [{
+                    "name": 0x4444_0002u32,
+                    "229ac1bf": 1,
+                    "e05dc473": 5,
+                    "d0d034f7": 0x4444_0001u32,
+                    "19ce1201": 2.25,
+                    "faf8f32f": { "91053a31": true, "name": "aaaabbbb00000002" },
+                    "upassengerNormals": {
+                        "scale": [3.4, 2.0, 3.4, 3.4],
+                        "a13c79ef": [-0.3, 0.5, -0.3, -0.3],
+                        "rotation": 45.0
+                    }
+                }],
+                "047633d98a641355": [{
+                    "name": 0x4444_0003u32,
+                    "229ac1bf": 1,
+                    "0bcbf2cf": [{
+                        "91053a31": true,
+                        "name": 0x4444_0002u32,
+                        "d467ec33": 15,
+                        "opacity": 0.8,
+                        "upassengerNormals": {
+                            "scale": [1.0, 1.0, 1.0, 1.0],
+                            "a13c79ef": [0.0, 0.0, 0.0, 0.0],
+                            "rotation": 0.0
+                        }
+                    }]
+                }]
+            }
+        });
+        let mut tr = Table { version: VERSION, ..Default::default() };
+        tr.add(&pso_raw);
+        let rr = tr.resolve(0x4444_0003);
+        assert_eq!(rr.len(), 1);
+        let lr = &rr[0].1;
+        assert_eq!(lr.mask, 0xaaaa_bbbb_0000_0002);
+        assert_eq!(lr.tint, 0xff11_2233);
+        assert!((lr.mask_scale - 2.25).abs() < 1e-4 && (lr.tile_scale - 1.5).abs() < 1e-4);
+        assert!((lr.scale[0] - 8.5).abs() < 1e-4 && (lr.scale[1] - 5.0).abs() < 1e-4);
+        assert!((lr.offset[0] - (-0.1)).abs() < 1e-4 && (lr.offset[1] - 0.4).abs() < 1e-4);
+        assert!((lr.rotation_deg - 55.0).abs() < 1e-4);
     }
 }
