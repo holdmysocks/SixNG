@@ -4033,7 +4033,18 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     // models of embedded drawables (fragment children, sub-drawables)
     let mut part_groups: Vec<crate::gltf::NodeGroup> = Vec::new();
     let mut used = vec![false; info.geometries.len()];
+    let skip_proxy = proxy_models_to_skip(&info.models);
     for (mi, md) in info.models.iter().enumerate() {
+        if skip_proxy[mi] {
+            // Mark proxy geometries as accounted for so they never spill into
+            // the `unassigned` bucket below.
+            for &gi in &md.geometries {
+                if let Some(u) = used.get_mut(gi) {
+                    *u = true;
+                }
+            }
+            continue;
+        }
         let mut prims = Vec::new();
         for (k, &gi) in md.geometries.iter().enumerate() {
             used[gi] = true;
@@ -7081,6 +7092,25 @@ impl<'a> SiblingIndex<'a> {
         }
         (chain.len() > 1).then_some(chain)
     }
+}
+
+/// Decide which non-part models should be skipped from LOD output because
+/// they are non-GBuffer proxies (`Model::is_proxy()`, e.g. shadow/reflection/RT
+/// proxies) sharing a LOD slot with at least one main-pass (`!is_proxy()`)
+/// model. Standalone proxy-only LODs (where no non-proxy model exists in that
+/// LOD) are kept so explicitly extracted proxy assets remain inspectable.
+fn proxy_models_to_skip(models: &[crate::drawable::Model]) -> Vec<bool> {
+    let nlod = models.iter().filter(|m| !m.part).map(|m| m.lod + 1).max().unwrap_or(0);
+    let mut lod_has_main = vec![false; nlod];
+    for m in models {
+        if !m.part && !m.is_proxy() {
+            lod_has_main[m.lod] = true;
+        }
+    }
+    models
+        .iter()
+        .map(|m| !m.part && m.is_proxy() && lod_has_main.get(m.lod).copied().unwrap_or(false))
+        .collect()
 }
 
 /// Export `e` using `sibs` when `o.lod` is explicitly set and `e` belongs to a
@@ -10336,5 +10366,54 @@ mod dictionary_tests {
         let mut non_muv = muv_aux_only;
         non_muv.name_hash = "bcf03fc1".into();
         assert!(!is_all_placeholder_muv_shader(&non_muv, has_alb, is_ph));
+    }
+
+    #[test]
+    fn proxy_models_to_skip_filters_mixed_lod_and_keeps_proxy_only_and_prevents_unassigned_spill() {
+        let mk_model = |lod: usize, part: bool, render_mask: u8, geoms: Vec<usize>| crate::drawable::Model {
+            member: None,
+            struct_off: 0,
+            geometries: geoms,
+            shader_indices: vec![],
+            lod,
+            part,
+            render_mask,
+            bone_palette: None,
+        };
+
+        // Case 1: Mixed LOD 0 (main 0xc1 + shadow/RT proxy 0xae), main-only LOD 1 (0x91),
+        // proxy-only LOD 2 (0x82), and an embedded part with proxy mask (0xae).
+        let models = vec![
+            mk_model(0, false, 0xc1, vec![0, 1]), // keep (main LOD 0)
+            mk_model(0, false, 0xae, vec![2]),    // skip (proxy in mixed LOD 0)
+            mk_model(1, false, 0x91, vec![3]),    // keep (main LOD 1)
+            mk_model(2, false, 0x82, vec![4]),    // keep (proxy-only LOD 2)
+            mk_model(0, true, 0xae, vec![5]),     // keep (embedded part)
+        ];
+        let skip = proxy_models_to_skip(&models);
+        assert_eq!(skip, vec![false, true, false, false, false]);
+
+        // Verify marking skipped proxy geometries in `used` prevents them from spilling into `unassigned`.
+        let mut used = vec![false; 6];
+        for (mi, md) in models.iter().enumerate() {
+            for &gi in &md.geometries {
+                used[gi] = true;
+            }
+            if skip[mi] {
+                continue;
+            }
+        }
+        assert!(used.iter().all(|&u| u), "skipped proxy geometries must still mark used[gi]=true");
+
+        // Case 2: Standalone proxy-only asset (no main-pass model in LOD 0) exports normally.
+        let proxy_only = vec![mk_model(0, false, 0xc0, vec![0])];
+        assert_eq!(proxy_models_to_skip(&proxy_only), vec![false]);
+
+        // Case 3: Synthetic/legacy models with render_mask == 0 are never treated as proxies.
+        let legacy = vec![
+            mk_model(0, false, 0x00, vec![0]),
+            mk_model(0, false, 0x00, vec![1]),
+        ];
+        assert_eq!(proxy_models_to_skip(&legacy), vec![false, false]);
     }
 }

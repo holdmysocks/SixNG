@@ -663,30 +663,44 @@ fn tangent_decode(w: u32, n: Option<[f32; 3]>) -> [f32; 4] {
     [t[0] / l, t[1] / l, t[2] / l, sign]
 }
 
-/// Normal word (stream 2, format 0x21): octahedral x in bits 0-9, y in
-/// bits 10-19. Bit 31 is set on words that hold a normal. Words with it
-/// clear (about a third of the vertices of ped heads, a few per cent of
-/// other skinned meshes, almost none on static ones) decode to directions
-/// that disagree with the surface in ~75 % of cases (checked against the
-/// face normals of `cs_ali` / `crr_iguana` heads and bodies, a helicopter
-/// and buildings), and no other field layout fits them; they are treated as
-/// missing and rebuilt from the faces.
+/// Normal word (stream 2, format 0x21): dual-mode 32-bit packed octahedral
+/// normal switched by bit 31:
+/// - `w >> 31 == 1`: 10+10-bit unsigned octahedral normal in `bits[9:0]` (x)
+///   and `bits[19:10]` (y).
+/// - `w >> 31 == 0` (non-zero): 8+8-bit unsigned octahedral normal in
+///   `bits[7:0]` (x) and `bits[15:8]` (y).
+/// Only an all-zero word (`w == 0`) carries no stored normal and is rebuilt
+/// from oriented face normals.
 fn octa_decode_checked(w: u32) -> Option<[f32; 3]> {
-    if w >> 31 == 0 {
+    if w == 0 {
         return None;
     }
-    Some(octa_decode(w))
+    if w >> 31 == 1 {
+        Some(octa_decode(w))
+    } else {
+        Some(octa8_decode(w))
+    }
 }
 
-fn octa_decode(w: u32) -> [f32; 3] {
-    let x = (w & 1023) as f32 / 1023.0 * 2.0 - 1.0;
-    let y = ((w >> 10) & 1023) as f32 / 1023.0 * 2.0 - 1.0;
+fn octa_from_xy(x: f32, y: f32) -> [f32; 3] {
     let z = 1.0 - x.abs() - y.abs();
     let t = (-z).max(0.0);
     let x = x + if x >= 0.0 { -t } else { t };
     let y = y + if y >= 0.0 { -t } else { t };
     let l = (x * x + y * y + z * z).sqrt().max(1e-12);
     [x / l, y / l, z / l]
+}
+
+fn octa_decode(w: u32) -> [f32; 3] {
+    let x = (w & 1023) as f32 / 1023.0 * 2.0 - 1.0;
+    let y = ((w >> 10) & 1023) as f32 / 1023.0 * 2.0 - 1.0;
+    octa_from_xy(x, y)
+}
+
+fn octa8_decode(w: u32) -> [f32; 3] {
+    let x = (w & 255) as f32 / 255.0 * 2.0 - 1.0;
+    let y = ((w >> 8) & 255) as f32 / 255.0 * 2.0 - 1.0;
+    octa_from_xy(x, y)
 }
 
 /// Decode the meshlet index buffer into a triangle list (vertex indices).
@@ -999,7 +1013,6 @@ fn orient_and_rebuild_normals(
         let id = *pos_map.entry(key(p)).or_insert(next);
         pos_id.push(id);
     }
-    let num_pos = pos_map.len();
 
     let face_normal = |t: &[u32]| -> [f32; 3] {
         let (a, b, c) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
@@ -1117,25 +1130,87 @@ fn orient_and_rebuild_normals(
         }
     }
 
-    // Pass 2: O(N) cross-seam welded normal rebuild across ALL oriented faces.
+    // Pass 2: O(N) same-hemisphere cross-seam welded normal rebuild across
+    // oriented faces. Each invalid vertex computes its own directly-incident
+    // face-normal sum `own_acc` and only accumulates coincident `pos_id`
+    // triangles in the same hemisphere (`dot(f, own_acc) >= -eps`), preventing
+    // front/back cancellation on zero-thickness double-sided sheets while
+    // preserving smooth cross-UV/meshlet-seam shading.
     let mut rebuilt_normals = 0usize;
     if !invalid.is_empty() {
-        let mut acc: Vec<[f32; 3]> = vec![[0.0; 3]; num_pos];
+        let mut inv_verts: Vec<usize> = Vec::with_capacity(invalid.len());
+        let mut inv_slot: Vec<u32> = vec![u32::MAX; v];
+        let mut pos_inv: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+        for &i in invalid {
+            if i < v && inv_slot[i] == u32::MAX {
+                let slot = inv_verts.len();
+                inv_slot[i] = slot as u32;
+                inv_verts.push(i);
+                pos_inv.entry(pos_id[i]).or_default().push(slot);
+            }
+        }
+        let mut own_acc: Vec<[f32; 3]> = vec![[0.0; 3]; inv_verts.len()];
         for t in indices.chunks_exact(3) {
             let f = face_normal(t);
             for &vi in t {
-                let e = &mut acc[pos_id[vi as usize] as usize];
-                for k in 0..3 {
-                    e[k] += f[k];
+                let slot = inv_slot[vi as usize];
+                if slot != u32::MAX {
+                    let e = &mut own_acc[slot as usize];
+                    for k in 0..3 {
+                        e[k] += f[k];
+                    }
                 }
             }
         }
-        for &i in invalid {
-            if i >= v {
+        let mut weld_acc: Vec<[f32; 3]> = vec![[0.0; 3]; inv_verts.len()];
+        for t in indices.chunks_exact(3) {
+            let p0 = pos_id[t[0] as usize];
+            let p1 = pos_id[t[1] as usize];
+            let p2 = pos_id[t[2] as usize];
+            let has_any = pos_inv.contains_key(&p0)
+                || (p1 != p0 && pos_inv.contains_key(&p1))
+                || (p2 != p0 && p2 != p1 && pos_inv.contains_key(&p2));
+            if !has_any {
                 continue;
             }
-            let g = acc[pos_id[i] as usize];
-            let l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            let f = face_normal(t);
+            let f_len2 = f[0] * f[0] + f[1] * f[1] + f[2] * f[2];
+            if f_len2 == 0.0 {
+                continue;
+            }
+            let ps = [p0, p1, p2];
+            for (c, &p) in ps.iter().enumerate() {
+                if (c == 1 && p == p0) || (c == 2 && (p == p0 || p == p1)) {
+                    continue;
+                }
+                let Some(slots) = pos_inv.get(&p) else {
+                    continue;
+                };
+                for &slot in slots {
+                    let o = own_acc[slot];
+                    let o_len2 = o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
+                    let same_hemi = if o_len2 == 0.0 {
+                        true
+                    } else {
+                        let dot = f[0] * o[0] + f[1] * o[1] + f[2] * o[2];
+                        dot >= -1e-5 * (f_len2 * o_len2).sqrt()
+                    };
+                    if same_hemi {
+                        let e = &mut weld_acc[slot];
+                        for k in 0..3 {
+                            e[k] += f[k];
+                        }
+                    }
+                }
+            }
+        }
+        for (slot, &i) in inv_verts.iter().enumerate() {
+            let mut g = weld_acc[slot];
+            let mut l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            if l <= 1e-12 {
+                g = own_acc[slot];
+                l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            }
             if l > 0.0 {
                 normals[i] = [g[0] / l, g[1] / l, g[2] / l];
                 rebuilt_normals += 1;
@@ -1183,7 +1258,7 @@ pub fn find_geometries(r: &Resource, bufs: &[GfxBuffer]) -> Vec<Geometry> {
 /// A model: a group of geometries drawn together, each with a shader index.
 /// Struct: +0x00 ptr to an array of geometry-record ptrs, +0x08 u16 count,
 /// +0x0A u16 capacity, +0x0C u32 (bone count?), +0x18 ptr to u16 shader
-/// indices (one per geometry).
+/// indices (one per geometry), +0x2C u8 render-phase bitmask (`grmModel::m_Mask`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
     /// Index into `dictionary_members`, absent for ordinary drawables.
@@ -1203,6 +1278,13 @@ pub struct Model {
     /// (fragment child, nested sub-drawable). `lod` is then 0.
     #[serde(default)]
     pub part: bool,
+    /// 8-bit render-phase bitmask (`grmModel::m_Mask` at `struct_off + 0x2c`,
+    /// i.e. `grmModel + 0x34`). Bit 0 (`0x01`) is the main visible G-Buffer
+    /// camera pass; non-zero masks with bit 0 clear identify shadow / reflection
+    /// / RT / rainfall / MLO proxy models. Zero when absent (e.g. legacy JSON
+    /// or zero-filled synthetic buffers).
+    #[serde(default)]
+    pub render_mask: u8,
     /// Skinning palette (peds): the vertex joint indices of this model's
     /// geometries index this list of bone name hashes (joaat, sorted
     /// ascending), not the drawable's own bone order. The bones are the
@@ -1214,6 +1296,14 @@ pub struct Model {
     /// tongue on `SKEL_Head`): its vertices carry no joints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bone_palette: Option<Vec<u32>>,
+}
+
+impl Model {
+    /// True when this model is a non-GBuffer proxy (`render_mask != 0` with
+    /// main-pass bit 0 clear, e.g. shadow / reflection / RT / rainfall proxy).
+    pub fn is_proxy(&self) -> bool {
+        self.render_mask != 0 && (self.render_mask & 0x01) == 0
+    }
 }
 
 /// Bone palette of a model record (see `Model::bone_palette`).
@@ -1463,7 +1553,16 @@ pub fn find_models(r: &Resource, geoms: &[Geometry]) -> Vec<Model> {
             if let (Some(a), Some(m)) = (r.sys_off(r.u64(o)), r.sys_off(r.u64(o + 0x18))) {
                 let g: Option<Vec<usize>> = (0..n).map(|k| r.sys_off(r.u64(a + 8 * k)).and_then(|x| by_rec.get(&x).copied())).collect();
                 if let Some(g) = g {
-                    out.push(Model { member: None, struct_off: o as u64, geometries: g, shader_indices: (0..n).map(|k| r.u16(m + 2 * k)).collect(), lod: 0, part: false, bone_palette: model_palette(r, o) });
+                    out.push(Model {
+                        member: None,
+                        struct_off: o as u64,
+                        geometries: g,
+                        shader_indices: (0..n).map(|k| r.u16(m + 2 * k)).collect(),
+                        lod: 0,
+                        part: false,
+                        render_mask: r.sys[o + 0x2c],
+                        bone_palette: model_palette(r, o),
+                    });
                 }
             }
         }
@@ -1994,5 +2093,121 @@ mod meshlet_tests {
         assert_eq!(shaders[0].textures[1].param_hash, "1e77bf4c");
         assert_eq!(shaders[0].textures[1].hash64, "5555666677778888");
         assert_eq!(shaders[0].textures[1].hash32, "33334444");
+    }
+
+    #[test]
+    fn octa_decode_checked_decodes_10bit_and_8bit_and_rejects_zero() {
+        assert!(octa_decode_checked(0).is_none(), "all-zero normal word must remain invalid");
+
+        // bit 31 == 1: 10+10-bit octahedral encoding in bits[9:0] and bits[19:10].
+        let pack10 = |ux: u32, uy: u32| (1u32 << 31) | ((uy & 1023) << 10) | (ux & 1023);
+        let pz10 = octa_decode_checked(pack10(511, 511)).unwrap();
+        assert!(pz10[2] > 0.998 && pz10[0].abs() < 0.01 && pz10[1].abs() < 0.01, "10-bit +Z: {pz10:?}");
+        let px10 = octa_decode_checked(pack10(1023, 511)).unwrap();
+        assert!(px10[0] > 0.998 && px10[1].abs() < 0.01 && px10[2].abs() < 0.01, "10-bit +X: {px10:?}");
+        let nz10 = octa_decode_checked(pack10(0, 0)).unwrap();
+        assert!(nz10[2] < -0.998 && nz10[0].abs() < 0.01 && nz10[1].abs() < 0.01, "10-bit -Z: {nz10:?}");
+
+        // bit 31 == 0 (non-zero): 8+8-bit octahedral encoding in bits[7:0] and bits[15:8],
+        // ignoring secondary payload bits[30:16].
+        let pack8 = |ux: u32, uy: u32, extra: u32| ((extra & 0x7fff) << 16) | ((uy & 255) << 8) | (ux & 255);
+        let pz8 = octa_decode_checked(pack8(128, 128, 0x5a3c)).unwrap();
+        assert!(pz8[2] > 0.998 && pz8[0].abs() < 0.02 && pz8[1].abs() < 0.02, "8-bit +Z: {pz8:?}");
+        let px8 = octa_decode_checked(pack8(255, 128, 0x1234)).unwrap();
+        assert!(px8[0] > 0.998 && px8[1].abs() < 0.02 && px8[2].abs() < 0.02, "8-bit +X: {px8:?}");
+        let my8 = octa_decode_checked(pack8(128, 0, 0x7fff)).unwrap();
+        assert!(my8[1] < -0.998 && my8[0].abs() < 0.02 && my8[2].abs() < 0.02, "8-bit -Y: {my8:?}");
+        let nz8 = octa_decode_checked(pack8(0, 0, 0x0001)).unwrap();
+        assert!(nz8[2] < -0.998 && nz8[0].abs() < 0.01 && nz8[1].abs() < 0.01, "8-bit -Z: {nz8:?}");
+    }
+
+    #[test]
+    fn rebuild_normals_double_sided_sheet_does_not_cancel_across_opposite_faces() {
+        // Zero-thickness double-sided quad on z = 0:
+        // - Front sheet faces -Z (verts 0..4, with vert 1 invalid and coincident seam copy 4 valid)
+        // - Back sheet faces +Z (verts 5..9 at exact same 3D positions, with vert 6 invalid)
+        // Same-hemisphere Pass 2 must rebuild vert 1 to -Z and vert 6 to +Z without canceling to noise.
+        let positions = vec![
+            [0.0, 0.0, 0.0], // 0 front
+            [1.0, 0.0, 0.0], // 1 front (invalid)
+            [1.0, 1.0, 0.0], // 2 front
+            [0.0, 1.0, 0.0], // 3 front
+            [1.0, 0.0, 0.0], // 4 front UV-seam duplicate of 1
+            [0.0, 0.0, 0.0], // 5 back
+            [1.0, 0.0, 0.0], // 6 back (invalid, coincident with 1 & 4)
+            [1.0, 1.0, 0.0], // 7 back
+            [0.0, 1.0, 0.0], // 8 back
+        ];
+        let mut normals = vec![
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 0.0], // invalid front
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0], // invalid back
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let invalid = vec![1, 6];
+        // Front tris wound for -Z: (0,2,1), (0,3,2), plus UV-seam tri sharing 4: (0,2,4)
+        // Back tris wound for +Z: (5,6,7), (5,7,8)
+        let mut indices = vec![
+            0, 2, 1,
+            0, 3, 2,
+            5, 6, 7,
+            5, 7, 8,
+        ];
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        assert_eq!(flipped, 0);
+        assert_eq!(rebuilt, 2);
+        assert!(normals[1][2] < -0.999, "front-sheet invalid vertex must rebuild to -Z, got {:?}", normals[1]);
+        assert!(normals[6][2] > 0.999, "back-sheet invalid vertex must rebuild to +Z, got {:?}", normals[6]);
+    }
+
+    #[test]
+    fn find_models_reads_render_mask_and_classifies_proxy() {
+        let mut r = Resource { sys: vec![0; 0x800], gfx: vec![], gfx_base: 0 };
+        let put16 = |r: &mut Resource, o: usize, v: u16| r.sys[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put64 = |r: &mut Resource, o: usize, v: u64| r.sys[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Geometry record at 0x108 (rec_start = 0x100) and 0x158 (rec_start = 0x150).
+        let geoms = vec![
+            Geometry { vertex_buffer: 0, index_buffer: 1, record_off: 0x108 },
+            Geometry { vertex_buffer: 2, index_buffer: 3, record_off: 0x158 },
+        ];
+        // Model 0 at struct_off = 0x208 (main pass: m_Mask = 0xc1 at +0x2c = 0x234).
+        put64(&mut r, 0x208, 0x5000_0300); // geom ptr array
+        put16(&mut r, 0x210, 1);
+        put16(&mut r, 0x212, 1);
+        put64(&mut r, 0x220, 0x5000_0320); // shader index array
+        r.sys[0x234] = 0xc1;
+        put64(&mut r, 0x300, 0x5000_0100);
+        put16(&mut r, 0x320, 0);
+
+        // Model 1 at struct_off = 0x288 (shadow/RT proxy: m_Mask = 0xae at +0x2c = 0x2b4).
+        put64(&mut r, 0x288, 0x5000_0340);
+        put16(&mut r, 0x290, 1);
+        put16(&mut r, 0x292, 1);
+        put64(&mut r, 0x2a0, 0x5000_0360);
+        r.sys[0x2b4] = 0xae;
+        put64(&mut r, 0x340, 0x5000_0150);
+        put16(&mut r, 0x360, 1);
+
+        let models = find_models(&r, &geoms);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].render_mask, 0xc1);
+        assert!(!models[0].is_proxy());
+        assert_eq!(models[1].render_mask, 0xae);
+        assert!(models[1].is_proxy());
+
+        // Zero mask (synthetic/legacy) and odd masks (bit 0 set) are non-proxy; even non-zero masks are proxy.
+        let mut zero_mask = models[0].clone();
+        zero_mask.render_mask = 0x00;
+        assert!(!zero_mask.is_proxy());
+        zero_mask.render_mask = 0xff;
+        assert!(!zero_mask.is_proxy());
+        zero_mask.render_mask = 0x80;
+        assert!(zero_mask.is_proxy());
     }
 }
