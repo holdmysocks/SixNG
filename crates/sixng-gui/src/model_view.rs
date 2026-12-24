@@ -3702,6 +3702,11 @@ pub enum HairExportPreset {
     /// Full-detail `LINE_STRIP` curves (default for Blender Hair Curves / Cycles).
     #[default]
     FullCurves,
+    /// Clump-merged low-poly textured alpha hair-card sheets (`--hair-mesh cards
+    /// --hair-density 0.50 --hair-max 900 --hair-points 6 --hair-no-guides`)
+    /// with `<10K–15K` tris, `u16`-safe vertex count, and embedded RGBA albedo
+    /// + tangent-space normal atlas for RAGE 8 / RDR2 and game engines.
+    AlphaCards,
     /// Low-poly skinned triangle ribbons (`--hair-ribbons --hair-density 0.25
     /// --hair-max 12000 --hair-points 4 --hair-no-guides`) ready for game mods.
     GameRibbons,
@@ -3716,8 +3721,9 @@ pub enum HairExportPreset {
 }
 
 impl HairExportPreset {
-    pub const ALL: [HairExportPreset; 5] = [
+    pub const ALL: [HairExportPreset; 6] = [
         HairExportPreset::FullCurves,
+        HairExportPreset::AlphaCards,
         HairExportPreset::GameRibbons,
         HairExportPreset::CrossedCards,
         HairExportPreset::PolyTubes,
@@ -3727,6 +3733,7 @@ impl HairExportPreset {
     pub fn label(self) -> &'static str {
         match self {
             HairExportPreset::FullCurves => "Full curves",
+            HairExportPreset::AlphaCards => "Alpha hair cards",
             HairExportPreset::GameRibbons => "Game-ready ribbons",
             HairExportPreset::CrossedCards => "Crossed cards (3D)",
             HairExportPreset::PolyTubes => "3D polygon tubes",
@@ -3737,10 +3744,11 @@ impl HairExportPreset {
     pub fn hover(self) -> &'static str {
         match self {
             HairExportPreset::FullCurves => "Default full-density LINE_STRIP curves for Blender Hair Curves (`scripts/blender_hair_curves.py`) and UE5 Alembic.",
+            HairExportPreset::AlphaCards => "Clump-merged textured alpha hair-card sheets (`--hair-mesh cards --hair-density 0.50 --hair-max 900 --hair-points 6 --hair-no-guides`) — low-poly (<10K–15K tris, u16-safe vertex count) with embedded RGBA strand albedo + tangent-space normal atlas, baked COLOR_0, and skeleton skin weights for RAGE 8 / RDR2 and game engines.",
             HairExportPreset::GameRibbons => "Optimized low-poly skinned triangle ribbons (`--hair-ribbons --hair-density 0.25 --hair-max 12000 --hair-points 4 --hair-no-guides`) with auto density-aware width, baked COLOR_0, and skeleton skin weights — ready for game mods.",
             HairExportPreset::CrossedCards => "Skinned orthogonal X-section hair cards (`--hair-mesh crossed --hair-density 0.20 --hair-max 10000 --hair-points 4 --hair-no-guides`) — stays full and visible at grazing camera angles in any 3D tool.",
             HairExportPreset::PolyTubes => "Closed tapered 3D polygon hair tubes (`--hair-mesh tubes --hair-density 0.15 --hair-max 8000 --hair-points 4 --hair-no-guides`) with smooth outward normals, apex tips, baked COLOR_0, and skeleton skin weights.",
-            HairExportPreset::Custom => "Customize mesh topology (curves / ribbons / crossed / 3D tubes), width/radius (0 = auto), density, max strands per piece, points per strand, and guide strands.",
+            HairExportPreset::Custom => "Customize mesh topology (curves / alpha hair cards / ribbons / crossed / 3D tubes), width/radius (0 = auto), density, max strands/cards per piece, points per strand, and guide strands.",
         }
     }
 }
@@ -4419,8 +4427,8 @@ fn anim_physics_bar_ui(
 }
 
 /// Snapshot of active hair export settings used by standalone groom exports
-/// (`Export N shown groom(s)`) so polygon mesh modes (`Ribbons`, `Crossed`,
-/// `Tubes`) work 1:1 with character exports.
+/// (`Export N shown groom(s)`) so polygon mesh modes (`Cards`, `Ribbons`,
+/// `Crossed`, `Tubes`) work 1:1 with character exports.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StandaloneGroomExportCfg {
     /// `Some(density)` when exporting grown strands (`full strands`), `None` for guide strands only.
@@ -4429,9 +4437,9 @@ pub(crate) struct StandaloneGroomExportCfg {
     pub abc: bool,
     /// `Some(style)` when exporting 3D polygon hair meshes, `None` for `LINE_STRIP` curves.
     pub mesh_style: Option<sixng_core::hairexport::HairMeshStyle>,
-    /// Explicit ribbon half-width / tube radius in metres (`None` = automatic density-aware width).
+    /// Explicit ribbon/card half-width or tube radius in metres (`None` = automatic width).
     pub half_width_m: Option<f32>,
-    /// Maximum strands per piece (`0` = automatic triangle budget guard).
+    /// Maximum strands per piece (or maximum cards per piece in `Cards` mode; `0` = automatic).
     pub max_strands: usize,
     /// Resampled points per strand (`0` = as stored).
     pub points_per_strand: usize,
@@ -4439,10 +4447,31 @@ pub(crate) struct StandaloneGroomExportCfg {
     pub no_guides: bool,
 }
 
-/// Build a standalone 3D polygon hair-mesh GLB (ribbons, crossed cards, or closed
-/// tapered tubes) for one groom when `cfg.mesh_style` is `Some(style)`. Returns
-/// `None` when exporting curves (`cfg.mesh_style.is_none()`) or if the groom
-/// produced no triangles.
+/// Write optional sidecar `hair_cards_albedo.png` and `hair_cards_normal.png`
+/// into `<dir>/textures/` when PNG texture export is enabled, matching CLI
+/// `--hair-mesh cards --tex png|both` output for direct RAGE 8 / RDR2 `.ytd`
+/// packaging alongside the self-contained embedded `.glb`.
+pub(crate) fn write_standalone_hair_card_sidecars(
+    dir: &std::path::Path,
+    write_png: bool,
+) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
+    if !write_png {
+        return Ok(None);
+    }
+    let tdir = dir.join("textures");
+    std::fs::create_dir_all(&tdir)?;
+    let (albedo_png, normal_png) = sixng_core::hairexport::haircards::default_hair_card_atlas();
+    let albedo_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_ALBEDO_URI);
+    let normal_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_NORMAL_URI);
+    sixng_core::atomic::write(&albedo_path, albedo_png)?;
+    sixng_core::atomic::write(&normal_path, normal_png)?;
+    Ok(Some((albedo_path, normal_path)))
+}
+
+/// Build a standalone 3D polygon hair-mesh GLB (clump-merged alpha hair cards,
+/// ribbons, crossed cards, or closed tapered tubes) for one groom when
+/// `cfg.mesh_style` is `Some(style)`. Returns `None` when exporting curves
+/// (`cfg.mesh_style.is_none()`) or if the groom produced no triangles.
 pub(crate) fn build_standalone_groom_mesh_glb(
     g: &sixng_core::groom::Groom,
     name: &str,
@@ -4537,6 +4566,15 @@ impl Hair {
                 self.export_max_strands = 0;
                 self.export_points = 0;
                 self.export_no_guides = false;
+            }
+            HairExportPreset::AlphaCards => {
+                self.export_ribbons = true;
+                self.export_mesh_style = sixng_core::hairexport::HairMeshStyle::Cards;
+                self.export_ribbon_width_mm = 0.0;
+                self.density = 0.50;
+                self.export_max_strands = 900;
+                self.export_points = 6;
+                self.export_no_guides = true;
             }
             HairExportPreset::GameRibbons => {
                 self.export_ribbons = true;
@@ -5702,6 +5740,7 @@ impl ModelView {
         let ws = Workspace::new(&self.game, &self.work);
         let (idx, sel, slot, ctx) = (self.indexes.clone(), self.hair.selected.clone(), self.hair.export_done.clone(), ctx.clone());
         let cfg = self.hair.standalone_export_cfg();
+        let write_card_sidecars = self.export_tex_png;
         let (shown, cache): (Vec<u64>, PathBuf) = (self.loaded.as_ref().map_or_else(Vec::new, |l| l.selected.clone()), self.cache_dir());
         let head_target: Option<(u64, String, String)> = self.loaded.as_ref().and_then(|l| {
             let head_off = l.selected.iter().copied().find(|off| {
@@ -5971,11 +6010,20 @@ impl ModelView {
                     let index_text: String = rows.into_iter().map(|(_, s)| s + "\n").collect();
                     let _ = sixng_core::atomic::write(dir.join("grooms.jsonl"), index_text);
                     let w = written.load(Ordering::Relaxed);
-                    let err_n = errors.load(Ordering::Relaxed);
+                    let mut err_n = errors.load(Ordering::Relaxed);
+                    let mut sidecar_note = "";
+                    if style == sixng_core::hairexport::HairMeshStyle::Cards && w > 0 {
+                        match write_standalone_hair_card_sidecars(&dir, write_card_sidecars) {
+                            Ok(Some(_)) => sidecar_note = " + textures/",
+                            Ok(None) => {}
+                            Err(_) => err_n += 1,
+                        }
+                    }
                     Ok(format!(
-                        "{w} groom(s) written as {} 3D mesh to {}{}{}",
+                        "{w} groom(s) written as {} 3D mesh to {}{}{}{}",
                         style.as_str(),
                         dir.display(),
+                        sidecar_note,
                         if cfg.abc { " + UE5 Groom .abc" } else { "" },
                         if err_n > 0 { format!("; {err_n} failed") } else { String::new() }
                     ))
@@ -6291,7 +6339,7 @@ impl ModelView {
                     let n = self.hair.selected.len();
                     if ui
                         .add_enabled(!self.hair.exporting, egui::Button::new(format!("Export {n} shown groom(s)")))
-                        .on_hover_text("Writes each shown groom in the active Hair export mode (curves, ribbons, crossed cards, or 3D polygon tubes) to <out>/hair/<model>/grooms/packs/<offset>.glb.")
+                        .on_hover_text("Writes each shown groom in the active Hair export mode (curves, clump-merged alpha hair cards, ribbons, crossed cards, or 3D polygon tubes) to <out>/hair/<model>/grooms/packs/<offset>.glb.")
                         .clicked()
                     {
                         let ctx = ui.ctx().clone();
@@ -6319,8 +6367,9 @@ impl ModelView {
                 if self.hair.export_preset != HairExportPreset::FullCurves {
                     use sixng_core::hairexport::HairMeshStyle;
                     let mut edited = false;
-                    let mesh_choices: [(Option<HairMeshStyle>, &str); 6] = [
+                    let mesh_choices: [(Option<HairMeshStyle>, &str); 7] = [
                         (None, "Curves (lines)"),
+                        (Some(HairMeshStyle::Cards), "Alpha hair cards (clump-merged)"),
                         (Some(HairMeshStyle::Ribbons), "Ribbons (cards)"),
                         (Some(HairMeshStyle::Crossed), "Crossed cards"),
                         (Some(HairMeshStyle::Tubes(3)), "Tubes (3-side)"),
@@ -6337,14 +6386,14 @@ impl ModelView {
                         let mut next_mesh = cur_mesh;
                         egui::ComboBox::from_id_salt("hair_export_mesh_style")
                             .selected_text(cur_mesh_lbl)
-                            .width(112.0)
+                            .width(160.0)
                             .show_ui(ui, |ui| {
                                 for (opt, lbl) in mesh_choices {
                                     ui.selectable_value(&mut next_mesh, opt, lbl);
                                 }
                             })
                             .response
-                            .on_hover_text("Hair `.hair.glb` geometry (`Curves`, `Ribbons`, `Crossed` X-cards, or closed 3D `Tubes`).");
+                            .on_hover_text("Hair `.hair.glb` geometry (`Curves`, clump-merged textured `Alpha hair cards`, `Ribbons`, `Crossed` X-cards, or closed 3D `Tubes`).");
                         if next_mesh != cur_mesh {
                             match next_mesh {
                                 None => self.hair.export_ribbons = false,
@@ -6364,12 +6413,12 @@ impl ModelView {
                             edited |= ui
                                 .add(
                                     egui::DragValue::new(&mut self.hair.export_ribbon_width_mm)
-                                        .range(0.0..=10.0)
+                                        .range(0.0..=25.0)
                                         .speed(0.05)
                                         .suffix(" mm")
                                         .prefix(w_prefix),
                                 )
-                                .on_hover_text("Ribbon half-width / tube radius in mm (`0` = automatic density-aware width scaling).")
+                                .on_hover_text("Ribbon/card half-width or tube radius in mm (`0` = automatic width scaling).")
                                 .changed();
                         }
                         edited |= ui
@@ -6379,7 +6428,7 @@ impl ModelView {
                                     .speed(250.0)
                                     .prefix("max "),
                             )
-                            .on_hover_text("Maximum strands per piece (`--hair-max`; `0` = automatic triangle budget guard).")
+                            .on_hover_text("Maximum strands per piece (or max cards per piece for Alpha hair cards; `--hair-max`; `0` = automatic budget).")
                             .changed();
                         edited |= ui
                             .add(
@@ -26043,6 +26092,15 @@ mod vehicle_lamp_tests {
         assert_eq!(cfg_curves.mesh_style, None);
         assert!(cfg_curves.full_density.is_some());
 
+        mv.hair.apply_export_preset(super::HairExportPreset::AlphaCards);
+        let cfg_cards = mv.hair.standalone_export_cfg();
+        assert_eq!(cfg_cards.mesh_style, Some(HairMeshStyle::Cards));
+        assert_eq!(cfg_cards.full_density, Some(0.50));
+        assert_eq!(cfg_cards.max_strands, 900);
+        assert_eq!(cfg_cards.points_per_strand, 6);
+        assert!(cfg_cards.no_guides);
+        assert_eq!(cfg_cards.half_width_m, None);
+
         mv.hair.apply_export_preset(super::HairExportPreset::GameRibbons);
         let cfg_rib = mv.hair.standalone_export_cfg();
         assert_eq!(cfg_rib.mesh_style, Some(HairMeshStyle::Ribbons));
@@ -26120,14 +26178,21 @@ mod vehicle_lamp_tests {
         .is_none());
 
         for (style, expected_name, expected_sides, expected_double_sided) in [
+            (HairMeshStyle::Cards, "cards", 1u64, true),
             (HairMeshStyle::Ribbons, "ribbons", 1u64, true),
             (HairMeshStyle::Crossed, "crossed", 2u64, true),
             (HairMeshStyle::Tubes(3), "tubes", 3u64, false),
             (HairMeshStyle::Tubes(6), "tubes6", 6u64, false),
         ] {
-            let mut cfg = cfg_tubes.clone();
+            let mut cfg = if style == HairMeshStyle::Cards {
+                cfg_cards.clone()
+            } else {
+                cfg_tubes.clone()
+            };
             cfg.mesh_style = Some(style);
-            cfg.half_width_m = Some(0.001);
+            if style != HairMeshStyle::Cards {
+                cfg.half_width_m = Some(0.001);
+            }
             let glb = super::build_standalone_groom_mesh_glb(
                 &groom,
                 "sample_groom",
@@ -26148,6 +26213,103 @@ mod vehicle_lamp_tests {
             let prim = &doc["meshes"][0]["primitives"][0];
             assert!(prim["indices"].is_number(), "triangle mesh must be indexed");
             assert_ne!(prim["mode"].as_u64(), Some(3), "must not be LINE_STRIP");
+            if style == HairMeshStyle::Cards {
+                assert_eq!(doc["materials"][0]["alphaMode"], "MASK");
+                assert!(prim["attributes"]["TEXCOORD_0"].is_number(), "cards must carry TEXCOORD_0");
+                assert!(prim["attributes"]["TANGENT"].is_number(), "cards must carry TANGENT");
+                let imgs = doc["images"].as_array().expect("cards GLB must embed atlas images");
+                assert_eq!(imgs.len(), 2);
+                assert!(imgs.iter().all(|im| im["bufferView"].is_number() && im["mimeType"] == "image/png"));
+            }
         }
+
+        // 3. Optional sidecar PNG export helper (`write_standalone_hair_card_sidecars`).
+        let tmp = std::env::temp_dir().join(format!(
+            "sixng_hair_card_sidecars_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        assert!(super::write_standalone_hair_card_sidecars(&tmp, false)
+            .expect("disabled sidecar write")
+            .is_none());
+        assert!(!tmp.join("textures").exists());
+        let (alb, nrm) = super::write_standalone_hair_card_sidecars(&tmp, true)
+            .expect("enabled sidecar write")
+            .expect("sidecar paths");
+        assert_eq!(&std::fs::read(&alb).expect("read albedo")[0..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&std::fs::read(&nrm).expect("read normal")[0..8], b"\x89PNG\r\n\x1a\n");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 4. AlphaCards CLI arg forwarding via outfit_export (preset + Custom explicit width).
+        let look = super::LookInfo {
+            model: "sample_ped".into(),
+            current: 0,
+            hair: vec![super::HairPick {
+                slot: "hair".into(),
+                placeholder: "sample_ped_hair".into(),
+                confidence: 1.0,
+                exact: true,
+                grooms: vec![0x100],
+                off_head: 0,
+                shown: true,
+                colour: None,
+                tone: None,
+                mat_map_preset: None,
+                garment_fur: false,
+            }],
+            ..Default::default()
+        };
+        mv.loaded = Some(super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: vec![],
+                materials: vec![],
+                images: vec![],
+                joints: vec![],
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: vec![],
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "sample_ped".into(),
+            info: serde_json::Value::Null,
+            parts: vec![],
+            selected: vec![],
+            base: "packs.rpf#outfit:sample_ped#look=0".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: Some(look),
+            standalone_hair: Vec::new(),
+            hair_bounds: None,
+        });
+        mv.hair.show = true;
+        mv.hair.selected = vec![0x100];
+        fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+            args.iter().position(|x| x == flag).map(|i| args[i + 1].as_str())
+        }
+        mv.hair.apply_export_preset(super::HairExportPreset::AlphaCards);
+        let (_, a_cards) = mv
+            .outfit_export("packs.rpf#outfit:sample_ped", "/tmp/out", Some(0), false)
+            .expect("outfit_export args");
+        assert_eq!(flag_val(&a_cards, "--hair-mesh"), Some("cards"));
+        assert!(!a_cards.iter().any(|x| x == "--hair-ribbons"));
+        assert_eq!(flag_val(&a_cards, "--hair-density"), Some("0.500"));
+        assert_eq!(flag_val(&a_cards, "--hair-max"), Some("900"));
+        assert_eq!(flag_val(&a_cards, "--hair-points"), Some("6"));
+        assert!(a_cards.iter().any(|x| x == "--hair-no-guides"));
+
+        mv.hair.export_preset = super::HairExportPreset::Custom;
+        mv.hair.export_mesh_style = HairMeshStyle::Cards;
+        mv.hair.export_ribbon_width_mm = 6.5;
+        let (_, a_cards_w) = mv
+            .outfit_export("packs.rpf#outfit:sample_ped", "/tmp/out", Some(0), false)
+            .expect("custom cards outfit_export args");
+        assert_eq!(flag_val(&a_cards_w, "--hair-mesh"), Some("cards"));
+        assert_eq!(flag_val(&a_cards_w, "--hair-ribbons"), Some("6.50"));
     }
 }
