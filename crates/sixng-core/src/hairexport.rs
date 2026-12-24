@@ -1613,60 +1613,88 @@ pub fn ribbons_glb_with_style(
     if let Some(obj) = extras.as_object_mut() {
         obj.insert("hair_mesh_style".into(), json!(style.as_str()));
         obj.insert("hair_mesh_sides".into(), json!(style.sides()));
-        if style == HairMeshStyle::Cards {
-            obj.insert(
-                "hair_card_atlas".into(),
-                json!({
-                    "columns": haircards::CARD_ATLAS_COLS,
-                    "resolution": haircards::CARD_ATLAS_SIZE,
-                    "alpha_mode": "MASK",
-                    "alpha_cutoff": haircards::CARD_ALPHA_CUTOFF,
-                    "embedded": true,
-                }),
-            );
-        }
     }
-    let mat = if style == HairMeshStyle::Cards {
-        crate::gltf::Material {
-            name: "hair_cards".into(),
-            base_color_uri: Some(haircards::CARD_ATLAS_ALBEDO_URI.into()),
-            normal_uri: Some(haircards::CARD_ATLAS_NORMAL_URI.into()),
-            gltf: json!({
-                "doubleSided": true,
-                "alphaMode": "MASK",
-                "alphaCutoff": haircards::CARD_ALPHA_CUTOFF,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                    "metallicFactor": 0.0,
-                    "roughnessFactor": 0.48
-                }
-            }),
-            extras: json!({
-                "clamp": true,
-                "note": "clump-merged skinned alpha hair-card mesh; embedded 4-strip RGBA albedo + tangent-space normal atlas multiplied by linear COLOR_0",
-                "hair_mesh_style": style.as_str(),
-                "hair_mesh_sides": style.sides(),
-            }),
+    if style == HairMeshStyle::Cards {
+        let used_atlases = haircards::used_atlases_for_prims(&prims);
+        let mut slot_to_mat = [0usize; 3];
+        let mut mats = Vec::with_capacity(used_atlases.len());
+        let mut blobs: Vec<(&'static str, &'static [u8])> = Vec::with_capacity(used_atlases.len() * 2);
+        let mut atlas_meta = Vec::with_capacity(used_atlases.len());
+
+        for (mi, &kind) in used_atlases.iter().enumerate() {
+            slot_to_mat[kind.material_slot()] = mi;
+            let (albedo_png, normal_png) = kind.default_pngs();
+            blobs.push((kind.albedo_uri(), albedo_png.as_slice()));
+            blobs.push((kind.normal_uri(), normal_png.as_slice()));
+            atlas_meta.push(json!({
+                "material": kind.material_name(),
+                "albedo": kind.albedo_uri(),
+                "normal": kind.normal_uri(),
+                "columns": kind.columns(),
+                "resolution": kind.resolution(),
+                "alpha_mode": "MASK",
+                "alpha_cutoff": kind.alpha_cutoff(),
+                "embedded": true,
+            }));
+            mats.push(crate::gltf::Material {
+                name: kind.material_name().into(),
+                base_color_uri: Some(kind.albedo_uri().into()),
+                normal_uri: Some(kind.normal_uri().into()),
+                gltf: json!({
+                    "doubleSided": true,
+                    "alphaMode": "MASK",
+                    "alphaCutoff": kind.alpha_cutoff(),
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": kind.roughness()
+                    }
+                }),
+                extras: json!({
+                    "clamp": true,
+                    "note": "clump-merged skinned alpha hair-card mesh; embedded procedural RGBA albedo + tangent-space normal atlas multiplied by linear COLOR_0",
+                    "hair_mesh_style": style.as_str(),
+                    "hair_mesh_sides": style.sides(),
+                }),
+            });
         }
-    } else {
-        crate::gltf::Material {
-            name: format!("hair_{}", style.as_str()),
-            base_color_uri: None,
-            normal_uri: None,
-            gltf: json!({
-                "doubleSided": style.double_sided(),
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                    "metallicFactor": 0.0,
-                    "roughnessFactor": 0.55
-                }
-            }),
-            extras: json!({
-                "note": "game-ready skinned hair/fur polygon mesh; linear COLOR_0 vertex colours",
-                "hair_mesh_style": style.as_str(),
-                "hair_mesh_sides": style.sides(),
-            }),
+        if let Some(obj) = extras.as_object_mut() {
+            if let Some(first) = atlas_meta.first() {
+                obj.insert("hair_card_atlas".into(), first.clone());
+            }
+            obj.insert("hair_card_atlases".into(), json!(atlas_meta));
         }
+        let groups: Vec<crate::gltf::NodeGroup> = prims
+            .into_iter()
+            .filter(|p| !p.positions.is_empty() && !p.indices.is_empty())
+            .map(|mut p| {
+                let kind = haircards::CardAtlasKind::from_material_slot(p.material.unwrap_or(0));
+                p.material = Some(slot_to_mat[kind.material_slot()]);
+                let gname = p.name.clone();
+                crate::gltf::NodeGroup { name: gname, prims: vec![p] }
+            })
+            .collect();
+        let raw = crate::gltf::mesh_glb(name, &groups, &mats, skeleton, extras);
+        return crate::gltf::embed_glb_images(&raw, &blobs);
+    }
+
+    let mat = crate::gltf::Material {
+        name: format!("hair_{}", style.as_str()),
+        base_color_uri: None,
+        normal_uri: None,
+        gltf: json!({
+            "doubleSided": style.double_sided(),
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.55
+            }
+        }),
+        extras: json!({
+            "note": "game-ready skinned hair/fur polygon mesh; linear COLOR_0 vertex colours",
+            "hair_mesh_style": style.as_str(),
+            "hair_mesh_sides": style.sides(),
+        }),
     };
     let groups: Vec<crate::gltf::NodeGroup> = prims
         .into_iter()
@@ -1677,19 +1705,7 @@ pub fn ribbons_glb_with_style(
             crate::gltf::NodeGroup { name: gname, prims: vec![p] }
         })
         .collect();
-    let raw = crate::gltf::mesh_glb(name, &groups, &[mat], skeleton, extras);
-    if style == HairMeshStyle::Cards {
-        let (albedo_png, normal_png) = haircards::default_hair_card_atlas();
-        crate::gltf::embed_glb_images(
-            &raw,
-            &[
-                (haircards::CARD_ATLAS_ALBEDO_URI, albedo_png.as_slice()),
-                (haircards::CARD_ATLAS_NORMAL_URI, normal_png.as_slice()),
-            ],
-        )
-    } else {
-        raw
-    }
+    crate::gltf::mesh_glb(name, &groups, &[mat], skeleton, extras)
 }
 
 fn quantize_top4_skin(raw: &mut [(u16, f32)]) -> ([u16; 4], [u8; 4]) {

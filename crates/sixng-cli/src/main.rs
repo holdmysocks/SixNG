@@ -4335,9 +4335,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             }),
                         );
                         let size = bytes.len();
+                        let used_card_atlases = if style == sixng_core::hairexport::HairMeshStyle::Cards {
+                            sixng_core::hairexport::haircards::used_atlases_in_glb(&bytes)
+                        } else {
+                            Vec::new()
+                        };
                         sixng_core::atomic::write(&file, bytes)?;
                         if style == sixng_core::hairexport::HairMeshStyle::Cards {
-                            if let Some(sidecars) = write_hair_card_sidecar_textures(&file, tex)? {
+                            if let Some(sidecars) = write_hair_card_sidecar_textures(&file, tex, &used_card_atlases)? {
                                 rep["card_textures"] = sidecars;
                             }
                         }
@@ -7794,11 +7799,15 @@ fn clear_part_style_overrides(eo: &mut ExportOptions, key_low: &str) {
     eo.part_decorations.remove(key_low);
 }
 
-/// Write sidecar `hair_cards_albedo.png` and `hair_cards_normal.png` into the
-/// `<hair_glb_dir>/textures/` directory when `--tex` includes PNG output, so
-/// users targeting RAGE 8 / RDR2 `.ytd` packaging have direct PNG files
-/// alongside the self-contained embedded `.hair.glb`.
-fn write_hair_card_sidecar_textures(hair_glb: &std::path::Path, tex_mode: &str) -> Result<Option<serde_json::Value>> {
+/// Write sidecar albedo + normal PNGs into `<hair_glb_dir>/textures/` for every
+/// card atlas used in the exported `.hair.glb` (`hair_cards_*`, `beard_cards_*`,
+/// `lash_cards_*`) when `--tex` includes PNG output, so users targeting RAGE 8 /
+/// RDR2 `.ytd` packaging have direct PNG files alongside the embedded GLB.
+fn write_hair_card_sidecar_textures(
+    hair_glb: &std::path::Path,
+    tex_mode: &str,
+    atlases: &[sixng_core::hairexport::haircards::CardAtlasKind],
+) -> Result<Option<serde_json::Value>> {
     let mode = tex_mode.trim().to_ascii_lowercase();
     if mode != "png" && mode != "both" {
         return Ok(None);
@@ -7808,16 +7817,22 @@ fn write_hair_card_sidecar_textures(hair_glb: &std::path::Path, tex_mode: &str) 
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let tdir = parent.join("textures");
-    std::fs::create_dir_all(&tdir)?;
-    let (albedo_png, normal_png) = sixng_core::hairexport::haircards::default_hair_card_atlas();
-    let albedo_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_ALBEDO_URI);
-    let normal_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_NORMAL_URI);
-    sixng_core::atomic::write(&albedo_path, albedo_png)?;
-    sixng_core::atomic::write(&normal_path, normal_png)?;
-    Ok(Some(json!({
-        "albedo": albedo_path,
-        "normal": normal_path,
-    })))
+    let written = sixng_core::hairexport::haircards::write_card_atlas_sidecars(&tdir, atlases)?;
+    let mut map = serde_json::Map::new();
+    for (kind, albedo_path, normal_path) in &written {
+        map.insert(
+            kind.material_name().into(),
+            json!({
+                "albedo": albedo_path,
+                "normal": normal_path,
+            }),
+        );
+    }
+    if let Some((_, first_a, first_n)) = written.first() {
+        map.insert("albedo".into(), json!(first_a));
+        map.insert("normal".into(), json!(first_n));
+    }
+    Ok(Some(serde_json::Value::Object(map)))
 }
 
 fn export_standalone_hair(
@@ -8097,9 +8112,14 @@ fn export_standalone_hair(
                 }),
             );
             let size = bytes.len();
+            let used_card_atlases = if style == sixng_core::hairexport::HairMeshStyle::Cards {
+                sixng_core::hairexport::haircards::used_atlases_in_glb(&bytes)
+            } else {
+                Vec::new()
+            };
             sixng_core::atomic::write(&file, bytes)?;
             if style == sixng_core::hairexport::HairMeshStyle::Cards {
-                if let Some(sidecars) = write_hair_card_sidecar_textures(&file, &oa.tex)? {
+                if let Some(sidecars) = write_hair_card_sidecar_textures(&file, &oa.tex, &used_card_atlases)? {
                     rep["card_textures"] = sidecars;
                 }
             }

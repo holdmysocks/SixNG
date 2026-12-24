@@ -4447,25 +4447,22 @@ pub(crate) struct StandaloneGroomExportCfg {
     pub no_guides: bool,
 }
 
-/// Write optional sidecar `hair_cards_albedo.png` and `hair_cards_normal.png`
-/// into `<dir>/textures/` when PNG texture export is enabled, matching CLI
+/// Write optional sidecar albedo + normal PNGs (`hair_cards_*`, `beard_cards_*`,
+/// `lash_cards_*`) into `<dir>/textures/` for every atlas used by the exported
+/// standalone hair-card GLBs when PNG texture export is enabled, matching CLI
 /// `--hair-mesh cards --tex png|both` output for direct RAGE 8 / RDR2 `.ytd`
 /// packaging alongside the self-contained embedded `.glb`.
 pub(crate) fn write_standalone_hair_card_sidecars(
     dir: &std::path::Path,
     write_png: bool,
-) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
+    atlases: &[sixng_core::hairexport::haircards::CardAtlasKind],
+) -> anyhow::Result<Option<Vec<(PathBuf, PathBuf)>>> {
     if !write_png {
         return Ok(None);
     }
     let tdir = dir.join("textures");
-    std::fs::create_dir_all(&tdir)?;
-    let (albedo_png, normal_png) = sixng_core::hairexport::haircards::default_hair_card_atlas();
-    let albedo_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_ALBEDO_URI);
-    let normal_path = tdir.join(sixng_core::hairexport::haircards::CARD_ATLAS_NORMAL_URI);
-    sixng_core::atomic::write(&albedo_path, albedo_png)?;
-    sixng_core::atomic::write(&normal_path, normal_png)?;
-    Ok(Some((albedo_path, normal_path)))
+    let written = sixng_core::hairexport::haircards::write_card_atlas_sidecars(&tdir, atlases)?;
+    Ok(Some(written.into_iter().map(|(_, a, n)| (a, n)).collect()))
 }
 
 /// Build a standalone 3D polygon hair-mesh GLB (clump-merged alpha hair cards,
@@ -5848,6 +5845,7 @@ impl ModelView {
                     std::fs::create_dir_all(&dir)?;
                     let written = AtomicUsize::new(0);
                     let errors = AtomicUsize::new(0);
+                    let used_atlas_mask = std::sync::atomic::AtomicU8::new(0);
                     let has_conform = head_conforms.is_some() || !wardrobe_mat_maps.is_empty();
                     let mut rows: Vec<(u64, String)> = sel_infos
                         .par_iter()
@@ -5931,6 +5929,11 @@ impl ModelView {
                                     sixng_core::gltf::strands_glb(&name, &prims, extras)
                                 }
                             };
+                            if style == sixng_core::hairexport::HairMeshStyle::Cards {
+                                for k in sixng_core::hairexport::haircards::used_atlases_in_glb(&bytes) {
+                                    used_atlas_mask.fetch_or(k.mask_bit(), Ordering::Relaxed);
+                                }
+                            }
                             let file = dir.join(format!("{:x}.glb", e.off));
                             if sixng_core::atomic::write(&file, bytes).is_err() {
                                 errors.fetch_add(1, Ordering::Relaxed);
@@ -6013,7 +6016,10 @@ impl ModelView {
                     let mut err_n = errors.load(Ordering::Relaxed);
                     let mut sidecar_note = "";
                     if style == sixng_core::hairexport::HairMeshStyle::Cards && w > 0 {
-                        match write_standalone_hair_card_sidecars(&dir, write_card_sidecars) {
+                        let used = sixng_core::hairexport::haircards::atlases_from_mask(
+                            used_atlas_mask.load(Ordering::Relaxed),
+                        );
+                        match write_standalone_hair_card_sidecars(&dir, write_card_sidecars, &used) {
                             Ok(Some(_)) => sidecar_note = " + textures/",
                             Ok(None) => {}
                             Err(_) => err_n += 1,
@@ -26224,21 +26230,29 @@ mod vehicle_lamp_tests {
         }
 
         // 3. Optional sidecar PNG export helper (`write_standalone_hair_card_sidecars`).
+        use sixng_core::hairexport::haircards::CardAtlasKind;
         let tmp = std::env::temp_dir().join(format!(
             "sixng_hair_card_sidecars_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("create temp dir");
-        assert!(super::write_standalone_hair_card_sidecars(&tmp, false)
+        assert!(super::write_standalone_hair_card_sidecars(&tmp, false, &CardAtlasKind::ALL)
             .expect("disabled sidecar write")
             .is_none());
         assert!(!tmp.join("textures").exists());
-        let (alb, nrm) = super::write_standalone_hair_card_sidecars(&tmp, true)
-            .expect("enabled sidecar write")
-            .expect("sidecar paths");
-        assert_eq!(&std::fs::read(&alb).expect("read albedo")[0..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(&std::fs::read(&nrm).expect("read normal")[0..8], b"\x89PNG\r\n\x1a\n");
+        let pairs = super::write_standalone_hair_card_sidecars(
+            &tmp,
+            true,
+            &[CardAtlasKind::Scalp, CardAtlasKind::Beard, CardAtlasKind::Lashes],
+        )
+        .expect("enabled sidecar write")
+        .expect("sidecar paths");
+        assert_eq!(pairs.len(), 3);
+        for (alb, nrm) in &pairs {
+            assert_eq!(&std::fs::read(alb).expect("read albedo")[0..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(&std::fs::read(nrm).expect("read normal")[0..8], b"\x89PNG\r\n\x1a\n");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
 
         // 4. AlphaCards CLI arg forwarding via outfit_export (preset + Custom explicit width).
