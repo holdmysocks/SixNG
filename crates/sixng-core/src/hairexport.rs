@@ -34,6 +34,9 @@ use crate::gltf::StrandPrim;
 use crate::groom::{Coat, Colliders, Cuboid, Groom, MatMap, Shell, Surface, Taper};
 use serde_json::{json, Value};
 
+#[path = "haircards.rs"]
+pub mod haircards;
+
 /// How much of the hair to write.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -1055,6 +1058,10 @@ pub enum HairMeshStyle {
     /// Single flat double-sided triangle strip per strand (2 verts/pt, 2 tris/seg).
     #[default]
     Ribbons,
+    /// Clump-merged low-poly curved alpha hair-card sheets (`< 10K-15K` tris,
+    /// `u16`-safe vertex count) mapped onto an embedded procedural 4-column
+    /// RGBA strand alpha/diffuse + tangent-space normal atlas.
+    Cards,
     /// Two orthogonal double-sided cards per strand in an X cross-section
     /// (4 verts/pt, 4 tris/seg — stays visible at grazing camera angles).
     Crossed,
@@ -1066,11 +1073,12 @@ pub enum HairMeshStyle {
 }
 
 impl HairMeshStyle {
-    /// Parse a CLI `--hair-mesh` value: `ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`.
+    /// Parse a CLI `--hair-mesh` value: `ribbons`, `cards`, `crossed`, `tubes`, or `tubes3`..`tubes8`.
     pub fn parse(s: &str) -> Result<Self, String> {
         let t = s.trim().to_ascii_lowercase();
         match t.as_str() {
-            "ribbons" | "ribbon" | "cards" | "card" | "flat" => Ok(Self::Ribbons),
+            "ribbons" | "ribbon" | "flat" => Ok(Self::Ribbons),
+            "cards" | "card" | "alpha-cards" | "alphacards" => Ok(Self::Cards),
             "crossed" | "cross" | "x" => Ok(Self::Crossed),
             "tubes" | "tube" | "cylinders" | "cylinder" | "3d" => Ok(Self::Tubes(3)),
             _ => {
@@ -1083,16 +1091,17 @@ impl HairMeshStyle {
                     }
                 }
                 Err(format!(
-                    "unknown --hair-mesh `{s}` (expected `ribbons`, `crossed`, `tubes`, or `tubes3`..`tubes8`)"
+                    "unknown --hair-mesh `{s}` (expected `ribbons`, `cards`, `crossed`, `tubes`, or `tubes3`..`tubes8`)"
                 ))
             }
         }
     }
 
-    /// Canonical CLI name (`ribbons`, `crossed`, `tubes`, `tubes4`..`tubes8`).
+    /// Canonical CLI name (`ribbons`, `cards`, `crossed`, `tubes`, `tubes4`..`tubes8`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ribbons => "ribbons",
+            Self::Cards => "cards",
             Self::Crossed => "crossed",
             Self::Tubes(n) => match n.clamp(3, 8) {
                 3 => "tubes",
@@ -1105,39 +1114,39 @@ impl HairMeshStyle {
         }
     }
 
-    /// Cross-section side count (`1` for ribbons, `2` for crossed cards, `3..=8` for tubes).
+    /// Cross-section side count (`1` for ribbons/cards, `2` for crossed cards, `3..=8` for tubes).
     pub fn sides(self) -> u8 {
         match self {
-            Self::Ribbons => 1,
+            Self::Ribbons | Self::Cards => 1,
             Self::Crossed => 2,
             Self::Tubes(n) => n.clamp(3, 8),
         }
     }
 
-    /// Whether the glTF material should be double-sided (`true` for ribbons/crossed, `false` for closed tubes).
+    /// Whether the glTF material should be double-sided (`true` for ribbons/cards/crossed, `false` for closed tubes).
     pub fn double_sided(self) -> bool {
         !matches!(self, Self::Tubes(_))
     }
 
-    /// Exact number of emitted vertices per strand with `kk` control points.
+    /// Exact number of emitted vertices per strand (or per card in `Cards` mode) with `kk` control points.
     pub fn verts_per_strand(self, kk: usize) -> usize {
         if kk < 2 {
             return 0;
         }
         match self {
-            Self::Ribbons => kk * 2,
+            Self::Ribbons | Self::Cards => kk * 2,
             Self::Crossed => kk * 4,
             Self::Tubes(n) => (kk - 1) * (n.clamp(3, 8) as usize) + 1,
         }
     }
 
-    /// Exact number of emitted triangles per strand with `kk` control points.
+    /// Exact number of emitted triangles per strand (or per card in `Cards` mode) with `kk` control points.
     pub fn tris_per_strand(self, kk: usize) -> usize {
         if kk < 2 {
             return 0;
         }
         match self {
-            Self::Ribbons => (kk - 1) * 2,
+            Self::Ribbons | Self::Cards => (kk - 1) * 2,
             Self::Crossed => (kk - 1) * 4,
             Self::Tubes(n) => (2 * (kk - 2) + 1) * (n.clamp(3, 8) as usize),
         }
@@ -1282,27 +1291,38 @@ pub fn piece_with_ribbons(
     let mut sh = share(g, o);
     let mut budget_capped = false;
     if let Some(ro) = ribbon {
-        let target_k = if o.points >= 2 { o.points } else { k };
-        let tps = ro.style.tris_per_strand(target_k).max(1);
-        let vps = ro.style.verts_per_strand(target_k).max(1);
-        let stored = g.stored_strands();
-        if stored > 0 {
-            let max_by_u32 = ((u32::MAX as usize / 2) / vps).max(1);
-            let tri_budget = if ro.max_triangles > 0 {
-                Some(ro.max_triangles)
-            } else if o.max_strands == 0 {
-                Some(DEFAULT_MAX_MESH_TRIS)
-            } else {
-                None
-            };
-            let max_allowed = match tri_budget {
-                Some(tb) => ((tb / tps).max(1)).min(max_by_u32),
-                None => max_by_u32,
-            };
-            let cap_share = (max_allowed as f32 / stored as f32).clamp(0.0, 1.0);
-            if cap_share < sh {
-                sh = cap_share;
-                budget_capped = true;
+        if ro.style == HairMeshStyle::Cards {
+            // In `Cards` mode, `o.max_strands` caps the output card count (NOT
+            // the intermediate coat grown to measure true clump 3D spread).
+            // Grow an analysis coat at `o.density` capped at `CARD_ANALYSIS_MAX_STRANDS`.
+            let stored = g.stored_strands();
+            sh = o.density.clamp(0.0, 1.0);
+            if stored > haircards::CARD_ANALYSIS_MAX_STRANDS {
+                sh = sh.min(haircards::CARD_ANALYSIS_MAX_STRANDS as f32 / stored as f32);
+            }
+        } else {
+            let target_k = if o.points >= 2 { o.points } else { k };
+            let tps = ro.style.tris_per_strand(target_k).max(1);
+            let vps = ro.style.verts_per_strand(target_k).max(1);
+            let stored = g.stored_strands();
+            if stored > 0 {
+                let max_by_u32 = ((u32::MAX as usize / 2) / vps).max(1);
+                let tri_budget = if ro.max_triangles > 0 {
+                    Some(ro.max_triangles)
+                } else if o.max_strands == 0 {
+                    Some(DEFAULT_MAX_MESH_TRIS)
+                } else {
+                    None
+                };
+                let max_allowed = match tri_budget {
+                    Some(tb) => ((tb / tps).max(1)).min(max_by_u32),
+                    None => max_by_u32,
+                };
+                let cap_share = (max_allowed as f32 / stored as f32).clamp(0.0, 1.0);
+                if cap_share < sh {
+                    sh = cap_share;
+                    budget_capped = true;
+                }
             }
         }
     }
@@ -1316,16 +1336,34 @@ pub fn piece_with_ribbons(
     let grown = !coat.guides.is_empty();
     let mut ex = extras.clone();
     ex["grown"] = json!(grown);
+    let slot_str = extras["slot"].as_str().unwrap_or("");
     let mut ribbon_prim = None;
+    let mut card_count: Option<usize> = None;
     if grown {
         ex["share"] = json!(sh);
         let mut sp = prim(g, name.to_string(), k, &coat.points, &coat_uvs(g, &coat), &coat.clumps, &coat.variants, colour, skin, params, o, ex);
         if let Some(ro) = ribbon {
-            let mut rp = build_ribbon_prim(g, &sp, Some(&coat), sh, ro);
-            if let Some(sk) = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty()) {
-                deform_ribbon_prim_by_skin(&mut rp, g, Some(&coat), sp.k, ro.style, sk);
+            let active_post = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty());
+            if ro.style == HairMeshStyle::Cards {
+                let (rp, cc) = haircards::build_card_prim(
+                    g,
+                    &sp,
+                    Some(&coat),
+                    ro,
+                    slot_str,
+                    o.points,
+                    o.max_strands,
+                    active_post,
+                );
+                card_count = Some(cc);
+                ribbon_prim = Some(rp);
+            } else {
+                let mut rp = build_ribbon_prim(g, &sp, Some(&coat), sh, ro);
+                if let Some(sk) = active_post {
+                    deform_ribbon_prim_by_skin(&mut rp, g, Some(&coat), sp.k, ro.style, sk);
+                }
+                ribbon_prim = Some(rp);
             }
-            ribbon_prim = Some(rp);
         }
         if let Some(sk) = post_skin_rage {
             deform_coat_prim_by_skin(&mut sp, g, &coat, sk);
@@ -1335,11 +1373,27 @@ pub fn piece_with_ribbons(
         // nothing stored to grow from: the guides are the hair
         let mut sp = prim(g, name.to_string(), k, &g.points, &g.root_uv, &[], &[], colour, skin, params, o, ex);
         if let Some(ro) = ribbon {
-            let mut rp = build_ribbon_prim(g, &sp, None, 1.0, ro);
-            if let Some(sk) = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty()) {
-                deform_ribbon_prim_by_skin(&mut rp, g, None, sp.k, ro.style, sk);
+            let active_post = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty());
+            if ro.style == HairMeshStyle::Cards {
+                let (rp, cc) = haircards::build_card_prim(
+                    g,
+                    &sp,
+                    None,
+                    ro,
+                    slot_str,
+                    o.points,
+                    o.max_strands,
+                    active_post,
+                );
+                card_count = Some(cc);
+                ribbon_prim = Some(rp);
+            } else {
+                let mut rp = build_ribbon_prim(g, &sp, None, 1.0, ro);
+                if let Some(sk) = active_post {
+                    deform_ribbon_prim_by_skin(&mut rp, g, None, sp.k, ro.style, sk);
+                }
+                ribbon_prim = Some(rp);
             }
-            ribbon_prim = Some(rp);
         }
         if let Some(sk) = post_skin_rage {
             deform_guide_prim_by_skin(&mut sp, g, sk);
@@ -1360,6 +1414,9 @@ pub fn piece_with_ribbons(
     if let Some(rp) = &ribbon_prim {
         summary["ribbon_vertices"] = json!(rp.positions.len());
         summary["ribbon_triangles"] = json!(rp.indices.len() / 3);
+        if let Some(cc) = card_count {
+            summary["cards"] = json!(cc);
+        }
         if let Some(ro) = ribbon {
             summary["mesh_style"] = json!(ro.style.as_str());
             summary["mesh_sides"] = json!(ro.style.sides());
@@ -1507,6 +1564,19 @@ pub fn transform_ribbon_prim_rage(p: &mut crate::gltf::TriPrim, mat_rage: &[f32;
             }
         }
     }
+    if let Some(tans) = &mut p.tangents {
+        let m3 = glam::Mat3::from_mat4(m);
+        for t in tans {
+            let v = m3 * glam::Vec3::new(t[0], t[1], t[2]);
+            let len = v.length();
+            if len > 1e-6 && v.is_finite() {
+                let u = v / len;
+                t[0] = u.x;
+                t[1] = u.y;
+                t[2] = u.z;
+            }
+        }
+    }
 }
 
 /// Apply one glTF Y-up 4x4 transform (e.g. `piece_skin_transform`) to a
@@ -1529,8 +1599,10 @@ pub fn ribbons_glb(
 }
 
 /// Write a game-ready skinned polygon hair/fur GLB for a specific
-/// [`HairMeshStyle`] (`Ribbons`, `Crossed`, or `Tubes(sides)`), configuring
-/// `doubleSided` and `extras.hair_mesh_style` / `extras.hair_mesh_sides`.
+/// [`HairMeshStyle`] (`Ribbons`, `Cards`, `Crossed`, or `Tubes(sides)`),
+/// configuring `doubleSided`, `extras.hair_mesh_style` / `extras.hair_mesh_sides`,
+/// and (for `HairMeshStyle::Cards`) embedding the procedural 4-column RGBA
+/// albedo/alpha + tangent-space normal atlas PNGs directly inside the GLB.
 pub fn ribbons_glb_with_style(
     name: &str,
     prims: Vec<crate::gltf::TriPrim>,
@@ -1541,24 +1613,60 @@ pub fn ribbons_glb_with_style(
     if let Some(obj) = extras.as_object_mut() {
         obj.insert("hair_mesh_style".into(), json!(style.as_str()));
         obj.insert("hair_mesh_sides".into(), json!(style.sides()));
+        if style == HairMeshStyle::Cards {
+            obj.insert(
+                "hair_card_atlas".into(),
+                json!({
+                    "columns": haircards::CARD_ATLAS_COLS,
+                    "resolution": haircards::CARD_ATLAS_SIZE,
+                    "alpha_mode": "MASK",
+                    "alpha_cutoff": haircards::CARD_ALPHA_CUTOFF,
+                    "embedded": true,
+                }),
+            );
+        }
     }
-    let mat = crate::gltf::Material {
-        name: format!("hair_{}", style.as_str()),
-        base_color_uri: None,
-        normal_uri: None,
-        gltf: json!({
-            "doubleSided": style.double_sided(),
-            "pbrMetallicRoughness": {
-                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                "metallicFactor": 0.0,
-                "roughnessFactor": 0.55
-            }
-        }),
-        extras: json!({
-            "note": "game-ready skinned hair/fur polygon mesh; linear COLOR_0 vertex colours",
-            "hair_mesh_style": style.as_str(),
-            "hair_mesh_sides": style.sides(),
-        }),
+    let mat = if style == HairMeshStyle::Cards {
+        crate::gltf::Material {
+            name: "hair_cards".into(),
+            base_color_uri: Some(haircards::CARD_ATLAS_ALBEDO_URI.into()),
+            normal_uri: Some(haircards::CARD_ATLAS_NORMAL_URI.into()),
+            gltf: json!({
+                "doubleSided": true,
+                "alphaMode": "MASK",
+                "alphaCutoff": haircards::CARD_ALPHA_CUTOFF,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.48
+                }
+            }),
+            extras: json!({
+                "clamp": true,
+                "note": "clump-merged skinned alpha hair-card mesh; embedded 4-strip RGBA albedo + tangent-space normal atlas multiplied by linear COLOR_0",
+                "hair_mesh_style": style.as_str(),
+                "hair_mesh_sides": style.sides(),
+            }),
+        }
+    } else {
+        crate::gltf::Material {
+            name: format!("hair_{}", style.as_str()),
+            base_color_uri: None,
+            normal_uri: None,
+            gltf: json!({
+                "doubleSided": style.double_sided(),
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.55
+                }
+            }),
+            extras: json!({
+                "note": "game-ready skinned hair/fur polygon mesh; linear COLOR_0 vertex colours",
+                "hair_mesh_style": style.as_str(),
+                "hair_mesh_sides": style.sides(),
+            }),
+        }
     };
     let groups: Vec<crate::gltf::NodeGroup> = prims
         .into_iter()
@@ -1569,7 +1677,19 @@ pub fn ribbons_glb_with_style(
             crate::gltf::NodeGroup { name: gname, prims: vec![p] }
         })
         .collect();
-    crate::gltf::mesh_glb(name, &groups, &[mat], skeleton, extras)
+    let raw = crate::gltf::mesh_glb(name, &groups, &[mat], skeleton, extras);
+    if style == HairMeshStyle::Cards {
+        let (albedo_png, normal_png) = haircards::default_hair_card_atlas();
+        crate::gltf::embed_glb_images(
+            &raw,
+            &[
+                (haircards::CARD_ATLAS_ALBEDO_URI, albedo_png.as_slice()),
+                (haircards::CARD_ATLAS_NORMAL_URI, normal_png.as_slice()),
+            ],
+        )
+    } else {
+        raw
+    }
 }
 
 fn quantize_top4_skin(raw: &mut [(u16, f32)]) -> ([u16; 4], [u8; 4]) {
@@ -1842,7 +1962,7 @@ fn build_ribbon_prim(
             };
 
             match style {
-                HairMeshStyle::Ribbons => {
+                HairMeshStyle::Ribbons | HairMeshStyle::Cards => {
                     positions.push((p - side * hw).to_array());
                     positions.push((p + side * hw).to_array());
                     normals.push(nrm.to_array());
@@ -1911,7 +2031,7 @@ fn build_ribbon_prim(
         }
 
         match style {
-            HairMeshStyle::Ribbons => {
+            HairMeshStyle::Ribbons | HairMeshStyle::Cards => {
                 for j in 0..(kk - 1) as u32 {
                     let a = base_v + j * 2;
                     let b = a + 1;
@@ -4741,6 +4861,9 @@ mod tests {
     fn hair_mesh_styles_crossed_and_tubes_build_outward_skinned_geometry_and_deform_cleanly() {
         use glam::{Mat4, Vec3};
         assert_eq!(HairMeshStyle::parse("ribbons").unwrap(), HairMeshStyle::Ribbons);
+        assert_eq!(HairMeshStyle::parse("flat").unwrap(), HairMeshStyle::Ribbons);
+        assert_eq!(HairMeshStyle::parse("cards").unwrap(), HairMeshStyle::Cards);
+        assert_eq!(HairMeshStyle::parse("alpha-cards").unwrap(), HairMeshStyle::Cards);
         assert_eq!(HairMeshStyle::parse("crossed").unwrap(), HairMeshStyle::Crossed);
         assert_eq!(HairMeshStyle::parse("tubes").unwrap(), HairMeshStyle::Tubes(3));
         assert_eq!(HairMeshStyle::parse("tubes6").unwrap(), HairMeshStyle::Tubes(6));
