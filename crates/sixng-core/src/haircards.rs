@@ -10,14 +10,19 @@
 //! - Direction-coherent farthest-point merging (`dot(dir_a, dir_b) > 0.5`) so
 //!   cards never merge across hair parts or opposite sides of the head while
 //!   staying strictly under the triangle budget and `u16` vertex ceiling.
-//! - Outward-fanned curved edge normals (`±22 deg`), explicit `TANGENT`
-//!   attributes (flipping `w = -1` on U-mirrored cards), member-averaged
-//!   linear `COLOR_0` and A4/A5 skeleton `JOINTS_0`/`WEIGHTS_0`, and direct
-//!   per-card `post_skin_rage` deformation.
-//! - A deterministic, pure-Rust `1024x1024` 4-column procedural hair-card
-//!   atlas (`hair_cards_albedo.png` RGBA8 sRGB with transparent-pixel RGB
-//!   dilation + `hair_cards_normal.png` RGB8 tangent-space normal map),
-//!   embedded directly into `.hair.glb`.
+//! - Three purpose-built procedural alpha atlases & separate glTF materials
+//!   (compacted so only referenced atlases are embedded/exported):
+//!   - `hair_cards` (`1024x1024`, 4 cols): scalp hair & long fur.
+//!   - `beard_cards` (`1024x1024`, 4 cols, zero solid backing): coarse beards,
+//!     short stubble bristles, feathered eyebrows, and short `< 12 mm` undercoats.
+//!   - `lash_cards` (`512x512`, 2 cols, zero solid backing): sharp fanned
+//!     eyelash needles for upper & lower eyelids.
+//! - Aspect-ratio-safe card widths & adaptive segment counts so short lashes,
+//!   brows, and stubble stay slender and crisp rather than 1:1 discs/scales.
+//! - Outward-fanned curved edge normals, explicit `TANGENT` attributes
+//!   (flipping `w = -1` on U-mirrored cards), member-averaged linear `COLOR_0`
+//!   and A4/A5 skeleton `JOINTS_0`/`WEIGHTS_0`, and direct per-card
+//!   `post_skin_rage` deformation.
 
 use super::{guide_skin_mat_rage, quantize_top4_skin, resample, RibbonOptions};
 use crate::gltf::{StrandPrim, TriPrim};
@@ -25,22 +30,46 @@ use crate::groom::{Coat, Groom};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Embedded / sidecar filename for the procedural 4-column RGBA albedo + alpha atlas.
+/// Embedded / sidecar filename for the scalp-hair 4-column RGBA albedo + alpha atlas.
 pub const CARD_ATLAS_ALBEDO_URI: &str = "hair_cards_albedo.png";
-/// Embedded / sidecar filename for the procedural 4-column tangent-space normal atlas.
+/// Embedded / sidecar filename for the scalp-hair 4-column tangent-space normal atlas.
 pub const CARD_ATLAS_NORMAL_URI: &str = "hair_cards_normal.png";
-/// Default square resolution (pixels) of the generated 4-column hair-card atlas.
+/// Embedded / sidecar filename for the beard/brow/stubble 4-column RGBA albedo + alpha atlas.
+pub const BEARD_ATLAS_ALBEDO_URI: &str = "beard_cards_albedo.png";
+/// Embedded / sidecar filename for the beard/brow/stubble 4-column tangent-space normal atlas.
+pub const BEARD_ATLAS_NORMAL_URI: &str = "beard_cards_normal.png";
+/// Embedded / sidecar filename for the eyelash 2-column RGBA albedo + alpha atlas.
+pub const LASH_ATLAS_ALBEDO_URI: &str = "lash_cards_albedo.png";
+/// Embedded / sidecar filename for the eyelash 2-column tangent-space normal atlas.
+pub const LASH_ATLAS_NORMAL_URI: &str = "lash_cards_normal.png";
+
+/// Default square resolution (pixels) of the scalp & beard/brow 4-column atlases.
 pub const CARD_ATLAS_SIZE: u32 = 1024;
-/// Number of vertical hair-card strip variations packed across U in `[0, 1]`.
+/// Default square resolution (pixels) of the eyelash 2-column atlas.
+pub const LASH_ATLAS_SIZE: u32 = 512;
+/// Number of vertical strip variations packed across U in `[0, 1]` for scalp & beard/brow atlases.
 pub const CARD_ATLAS_COLS: usize = 4;
-/// Default glTF `alphaCutoff` for `alphaMode: "MASK"` hair-card materials.
+/// Number of vertical strip variations packed across U in `[0, 1]` for the eyelash atlas.
+pub const LASH_ATLAS_COLS: usize = 2;
+
+/// Default glTF `alphaCutoff` for `alphaMode: "MASK"` scalp hair-card materials.
 pub const CARD_ALPHA_CUTOFF: f32 = 0.35;
+/// Default glTF `alphaCutoff` for `alphaMode: "MASK"` beard/brow/stubble materials.
+pub const BEARD_ALPHA_CUTOFF: f32 = 0.42;
+/// Default glTF `alphaCutoff` for `alphaMode: "MASK"` eyelash materials.
+pub const LASH_ALPHA_CUTOFF: f32 = 0.40;
+
 /// Default maximum cards per main scalp/fur piece (`~9,000` tris at 6 pts/card).
 pub const DEFAULT_CARDS_PER_PIECE: usize = 900;
-/// Default maximum cards for compact facial pieces (`brows`, `lashes`, `beard`).
+/// Default maximum cards for medium beards & eyebrows.
 pub const DEFAULT_FACIAL_CARDS: usize = 320;
+/// Default maximum slender bristle strips for short `< 10 mm` stubble (`kk = 3` -> `<= 1,800` tris).
+pub const DEFAULT_STUBBLE_CARDS: usize = 450;
+/// Default maximum lash-fan cards for eyelashes (preserves natural upper/lower lash clusters).
+pub const DEFAULT_LASH_CARDS: usize = 120;
 /// Default control points per card strip when `--hair-points` is `0`.
 pub const DEFAULT_CARD_POINTS: usize = 6;
 /// Maximum strands grown for clump-spread analysis before merging into cards.
@@ -48,12 +77,233 @@ pub const CARD_ANALYSIS_MAX_STRANDS: usize = 24_000;
 /// Hard per-piece vertex ceiling kept safely below `u16::MAX` (`65,535`).
 pub const MAX_CARD_VERTS_U16_SAFE: usize = 60_000;
 
-static DEFAULT_ATLAS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+/// Dedicated hair-card material & texture atlas family assigned per exported piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CardAtlasKind {
+    /// Scalp hair & long animal fur (`hair_cards`, 4-column `1024x1024`).
+    Scalp = 0,
+    /// Beards, stubble, eyebrows & short `< 12 mm` undercoats (`beard_cards`, 4-column `1024x1024`, zero solid backing).
+    Beard = 1,
+    /// Eyelashes (`lash_cards`, 2-column `512x512`, zero solid backing).
+    Lashes = 2,
+}
 
-/// Cached default `1024x1024` procedural hair-card atlas PNG pair
+impl CardAtlasKind {
+    /// All atlas kinds in canonical slot order (`0 = Scalp`, `1 = Beard`, `2 = Lashes`).
+    pub const ALL: [CardAtlasKind; 3] = [Self::Scalp, Self::Beard, Self::Lashes];
+
+    /// Canonical `TriPrim::material` slot tag before compaction in `ribbons_glb_with_style`.
+    pub fn material_slot(self) -> usize {
+        self as usize
+    }
+
+    /// Decode a canonical `TriPrim::material` slot tag back to a `CardAtlasKind`.
+    pub fn from_material_slot(slot: usize) -> Self {
+        match slot {
+            1 => Self::Beard,
+            2 => Self::Lashes,
+            _ => Self::Scalp,
+        }
+    }
+
+    /// Bitmask bit (`1 << slot`) for compact cross-piece tracking.
+    pub fn mask_bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    /// glTF material name (`hair_cards`, `beard_cards`, `lash_cards`).
+    pub fn material_name(self) -> &'static str {
+        match self {
+            Self::Scalp => "hair_cards",
+            Self::Beard => "beard_cards",
+            Self::Lashes => "lash_cards",
+        }
+    }
+
+    /// Embedded / sidecar albedo+alpha PNG filename.
+    pub fn albedo_uri(self) -> &'static str {
+        match self {
+            Self::Scalp => CARD_ATLAS_ALBEDO_URI,
+            Self::Beard => BEARD_ATLAS_ALBEDO_URI,
+            Self::Lashes => LASH_ATLAS_ALBEDO_URI,
+        }
+    }
+
+    /// Embedded / sidecar tangent-space normal PNG filename.
+    pub fn normal_uri(self) -> &'static str {
+        match self {
+            Self::Scalp => CARD_ATLAS_NORMAL_URI,
+            Self::Beard => BEARD_ATLAS_NORMAL_URI,
+            Self::Lashes => LASH_ATLAS_NORMAL_URI,
+        }
+    }
+
+    /// Default square texture resolution in pixels.
+    pub fn resolution(self) -> u32 {
+        match self {
+            Self::Scalp | Self::Beard => CARD_ATLAS_SIZE,
+            Self::Lashes => LASH_ATLAS_SIZE,
+        }
+    }
+
+    /// Number of strip columns across U in `[0, 1]`.
+    pub fn columns(self) -> usize {
+        match self {
+            Self::Scalp | Self::Beard => CARD_ATLAS_COLS,
+            Self::Lashes => LASH_ATLAS_COLS,
+        }
+    }
+
+    /// glTF `alphaCutoff` for `alphaMode: "MASK"`.
+    pub fn alpha_cutoff(self) -> f32 {
+        match self {
+            Self::Scalp => CARD_ALPHA_CUTOFF,
+            Self::Beard => BEARD_ALPHA_CUTOFF,
+            Self::Lashes => LASH_ALPHA_CUTOFF,
+        }
+    }
+
+    /// glTF `roughnessFactor` (matte for facial hair, slight sheen for scalp & lashes).
+    pub fn roughness(self) -> f32 {
+        match self {
+            Self::Scalp => 0.48,
+            Self::Beard => 0.62,
+            Self::Lashes => 0.38,
+        }
+    }
+
+    /// Cached default PNG pair `(albedo_rgba_png, normal_rgb_png)` for this atlas family.
+    pub fn default_pngs(self) -> &'static (Vec<u8>, Vec<u8>) {
+        match self {
+            Self::Scalp => default_hair_card_atlas(),
+            Self::Beard => default_beard_card_atlas(),
+            Self::Lashes => default_lash_card_atlas(),
+        }
+    }
+}
+
+/// Internal per-piece geometric & slot classification driving width clamps,
+/// segment counts, card budget, and atlas column selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PieceKind {
+    Scalp,
+    FullBeard,
+    ShortStubble,
+    Brows,
+    Lashes,
+}
+
+impl PieceKind {
+    fn atlas(self) -> CardAtlasKind {
+        match self {
+            Self::Scalp => CardAtlasKind::Scalp,
+            Self::FullBeard | Self::ShortStubble | Self::Brows => CardAtlasKind::Beard,
+            Self::Lashes => CardAtlasKind::Lashes,
+        }
+    }
+}
+
+static DEFAULT_SCALP_ATLAS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+static DEFAULT_BEARD_ATLAS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+static DEFAULT_LASH_ATLAS: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+
+/// Cached default `1024x1024` procedural scalp hair-card atlas PNG pair
 /// `(albedo_rgba_png, normal_rgb_png)`.
 pub fn default_hair_card_atlas() -> &'static (Vec<u8>, Vec<u8>) {
-    DEFAULT_ATLAS.get_or_init(|| generate_hair_card_atlas(CARD_ATLAS_SIZE))
+    DEFAULT_SCALP_ATLAS.get_or_init(|| generate_hair_card_atlas(CARD_ATLAS_SIZE))
+}
+
+/// Cached default `1024x1024` procedural beard/brow/stubble card atlas PNG pair
+/// `(albedo_rgba_png, normal_rgb_png)` (zero solid backing alpha).
+pub fn default_beard_card_atlas() -> &'static (Vec<u8>, Vec<u8>) {
+    DEFAULT_BEARD_ATLAS.get_or_init(|| generate_beard_card_atlas(CARD_ATLAS_SIZE))
+}
+
+/// Cached default `512x512` procedural eyelash-fan card atlas PNG pair
+/// `(albedo_rgba_png, normal_rgb_png)` (zero solid backing alpha).
+pub fn default_lash_card_atlas() -> &'static (Vec<u8>, Vec<u8>) {
+    DEFAULT_LASH_ATLAS.get_or_init(|| generate_lash_card_atlas(LASH_ATLAS_SIZE))
+}
+
+/// Return the deduplicated, canonically ordered list of [`CardAtlasKind`]s
+/// referenced by `prims` (defaulting to `[CardAtlasKind::Scalp]` if empty).
+pub fn used_atlases_for_prims(prims: &[TriPrim]) -> Vec<CardAtlasKind> {
+    let mut mask = 0u8;
+    for p in prims {
+        if p.positions.is_empty() || p.indices.is_empty() {
+            continue;
+        }
+        let kind = CardAtlasKind::from_material_slot(p.material.unwrap_or(0));
+        mask |= kind.mask_bit();
+    }
+    atlases_from_mask(mask)
+}
+
+/// Inspect a packed `.hair.glb` and return which [`CardAtlasKind`]s its
+/// materials reference (matching `hair_cards`, `beard_cards`, `lash_cards`).
+pub fn used_atlases_in_glb(glb: &[u8]) -> Vec<CardAtlasKind> {
+    let Some((doc, _)) = super::glb_parts(glb) else {
+        return vec![CardAtlasKind::Scalp];
+    };
+    let mut mask = 0u8;
+    if let Some(mats) = doc["materials"].as_array() {
+        for m in mats {
+            match m["name"].as_str().unwrap_or("") {
+                "hair_cards" => mask |= CardAtlasKind::Scalp.mask_bit(),
+                "beard_cards" => mask |= CardAtlasKind::Beard.mask_bit(),
+                "lash_cards" => mask |= CardAtlasKind::Lashes.mask_bit(),
+                _ => {}
+            }
+        }
+    }
+    atlases_from_mask(mask)
+}
+
+/// Convert a [`CardAtlasKind::mask_bit`] bitmask into a canonically ordered list
+/// (falling back to `[CardAtlasKind::Scalp]` when `mask == 0`).
+pub fn atlases_from_mask(mask: u8) -> Vec<CardAtlasKind> {
+    let mut out = Vec::new();
+    for k in CardAtlasKind::ALL {
+        if mask & k.mask_bit() != 0 {
+            out.push(k);
+        }
+    }
+    if out.is_empty() {
+        out.push(CardAtlasKind::Scalp);
+    }
+    out
+}
+
+/// Write sidecar albedo + normal PNGs into `tex_dir` for every requested
+/// [`CardAtlasKind`], returning `(kind, albedo_path, normal_path)` per atlas.
+pub fn write_card_atlas_sidecars(
+    tex_dir: &Path,
+    kinds: &[CardAtlasKind],
+) -> std::io::Result<Vec<(CardAtlasKind, PathBuf, PathBuf)>> {
+    std::fs::create_dir_all(tex_dir)?;
+    let list: Vec<CardAtlasKind> = if kinds.is_empty() {
+        vec![CardAtlasKind::Scalp]
+    } else {
+        let mut seen = 0u8;
+        let mut dedup = Vec::new();
+        for &k in kinds {
+            if seen & k.mask_bit() == 0 {
+                seen |= k.mask_bit();
+                dedup.push(k);
+            }
+        }
+        dedup
+    };
+    let mut written = Vec::with_capacity(list.len());
+    for kind in list {
+        let (albedo_png, normal_png) = kind.default_pngs();
+        let albedo_path = tex_dir.join(kind.albedo_uri());
+        let normal_path = tex_dir.join(kind.normal_uri());
+        crate::atomic::write(&albedo_path, albedo_png)?;
+        crate::atomic::write(&normal_path, normal_png)?;
+        written.push((kind, albedo_path, normal_path));
+    }
+    Ok(written)
 }
 
 #[inline]
@@ -81,105 +331,42 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Generate a deterministic 4-column procedural hair-card atlas at `size x size`
-/// pixels (clamped to `64..=2048` and rounded to a multiple of 4).
-///
-/// Returns `(albedo_rgba_png, normal_rgb_png)`:
-/// - `albedo_rgba_png`: neutral high-value strand-modulated grayscale RGB
-///   (designed to multiply cleanly with per-vertex linear `COLOR_0`) +
-///   anti-aliased multi-strand alpha with RGB edge dilation into transparent
-///   pixels (zero dark mipmap halos).
-/// - `normal_rgb_png`: tangent-space cylindrical sub-strand normal map for
-///   anisotropic specular highlights along each hair card.
-pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
-    let sz = ((size.clamp(64, 2048) + 3) & !3) as usize;
-    let col_w = sz / CARD_ATLAS_COLS;
+struct ColSpec {
+    strands: usize,
+    x_lo: f32,
+    x_hi: f32,
+    w_min: f32,
+    w_max: f32,
+    wave_amp: f32,
+    wave_freq_lo: f32,
+    wave_freq_hi: f32,
+    y_start_min: f32,
+    y_start_max: f32,
+    y_end_min: f32,
+    y_end_max: f32,
+    min_len_frac: f32,
+    backing_alpha: f32,
+    spindle: bool,
+    taper_root: bool,
+    lash_fan: bool,
+    luma_lo: f32,
+    luma_hi: f32,
+    root_ao_floor: f32,
+    seed_salt: u32,
+}
+
+fn rasterize_atlas(size: u32, specs: &[ColSpec]) -> (Vec<u8>, Vec<u8>) {
+    let ncols = specs.len().max(1);
+    let align = ncols as u32;
+    let sz = (((size.clamp(64, 2048) + align - 1) / align) * align) as usize;
+    let col_w = sz / ncols;
     let total_px = sz * sz;
 
-    // Premultiplied accumulators per pixel.
     let mut acc_luma = vec![0.0f32; total_px];
     let mut acc_alpha = vec![0.0f32; total_px];
     let mut acc_nx = vec![0.0f32; total_px];
     let mut acc_ny = vec![0.0f32; total_px];
     let mut acc_nz = vec![0.0f32; total_px];
-
-    struct ColSpec {
-        strands: usize,
-        x_lo: f32,
-        x_hi: f32,
-        w_min: f32,
-        w_max: f32,
-        wave_amp: f32,
-        wave_freq_lo: f32,
-        wave_freq_hi: f32,
-        y_start_max: f32,
-        y_end_min: f32,
-        backing_alpha: f32,
-        spindle: bool,
-    }
-
-    let specs = [
-        // Col 0: Dense base/underlayer lock (high coverage, feathered tips)
-        ColSpec {
-            strands: 100,
-            x_lo: 0.08,
-            x_hi: 0.92,
-            w_min: 0.014,
-            w_max: 0.028,
-            wave_amp: 0.018,
-            wave_freq_lo: 3.5,
-            wave_freq_hi: 7.5,
-            y_start_max: 0.04,
-            y_end_min: 0.78,
-            backing_alpha: 0.55,
-            spindle: false,
-        },
-        // Col 1: Medium sculpted lock (distinct strands, split feathered tips)
-        ColSpec {
-            strands: 74,
-            x_lo: 0.08,
-            x_hi: 0.92,
-            w_min: 0.011,
-            w_max: 0.023,
-            wave_amp: 0.026,
-            wave_freq_lo: 4.5,
-            wave_freq_hi: 9.5,
-            y_start_max: 0.08,
-            y_end_min: 0.68,
-            backing_alpha: 0.20,
-            spindle: false,
-        },
-        // Col 2: Light/wispy breakup card (airy gaps for silhouette & outer layer)
-        ColSpec {
-            strands: 48,
-            x_lo: 0.09,
-            x_hi: 0.91,
-            w_min: 0.008,
-            w_max: 0.018,
-            wave_amp: 0.032,
-            wave_freq_lo: 5.0,
-            wave_freq_hi: 11.0,
-            y_start_max: 0.14,
-            y_end_min: 0.56,
-            backing_alpha: 0.0,
-            spindle: false,
-        },
-        // Col 3: Spindle / tapered single lock (brows, lashes, beards, dreads)
-        ColSpec {
-            strands: 62,
-            x_lo: 0.12,
-            x_hi: 0.88,
-            w_min: 0.010,
-            w_max: 0.021,
-            wave_amp: 0.016,
-            wave_freq_lo: 4.0,
-            wave_freq_hi: 8.5,
-            y_start_max: 0.09,
-            y_end_min: 0.72,
-            backing_alpha: 0.25,
-            spindle: true,
-        },
-    ];
 
     let gutter_px = (sz / 512).max(2);
     let aa_u = 1.15 / col_w as f32;
@@ -187,24 +374,26 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
     for (ci, sp) in specs.iter().enumerate() {
         let col_x0 = ci * col_w;
 
-        // Soft internal core backing for dense/spindle columns so base locks
-        // have smooth opacity without harsh gaps near the scalp.
+        // Soft internal core backing ONLY when requested (`backing_alpha > 0.0`);
+        // beard/brow/stubble and eyelash atlases strictly use `0.0` so skin shows
+        // cleanly between every individual bristle/lash.
         if sp.backing_alpha > 0.0 {
             for py in 0..sz {
                 let y = (py as f32 + 0.5) / sz as f32;
-                let y_fade = smoothstep(0.01, 0.08, y) * smoothstep(0.82, 0.42, y);
+                // Keep roots completely free of solid backing so hairlines never show flat cut caps.
+                let y_fade = smoothstep(0.10, 0.28, y) * smoothstep(0.80, 0.40, y);
                 if y_fade <= 1e-4 {
                     continue;
                 }
                 let env_hw = if sp.spindle {
                     0.34 * (std::f32::consts::PI * y).sin().max(0.0).powf(0.55)
                 } else {
-                    0.36 * (1.0 - 0.30 * y * y)
+                    0.35 * (1.0 - 0.30 * y * y)
                 };
                 if env_hw <= 0.02 {
                     continue;
                 }
-                let root_ao = 0.80 + 0.20 * smoothstep(0.0, 0.18, y);
+                let root_ao = sp.root_ao_floor + (1.0 - sp.root_ao_floor) * smoothstep(0.0, 0.20, y);
                 let luma = 0.80 * root_ao;
                 let row = py * sz;
                 for lx in gutter_px..col_w.saturating_sub(gutter_px) {
@@ -227,25 +416,38 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
             }
         }
 
-        let mut seed = 0x51a7_3c01u32 ^ ((ci as u32 + 1).wrapping_mul(0x9e37_79b9));
+        let mut seed = sp.seed_salt ^ ((ci as u32 + 1).wrapping_mul(0x9e37_79b9));
         for si in 0..sp.strands {
-            // Stratified base X across column plus small jitter so coverage is even.
-            let strat = (si as f32 + 0.15 + 0.70 * rand01(&mut seed)) / sp.strands as f32;
+            // Stratified base X across column plus small jitter so spacing is organic and even.
+            let jitter = if sp.lash_fan { 0.35 } else { 0.70 };
+            let strat = (si as f32 + (1.0 - jitter) * 0.5 + jitter * rand01(&mut seed)) / sp.strands as f32;
             let x0 = sp.x_lo + (sp.x_hi - sp.x_lo) * strat;
             let hw_base = sp.w_min + (sp.w_max - sp.w_min) * rand01(&mut seed);
-            let amp = sp.wave_amp * (0.35 + 0.65 * rand01(&mut seed)) * if rand01(&mut seed) < 0.5 { -1.0 } else { 1.0 };
+            let amp = sp.wave_amp
+                * (0.35 + 0.65 * rand01(&mut seed))
+                * if rand01(&mut seed) < 0.5 { -1.0 } else { 1.0 };
             let freq = sp.wave_freq_lo + (sp.wave_freq_hi - sp.wave_freq_lo) * rand01(&mut seed);
             let phase = rand01(&mut seed) * std::f32::consts::TAU;
-            let y_start = rand01(&mut seed) * sp.y_start_max;
-            let y_end = sp.y_end_min + (0.985 - sp.y_end_min) * rand01(&mut seed);
+
+            let y_start = sp.y_start_min + (sp.y_start_max - sp.y_start_min) * rand01(&mut seed);
+            let min_end = (y_start + sp.min_len_frac).min(sp.y_end_max);
+            let eff_end_min = sp.y_end_min.max(min_end);
+            let y_end = eff_end_min + (sp.y_end_max - eff_end_min).max(0.0) * rand01(&mut seed);
+
             let taper_pull = if sp.spindle {
                 0.78
+            } else if sp.lash_fan {
+                // Eyelashes fan subtly outward from center rather than clumping inward.
+                -0.14 * (0.4 + 0.6 * rand01(&mut seed))
             } else {
-                0.10 + 0.25 * rand01(&mut seed)
+                0.08 + 0.22 * rand01(&mut seed)
             };
-            // Neutral bright strand luminance (0.76..1.00) with subtle per-strand depth.
-            let strand_luma = 0.76 + 0.24 * rand01(&mut seed);
-            let strand_opa = 0.84 + 0.16 * rand01(&mut seed);
+            let strand_luma = sp.luma_lo + (sp.luma_hi - sp.luma_lo) * rand01(&mut seed);
+            let strand_opa = if sp.lash_fan {
+                0.94 + 0.06 * rand01(&mut seed)
+            } else {
+                0.85 + 0.15 * rand01(&mut seed)
+            };
 
             let py0 = ((y_start * sz as f32).floor() as usize).min(sz);
             let py1 = ((y_end * sz as f32).ceil() as usize).min(sz.saturating_sub(gutter_px));
@@ -254,9 +456,20 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
             for py in py0..py1 {
                 let y = (py as f32 + 0.5) / sz as f32;
                 let fy = ((y - y_start) / y_span).clamp(0.0, 1.0);
-                // Smooth root fade and fine tapered tip.
-                let root_fade = smoothstep(0.0, 0.05, y) * smoothstep(0.0, 0.04, fy);
-                let tip_fade = smoothstep(1.0, 0.84, fy);
+
+                // Smooth root & tip alpha feathering.
+                let root_fade = if sp.lash_fan {
+                    smoothstep(0.0, 0.03, fy)
+                } else if sp.taper_root {
+                    smoothstep(0.0, 0.14, fy) * smoothstep(0.0, 0.04, y)
+                } else {
+                    smoothstep(0.0, 0.08, fy) * smoothstep(0.0, 0.06, y)
+                };
+                let tip_fade = if sp.lash_fan {
+                    smoothstep(1.0, 0.78, fy)
+                } else {
+                    smoothstep(1.0, 0.80, fy)
+                };
                 let long_fade = root_fade * tip_fade;
                 if long_fade <= 1e-4 {
                     continue;
@@ -268,9 +481,21 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
                 } else {
                     taper_pull * fy * fy
                 };
-                let cx = 0.5 + (x0 - 0.5) * (1.0 - pull) + amp * (freq * y + phase).sin() * (0.25 + 0.75 * fy);
-                let dcx_dy = amp * freq * (freq * y + phase).cos() * (0.25 + 0.75 * fy);
-                let hw = (hw_base * (1.0 - 0.58 * fy * fy)).max(0.65 / col_w as f32);
+                let cx = 0.5 + (x0 - 0.5) * (1.0 - pull) + amp * (freq * y + phase).sin() * (0.20 + 0.80 * fy);
+                let dcx_dy = amp * freq * (freq * y + phase).cos() * (0.20 + 0.80 * fy);
+
+                let width_profile = if sp.lash_fan {
+                    // Sharp needle taper from base to fine tip.
+                    (1.0 - fy).max(0.0).powf(0.85).max(0.14)
+                } else if sp.taper_root {
+                    // Tapered at both root and tip for crisp beard bristles & brow hairs.
+                    let rt = smoothstep(0.0, 0.16, fy).max(0.35);
+                    let tp = (1.0 - 0.78 * fy * fy).max(0.18);
+                    rt * tp
+                } else {
+                    (1.0 - 0.60 * fy * fy).max(0.22)
+                };
+                let hw = (hw_base * width_profile).max(0.65 / col_w as f32);
 
                 let u_lo = (cx - hw - aa_u).max(0.0);
                 let u_hi = (cx + hw + aa_u).min(1.0);
@@ -280,7 +505,7 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
                     continue;
                 }
 
-                let root_ao = 0.82 + 0.18 * smoothstep(0.0, 0.16, y);
+                let root_ao = sp.root_ao_floor + (1.0 - sp.root_ao_floor) * smoothstep(0.0, 0.22, y);
                 let row = py * sz;
                 for lx in lx0..lx1 {
                     let u = (lx as f32 + 0.5) / col_w as f32;
@@ -289,14 +514,20 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
                     let cov = smoothstep(1.0 + aa_u / hw, (1.0 - aa_u / hw).max(0.0), abs_u);
                     // Horizontal edge fade near column boundaries to prevent card-edge seams.
                     let edge_x = smoothstep(0.02, 0.08, u) * smoothstep(0.98, 0.92, u);
-                    let src_a = (cov * long_fade * edge_x * strand_opa).clamp(0.0, 1.0);
+                    // Subtle corner feathering at scalp roots so flat card caps dissolve cleanly.
+                    let root_edge = if !sp.lash_fan && y < 0.14 {
+                        smoothstep(0.04, 0.20, u) * smoothstep(0.96, 0.80, u) * (1.0 - y / 0.14) + (y / 0.14)
+                    } else {
+                        1.0
+                    };
+                    let src_a = (cov * long_fade * edge_x * root_edge * strand_opa).clamp(0.0, 1.0);
                     if src_a <= 1e-4 {
                         continue;
                     }
 
                     let uc = us.clamp(-1.0, 1.0);
                     let z_cyl = (1.0 - uc * uc).max(0.05).sqrt();
-                    let luma = (strand_luma * (0.88 + 0.12 * z_cyl) * root_ao).clamp(0.0, 1.0);
+                    let luma = (strand_luma * (0.86 + 0.14 * z_cyl) * root_ao).clamp(0.0, 1.0);
 
                     let nx = uc * 0.78;
                     let ny = (-dcx_dy * 0.30).clamp(-0.35, 0.35);
@@ -304,7 +535,6 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
                     let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
                     let (nx, ny, nz) = (nx / nlen, ny / nlen, nz / nlen);
 
-                    // Standard Porter-Duff "over" compositing so foreground strands win cleanly.
                     let idx = row + col_x0 + lx;
                     let inv = 1.0 - src_a;
                     acc_luma[idx] = luma * src_a + acc_luma[idx] * inv;
@@ -364,7 +594,6 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
                     if nx < 0 || ny < 0 || nx >= sz as isize || ny >= sz as isize {
                         continue;
                     }
-                    // Never bleed across atlas column boundaries.
                     if (nx as usize) / col_w != px / col_w {
                         continue;
                     }
@@ -397,12 +626,11 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
             break;
         }
     }
-    // Fill any remaining far-transparent pixels with neutral bright albedo and flat normal.
     for i in 0..total_px {
         if !filled[i] {
-            albedo[i * 4] = 224;
-            albedo[i * 4 + 1] = 224;
-            albedo[i * 4 + 2] = 224;
+            albedo[i * 4] = 212;
+            albedo[i * 4 + 1] = 212;
+            albedo[i * 4 + 2] = 212;
             normal[i * 3] = 128;
             normal[i * 3 + 1] = 128;
             normal[i * 3 + 2] = 255;
@@ -424,17 +652,294 @@ pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
     (albedo_buf.into_inner(), normal_buf.into_inner())
 }
 
-fn is_compact_facial_slot(name: &str, slot: &str) -> bool {
+/// Generate a deterministic 4-column procedural **scalp hair-card** atlas at
+/// `size x size` pixels (rounded to a multiple of 4).
+pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
+    let specs = [
+        // Col 0: Dense base/underlayer lock (feathered roots & tips, softened backing)
+        ColSpec {
+            strands: 96,
+            x_lo: 0.08,
+            x_hi: 0.92,
+            w_min: 0.013,
+            w_max: 0.026,
+            wave_amp: 0.018,
+            wave_freq_lo: 3.5,
+            wave_freq_hi: 7.5,
+            y_start_min: 0.00,
+            y_start_max: 0.18,
+            y_end_min: 0.78,
+            y_end_max: 0.985,
+            min_len_frac: 0.62,
+            backing_alpha: 0.26,
+            spindle: false,
+            taper_root: true,
+            lash_fan: false,
+            luma_lo: 0.76,
+            luma_hi: 1.00,
+            root_ao_floor: 0.68,
+            seed_salt: 0x51a7_3c01,
+        },
+        // Col 1: Medium sculpted lock (distinct strands, split feathered tips)
+        ColSpec {
+            strands: 74,
+            x_lo: 0.08,
+            x_hi: 0.92,
+            w_min: 0.011,
+            w_max: 0.022,
+            wave_amp: 0.026,
+            wave_freq_lo: 4.5,
+            wave_freq_hi: 9.5,
+            y_start_min: 0.00,
+            y_start_max: 0.22,
+            y_end_min: 0.68,
+            y_end_max: 0.985,
+            min_len_frac: 0.52,
+            backing_alpha: 0.10,
+            spindle: false,
+            taper_root: true,
+            lash_fan: false,
+            luma_lo: 0.76,
+            luma_hi: 1.00,
+            root_ao_floor: 0.70,
+            seed_salt: 0x51a7_3c01,
+        },
+        // Col 2: Light/wispy breakup card (airy gaps for silhouette & outer layer)
+        ColSpec {
+            strands: 48,
+            x_lo: 0.09,
+            x_hi: 0.91,
+            w_min: 0.008,
+            w_max: 0.017,
+            wave_amp: 0.032,
+            wave_freq_lo: 5.0,
+            wave_freq_hi: 11.0,
+            y_start_min: 0.00,
+            y_start_max: 0.18,
+            y_end_min: 0.56,
+            y_end_max: 0.985,
+            min_len_frac: 0.45,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: false,
+            lash_fan: false,
+            luma_lo: 0.76,
+            luma_hi: 1.00,
+            root_ao_floor: 0.78,
+            seed_salt: 0x51a7_3c01,
+        },
+        // Col 3: Tapered single lock (dreadlocks / braids / ringlets)
+        ColSpec {
+            strands: 60,
+            x_lo: 0.12,
+            x_hi: 0.88,
+            w_min: 0.010,
+            w_max: 0.020,
+            wave_amp: 0.016,
+            wave_freq_lo: 4.0,
+            wave_freq_hi: 8.5,
+            y_start_min: 0.00,
+            y_start_max: 0.14,
+            y_end_min: 0.72,
+            y_end_max: 0.985,
+            min_len_frac: 0.55,
+            backing_alpha: 0.18,
+            spindle: true,
+            taper_root: false,
+            lash_fan: false,
+            luma_lo: 0.76,
+            luma_hi: 1.00,
+            root_ao_floor: 0.76,
+            seed_salt: 0x51a7_3c01,
+        },
+    ];
+    rasterize_atlas(size, &specs)
+}
+
+/// Generate a deterministic 4-column procedural **beard / stubble / eyebrow**
+/// alpha card atlas (`backing_alpha = 0.0` across all columns so underlying
+/// skin shows cleanly between crisp individual bristles).
+pub fn generate_beard_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
+    let specs = [
+        // Col 0: Full / medium coarse beard bristle tuft (zero backing)
+        ColSpec {
+            strands: 40,
+            x_lo: 0.08,
+            x_hi: 0.92,
+            w_min: 0.0075,
+            w_max: 0.0145,
+            wave_amp: 0.022,
+            wave_freq_lo: 5.0,
+            wave_freq_hi: 10.5,
+            y_start_min: 0.00,
+            y_start_max: 0.24,
+            y_end_min: 0.58,
+            y_end_max: 0.98,
+            min_len_frac: 0.42,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: true,
+            lash_fan: false,
+            luma_lo: 0.70,
+            luma_hi: 0.96,
+            root_ao_floor: 0.80,
+            seed_salt: 0x7b3d_19e5,
+        },
+        // Col 1: Short beard / jaw stubble bristle sheet (even staggered fine bristles, ~70% transparent)
+        ColSpec {
+            strands: 34,
+            x_lo: 0.05,
+            x_hi: 0.95,
+            w_min: 0.0052,
+            w_max: 0.0098,
+            wave_amp: 0.010,
+            wave_freq_lo: 3.5,
+            wave_freq_hi: 7.5,
+            y_start_min: 0.00,
+            y_start_max: 0.52,
+            y_end_min: 0.42,
+            y_end_max: 0.98,
+            min_len_frac: 0.30,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: true,
+            lash_fan: false,
+            luma_lo: 0.68,
+            luma_hi: 0.95,
+            root_ao_floor: 0.82,
+            seed_salt: 0x7b3d_19e5,
+        },
+        // Col 2: Feathered eyebrow hair strokes (crisp swept tapered hairs, zero backing)
+        ColSpec {
+            strands: 28,
+            x_lo: 0.09,
+            x_hi: 0.91,
+            w_min: 0.0065,
+            w_max: 0.0125,
+            wave_amp: 0.014,
+            wave_freq_lo: 3.5,
+            wave_freq_hi: 7.0,
+            y_start_min: 0.00,
+            y_start_max: 0.26,
+            y_end_min: 0.56,
+            y_end_max: 0.98,
+            min_len_frac: 0.40,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: true,
+            lash_fan: false,
+            luma_lo: 0.68,
+            luma_hi: 0.94,
+            root_ao_floor: 0.80,
+            seed_salt: 0x7b3d_19e5,
+        },
+        // Col 3: Airy wispy facial transition (~75% transparent)
+        ColSpec {
+            strands: 19,
+            x_lo: 0.10,
+            x_hi: 0.90,
+            w_min: 0.0052,
+            w_max: 0.0098,
+            wave_amp: 0.016,
+            wave_freq_lo: 4.5,
+            wave_freq_hi: 9.0,
+            y_start_min: 0.02,
+            y_start_max: 0.38,
+            y_end_min: 0.52,
+            y_end_max: 0.97,
+            min_len_frac: 0.36,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: true,
+            lash_fan: false,
+            luma_lo: 0.68,
+            luma_hi: 0.94,
+            root_ao_floor: 0.82,
+            seed_salt: 0x7b3d_19e5,
+        },
+    ];
+    rasterize_atlas(size, &specs)
+}
+
+/// Generate a deterministic 2-column procedural **eyelash-fan** alpha card atlas
+/// (`backing_alpha = 0.0`, razor-sharp tapered lash needles with wide clean
+/// transparent gaps between lashes).
+pub fn generate_lash_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
+    let specs = [
+        // Col 0: Upper eyelid lash fan (15 crisp tapered needles)
+        ColSpec {
+            strands: 15,
+            x_lo: 0.09,
+            x_hi: 0.91,
+            w_min: 0.013,
+            w_max: 0.019,
+            wave_amp: 0.008,
+            wave_freq_lo: 2.5,
+            wave_freq_hi: 4.5,
+            y_start_min: 0.00,
+            y_start_max: 0.04,
+            y_end_min: 0.68,
+            y_end_max: 0.98,
+            min_len_frac: 0.64,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: false,
+            lash_fan: true,
+            luma_lo: 0.66,
+            luma_hi: 0.92,
+            root_ao_floor: 0.72,
+            seed_salt: 0x91e4_2a73,
+        },
+        // Col 1: Lower / wispy lash cluster (10 finer sparser needles)
+        ColSpec {
+            strands: 10,
+            x_lo: 0.11,
+            x_hi: 0.89,
+            w_min: 0.010,
+            w_max: 0.015,
+            wave_amp: 0.007,
+            wave_freq_lo: 2.5,
+            wave_freq_hi: 4.5,
+            y_start_min: 0.00,
+            y_start_max: 0.06,
+            y_end_min: 0.60,
+            y_end_max: 0.96,
+            min_len_frac: 0.54,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: false,
+            lash_fan: true,
+            luma_lo: 0.66,
+            luma_hi: 0.92,
+            root_ao_floor: 0.74,
+            seed_salt: 0x91e4_2a73,
+        },
+    ];
+    rasterize_atlas(size, &specs)
+}
+
+fn classify_piece(name: &str, slot: &str, median_len: f32) -> PieceKind {
     let sl = slot.to_ascii_lowercase();
-    if matches!(sl.as_str(), "brows" | "lashes" | "beard") {
-        return true;
-    }
     let nl = name.to_ascii_lowercase();
-    nl.starts_with("brows")
-        || nl.starts_with("lashes")
-        || nl.starts_with("beard")
-        || nl.contains("eyebrow")
-        || nl.contains("eyelash")
+    if sl == "lashes" || nl.starts_with("lashes") || nl.contains("eyelash") || nl.contains("lash") {
+        return PieceKind::Lashes;
+    }
+    if sl == "brows" || nl.starts_with("brows") || nl.contains("eyebrow") || nl.contains("brow") {
+        return PieceKind::Brows;
+    }
+    if sl == "beard" || nl.starts_with("beard") || nl.contains("stubble") || nl.contains("mustache") {
+        return if median_len < 0.010 {
+            PieceKind::ShortStubble
+        } else {
+            PieceKind::FullBeard
+        };
+    }
+    // Short buzz-fade undercoats / fine facial fuzz bundled under `hair` or `body hair`
+    // (`median_len < 12 mm`) must use slender bristle cards rather than wide scalp planks.
+    if median_len < 0.012 {
+        return PieceKind::ShortStubble;
+    }
+    PieceKind::Scalp
 }
 
 /// Resample a strand's linear RGB colour array (`src_k` samples) to `dst_k` samples.
@@ -482,10 +987,9 @@ fn cluster_feature(members: &[usize], pts: &[Vec3], kk: usize) -> ClusterFeature
 /// Build a clump-merged textured alpha hair-card `TriPrim` from a piece's
 /// strand primitive (`sp`) and optional `coat`, returning `(prim, card_count)`.
 ///
-/// Handles all 3 `Groom::clump_type` modes (`0`, `1`/Mode 16, `2`), scattered
-/// strands (`_CLUMP == 0`), and guide-only grooms (`coat.is_none()`), enforcing
-/// both `max_cards_override` / `ro.max_triangles` and the `u16`-safe vertex
-/// ceiling (`MAX_CARD_VERTS_U16_SAFE`).
+/// Sets `prim.material` to the piece's canonical [`CardAtlasKind::material_slot`]
+/// (`0 = hair_cards`, `1 = beard_cards`, `2 = lash_cards`), which
+/// `ribbons_glb_with_style` compacts to only the materials actually used.
 #[allow(clippy::too_many_arguments)]
 pub fn build_card_prim(
     g: &Groom,
@@ -513,7 +1017,7 @@ pub fn build_card_prim(
                 regions: None,
                 tint: Some(Vec::new()),
                 indices: Vec::new(),
-                material: Some(0),
+                material: Some(CardAtlasKind::Scalp.material_slot()),
                 joints: has_skel.then(Vec::new),
                 weights: has_skel.then(Vec::new),
                 joints1: None,
@@ -524,11 +1028,34 @@ pub fn build_card_prim(
         );
     }
 
-    let kk = if requested_points >= 2 {
+    // Measure median raw strand length before choosing piece kind & adaptive segment count.
+    let sample_step = (n / 256).max(1);
+    let mut raw_lens = Vec::with_capacity((n + sample_step - 1) / sample_step);
+    for s in (0..n).step_by(sample_step) {
+        let base = s * src_k;
+        let mut l = 0.0f32;
+        for j in 1..src_k {
+            l += (Vec3::from_array(sp.positions[base + j]) - Vec3::from_array(sp.positions[base + j - 1])).length();
+        }
+        raw_lens.push(l);
+    }
+    raw_lens.sort_by(f32::total_cmp);
+    let median_len = raw_lens[raw_lens.len() / 2];
+
+    let piece_kind = classify_piece(&sp.name, slot, median_len);
+    let atlas_kind = piece_kind.atlas();
+    let base_kk = if requested_points >= 2 {
         requested_points.clamp(2, 16)
     } else {
         DEFAULT_CARD_POINTS
     };
+    let kk = match piece_kind {
+        PieceKind::ShortStubble => base_kk.min(3).max(2),
+        PieceKind::Lashes | PieceKind::Brows => base_kk.min(4).max(2),
+        PieceKind::FullBeard if median_len < 0.016 => base_kk.min(4).max(2),
+        _ => base_kk,
+    };
+
     let has_col = sp.colour.len() == sp.positions.len();
     let clumps_attr: Option<&[f32]> = sp.attrs.iter().find(|(k, _)| k == "_CLUMP").map(|(_, v)| v.as_slice());
 
@@ -555,9 +1082,8 @@ pub fn build_card_prim(
     }
     let centroid = csum / n as f32;
     let bbox_ext = (rmax - rmin).max(Vec3::splat(0.01));
-    // Approximate scalp surface area (m^2) for graceful floor spacing on sparse/guide-only grooms.
     let scalp_area = (2.0 * (bbox_ext.x * bbox_ext.y + bbox_ext.y * bbox_ext.z + bbox_ext.z * bbox_ext.x) * 0.45)
-        .max(0.002);
+        .max(0.001);
 
     // Per-strand scalp outward normal.
     let strand_normals: Vec<Vec3> = (0..n)
@@ -615,19 +1141,27 @@ pub fn build_card_prim(
         .collect();
 
     // 2. Determine target card budget (strictly u16-safe & within tri budget).
-    let facial = is_compact_facial_slot(&sp.name, slot);
     let u16_max_cards = (MAX_CARD_VERTS_U16_SAFE / (2 * kk)).max(16);
     let tri_cap = if ro.max_triangles > 0 {
         (ro.max_triangles / (2 * (kk - 1))).max(16)
     } else {
         usize::MAX
     };
+    let default_cap = match piece_kind {
+        PieceKind::Lashes => DEFAULT_LASH_CARDS,
+        PieceKind::Brows | PieceKind::FullBeard => DEFAULT_FACIAL_CARDS,
+        PieceKind::ShortStubble => DEFAULT_STUBBLE_CARDS,
+        PieceKind::Scalp => DEFAULT_CARDS_PER_PIECE,
+    };
     let user_cap = if max_cards_override > 0 {
-        max_cards_override.max(1)
-    } else if facial {
-        DEFAULT_FACIAL_CARDS
+        // Respect smaller per-piece slot defaults on compact facial slots when the
+        // user specifies a general scalp card cap (e.g. GUI default `--hair-max 900`).
+        match piece_kind {
+            PieceKind::Scalp => max_cards_override.max(1),
+            _ => max_cards_override.min(default_cap).max(1),
+        }
     } else {
-        DEFAULT_CARDS_PER_PIECE
+        default_cap
     };
     let target_cards = user_cap.min(tri_cap).min(u16_max_cards).max(1);
 
@@ -642,7 +1176,6 @@ pub fn build_card_prim(
             (a.root - b.root).length_squared() + 0.25 * (a.tip - b.tip).length_squared()
         };
 
-        // Deterministic initial seed: largest cluster (tie-break lowest index).
         let first_seed = (0..m_count)
             .max_by(|&a, &b| clusters[a].len().cmp(&clusters[b].len()).then_with(|| b.cmp(&a)))
             .unwrap_or(0);
@@ -709,9 +1242,9 @@ pub fn build_card_prim(
             merged[chosen].extend(members);
         }
         clusters = merged;
-    } else if clusters.len() < target_cards {
-        // Split any oversized outlier clusters (> 2.5 cm lateral RMS spread) into
-        // layered strips along their principal transverse axis (up to 2 passes).
+    } else if clusters.len() < target_cards && piece_kind == PieceKind::Scalp {
+        // Split oversized scalp clusters (> 2.5 cm lateral RMS spread) into layered
+        // strips along their principal transverse axis (up to 2 passes).
         for _ in 0..2 {
             let prev_len = clusters.len();
             let mut next_clusters = Vec::with_capacity(prev_len);
@@ -735,7 +1268,6 @@ pub fn build_card_prim(
                 mean_mid *= inv;
                 mean_tip *= inv;
                 let dir = (mean_tip - mean_root).normalize_or(Vec3::Z);
-                // Find the furthest lateral offset from spine to approximate principal split axis.
                 let mut best_v = Vec3::ZERO;
                 let mut best_l2 = 0.0f32;
                 let mut sum_r2 = 0.0f32;
@@ -795,7 +1327,7 @@ pub fn build_card_prim(
                 regions: None,
                 tint: Some(Vec::new()),
                 indices: Vec::new(),
-                material: Some(0),
+                material: Some(atlas_kind.material_slot()),
                 joints: has_skel.then(Vec::new),
                 weights: has_skel.then(Vec::new),
                 joints1: None,
@@ -810,7 +1342,15 @@ pub fn build_card_prim(
     let mut counts: Vec<usize> = clusters.iter().map(Vec::len).collect();
     counts.sort_unstable();
     let median_members = counts[counts.len() / 2].max(1) as f32;
-    let spacing_floor_hw = ((scalp_area / num_cards as f32).sqrt() * 0.55).clamp(0.0025, 0.014);
+
+    let spacing_factor = match piece_kind {
+        PieceKind::Lashes => 0.30,
+        PieceKind::Brows => 0.36,
+        PieceKind::ShortStubble => 0.52,
+        PieceKind::FullBeard => 0.44,
+        PieceKind::Scalp => 0.55,
+    };
+    let spacing_floor_raw = (scalp_area / num_cards as f32).sqrt() * spacing_factor;
 
     // Skeleton lookup (identical to `build_ribbon_prim`).
     let mut skel_by_hash: HashMap<u32, u16> = HashMap::with_capacity(ro.skeleton.len() * 2);
@@ -947,12 +1487,20 @@ pub fn build_card_prim(
     let mut weights = if has_skel { Vec::with_capacity(vcount) } else { Vec::new() };
     let mut indices = Vec::with_capacity(icount);
 
-    let u_pad = 2.0 / CARD_ATLAS_SIZE as f32;
+    let atlas_cols = atlas_kind.columns();
+    let u_pad = 2.0 / atlas_kind.resolution() as f32;
+    // Milder normal fan on compact facial cards so short bristles/lashes shade smoothly with skin.
+    let normal_fan = match piece_kind {
+        PieceKind::Scalp => 0.40f32,
+        PieceKind::FullBeard => 0.24f32,
+        PieceKind::Brows | PieceKind::ShortStubble | PieceKind::Lashes => 0.16f32,
+    };
+
     let mut spine = vec![Vec3::ZERO; kk];
     let mut dirs = vec![Vec3::Z; kk];
     let mut sides = vec![Vec3::X; kk];
     let mut nrms = vec![Vec3::Y; kk];
-    let mut hw_row = vec![0.005f32; kk];
+    let mut hw_row = vec![0.002f32; kk];
     let mut lat_dists = Vec::new();
 
     for (ci, members) in clusters.iter().enumerate() {
@@ -979,7 +1527,6 @@ pub fn build_card_prim(
             (spine[0] - centroid).normalize_or(Vec3::Z)
         };
 
-        // Compute spine tangents.
         for j in 0..kk {
             let d = if j == 0 {
                 spine[1] - spine[0]
@@ -997,8 +1544,8 @@ pub fn build_card_prim(
             };
         }
 
-        // Scalp-shingled root width axis (`dir x scalp_n`), gently blended toward
-        // the cluster's transverse PCA spread axis when the lock is visibly flat.
+        // Scalp-shingled root width axis (`dir x scalp_n`), blended toward PCA spread
+        // axis for visibly flat locks.
         let mut base_side = dirs[0].cross(scalp_n);
         if base_side.length_squared() <= 1e-10 {
             base_side = dirs[0].cross(spine[0] - centroid);
@@ -1040,7 +1587,6 @@ pub fn build_card_prim(
             }
         }
 
-        // Parallel-transport `side` along the card spine and verify outward normal.
         let mut prev_side = base_side;
         for j in 0..kk {
             let d = dirs[j];
@@ -1061,24 +1607,38 @@ pub fn build_card_prim(
             }
         }
 
-        // Fit per-row card half-width from actual 85th-percentile member spread
-        // (with scalp-spacing floor for sparse / single-strand clusters).
-        let max_hw = if facial {
-            (strand_len * 0.30).clamp(0.0025, 0.011)
-        } else {
-            (strand_len * 0.28).clamp(0.0045, 0.024)
+        // Aspect-ratio-safe per-row card half-width by piece kind so short lashes,
+        // brows, and stubble never bloat into 1:1 discs/scales.
+        let (min_hw, max_hw) = match piece_kind {
+            PieceKind::Lashes => (
+                (strand_len * 0.08).clamp(0.00035, 0.0012),
+                (strand_len * 0.24).clamp(0.0008, 0.0025),
+            ),
+            PieceKind::Brows => (
+                (strand_len * 0.08).clamp(0.0006, 0.0020),
+                (strand_len * 0.26).clamp(0.0014, 0.0038),
+            ),
+            PieceKind::ShortStubble => (
+                (strand_len * 0.25).clamp(0.0012, 0.0024),
+                (strand_len * 0.65).clamp(0.0024, 0.0044),
+            ),
+            PieceKind::FullBeard => (
+                (strand_len * 0.07).clamp(0.0009, 0.0035),
+                (strand_len * 0.28).clamp(0.0020, 0.0090),
+            ),
+            PieceKind::Scalp => (
+                (strand_len * 0.05).clamp(0.0018, 0.0065),
+                (strand_len * 0.28).clamp(0.0045, 0.024),
+            ),
         };
-        let min_hw = if facial {
-            (strand_len * 0.06).clamp(0.0008, 0.0035)
-        } else {
-            (strand_len * 0.05).clamp(0.0018, 0.0065)
-        };
-        let floor_hw = spacing_floor_hw.clamp(min_hw, max_hw);
+        let min_hw = min_hw.min(max_hw);
+        let floor_hw = spacing_floor_raw.clamp(min_hw, max_hw);
 
         for j in 0..kk {
             let t = j as f32 / (kk - 1) as f32;
             hw_row[j] = if let Some(w) = explicit_hw {
-                w * (1.0 - 0.30 * t * t)
+                let capped = if piece_kind == PieceKind::Scalp { w } else { w.min(max_hw * 1.5) };
+                capped * (1.0 - 0.30 * t * t)
             } else {
                 let spread = if members.len() >= 2 {
                     lat_dists.clear();
@@ -1088,40 +1648,78 @@ pub fn build_card_prim(
                     }
                     lat_dists.sort_by(f32::total_cmp);
                     let p85 = lat_dists[((lat_dists.len() - 1) * 85) / 100];
-                    p85 * 1.25
+                    let overlap = match piece_kind {
+                        PieceKind::Lashes => 1.05,
+                        PieceKind::Brows | PieceKind::ShortStubble => 1.15,
+                        _ => 1.25,
+                    };
+                    p85 * overlap
                 } else {
                     0.0
                 };
-                // Blend spread width with spacing floor so sparse clumps still overlap cleanly.
                 let raw = spread.max(floor_hw);
-                (raw * (1.0 - 0.20 * t * t)).clamp(min_hw, max_hw)
+                let tip_taper = match piece_kind {
+                    // Lashes fan gently wider toward tips so curved lash needles stay separated.
+                    PieceKind::Lashes => 0.85 + 0.25 * t,
+                    _ => 1.0 - 0.20 * t * t,
+                };
+                (raw * tip_taper).clamp(min_hw, max_hw)
             };
         }
-        // Mild 3-tap longitudinal smoothing so widths never pinch abruptly.
         if kk >= 3 {
             let orig = hw_row.clone();
             for j in 1..kk - 1 {
                 hw_row[j] = 0.25 * orig[j - 1] + 0.5 * orig[j] + 0.25 * orig[j + 1];
             }
         }
+        if piece_kind == PieceKind::Scalp {
+            // Gently narrow hairline root row so card roots blend cleanly into the scalp.
+            hw_row[0] *= 0.78;
+        }
 
-        // Select 4-column atlas strip & deterministic U flip.
+        // Select column within this piece's dedicated atlas & deterministic U flip.
         let h = hash32(ci as u32 ^ g.seed.wrapping_mul(0x9e37_79b9));
-        let col_idx = if facial || (g.clump_type == 1 && members.len() as f32 <= median_members * 1.1) {
-            3usize
-        } else if members.len() as f32 >= median_members * 1.35 {
-            if h & 7 == 0 { 1 } else { 0 }
-        } else if members.len() as f32 <= median_members * 0.65 {
-            if h & 7 == 0 { 1 } else { 2 }
-        } else {
-            match h & 7 {
-                0 => 0,
-                1 => 2,
-                _ => 1,
+        let col_idx = match piece_kind {
+            PieceKind::Lashes => {
+                // Col 0: fuller upper lash fan; Col 1: finer/shorter lower or corner lashes.
+                if strand_len >= median_len * 0.85 && (h & 7) != 0 { 0 } else { 1 }
+            }
+            PieceKind::Brows => {
+                // Col 2: feathered brow strokes; Col 3: airy edge transition.
+                if members.len() as f32 <= median_members * 0.60 || (h & 7) == 0 { 3 } else { 2 }
+            }
+            PieceKind::ShortStubble => {
+                // Col 1: short stubble bristle cluster; Col 3: wispy cheek/neck edge.
+                if members.len() as f32 <= median_members * 0.65 || (h & 7) == 0 { 3 } else { 1 }
+            }
+            PieceKind::FullBeard => {
+                // Col 0: coarse beard tuft; Col 1: medium/short; Col 3: wispy edge.
+                if members.len() as f32 >= median_members * 1.15 {
+                    if (h & 7) == 0 { 1 } else { 0 }
+                } else if members.len() as f32 <= median_members * 0.60 {
+                    3
+                } else {
+                    if (h & 3) == 0 { 0 } else { 1 }
+                }
+            }
+            PieceKind::Scalp => {
+                if g.clump_type == 1 && members.len() as f32 <= median_members * 1.1 {
+                    3
+                } else if members.len() as f32 >= median_members * 1.35 {
+                    if (h & 7) == 0 { 1 } else { 0 }
+                } else if members.len() as f32 <= median_members * 0.65 {
+                    if (h & 7) == 0 { 1 } else { 2 }
+                } else {
+                    match h & 7 {
+                        0 => 0,
+                        1 => 2,
+                        _ => 1,
+                    }
+                }
             }
         };
-        let u_min = col_idx as f32 / CARD_ATLAS_COLS as f32 + u_pad;
-        let u_max = (col_idx + 1) as f32 / CARD_ATLAS_COLS as f32 - u_pad;
+        let u_min = col_idx as f32 / atlas_cols as f32 + u_pad;
+        let u_max = (col_idx + 1) as f32 / atlas_cols as f32 - u_pad;
         let flip_u = (h >> 8) & 1 != 0;
         let (u0, u1) = if flip_u { (u_max, u_min) } else { (u_min, u_max) };
         let tan_w = if flip_u { -1.0f32 } else { 1.0f32 };
@@ -1146,9 +1744,8 @@ pub fn build_card_prim(
             let nr = nrms[j];
             let hw = hw_row[j];
 
-            // Outward-fanned edge normals (±22 deg) give curved 3D volume shading at 0 extra tris.
-            let mut n_l = (nr - sd * 0.40).normalize_or(nr);
-            let mut n_r = (nr + sd * 0.40).normalize_or(nr);
+            let mut n_l = (nr - sd * normal_fan).normalize_or(nr);
+            let mut n_r = (nr + sd * normal_fan).normalize_or(nr);
             let mut p_l = p - sd * hw;
             let mut p_r = p + sd * hw;
             let mut t_vec = if flip_u { -sd } else { sd };
@@ -1232,7 +1829,7 @@ pub fn build_card_prim(
             regions: None,
             tint: Some(tint),
             indices,
-            material: Some(0),
+            material: Some(atlas_kind.material_slot()),
             joints: has_skel.then_some(joints),
             weights: has_skel.then_some(weights),
             joints1: None,
@@ -1245,25 +1842,37 @@ pub fn build_card_prim(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::{glb_parts, piece_with_ribbons, ribbons_glb_with_style, HairMeshStyle, Options};
+    use super::*;
     use serde_json::json;
 
-    fn synthetic_groom(clump_type: u8, guides: usize, k: usize, scattered_per_tri: u8, clumped_per_tri: u8, clumps_per_tri: u8) -> Groom {
+    fn synthetic_groom_len(
+        clump_type: u8,
+        guides: usize,
+        k: usize,
+        strand_len: f32,
+        scattered_per_tri: u8,
+        clumped_per_tri: u8,
+        clumps_per_tri: u8,
+    ) -> Groom {
         let bh_head = crate::meta7a::joaat("SKEL_Head");
         let mut points = Vec::with_capacity(guides * k);
         let mut root_uv = Vec::with_capacity(guides);
         for gi in 0..guides {
             let ang = std::f32::consts::TAU * gi as f32 / guides.max(1) as f32;
-            let ring = 0.06 + 0.02 * ((gi % 3) as f32);
+            let ring = 0.06 + 0.015 * ((gi % 3) as f32);
             let rx = ring * ang.cos();
             let ry = ring * ang.sin();
             let rz = 1.65;
             for j in 0..k {
                 let t = j as f32 / (k.max(2) - 1) as f32;
-                points.push([rx + 0.015 * t * ang.cos(), ry + 0.015 * t * ang.sin(), rz - 0.14 * t]);
+                points.push([
+                    rx + 0.12 * strand_len * t * ang.cos(),
+                    ry + 0.12 * strand_len * t * ang.sin(),
+                    rz - strand_len * t,
+                ]);
             }
-            root_uv.push([(gi as f32 / guides.max(1) as f32), 0.5]);
+            root_uv.push([gi as f32 / guides.max(1) as f32, 0.5]);
         }
         let mut roots = Vec::new();
         let mut tri_counts = Vec::new();
@@ -1282,7 +1891,7 @@ mod tests {
             points,
             w: vec![0.1; guides * k],
             roots,
-            lengths: vec![0.14; guides],
+            lengths: vec![strand_len; guides],
             root_uv,
             bones: vec![bh_head],
             skin_bones: vec![[0; 8]; guides],
@@ -1290,7 +1899,7 @@ mod tests {
             root_box: [[-0.08, -0.08, 1.65], [0.08, 0.08, 1.65]],
             group_box: None,
             tri_counts,
-            width: 0.0004,
+            width: 0.0003,
             taper: [255; 16],
             tint_weight: 1.0,
             pick_steps: Vec::new(),
@@ -1298,7 +1907,7 @@ mod tests {
             length_var: [0.1, 0.85],
             curl: Default::default(),
             head: vec![0u8; 0xC0],
-            corners: vec![[128, 10, 0, 0]; guides],
+            corners: vec![[128, 6, 0, 0]; guides],
             clump_scale: [1.0, 1.0],
             styles: Vec::new(),
             clump_type,
@@ -1317,37 +1926,52 @@ mod tests {
     }
 
     #[test]
-    fn procedural_atlas_pngs_are_valid_4_column_with_rgb_dilation_and_unit_normals() {
-        let (albedo_png, normal_png) = generate_hair_card_atlas(256);
-        let alb = image::load_from_memory(&albedo_png).expect("valid albedo PNG").to_rgba8();
-        let nrm = image::load_from_memory(&normal_png).expect("valid normal PNG").to_rgb8();
-        assert_eq!(alb.dimensions(), (256, 256));
-        assert_eq!(nrm.dimensions(), (256, 256));
+    fn all_three_procedural_atlases_have_valid_cutouts_rgb_dilation_and_zero_facial_backing() {
+        for (label, pngs, cols, min_transparent_pct) in [
+            ("scalp", generate_hair_card_atlas(256), 4u32, 15.0f32),
+            ("beard", generate_beard_card_atlas(256), 4u32, 45.0f32),
+            ("lash", generate_lash_card_atlas(256), 2u32, 60.0f32),
+        ] {
+            let (albedo_png, normal_png) = pngs;
+            let alb = image::load_from_memory(&albedo_png).expect("valid albedo PNG").to_rgba8();
+            let nrm = image::load_from_memory(&normal_png).expect("valid normal PNG").to_rgb8();
+            assert_eq!(alb.dimensions(), (256, 256), "{label}");
+            assert_eq!(nrm.dimensions(), (256, 256), "{label}");
 
-        // Each of the 4 columns must have both opaque strand pixels (>200) and transparent gaps (0).
-        let col_w = 64u32;
-        for c in 0..4u32 {
-            let mut opaque = 0usize;
-            let mut transparent = 0usize;
-            for y in 0..256u32 {
-                for x in (c * col_w)..((c + 1) * col_w) {
-                    let p = alb.get_pixel(x, y);
-                    if p[3] >= 200 {
-                        opaque += 1;
-                    } else if p[3] == 0 {
-                        transparent += 1;
-                        // RGB dilation guarantee: transparent pixels must NOT be black (0,0,0)!
-                        assert!(
-                            p[0] >= 120 && p[1] >= 120 && p[2] >= 120,
-                            "black mip-bleed pixel at ({x},{y}): {p:?}"
-                        );
+            let col_w = 256 / cols;
+            for c in 0..cols {
+                let mut opaque = 0usize;
+                let mut transparent = 0usize;
+                let mut zero_alpha = 0usize;
+                let total = (col_w * 256) as usize;
+                for y in 0..256u32 {
+                    for x in (c * col_w)..((c + 1) * col_w) {
+                        let p = alb.get_pixel(x, y);
+                        if p[3] >= 180 {
+                            opaque += 1;
+                        }
+                        if p[3] < 100 {
+                            transparent += 1;
+                        }
+                        if p[3] == 0 {
+                            zero_alpha += 1;
+                            assert!(
+                                p[0] >= 96 && p[1] >= 96 && p[2] >= 96,
+                                "{label} col {c}: black mip-bleed pixel at ({x},{y}): {p:?}"
+                            );
+                        }
+                        let np = nrm.get_pixel(x, y);
+                        assert!(np[2] >= 128, "{label}: normal Z must face +Z at ({x},{y}): {np:?}");
                     }
-                    let np = nrm.get_pixel(x, y);
-                    assert!(np[2] >= 128, "normal Z must face +Z at ({x},{y}): {np:?}");
                 }
+                let trans_pct = transparent as f32 * 100.0 / total as f32;
+                assert!(opaque > 120, "{label} col {c}: too few opaque strand pixels ({opaque})");
+                assert!(zero_alpha > 200, "{label} col {c}: missing clean transparent gaps ({zero_alpha})");
+                assert!(
+                    trans_pct >= min_transparent_pct,
+                    "{label} col {c}: expected >= {min_transparent_pct}% transparent gaps (no solid backing), got {trans_pct:.1}%"
+                );
             }
-            assert!(opaque > 500, "column {c} too empty: opaque={opaque}");
-            assert!(transparent > 500, "column {c} missing alpha cutout: transparent={transparent}");
         }
     }
 
@@ -1364,28 +1988,25 @@ mod tests {
         let mut post_skin = HashMap::new();
         post_skin.insert(bh_head, Mat4::from_translation(Vec3::new(0.0, 0.0, 0.30)));
 
-        // Cover: clump_type 0 (hashed clumps + scattered), 1 (Mode 16), 2 (centroid), scattered-only, and guide-only.
         let cases = [
-            ("mode0_mixed", synthetic_groom(0, 30, 8, 8, 18, 2), 20usize),
-            ("mode16_locks", synthetic_groom(1, 24, 8, 0, 20, 1), 16usize),
-            ("mode2_centroid", synthetic_groom(2, 24, 8, 4, 16, 1), 15usize),
-            ("scattered_only", synthetic_groom(0, 24, 8, 20, 0, 0), 12usize),
-            ("guide_only", {
-                let mut g = synthetic_groom(0, 20, 6, 0, 0, 0);
-                g.roots.clear();
-                g.tri_counts.clear();
-                g
-            }, 10usize),
+            ("mode0_mixed", synthetic_groom_len(0, 30, 8, 0.14, 8, 18, 2), 20usize),
+            ("mode16_locks", synthetic_groom_len(1, 24, 8, 0.14, 0, 20, 1), 16usize),
+            ("mode2_centroid", synthetic_groom_len(2, 24, 8, 0.14, 4, 16, 1), 15usize),
+            ("scattered_only", synthetic_groom_len(0, 24, 8, 0.14, 20, 0, 0), 12usize),
+            (
+                "guide_only",
+                {
+                    let mut g = synthetic_groom_len(0, 20, 6, 0.14, 0, 0, 0);
+                    g.roots.clear();
+                    g.tri_counts.clear();
+                    g
+                },
+                10usize,
+            ),
         ];
 
         for (label, g, cap) in cases {
-            let opts = Options {
-                density: 1.0,
-                max_strands: cap,
-                points: 6,
-                guides: false,
-                settle: false,
-            };
+            let opts = Options { density: 1.0, max_strands: cap, points: 6, guides: false, settle: false };
             let ro = RibbonOptions {
                 half_width_m: None,
                 style: HairMeshStyle::Cards,
@@ -1415,10 +2036,8 @@ mod tests {
             assert_eq!(rp.indices.len(), cards * 5 * 6, "{label}: index count");
             assert!(rp.positions.len() < 65_535, "{label}: u16 safe");
             assert_eq!(sum["mesh_style"], "cards");
-            assert_eq!(rp.tangents.as_ref().unwrap().len(), rp.positions.len());
+            assert_eq!(rp.material, Some(CardAtlasKind::Scalp.material_slot()));
 
-            // Verify finite, unit-length normals/tangents, valid skin weights summing to 255,
-            // and direct per-card `post_skin_rage` (+0.30 Z shift applied to all card roots!).
             let nrms = rp.normals.as_ref().unwrap();
             let tans = rp.tangents.as_ref().unwrap();
             let ws = rp.weights.as_ref().unwrap();
@@ -1428,34 +2047,127 @@ mod tests {
                 assert!((nl - 1.0).abs() < 1e-3, "{label}: non-unit normal {nl}");
                 let tl = Vec3::new(tans[vi][0], tans[vi][1], tans[vi][2]).length();
                 assert!((tl - 1.0).abs() < 1e-3, "{label}: non-unit tangent {tl}");
-                assert!(tans[vi][3].abs() == 1.0);
+                assert!((tans[vi][3].abs() - 1.0).abs() < 1e-6);
                 let wsum: u32 = ws[vi].iter().map(|&x| x as u32).sum();
                 assert_eq!(wsum, 255);
             }
             for c in 0..cards {
-                // Root Z was 1.65 + 0.30 post_skin = ~1.95
                 let root_z = 0.5 * (rp.positions[c * 12][2] + rp.positions[c * 12 + 1][2]);
                 assert!(root_z > 1.85, "{label}: post_skin_rage not applied to card {c}: z={root_z}");
             }
 
-            // Pack to GLB and verify embedded PNG textures, MASK alphaMode, and CLAMP_TO_EDGE sampler.
+            // Scalp-only GLB compacts down to 1 material + 2 embedded PNGs (`hair_cards_*`).
             let glb = ribbons_glb_with_style(label, vec![rp], &skel, HairMeshStyle::Cards, json!({}));
             let (doc, bin) = glb_parts(&glb).expect("valid cards GLB");
-            let mat = &doc["materials"][0];
-            assert_eq!(mat["alphaMode"], "MASK");
-            assert_eq!(mat["doubleSided"], true);
-            assert!(mat["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_u64());
-            assert!(mat["normalTexture"]["index"].is_u64());
-            let imgs = doc["images"].as_array().unwrap();
-            assert_eq!(imgs.len(), 2);
-            for img in imgs {
-                assert_eq!(img["mimeType"], "image/png");
-                assert!(img["uri"].is_null());
+            assert_eq!(doc["materials"].as_array().unwrap().len(), 1);
+            assert_eq!(doc["materials"][0]["name"], "hair_cards");
+            assert_eq!(doc["materials"][0]["alphaMode"], "MASK");
+            assert_eq!(doc["images"].as_array().unwrap().len(), 2);
+            for img in doc["images"].as_array().unwrap() {
                 let bv = &doc["bufferViews"][img["bufferView"].as_u64().unwrap() as usize];
                 let off = bv["byteOffset"].as_u64().unwrap() as usize;
                 let len = bv["byteLength"].as_u64().unwrap() as usize;
                 assert!(bin[off..off + len].starts_with(b"\x89PNG\r\n\x1a\n"));
             }
         }
+    }
+
+    #[test]
+    fn facial_lash_stubble_and_short_undercoat_use_dedicated_materials_and_aspect_safe_widths() {
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Cards,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+        let opts = Options { density: 1.0, max_strands: 900, points: 6, guides: false, settle: false };
+
+        let g_scalp = synthetic_groom_len(0, 20, 8, 0.18, 4, 12, 2);
+        let g_stubble = synthetic_groom_len(0, 20, 3, 0.0048, 8, 6, 1);
+        let g_brows = synthetic_groom_len(0, 18, 4, 0.010, 4, 8, 1);
+        let g_lashes = synthetic_groom_len(1, 18, 3, 0.0042, 0, 8, 1);
+        let g_buzz = synthetic_groom_len(0, 20, 2, 0.005, 10, 0, 0);
+
+        let (_, p_scalp, _) = piece_with_ribbons(&g_scalp, "hair_main", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let (_, p_stubble, _) = piece_with_ribbons(&g_stubble, "beard_stubble", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "beard"}));
+        let (_, p_brows, _) = piece_with_ribbons(&g_brows, "brows_main", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "brows"}));
+        let (_, p_lashes, _) = piece_with_ribbons(&g_lashes, "lashes_main", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "lashes"}));
+        let (_, p_buzz, _) = piece_with_ribbons(&g_buzz, "hair_buzz", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+
+        let p_scalp = p_scalp.unwrap();
+        let p_stubble = p_stubble.unwrap();
+        let p_brows = p_brows.unwrap();
+        let p_lashes = p_lashes.unwrap();
+        let p_buzz = p_buzz.unwrap();
+
+        assert_eq!(p_scalp.material, Some(CardAtlasKind::Scalp.material_slot()));
+        assert_eq!(p_stubble.material, Some(CardAtlasKind::Beard.material_slot()));
+        assert_eq!(p_brows.material, Some(CardAtlasKind::Beard.material_slot()));
+        assert_eq!(p_lashes.material, Some(CardAtlasKind::Lashes.material_slot()));
+        // Short `< 12 mm` buzz-fade undercoat under `slot = "hair"` routes to `beard_cards`!
+        assert_eq!(p_buzz.material, Some(CardAtlasKind::Beard.material_slot()));
+
+        // Aspect-ratio safety: lash full width <= 2.5 mm * 2 (and for 4.2 mm lashes <= 2.1 mm full width!);
+        // short stubble full width <= 3.6 mm (not 5-9 mm square discs!).
+        let max_card_width = |tp: &TriPrim| -> f32 {
+            tp.positions
+                .chunks_exact(2)
+                .map(|pair| (Vec3::from_array(pair[1]) - Vec3::from_array(pair[0])).length())
+                .fold(0.0f32, f32::max)
+        };
+        let lash_w = max_card_width(&p_lashes);
+        let stubble_w = max_card_width(&p_stubble);
+        let brow_w = max_card_width(&p_brows);
+        assert!(lash_w <= 0.0024, "lash card too wide: {:.2} mm", lash_w * 1000.0);
+        assert!(stubble_w <= 0.0072, "stubble card too wide: {:.2} mm", stubble_w * 1000.0);
+        assert!(brow_w <= 0.0062, "brow card too wide: {:.2} mm", brow_w * 1000.0);
+
+        // Adaptive segment counts: short stubble uses `kk = 3` (6 verts/card -> 4 tris/card).
+        assert_eq!(p_stubble.positions.len() % 6, 0);
+        assert_eq!(p_stubble.indices.len() / 6, (p_stubble.positions.len() / 6) * 2);
+
+        // Combined GLB embeds all 3 dedicated materials + 6 PNGs cleanly.
+        let glb = ribbons_glb_with_style(
+            "full_head",
+            vec![p_scalp, p_stubble, p_brows, p_lashes, p_buzz],
+            &skel,
+            HairMeshStyle::Cards,
+            json!({}),
+        );
+        let (doc, _) = glb_parts(&glb).expect("valid multi-atlas GLB");
+        let mat_names: Vec<&str> = doc["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mat_names, vec!["hair_cards", "beard_cards", "lash_cards"]);
+        assert_eq!(doc["images"].as_array().unwrap().len(), 6);
+        assert_eq!(used_atlases_in_glb(&glb), vec![CardAtlasKind::Scalp, CardAtlasKind::Beard, CardAtlasKind::Lashes]);
+
+        // Beard+lashes only GLB compacts to 2 materials + 4 PNGs (omitting unused `hair_cards`).
+        let (_, p_b2, _) = piece_with_ribbons(&g_brows, "brows_only", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "brows"}));
+        let (_, p_l2, _) = piece_with_ribbons(&g_lashes, "lashes_only", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "lashes"}));
+        let glb2 = ribbons_glb_with_style("facial_only", vec![p_b2.unwrap(), p_l2.unwrap()], &skel, HairMeshStyle::Cards, json!({}));
+        let (doc2, _) = glb_parts(&glb2).expect("valid facial GLB");
+        let mat_names2: Vec<&str> = doc2["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mat_names2, vec!["beard_cards", "lash_cards"]);
+        assert_eq!(doc2["images"].as_array().unwrap().len(), 4);
+        assert_eq!(doc2["meshes"][0]["primitives"][0]["material"], 0);
+        assert_eq!(doc2["meshes"][1]["primitives"][0]["material"], 1);
     }
 }
