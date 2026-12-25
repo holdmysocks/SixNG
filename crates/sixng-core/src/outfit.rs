@@ -2688,8 +2688,14 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     // from the outfit's head / eyes `20e0f6ed` asset-registry `179c8d5c` tags so shared
     // `teethmodular_*` meshes fit inside sculpted heads even on neutral bodies or custom `--body-shape`.
     let part_names: Vec<&str> = parts.iter().filter_map(|e| e.name.as_deref()).collect();
-    for (k, v) in crate::bodyshape::head_mouth_teeth_controls(&crate::export::game_root(a), &part_names) {
+    let root = crate::export::game_root(a);
+    for (k, v) in crate::bodyshape::head_mouth_teeth_controls(&root, &part_names) {
         if !o.body_shape.iter().any(|(ek, _)| ek == &k) {
+            o.body_shape.push((k, v));
+        }
+    }
+    if !o.body_shape.iter().any(|(ek, _)| crate::bodyshape::is_heel_control(ek)) {
+        for (k, v) in crate::bodyshape::outfit_heel_rig_controls(&root, &part_names) {
             o.body_shape.push((k, v));
         }
     }

@@ -331,6 +331,56 @@ fn body_shape_hash(shape: &BodyShape) -> u64 {
     h
 }
 
+/// Hash both body-shape sliders and extra outfit rig controls (`rig:*`,
+/// `heel:*`) so switching footwear/heel classes or accessory rig presets on a
+/// neutral body never collides in the `shaped_*` preview cache.
+fn body_shape_extra_hash(shape: &BodyShape, extra_rig: &[(String, f32)]) -> u64 {
+    let mut h = body_shape_hash(shape);
+    for (k, v) in extra_rig {
+        for b in k.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for b in v.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Skin decorations `(decorations, skin_tone)` forwarded to `export_load_shaped`
+/// for head and body skin parts (empty for non-skin garments/accessories).
+fn part_skin_decorations(f: &PartFx) -> (&[u32], u32) {
+    if f.head || f.body {
+        (f.decorations.as_slice(), f.skin_tone)
+    } else {
+        (&[], 0)
+    }
+}
+
+/// Whether a worn part can be skinned to foot/ankle/toe helper bones posed by a
+/// canonical `Heels_*` rig (`BM_{L,R}_Foot`, `BM_{L,R}_Toe`, `MH_{L,R}_HeelFoot`,
+/// `BM_{L,R}_AnkleCounter`, `FlipFlop_{L,R}_Foot`, `MH_{L,R}_MidToe`, etc.) and
+/// therefore must run through `export_load_shaped` + `apply_pose` even on a
+/// neutral body shape.
+fn part_needs_neutral_heel_pose(f: &PartFx, drawable_name_lower: &str) -> bool {
+    f.body
+        || f.feet
+        || matches!(
+            sixng_core::pedlook::slot_of(drawable_name_lower).as_str(),
+            "bottom" | "full" | "socks" | "toenails" | "anklets" | "legs"
+        )
+        || drawable_name_lower.contains("nail")
+        || drawable_name_lower.contains("sock")
+        || drawable_name_lower.contains("tight")
+        || drawable_name_lower.contains("stocking")
+        || drawable_name_lower.contains("hose")
+        || drawable_name_lower.contains("anklet")
+}
+
 /// Extract all non-identity joint skinning matrices (`world * ibm`, converted
 /// from glTF Y-up to RAGE Z-up) from a part's posed skeleton, keyed by
 /// `meta7a::joaat(joint.name)` (plus base name before `.` for renamed duplicates).
@@ -14510,8 +14560,17 @@ fn load_parts(
                 ctrl.push((k, v));
             }
         }
+        if !ctrl.iter().any(|(ek, _)| sixng_core::bodyshape::is_heel_control(ek)) {
+            for (k, v) in sixng_core::bodyshape::outfit_heel_rig_controls(&game_root, &names) {
+                ctrl.push((k, v));
+            }
+        }
         ctrl
     };
+    let retail_heel_rig: Option<String> = sixng_core::bodyshape::heel_rig_paths_from_controls(&extra_controls)
+        .into_iter()
+        .next()
+        .map(str::to_string);
     let outfit_layer_rigs: (Option<String>, Option<String>) = {
         let slot_names: Vec<(String, &str)> = parts
             .iter()
@@ -14587,23 +14646,29 @@ fn load_parts(
         }
     } else if !extra_controls.is_empty() {
         // Neutral body shape, but the outfit carries per-head Mouth_Shapes_* /
-        // Teeth_Shapes_Male presets or cross-layer accessory presets (e.g.
-        // Layer1_Neckwear over closed-collar tops): pose only the affected parts
-        // without forcing a full body/garment re-export.
+        // Teeth_Shapes_Male presets, cross-layer accessory presets (e.g.
+        // Layer1_Neckwear over closed-collar tops), or a retail canonical
+        // Heels_* footwear pose rig: pose only the affected parts without
+        // forcing a full body/garment re-export.
         let game_root = sixng_core::export::game_root(a);
         for e in parts {
+            let Some(f) = fx.get(&e.off) else { continue };
             let dname = e.name.as_deref().unwrap_or("");
             let l = dname.to_ascii_lowercase();
             let is_teeth = l.contains("teeth") || l.contains("mouth") || l.contains("tongue");
-            let uses_acc = !is_teeth && sixng_core::bodyshape::drawable_uses_extra_controls(&game_root, dname, &extra_controls);
-            if !is_teeth && !uses_acc {
+            let is_heel_part = retail_heel_rig.is_some() && part_needs_neutral_heel_pose(f, &l);
+            let uses_acc = !is_teeth && !is_heel_part && sixng_core::bodyshape::drawable_uses_extra_controls(&game_root, dname, &extra_controls);
+            if !is_teeth && !is_heel_part && !uses_acc {
                 continue;
             }
-            let Some(f) = fx.get(&e.off) else { continue };
-            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, (&[][..], 0), NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), fx_export_flat_colour(f), outfit_layer_rigs_ref);
+            let skin_deco = part_skin_decorations(f);
+            let mut r = export_load_shaped(a, e, cache, lod, &f.skins, skin_deco, NEUTRAL_BODY, &extra_controls, &f.tex_remap, fx_export_tint(f), fx_export_preset(f), fx_export_flat_colour(f), outfit_layer_rigs_ref);
             if let Ok((m, skin2, _, _, _)) = &mut r {
                 if f.skeletal || (m.meshes.iter().any(|me| me.skinned) && !m.joints.is_empty()) {
                     let pre_fur = f.has_fur.then(|| m.meshes.iter().map(|me| me.verts.iter().map(|v| v.pos).collect::<Vec<_>>()).collect::<Vec<_>>());
+                    if f.has_fur {
+                        skeletal_fur_skins.insert(e.off, joint_skins_hash_rage(m));
+                    }
                     apply_pose(m, skin2);
                     if let Some(pf) = pre_fur {
                         if let Some(sd) = build_surface_deform(&pf, m) {
@@ -14699,6 +14764,20 @@ fn load_parts(
                                                 part_wrap_deltas_rage.push((br, [sr[0] - br[0], sr[1] - br[1], sr[2] - br[2]]));
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        } else if retail_heel_rig.is_some() {
+                            if let Some(at) = attached {
+                                let s = joint_skin_at(&m, at);
+                                if !s.abs_diff_eq(glam::Mat4::IDENTITY, 1e-5) {
+                                    transform_part(&mut m, s);
+                                    if f.has_fur {
+                                        let c_mat = sixng_core::hairsim::rage_to_yup_mat();
+                                        part_rigid_rage = Some(c_mat.transpose() * s * c_mat);
+                                    }
+                                    if let Some(pa) = pre_attached.as_deref() {
+                                        part_surface_deform = build_surface_deform(pa, &m);
                                     }
                                 }
                             }
@@ -14826,9 +14905,14 @@ fn load_parts(
             None => notes.push("Body skin: no face texture to take a skin tone from, so the body is shown white.".to_string()),
         }
     }
-    if let (Some(m), false, false) = (&mut model, skin_meshes.is_empty(), heel_meshes.is_empty()) {
+    if let Some(ref heel_path) = retail_heel_rig {
+        if !heel_meshes.is_empty() {
+            let rig_name = heel_path.rsplit('/').next().unwrap_or(heel_path);
+            notes.push(format!("Heeled shoes: feet posed by the retail heel rig ({rig_name})."));
+        }
+    } else if let (Some(m), false, false) = (&mut model, skin_meshes.is_empty(), heel_meshes.is_empty()) {
         if let Some(deg) = pose_feet_for_heels(m, &skin_meshes, &heel_meshes, &rig_parts) {
-            notes.push(format!("Heeled shoes: the feet are tilted {deg:.0} degrees at the ankle with the toes bent back level, the angle that puts most of the foot's skin on the shoe. (The game poses the foot for the shoe's heel class; that pose is not decoded.)"));
+            notes.push(format!("Heeled shoes: the feet are tilted {deg:.0} degrees at the ankle with the toes bent back level, the angle that puts most of the foot's skin on the shoe. (Index anim.rpf to use the game's retail heel rig.)"));
         }
     }
     // Hiding what is worn under something, the game's way: every vertex of
@@ -20325,7 +20409,7 @@ fn export_load_shaped(
     let shaped = shape != NEUTRAL_BODY || !extra_rig.is_empty();
     let is_animal = e.name.as_deref().is_some_and(|n| sixng_core::partskin::animal_root(n).is_some());
     let animal_coat = if is_animal { ANIMAL_COAT.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
-    let shape_hash = body_shape_hash(&shape);
+    let shape_hash = body_shape_extra_hash(&shape, extra_rig);
     let var_key = variant_cache_key(skins, (decorations, skin_tone), tex_remap, ped_tint, part_preset, part_flat_colour);
     let shaped_dir = match var_key {
         Some(vk) => cache.join(format!("shaped_{shape_hash:016x}_v{vk:016x}")),
@@ -22845,6 +22929,46 @@ mod tests {
         // Foot skin must tilt into the heel, while eyes at colliding index 5 must not move at all.
         assert!(m.meshes[1].verts[1].pos[1] < -0.07, "skin toe should move into heel");
         assert_eq!(m.meshes[2].verts[0].pos, eye_pos, "eye vertex at colliding joint index 5 must stay fixed");
+    }
+
+    #[test]
+    fn neutral_heel_pose_targets_foot_parts_and_preserves_body_decorations() {
+        let body_fx = PartFx {
+            body: true,
+            decorations: vec![0x1111_2222, 0x3333_4444],
+            skin_tone: 0x5555_6666,
+            ..Default::default()
+        };
+        assert!(part_needs_neutral_heel_pose(&body_fx, "feet_test_000_nude_cull"));
+        assert_eq!(
+            part_skin_decorations(&body_fx),
+            (&[0x1111_2222, 0x3333_4444][..], 0x5555_6666),
+            "neutral-body heel posing must preserve body tattoos and skin tone"
+        );
+
+        let shoe_fx = PartFx {
+            feet: true,
+            decorations: vec![0x9999_0000],
+            skin_tone: 0x5555_6666,
+            ..Default::default()
+        };
+        assert!(part_needs_neutral_heel_pose(&shoe_fx, "shoes_test_000_hh_full"));
+        assert_eq!(part_skin_decorations(&shoe_fx), (&[][..], 0));
+
+        let sock_fx = PartFx::default();
+        assert!(part_needs_neutral_heel_pose(&sock_fx, "socks_test_000_full"));
+        assert!(part_needs_neutral_heel_pose(&sock_fx, "toenails_test_000_full"));
+        assert!(part_needs_neutral_heel_pose(&sock_fx, "anklets_test_000_full"));
+        assert!(!part_needs_neutral_heel_pose(&sock_fx, "hatcap_test_000_full"));
+    }
+
+    #[test]
+    fn body_shape_extra_hash_separates_distinct_heel_rigs() {
+        let h_none = body_shape_extra_hash(&NEUTRAL_BODY, &[]);
+        let h_hh = body_shape_extra_hash(&NEUTRAL_BODY, &[("heel:anim/rig/canonical/source/test/heels/Heels_HH".into(), 1.0)]);
+        let h_mh = body_shape_extra_hash(&NEUTRAL_BODY, &[("heel:anim/rig/canonical/source/test/heels/Heels_MH".into(), 1.0)]);
+        assert_ne!(h_none, h_hh);
+        assert_ne!(h_hh, h_mh);
     }
 }
 
