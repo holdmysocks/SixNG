@@ -5297,7 +5297,7 @@ impl ModelView {
                 let stored: usize = grooms.iter().map(|g| g.1.stored_strands()).sum();
                 let stored_segs: usize = grooms
                     .iter()
-                    .map(|g| g.1.stored_strands().saturating_mul(g.1.points_per_strand.saturating_sub(1).max(1)))
+                    .map(|g| g.1.stored_strands().saturating_mul(g.1.grown_points().saturating_sub(1).max(1)))
                     .sum();
                 let share = coat_share(density, stored, stored_segs);
                 let mut drawn = 0;
@@ -5397,7 +5397,7 @@ impl ModelView {
                         // noise, curl and clumping move grown strands off the
                         // pressed guides: press them again
                         if let Some(h) = hat.as_ref().filter(|_| under_hat.contains(&off)) {
-                            h.press_strands(&mut coat.points, k, 0.003);
+                            h.press_strands(&mut coat.points, coat.k, 0.003);
                         }
                         drawn += coat.guides.len();
                         // fewer strands than stored: wider ones, for the same cover
@@ -22200,6 +22200,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -22307,6 +22308,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -22452,6 +22454,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -22605,6 +22608,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -22782,6 +22786,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         assert!(gs.deform_groom(&mut g));
@@ -26324,6 +26329,7 @@ mod vehicle_lamp_tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         assert!(super::build_standalone_groom_mesh_glb(

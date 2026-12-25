@@ -1301,7 +1301,7 @@ pub fn piece_with_ribbons(
                 sh = sh.min(haircards::CARD_ANALYSIS_MAX_STRANDS as f32 / stored as f32);
             }
         } else {
-            let target_k = if o.points >= 2 { o.points } else { k };
+            let target_k = if o.points >= 2 { o.points } else { g.grown_points() };
             let tps = ro.style.tris_per_strand(target_k).max(1);
             let vps = ro.style.verts_per_strand(target_k).max(1);
             let stored = g.stored_strands();
@@ -1328,10 +1328,10 @@ pub fn piece_with_ribbons(
     }
     let mut coat = g.coat_with_mat_map(sh, colliders, mat_map);
     if let Some(h) = hat {
-        pressed += h.press_strands(&mut coat.points, k, 0.003);
+        pressed += h.press_strands(&mut coat.points, coat.k, 0.003);
     }
     if let Some(s) = clear_surface {
-        lifted += s.clear(&mut coat.points, k);
+        lifted += s.clear(&mut coat.points, coat.k);
     }
     let grown = !coat.guides.is_empty();
     let mut ex = extras.clone();
@@ -1341,7 +1341,7 @@ pub fn piece_with_ribbons(
     let mut card_count: Option<usize> = None;
     if grown {
         ex["share"] = json!(sh);
-        let mut sp = prim(g, name.to_string(), k, &coat.points, &coat_uvs(g, &coat), &coat.clumps, &coat.variants, colour, skin, params, o, ex);
+        let mut sp = prim(g, name.to_string(), coat.k, &coat.points, &coat_uvs(g, &coat), &coat.clumps, &coat.variants, colour, skin, params, o, ex);
         if let Some(ro) = ribbon {
             let active_post = post_skin_rage.filter(|_| !ro.skeleton_has_pose || ro.skeleton.is_empty());
             if ro.style == HairMeshStyle::Cards {
@@ -1410,7 +1410,7 @@ pub fn piece_with_ribbons(
         out.push(sp);
     }
     let mut summary = json!({"name": name, "written": if grown { coat.guides.len() } else { g.strands }, "stored": g.stored_strands(), "guides": g.strands,
-        "points_per_strand": if o.points >= 2 { o.points } else { k }, "grown": grown, "settled": settled, "colliders": colliders.is_some(), "hat_pressed": hat.map(|_| pressed), "lifted_out_of_body": lifted});
+        "points_per_strand": if o.points >= 2 { o.points } else if grown { coat.k } else { k }, "grown": grown, "settled": settled, "colliders": colliders.is_some(), "hat_pressed": hat.map(|_| pressed), "lifted_out_of_body": lifted});
     if let Some(rp) = &ribbon_prim {
         summary["ribbon_vertices"] = json!(rp.positions.len());
         summary["ribbon_triangles"] = json!(rp.indices.len() / 3);
@@ -4155,7 +4155,8 @@ mod tests {
         let head = HeadUvs { name: "h".into(), pos: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], sets: vec![vec![[0.9, 0.9], [0.1, 0.5], [0.5, 0.1]], vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]]] };
         // guide roots in RAGE space: glTF (x, y, z) is RAGE (x, -z, y)
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 0.0, 1.0], [0.0, 0.0, 1.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.2, 0.3], [0.4, 0.3], [0.2, 0.6]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0,
+ limit: Default::default(), curl: Default::default(), sim: None };
         assert_eq!(root_uv_set(&g, &head), Some((1, 0.0)));
         // no set close enough
         let far = Groom { root_uv: vec![[0.7, 0.7]; 3], ..g.clone() };
@@ -4174,7 +4175,8 @@ mod tests {
     #[test]
     fn piece_writes_grown_strands_with_their_attributes() {
         let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [1.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 1.0, 0.0], [0.0, 1.0, 0.1]];
-        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 2, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0, curl: Default::default(), sim: None };
+        let g = Groom { tint_weight: 1.0, strands: 3, points_per_strand: 2, points: pts, w: vec![0.0; 6], roots: vec![[0, 1, 2]], lengths: vec![], root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], bones: vec![], skin_bones: vec![], skin_weights: vec![], root_box: [[0.0; 3]; 2], group_box: None, tri_counts: vec![[40, 10, 2, 0]], width: 0.0003, taper: [255; 16], pick_steps: vec![], seed: 0, length_var: [0.0, 1.0], head: vec![], corners: vec![], clump_scale: [1.0; 2], styles: vec![], clump_type: 0, guide_tri: vec![], twist: vec![], style_steps: vec![], cull_groups: vec![], driver_bones: [0; 4], context_preset: 0, lod_preset: 0, tint_map: 0, length_map: 0, mat_map: 0,
+ limit: Default::default(), curl: Default::default(), sim: None };
         let (p, s) = piece(&g, "t", &Options { points: 3, ..Default::default() }, None, None, json!({}));
         assert_eq!(p.len(), 2);
         assert_eq!((s["written"].as_u64(), s["guides"].as_u64()), (Some(50), Some(3)));
@@ -4271,6 +4273,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -4455,6 +4458,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -4661,6 +4665,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         let mut skins = std::collections::HashMap::new();
@@ -4742,6 +4747,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         assert_eq!(tint.matching_uv_surface(&g), Some(0));
@@ -4830,6 +4836,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         let mut post_skin = std::collections::HashMap::new();
@@ -4934,6 +4941,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         let opts = Options { density: 1.0, max_strands: 0, points: 4, guides: false, settle: false };
@@ -5063,6 +5071,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         let opts = Options { density: 1.0, max_strands: 0, points: 4, guides: false, settle: false };
@@ -5160,6 +5169,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         let mut g_seam = g.clone();
@@ -5251,6 +5261,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         }
     }
@@ -5420,6 +5431,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         // Thin choker/strap vertex 1.5 cm inward of the hanging strand with an inward (-X) normal:
@@ -5506,6 +5518,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         let accessory_surface = Surface::new(&[(
@@ -5694,6 +5707,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         let ov = crate::hairtone::HairColourOverride::Rgb {

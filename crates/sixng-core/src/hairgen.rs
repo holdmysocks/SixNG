@@ -32,7 +32,9 @@
 //!    only, so it does not accumulate. Checked against the program with an
 //!    interpreter on 400 random inputs (to 2.5e-7). The six values are the
 //!    groom's first style group (system page +0xF8), which the game
-//!    copies into the per-instance record the program reads.
+//!    copies into the per-instance record the program reads. Clumped
+//!    strands take the second group (+0x104) and a seed shared within the
+//!    clump (`lock_seed`).
 //!
 //! Not covered: the cull groups (hat and clothing masks), the length
 //! texture, skinning, the root frame's exact in-plane direction (the
@@ -79,6 +81,12 @@ pub fn pick(strand: u32, density: &[u8], scale: f32) -> (usize, u32) {
 /// triangle's three guides.
 pub fn seed_bary(tri: u32, groom_seed: u32, v20: u32) -> (u32, [f32; 3]) {
     let seed = tri.wrapping_mul(961).wrapping_add(groom_seed.wrapping_mul(566_029)).wrapping_add(v20.wrapping_mul(31));
+    (seed, root_bary(seed))
+}
+
+/// Where a seed puts a root in its triangle (scattered strands and hashed
+/// clump centres alike).
+pub fn root_bary(seed: u32) -> [f32; 3] {
     let mad = |x: u32, c: u32| 0x00c0_83c5u32.wrapping_mul(x & 0xff_ffff).wrapping_add(c);
     let x1 = mad(seed, 0x3c6e_f35f);
     let x2 = mad(x1, 0x3c6e_f35f);
@@ -90,7 +98,7 @@ pub fn seed_bary(tri: u32, groom_seed: u32, v20: u32) -> (u32, [f32; 3]) {
     let f = |x: u32| ((x & 0xff_ffff) ^ (x >> 12)) as f32 * (1.0 / 16_777_216.0);
     let (r1, r2) = (f(x5), f(x6));
     let s = r1.sqrt();
-    (seed, [1.0 - s, (1.0 - r2) * s, r2 * s])
+    [1.0 - s, (1.0 - r2) * s, r2 * s]
 }
 
 /// The strand's further random values, in the order the program draws
@@ -98,6 +106,13 @@ pub fn seed_bary(tri: u32, groom_seed: u32, v20: u32) -> (u32, [f32; 3]) {
 pub struct Draws(pub u32);
 
 impl Draws {
+    /// The next draw as a direction of `TABLE`: the program takes the hash's
+    /// lowest six bits for it.
+    pub fn turn(&mut self) -> [f32; 2] {
+        self.0 = self.0.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        TABLE[(pcg_bits(self.0) & 63) as usize]
+    }
+
     pub fn next(&mut self) -> f32 {
         self.0 = self.0.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
         let st = self.0;
@@ -117,6 +132,42 @@ pub fn variant(draw: f32, steps: [f32; 3]) -> u8 {
 pub fn length(blend: f32, draw: f32, var: [f32; 2]) -> f32 {
     let k = var[1] + draw * (1.0 - var[1]);
     blend + (blend * k - blend) * var[0]
+}
+
+/// A scattered strand's lean (`smh_gen_129`): every segment of the guide
+/// blend is pushed by `bend` times its length toward the strand's own table
+/// direction `turn` and keeps its length. The first segment is pushed in the
+/// root triangle's plane (`e1` its first edge, `e2` square to it), the others
+/// in axes squared to the blend as it goes.
+pub fn lean(points: &mut [[f32; 3]], bend: f32, turn: [f32; 2], e1: [f32; 3], e2: [f32; 3]) {
+    if bend == 0.0 || points.len() < 2 {
+        return;
+    }
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let len = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    let old = points.to_vec();
+    let (mut x, mut y, mut p) = (e1, e2, old[0]);
+    for j in 1..old.len() {
+        let e = sub(old[j], old[j - 1]);
+        let l = len(e);
+        if l > 1e-9 {
+            if j > 1 {
+                let t = [e[0] / l, e[1] / l, e[2] / l];
+                let b = cross(y, t);
+                let bl = len(b);
+                if bl > 1e-6 {
+                    x = [b[0] / bl, b[1] / bl, b[2] / bl];
+                    y = cross(t, x);
+                }
+            }
+            let q = bend * l;
+            let d = [0, 1, 2].map(|c| e[c] + q * (turn[0] * x[c] + turn[1] * y[c]));
+            let dl = len(d).max(1e-9);
+            p = [0, 1, 2].map(|c| p[c] + d[c] / dl * l);
+        }
+        points[j] = p;
+    }
 }
 
 /// The points of a generated strand: `blend(j)` is the barycentric blend of
@@ -174,7 +225,7 @@ pub fn pcg_bits(st: u32) -> u32 {
 }
 
 /// Noise and curl settings of one style group, in the order the groom
-/// stores them (six f16): a word the generator does not read, fade-in
+/// stores them (six f16): how far a clump leans, fade-in
 /// length (m), noise amplitude
 /// (m), curl radius (m), noise frequency and curl frequency (per metre of
 /// strand).
@@ -192,6 +243,15 @@ impl Style {
     pub fn is_flat(&self) -> bool {
         (self.noise == 0.0 || self.noise_freq == 0.0) && (self.curl == 0.0 || self.curl_freq == 0.0)
     }
+}
+
+/// Seed of a clumped strand's noise and curl (`smh_gen_130`, `132`, `136`,
+/// `144`): one of the groom's four stored seeds, taken by the strand's pick,
+/// with the clump's root triangle and its number (mode 16: the guide). It
+/// holds nothing else of the strand, so a clump's strands move together in
+/// at most four bundles. The curl phase is this seed's first draw.
+pub fn lock_seed(seeds: &[u32; 4], tri: u32, clump: u32, pick: u32) -> u32 {
+    seeds[(pick & 3) as usize].wrapping_mul(0xa_0c39).wrapping_add(tri.wrapping_mul(0x559)).wrapping_add(clump.wrapping_mul(37))
 }
 
 /// The 2D style offset at arc length `s` of a strand with `seed` and length
@@ -279,6 +339,41 @@ mod tests {
         for (strand, tri, v20) in want {
             assert_eq!(pick(strand, &density, 1.0 / 255.0), (tri, v20), "strand {strand}");
         }
+    }
+
+    #[test]
+    fn a_leaning_strand_keeps_its_segments() {
+        let up: Vec<[f32; 3]> = (0..5).map(|j| [0.0, 0.0, 0.01 * j as f32]).collect();
+        let mut still = up.clone();
+        lean(&mut still, 0.0, [1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(still, up);
+        let mut l = up.clone();
+        lean(&mut l, 0.5, [1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(l[0], up[0]);
+        for j in 1..5 {
+            let e = [0, 1, 2].map(|c| l[j][c] - l[j - 1][c]);
+            assert!(((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt() - 0.01).abs() < 1e-6);
+        }
+        // half a segment aside for every one up, always the same way
+        assert!((l[4][0] - 0.04 * 0.5 / 1.25f32.sqrt()).abs() < 1e-5 && l[4][1].abs() < 1e-6, "{l:?}");
+    }
+
+    #[test]
+    fn a_direction_is_the_draws_lowest_bits() {
+        let (mut a, mut b) = (Draws(99), Draws(99));
+        for _ in 0..50 {
+            let low = (b.next() * 16_777_216.0) as usize & 63;
+            assert_eq!(a.turn(), TABLE[low]);
+        }
+    }
+
+    #[test]
+    fn a_clump_shares_at_most_four_curls() {
+        let seeds = [11, 22, 33, 44];
+        let of = |tri, clump| (0..100u32).map(|p| lock_seed(&seeds, tri, clump, p)).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(of(5, 7).len(), 4);
+        assert!(of(5, 7).is_disjoint(&of(5, 8)) && of(5, 7).is_disjoint(&of(6, 7)));
+        assert_eq!(lock_seed(&seeds, 5, 7, 2), 33 * 0xa_0c39 + 5 * 0x559 + 7 * 37);
     }
 
     #[test]
