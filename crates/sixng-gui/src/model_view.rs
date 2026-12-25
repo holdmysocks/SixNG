@@ -1603,16 +1603,40 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                 tris
             });
         }
-        let fabric_udim2 = base_key.contains("#udim2");
-        let udim_unfold = !fabric_udim2 && raw_maps.values().any(|t| peddeco::has_negative_u_udim(t));
-        let bake_space = if fabric_udim2 || udim_unfold { peddeco::Space::Tiled2X } else { peddeco::Space::Part };
-        let (bw, bh) = if udim_unfold { (w * 2, h) } else { (w, h) };
+        let fabric_udim2 = if base_key.contains("#udim2v") {
+            Some(sixng_core::fabric::Udim2::V(-1))
+        } else if base_key.contains("#udim2") {
+            Some(sixng_core::fabric::Udim2::U(-1))
+        } else {
+            None
+        };
+        let udim_unfold = if fabric_udim2.is_none() {
+            if raw_maps.values().any(|t| peddeco::has_negative_u_udim(t)) {
+                Some(sixng_core::fabric::Udim2::U(-1))
+            } else if raw_maps.values().any(|t| peddeco::has_negative_v_udim(t)) {
+                Some(sixng_core::fabric::Udim2::V(-1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let bake_space = match fabric_udim2.or(udim_unfold) {
+            Some(sixng_core::fabric::Udim2::U(_)) => peddeco::Space::Tiled2X,
+            Some(sixng_core::fabric::Udim2::V(_)) => peddeco::Space::Tiled2Y,
+            None => peddeco::Space::Part,
+        };
+        let (bw, bh) = match udim_unfold {
+            Some(sixng_core::fabric::Udim2::U(_)) => (w * 2, h),
+            Some(sixng_core::fabric::Udim2::V(_)) => (w, h * 2),
+            None => (w, h),
+        };
         let mut part_maps: std::collections::HashMap<usize, peddeco::UvMap> = std::collections::HashMap::new();
         for (uv_set, mut tris) in raw_maps {
-            if udim_unfold {
+            if let Some(u2) = udim_unfold {
                 for tri in &mut tris {
                     for (uv0, _) in tri.iter_mut() {
-                        uv0[0] = peddeco::unfold_udim_u(uv0[0]);
+                        *uv0 = u2.unfold_uv(*uv0);
                     }
                 }
             }
@@ -1630,13 +1654,18 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
             })
             .collect();
         let caps: Vec<Option<&[u8]>> = vec![None; layers.len()];
+        let tile_img = |im: peddeco::Image, u2: Option<sixng_core::fabric::Udim2>| match u2 {
+            Some(sixng_core::fabric::Udim2::U(_)) => peddeco::tile_image_2x_wide(&im),
+            Some(sixng_core::fabric::Udim2::V(_)) => peddeco::tile_image_2x_tall(&im),
+            None => im,
+        };
         let mut nrm_synthesized = false;
-        let mut nrm_img = if any_normal || (udim_unfold && m.materials[mi].normal.is_some()) {
+        let mut nrm_img = if any_normal || (udim_unfold.is_some() && m.materials[mi].normal.is_some()) {
             m.materials[mi]
                 .normal
                 .and_then(|ni| m.images.get(ni))
                 .and_then(|im| extract_linear_image(im, &decal))
-                .map(|im| if udim_unfold { peddeco::tile_image_2x_wide(&im) } else { im })
+                .map(|im| tile_img(im, udim_unfold))
                 .or_else(|| {
                     if !any_normal {
                         return None;
@@ -1652,13 +1681,13 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
             None
         };
         let mut mr_synthesized = false;
-        let mut mr_img = if any_spec || (udim_unfold && m.materials[mi].verified_rg_pbr && m.materials[mi].packed.is_some()) {
+        let mut mr_img = if any_spec || (udim_unfold.is_some() && m.materials[mi].verified_rg_pbr && m.materials[mi].packed.is_some()) {
             let existing = if m.materials[mi].verified_rg_pbr {
                 m.materials[mi].packed.and_then(|pi| m.images.get(pi)).and_then(|im| {
                     if im.bc.is_none() && !im.mips.is_empty() && !im.mips[0].2.is_empty() {
                         let (mw, mh, ref px) = im.mips[0];
                         let base_mr = peddeco::Image { w: mw, h: mh, rgba: crate::fabric::verified_rg_to_gltf_mr(px), srgb: false };
-                        Some(if udim_unfold { peddeco::tile_image_2x_wide(&base_mr) } else { base_mr })
+                        Some(tile_img(base_mr, udim_unfold))
                     } else {
                         None
                     }
@@ -1682,7 +1711,7 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
         };
         let px = std::mem::take(&mut m.images[ii].mips[0].2);
         let base_in = peddeco::Image { w, h, rgba: px, srgb };
-        let mut buf = if udim_unfold { peddeco::tile_image_2x_wide(&base_in) } else { base_in };
+        let mut buf = tile_img(base_in, udim_unfold);
         let stats = peddeco::bake_pbr_mapped(
             &mut buf,
             peddeco::PbrTargets {
@@ -1700,15 +1729,15 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
         );
         m.images[ii].mips = glb::mip_chain(buf.w, buf.h, buf.rgba);
         m.images[ii].key += &tag;
-        if udim_unfold {
-            m.images[ii].key += "#udim2";
+        if let Some(u2) = udim_unfold {
+            m.images[ii].key += if u2.is_v() { "#udim2v" } else { "#udim2" };
             for me in m.meshes.iter_mut().filter(|me| me.material.is_some_and(|k| mats.contains(&k))) {
                 for v in &mut me.verts {
-                    v.uv0[0] = peddeco::unfold_udim_u(v.uv0[0]);
+                    v.uv0 = u2.unfold_uv(v.uv0);
                 }
             }
         }
-        if stats.normal_layers > 0 || (udim_unfold && !nrm_synthesized) {
+        if stats.normal_layers > 0 || (udim_unfold.is_some() && !nrm_synthesized) {
             if let Some(nrm) = nrm_img {
                 let changed = !nrm_synthesized || nrm.rgba.chunks_exact(4).any(|p| p[0] != 128 || p[1] != 128 || p[2] != 255);
                 if changed {
@@ -1720,7 +1749,7 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                 }
             }
         }
-        if stats.spec_layers > 0 || (udim_unfold && !mr_synthesized) {
+        if stats.spec_layers > 0 || (udim_unfold.is_some() && !mr_synthesized) {
             if let Some(mut mr) = mr_img {
                 let changed = !mr_synthesized || mr.rgba.chunks_exact(4).any(|p| p[1] != 217 || p[2] != 0);
                 if changed {

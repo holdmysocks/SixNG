@@ -78,6 +78,24 @@ pub fn is_muv_shader(shader_hash: &str) -> bool {
         || crate::names::shader(shader_hash).is_some_and(|n| n.contains("_muv"))
 }
 
+/// True when a `ped_standard_*muv*` mesh's `_COLOR0.g` stream carries the
+/// game's encoded per-vertex sub-material IDs (`4 * id + 2` for `id in 0..=7`,
+/// i.e. `(g & 3) == 2 && g <= 30` on at least 95% of vertices).
+///
+/// Compiled `ped_standard_*muv*` effects do not bind or read `materialid`;
+/// they read the sub-material index from `_COLOR0.g >> 2` directly.
+pub fn has_encoded_vertex_sub_ids(green_bytes: impl IntoIterator<Item = u8>) -> bool {
+    let mut total = 0usize;
+    let mut valid = 0usize;
+    for g in green_bytes {
+        total += 1;
+        if (g & 3) == 2 && g <= 30 {
+            valid += 1;
+        }
+    }
+    total > 0 && valid * 20 >= total * 19
+}
+
 /// Apply `ped_standard_muv_cutout`'s `hardalphablend` sharpening around `0.5`:
 /// `eps = max(1e-4, 1 - h)`, `lo = sat(0.5 - eps)`, `hi = sat(0.5 + eps)`,
 /// `lerp(alpha, sat((alpha - lo) / (hi - lo)), h)`. No-op when `h <= 0`.
@@ -913,6 +931,57 @@ pub struct Tri {
     pub hard_alpha: f32,
 }
 
+/// Which `UV0` axis and lower tile index (`-1` for `[-1, 0) + [0, 1]`, or `0`
+/// for `[0, 1) + [1, 2]`) a 2-tile UDIM fabric bake unfolds across.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Udim2 {
+    /// Horizontal 2-tile UDIM on `UV0.u` -> `2W × H` canvas.
+    U(i32),
+    /// Vertical 2-tile UDIM on `UV0.v` -> `W × 2H` canvas.
+    V(i32),
+}
+
+impl Udim2 {
+    /// Lower UDIM tile index (`-1` or `0`).
+    #[inline]
+    pub fn base(self) -> i32 {
+        match self {
+            Udim2::U(b) | Udim2::V(b) => b,
+        }
+    }
+
+    /// True when unfolding vertically (`W × 2H`).
+    #[inline]
+    pub fn is_v(self) -> bool {
+        matches!(self, Udim2::V(_))
+    }
+
+    /// Remap a `UV0` coordinate into `[0, 1]` on the unfolded 2-tile canvas.
+    #[inline]
+    pub fn unfold_uv(self, uv: [f32; 2]) -> [f32; 2] {
+        match self {
+            Udim2::U(b) => [unfold_udim2_u(uv[0], b), uv[1]],
+            Udim2::V(b) => [uv[0], unfold_udim2_v(uv[1], b)],
+        }
+    }
+
+    /// Short cache-key tag distinguishing axis and lower tile index.
+    pub fn cache_tag(self) -> String {
+        match self {
+            Udim2::U(b) => format!("u{b}"),
+            Udim2::V(b) => format!("v{b}"),
+        }
+    }
+
+    /// Tile an RGBA8 single-tile image to match this unfolded canvas.
+    pub fn tile_rgba(self, px: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+        match self {
+            Udim2::U(_) => (w * 2, h, tile_rgba_2x_wide(px, w, h)),
+            Udim2::V(_) => (w, h * 2, tile_rgba_2x_tall(px, w, h)),
+        }
+    }
+}
+
 /// A baked garment texture.
 pub struct Baked {
     pub w: u32,
@@ -927,9 +996,9 @@ pub struct Baked {
     pub nrm_px: Option<Vec<u8>>,
     /// With `detail`: the sub-material whose weave is left to the shader.
     pub main: Option<usize>,
-    /// When a 2-tile horizontal UDIM split (`[-1, 0) + [0, 1]` or `[0, 1) + [1, 2]`)
-    /// was unfolded onto a `2W × H` canvas, the lower UDIM tile index (`-1` or `0`).
-    pub udim2_base: Option<i32>,
+    /// When a 2-tile horizontal (`2W × H`) or vertical (`W × 2H`) UDIM split
+    /// was unfolded, the unfolded axis and lower tile index (`-1` or `0`).
+    pub udim2: Option<Udim2>,
 }
 
 /// Remap a 2-tile horizontal UDIM `UV0.u` coordinate (`[base, base + 2]`) into
@@ -939,8 +1008,15 @@ pub fn unfold_udim2_u(u: f32, base: i32) -> f32 {
     (u - base as f32) * 0.5
 }
 
+/// Remap a 2-tile vertical UDIM `UV0.v` coordinate (`[base, base + 2]`) into
+/// `[0, 1]` on a `W × 2H` vertically-unfolded fabric canvas.
+#[inline]
+pub fn unfold_udim2_v(v: f32, base: i32) -> f32 {
+    (v - base as f32) * 0.5
+}
+
 /// Repeat an RGBA8 image horizontally side-by-side to `(2 * w) × h` so both
-/// halves of an unfolded 2-tile UDIM canvas sample identical wrapped `UV0` texels.
+/// halves of an unfolded 2-tile horizontal UDIM canvas sample identical wrapped `UV0` texels.
 pub fn tile_rgba_2x_wide(px: &[u8], w: u32, h: u32) -> Vec<u8> {
     let row_bytes = (w as usize) * 4;
     let mut out = Vec::with_capacity(row_bytes * 2 * (h as usize));
@@ -952,11 +1028,23 @@ pub fn tile_rgba_2x_wide(px: &[u8], w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-/// Detect whether `tris` span an adjacent 2-tile horizontal UDIM pair on `UV0.u`
-/// (`[-1, 0) + [0, 1]` -> `Some(-1)` or `[0, 1) + [1, 2]` -> `Some(0)`) whose
-/// two tiles collide on wrapped `UV0` with conflicting `UV1` coordinates (e.g.
-/// inner/outer garment shells authored in adjacent UDIM tiles).
-pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
+/// Repeat an RGBA8 image vertically top-and-bottom to `w × (2 * h)` so both
+/// halves of an unfolded 2-tile vertical UDIM canvas sample identical wrapped `UV0` texels.
+pub fn tile_rgba_2x_tall(px: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let bytes = (w as usize) * (h as usize) * 4;
+    let src = &px[..bytes.min(px.len())];
+    let mut out = Vec::with_capacity(bytes * 2);
+    out.extend_from_slice(src);
+    out.extend_from_slice(src);
+    out
+}
+
+/// Detect whether `tris` span an adjacent 2-tile UDIM pair on `axis`
+/// (`0` = `UV0.u`, `1` = `UV0.v`: `[-1, 0) + [0, 1]` -> `Some(-1)` or
+/// `[0, 1) + [1, 2]` -> `Some(0)`) whose two tiles collide on wrapped `UV0`
+/// with conflicting `UV1` coordinates or sub-material IDs (e.g. inner/outer
+/// garment shells authored in adjacent UDIM tiles).
+fn detect_udim2_axis(tris: &[Tri], axis: usize) -> Option<i32> {
     const G: usize = 128;
     const MARGIN: f32 = 0.05;
     if tris.is_empty() {
@@ -966,8 +1054,8 @@ pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
     let mut c_neg1 = 0usize;
     let mut c_zero = 0usize;
     let mut c_pos1 = 0usize;
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
+    let mut min_a = f32::INFINITY;
+    let mut max_a = f32::NEG_INFINITY;
     for t in tris {
         let u_lo = t.uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
         let u_hi = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max);
@@ -987,28 +1075,29 @@ pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
         if !area.is_finite() || area.abs() < 1e-9 {
             continue;
         }
-        min_u = min_u.min(u_lo);
-        max_u = max_u.max(u_hi);
-        let cu = (t.uv0[0][0] + t.uv0[1][0] + t.uv0[2][0]) / 3.0;
-        match cu.floor() as i32 {
+        let (a_lo, a_hi) = if axis == 0 { (u_lo, u_hi) } else { (v_lo, v_hi) };
+        min_a = min_a.min(a_lo);
+        max_a = max_a.max(a_hi);
+        let ca = (t.uv0[0][axis] + t.uv0[1][axis] + t.uv0[2][axis]) / 3.0;
+        match ca.floor() as i32 {
             -1 => c_neg1 += 1,
             0 => c_zero += 1,
             1 => c_pos1 += 1,
             _ => return None,
         }
     }
-    let base = if c_neg1 > 0 && c_zero > 0 && c_pos1 == 0 && min_u >= -1.0 - MARGIN && max_u <= 1.0 + MARGIN {
+    let base = if c_neg1 > 0 && c_zero > 0 && c_pos1 == 0 && min_a >= -1.0 - MARGIN && max_a <= 1.0 + MARGIN {
         -1
-    } else if c_zero > 0 && c_pos1 > 0 && c_neg1 == 0 && min_u >= 0.0 - MARGIN && max_u <= 2.0 + MARGIN {
+    } else if c_zero > 0 && c_pos1 > 0 && c_neg1 == 0 && min_a >= 0.0 - MARGIN && max_a <= 2.0 + MARGIN {
         0
     } else {
         return None;
     };
     // Only unfold when the two UDIM tiles actually collide on wrapped UV0 with
-    // differing UV1 coordinates (avoids doubling width for non-overlapping or
-    // identically-mapped halves).
-    let mut tile0_uv1: Vec<Option<[f32; 2]>> = vec![None; G * G];
-    let mut tile1_uv1: Vec<Option<[f32; 2]>> = vec![None; G * G];
+    // differing UV1 coordinates or differing sub-material IDs (avoids doubling
+    // canvas size for non-overlapping or identically-mapped halves).
+    let mut tile0_uv1: Vec<Option<([f32; 2], u8)>> = vec![None; G * G];
+    let mut tile1_uv1: Vec<Option<([f32; 2], u8)>> = vec![None; G * G];
     for t in tris {
         let du0 = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
             - t.uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
@@ -1017,8 +1106,8 @@ pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
         if (t.mixed_sub && (du0 > 0.25 || dv0 > 0.25)) || (multi_tri && du0 > 0.30 && dv0 > 0.30) {
             continue;
         }
-        let cu = (t.uv0[0][0] + t.uv0[1][0] + t.uv0[2][0]) / 3.0;
-        let slot = if (cu.floor() as i32) == base { &mut tile0_uv1 } else { &mut tile1_uv1 };
+        let ca = (t.uv0[0][axis] + t.uv0[1][axis] + t.uv0[2][axis]) / 3.0;
+        let slot = if (ca.floor() as i32) == base { &mut tile0_uv1 } else { &mut tile1_uv1 };
         let p = t.uv0.map(|q| [q[0] * G as f32, q[1] * G as f32]);
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
         if !area.is_finite() || area.abs() < 1e-6 {
@@ -1031,6 +1120,7 @@ pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
         if (x1 - x0) > 4 * G as i64 || (y1 - y0) > 4 * G as i64 {
             continue;
         }
+        let sub = t.sub & 7;
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let q = [x as f32 + 0.5, y as f32 + 0.5];
@@ -1042,18 +1132,36 @@ pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
                 let k = (y.rem_euclid(G as i64) * G as i64 + x.rem_euclid(G as i64)) as usize;
                 let uv1 = [0, 1].map(|i| t.uv1[0][i] + (t.uv1[1][i] - t.uv1[0][i]) * b1 + (t.uv1[2][i] - t.uv1[0][i]) * b2);
                 if slot[k].is_none() {
-                    slot[k] = Some(uv1);
+                    slot[k] = Some((uv1, sub));
                 }
             }
         }
     }
     let conflicts = (0..G * G)
         .filter(|&k| match (tile0_uv1[k], tile1_uv1[k]) {
-            (Some(a), Some(b)) => (a[0] - b[0]).abs() > 0.005 || (a[1] - b[1]).abs() > 0.005,
+            (Some((a, sa)), Some((b, sb))) => {
+                (a[0] - b[0]).abs() > 0.005 || (a[1] - b[1]).abs() > 0.005 || sa != sb
+            }
             _ => false,
         })
         .count();
     (conflicts >= 8).then_some(base)
+}
+
+/// Detect whether `tris` span an adjacent 2-tile horizontal UDIM pair on `UV0.u`
+/// (`[-1, 0) + [0, 1]` -> `Some(-1)` or `[0, 1) + [1, 2]` -> `Some(0)`) whose
+/// two tiles collide on wrapped `UV0`.
+pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
+    detect_udim2_axis(tris, 0)
+}
+
+/// Detect whether `tris` span an adjacent 2-tile horizontal (`UV0.u`) or
+/// vertical (`UV0.v`) UDIM pair whose two tiles collide on wrapped `UV0` with
+/// differing `UV1` coordinates or sub-material IDs.
+pub fn detect_udim2(tris: &[Tri]) -> Option<Udim2> {
+    detect_udim2_axis(tris, 0)
+        .map(Udim2::U)
+        .or_else(|| detect_udim2_axis(tris, 1).map(Udim2::V))
 }
 
 /// Direct repeating tile texture for a single-sub `ped_standard_muv_cutout*`
@@ -1483,8 +1591,8 @@ pub fn bake_with_normal(
 /// Triangles staying within a single tile (such as cross-atlas decimation
 /// bridges inside `[0, 1]`) are left untouched so the bridge filter can skip
 /// them cleanly.
-fn wrap_tri_uv0(uv0: [[f32; 2]; 3], period_u: f32) -> [[f32; 2]; 3] {
-    if !(period_u > 0.0 && period_u.is_finite()) {
+fn wrap_tri_uv0(uv0: [[f32; 2]; 3], period_u: f32, period_v: f32) -> [[f32; 2]; 3] {
+    if !(period_u > 0.0 && period_u.is_finite() && period_v > 0.0 && period_v.is_finite()) {
         return uv0;
     }
     let mut out = uv0;
@@ -1505,23 +1613,23 @@ fn wrap_tri_uv0(uv0: [[f32; 2]; 3], period_u: f32) -> [[f32; 2]; 3] {
     let v_max = out.iter().map(|q| q[1]).fold(f32::MIN, f32::max);
     if v_min.is_finite()
         && v_max.is_finite()
-        && (v_max - v_min) > 0.5
-        && v_min.floor() != v_max.floor()
+        && (v_max - v_min) > 0.5 * period_v
+        && (v_min / period_v).floor() != (v_max / period_v).floor()
     {
         let v_base = out[0][1];
         for q in out.iter_mut().skip(1) {
             let dv = q[1] - v_base;
-            q[1] -= dv.round();
+            q[1] -= (dv / period_v).round() * period_v;
         }
     }
     out
 }
 
-/// Like [`bake_with_normal`], optionally unfolding a 2-tile horizontal UDIM
-/// span (`udim2_base = Some(-1)` for `[-1, 0) + [0, 1]` or `Some(0)` for
-/// `[0, 1) + [1, 2]`) onto a `2W × H` canvas so the two UDIM tiles never
-/// overwrite each other's `UV1` coordinates while `spec`/`spec2`/`ids`/`base_normal`
-/// repeat cleanly across both halves.
+/// Like [`bake_with_normal`], optionally unfolding a 2-tile horizontal
+/// (`Udim2::U`, `2W × H`) or vertical (`Udim2::V`, `W × 2H`) UDIM span so the
+/// two UDIM tiles never overwrite each other's `UV1` coordinates or
+/// sub-material IDs while `spec`/`spec2`/`ids`/`base_normal` repeat cleanly
+/// across both halves.
 #[allow(clippy::too_many_arguments)]
 pub fn bake_with_normal_udim(
     sw: u32,
@@ -1537,7 +1645,7 @@ pub fn bake_with_normal_udim(
     bake_mr: bool,
     bake_normal: bool,
     target_res: u32,
-    udim2_base: Option<i32>,
+    udim2: Option<Udim2>,
 ) -> Option<Baked> {
     const FLAG_OWN: u8 = 1 << 0;
     const FLAG_CLEAR: u8 = 1 << 1;
@@ -1548,8 +1656,11 @@ pub fn bake_with_normal_udim(
     let spec2 = spec2.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
     let base_normal = base_normal.filter(|&(w, h, p)| w > 0 && h > 0 && p.len() >= (w * h * 4) as usize);
     let want_nrm = bake_normal && fab.has_tile_normal();
-    let wide_k: u32 = if udim2_base.is_some() { 2 } else { 1 };
-    let u_off: f32 = udim2_base.unwrap_or(0) as f32;
+    let (wide_k, tall_k, u_off, v_off) = match udim2 {
+        Some(Udim2::U(b)) => (2u32, 1u32, b as f32, 0.0f32),
+        Some(Udim2::V(b)) => (1u32, 2u32, 0.0f32, b as f32),
+        None => (1u32, 1u32, 0.0f32, 0.0f32),
+    };
     let (bw, bh) = match spec {
         Some((w, h, _)) => (w, h),
         None => {
@@ -1562,16 +1673,19 @@ pub fn bake_with_normal_udim(
     // the weave wants more texels than most shade maps have
     let (w, h) = if target_res == 0 {
         let up = (2048 / bw.max(bh)).max(1);
-        (bw * up * wide_k, bh * up)
+        (bw * up * wide_k, bh * up * tall_k)
     } else if wide_k > 1 {
         crate::export::bake_wide_target_dims(bw, bh, wide_k, target_res)
+    } else if tall_k > 1 {
+        crate::export::bake_tall_target_dims(bw, bh, tall_k, target_res)
     } else {
         crate::export::bake_target_dims(bw, bh, target_res)
     };
     let tile_w = (w / wide_k).max(1);
+    let tile_h = (h / tall_k).max(1);
     let _high_res_guard = crate::export::high_res_bake_guard(w, h);
     let n = (w as usize) * (h as usize);
-    let ids = ids(tile_w, h);
+    let ids = ids(tile_w, tile_h);
     // per texel: tiling UV, its footprint, sub-material (255 = no triangle)
     let mut uv = vec![[0f32; 2]; n];
     let mut foot = vec![0f32; n];
@@ -1585,8 +1699,9 @@ pub fn bake_with_normal_udim(
     let mut hard = if any_hard { vec![0f32; n] } else { Vec::new() };
     let multi_tri = tris.len() > 16;
     let period_u = wide_k as f32;
+    let period_v = tall_k as f32;
     for t in tris {
-        let uv0 = if multi_tri { wrap_tri_uv0(t.uv0, period_u) } else { t.uv0 };
+        let uv0 = if multi_tri { wrap_tri_uv0(t.uv0, period_u, period_v) } else { t.uv0 };
         let du0 = uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max)
             - uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
         let dv0 = uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max)
@@ -1599,7 +1714,7 @@ pub fn bake_with_normal_udim(
         if (t.mixed_sub && (du0 > 0.25 || dv0 > 0.25)) || (multi_tri && (du0 > 0.35 || dv0 > 0.35)) {
             continue;
         }
-        let p = uv0.map(|q| [(q[0] - u_off) * tile_w as f32, q[1] * h as f32]);
+        let p = uv0.map(|q| [(q[0] - u_off) * tile_w as f32, (q[1] - v_off) * tile_h as f32]);
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
         if area.abs() < 1e-6 || !area.is_finite() {
             continue;
@@ -1657,12 +1772,17 @@ pub fn bake_with_normal_udim(
         return None;
     }
     // Grow UV islands into uncovered gutters via BFS frontier (scales modestly
-    // with resolution up to 16 texels so 4K/8K mipmaps don't bleed seams).
-    let gutter_iters = (4 * (tile_w.max(h) / 2048).max(1)).min(16);
-    let (wi, hi, tile_wi) = (w as i64, h as i64, tile_w as i64);
+    // with resolution up to 16 texels so 4K/8K mipmaps don't bleed seams),
+    // clamped within each UDIM tile so adjacent UDIM halves never bleed across.
+    let gutter_iters = (4 * (tile_w.max(tile_h) / 2048).max(1)).min(16);
+    let (wi, hi, tile_wi, tile_hi) = (w as i64, h as i64, tile_w as i64, tile_h as i64);
     let step_x = |x: i64, dx: i64| -> i64 {
         let tile_base = (x / tile_wi) * tile_wi;
         tile_base + (x - tile_base + dx).rem_euclid(tile_wi)
+    };
+    let step_y = |y: i64, dy: i64| -> i64 {
+        let tile_base = (y / tile_hi) * tile_hi;
+        tile_base + (y - tile_base + dy).rem_euclid(tile_hi)
     };
     let mut frontier: Vec<usize> = Vec::new();
     for y in 0..hi {
@@ -1673,7 +1793,7 @@ pub fn bake_with_normal_udim(
                 continue;
             }
             let touches_empty = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dy)| {
-                let j = ((y + dy).rem_euclid(hi) * wi + step_x(x, dx)) as usize;
+                let j = (step_y(y, dy) * wi + step_x(x, dx)) as usize;
                 sub[j] == 255
             });
             if touches_empty {
@@ -1689,7 +1809,7 @@ pub fn bake_with_normal_udim(
         for k in frontier {
             let (x, y) = ((k as i64) % wi, (k as i64) / wi);
             for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let j = ((y + dy).rem_euclid(hi) * wi + step_x(x, dx)) as usize;
+                let j = (step_y(y, dy) * wi + step_x(x, dx)) as usize;
                 if sub[j] == 255 {
                     uv[j] = uv[k];
                     foot[j] = foot[k];
@@ -1709,10 +1829,11 @@ pub fn bake_with_normal_udim(
     }
     let w_usize = w as usize;
     let tw_usize = tile_w as usize;
+    let th_usize = tile_h as usize;
     let sub_at = |k: usize| match (&ids, sub[k]) {
         (Some(v), _) if (flags[k] & FLAG_OWN) == 0 => {
             let (y, x) = (k / w_usize, k % w_usize);
-            v[y * tw_usize + (x % tw_usize)] as usize
+            v[(y % th_usize) * tw_usize + (x % tw_usize)] as usize
         }
         (Some(_), s) => s as usize,
         (None, 255) => 0,
@@ -1729,8 +1850,9 @@ pub fn bake_with_normal_udim(
     let mut px = vec![0u8; n * 4];
     use rayon::prelude::*;
     px.par_chunks_exact_mut(4 * w_usize).enumerate().for_each(|(y, row)| {
-        let vf = (y as f32 + 0.5) / h as f32;
-        let sy_fb = ((y as u64 * sh as u64) / h as u64).min(sh.saturating_sub(1) as u64) as u32;
+        let ty = y % th_usize;
+        let vf = (ty as f32 + 0.5) / tile_h as f32;
+        let sy_fb = ((ty as u64 * sh as u64) / tile_h as u64).min(sh.saturating_sub(1) as u64) as u32;
         for x in 0..w_usize {
             let k = y * w_usize + x;
             let tx = x % tw_usize;
@@ -1792,7 +1914,8 @@ pub fn bake_with_normal_udim(
     let mr_px = bake_mr.then(|| {
         let mut mr = vec![0u8; n * 4];
         mr.par_chunks_exact_mut(4 * w_usize).enumerate().for_each(|(y, row)| {
-            let vf = (y as f32 + 0.5) / h as f32;
+            let ty = y % th_usize;
+            let vf = (ty as f32 + 0.5) / tile_h as f32;
             for x in 0..w_usize {
                 let k = y * w_usize + x;
                 let tx = x % tw_usize;
@@ -1817,12 +1940,18 @@ pub fn bake_with_normal_udim(
     let nrm_px = want_nrm.then(|| {
         let mut nrm = match base_normal {
             Some((bnw, bnh, bnpx)) => {
-                let single = if (bnw, bnh) != (tile_w, h) {
-                    crate::export::resize_normal_rgba(bnpx, bnw, bnh, tile_w, h)
+                let single = if (bnw, bnh) != (tile_w, tile_h) {
+                    crate::export::resize_normal_rgba(bnpx, bnw, bnh, tile_w, tile_h)
                 } else {
-                    bnpx[..((tile_w as usize) * (h as usize) * 4)].to_vec()
+                    bnpx[..((tile_w as usize) * (tile_h as usize) * 4)].to_vec()
                 };
-                if wide_k > 1 { tile_rgba_2x_wide(&single, tile_w, h) } else { single }
+                if wide_k > 1 {
+                    tile_rgba_2x_wide(&single, tile_w, tile_h)
+                } else if tall_k > 1 {
+                    tile_rgba_2x_tall(&single, tile_w, tile_h)
+                } else {
+                    single
+                }
             }
             None => {
                 let mut flat = vec![0u8; n * 4];
@@ -1884,7 +2013,7 @@ pub fn bake_with_normal_udim(
         });
         nrm
     });
-    Some(Baked { w, h, px, mr_px, nrm_px, main, udim2_base })
+    Some(Baked { w, h, px, mr_px, nrm_px, main, udim2 })
 }
 
 /// Decoded shared `ped_standard_muv` seam-stitch atlas (`2048 × 128` RGBA8)
@@ -2176,7 +2305,7 @@ pub fn bake_stitches_ex(
         if u2_span.abs() < min_span && v2_span.abs() < min_span {
             continue;
         }
-        let uv0 = if multi_tri { wrap_tri_uv0(t.uv0, 1.0) } else { t.uv0 };
+        let uv0 = if multi_tri { wrap_tri_uv0(t.uv0, 1.0, 1.0) } else { t.uv0 };
         let du0 = uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max) - uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
         let dv0 = uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max) - uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
         if multi_tri && (du0 > 0.35 || dv0 > 0.35) {
@@ -3348,7 +3477,7 @@ mod tests {
         assert_eq!((b_4x.w, b_4x.h), (64, 128));
         assert_eq!(b_4x.nrm_px.as_ref().map(Vec::len), Some(64 * 128 * 4));
         // 4x multiplier on 2-tile UDIM2 16x32 -> 128x128, and `bake_normal=false` (`bake_detail=false`) skips tile normal output.
-        let b_udim_nodet = bake_with_normal_udim(16, 32, &shade_rect, None, None, Some((16, 32, &base_nrm)), &[tri], &fab, &|_, _| None, false, false, false, 4, Some(0)).unwrap();
+        let b_udim_nodet = bake_with_normal_udim(16, 32, &shade_rect, None, None, Some((16, 32, &base_nrm)), &[tri], &fab, &|_, _| None, false, false, false, 4, Some(Udim2::U(0))).unwrap();
         assert_eq!((b_udim_nodet.w, b_udim_nodet.h), (128, 128));
         assert!(b_udim_nodet.nrm_px.is_none());
     }
@@ -3557,9 +3686,10 @@ mod tests {
         for (tris, expected_base) in [(&neg_tris, -1i32), (&pos_tris, 0i32)] {
             let base = detect_udim2_u_base(tris).unwrap();
             assert_eq!(base, expected_base);
-            let b = bake_with_normal_udim(8, 8, &shade, None, None, None, tris, &fab, &|_, _| None, false, true, false, 16, Some(base)).unwrap();
+            assert_eq!(detect_udim2(tris), Some(Udim2::U(expected_base)));
+            let b = bake_with_normal_udim(8, 8, &shade, None, None, None, tris, &fab, &|_, _| None, false, true, false, 16, Some(Udim2::U(base))).unwrap();
             assert_eq!((b.w, b.h), (16, 8));
-            assert_eq!(b.udim2_base, Some(expected_base));
+            assert_eq!(b.udim2, Some(Udim2::U(expected_base)));
             let left_r = b.px[(4 * 16 + 4) * 4];
             let right_r = b.px[(4 * 16 + 12) * 4];
             assert!(left_r > 200, "left UDIM tile should stay bright (>200), got {left_r}");
@@ -3571,6 +3701,79 @@ mod tests {
         assert!((unfold_udim2_u(0.5, -1) - 0.75).abs() < 1e-6);
         assert!((unfold_udim2_u(0.5, 0) - 0.25).abs() < 1e-6);
         assert!((unfold_udim2_u(1.5, 0) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn udim2_vertical_unfolds_colliding_v_tiles_and_respects_per_vertex_sub_ids() {
+        // Sub 0 = saturated red, Sub 1 = saturated blue (distinct per-vertex sub-materials),
+        // while a synthetic misaligned `materialid` map claims everything is Sub 1.
+        let fab = Fabric {
+            subs: vec![
+                Sub {
+                    stops: Some([[0.0, 0.0, 0.0], [0.8, 0.02, 0.02], [1.0, 0.2, 0.2]]),
+                    alpha: 1.0,
+                    scale: 1.0,
+                    rot: (0.0, 1.0),
+                    ..Default::default()
+                },
+                Sub {
+                    stops: Some([[0.0, 0.0, 0.0], [0.02, 0.02, 0.8], [0.2, 0.2, 1.0]]),
+                    alpha: 1.0,
+                    scale: 1.0,
+                    rot: (0.0, 1.0),
+                    ..Default::default()
+                },
+            ],
+            albedo_var: 0.0,
+            curv_pivot_lin: 0.214,
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        let mk_v_quad = |v0_a: f32, v0_b: f32, u1_a: f32, u1_b: f32, sub: u8, per_vertex: bool| {
+            [
+                Tri { uv0: [[0.1, v0_a], [0.9, v0_a], [0.9, v0_b]], uv1: [[u1_a, 0.1], [u1_b, 0.1], [u1_b, 0.9]], sub, mixed_sub: false, per_vertex, glass: false, cutout: false, hard_alpha: 0.0 },
+                Tri { uv0: [[0.1, v0_a], [0.9, v0_b], [0.1, v0_b]], uv1: [[u1_a, 0.1], [u1_b, 0.9], [u1_a, 0.9]], sub, mixed_sub: false, per_vertex, glass: false, cutout: false, hard_alpha: 0.0 },
+            ]
+        };
+        // Inner lining in V [-1, 0) (sub 1 = blue) overlapping exterior shell in V [0, 1] (sub 0 = red).
+        let mut v_tris = Vec::new();
+        v_tris.extend_from_slice(&mk_v_quad(-0.9, -0.1, 0.2, 0.3, 1, true));
+        v_tris.extend_from_slice(&mk_v_quad(0.1, 0.9, 0.4, 0.5, 0, true));
+        assert_eq!(detect_udim2_u_base(&v_tris), None);
+        assert_eq!(detect_udim2(&v_tris), Some(Udim2::V(-1)));
+
+        // Identical UV1 but differing sub-material IDs across V tiles still triggers Udim2::V(-1).
+        let mut sub_only_v = Vec::new();
+        sub_only_v.extend_from_slice(&mk_v_quad(-0.9, -0.1, 0.4, 0.5, 1, true));
+        sub_only_v.extend_from_slice(&mk_v_quad(0.1, 0.9, 0.4, 0.5, 0, true));
+        assert_eq!(detect_udim2(&sub_only_v), Some(Udim2::V(-1)));
+
+        // Unfolded bake produces W x 2H canvas: top half (V in [-1, 0)) is blue (sub 1),
+        // bottom half (V in [0, 1]) is red (sub 0) — ignoring the misaligned materialid map (all sub 1).
+        let shade = [125u8, 125, 125, 255].repeat(8 * 8);
+        let stale_ids = |w: u32, h: u32| Some(vec![1u8; (w * h) as usize]);
+        let udim2 = detect_udim2(&v_tris).unwrap();
+        let b = bake_with_normal_udim(8, 8, &shade, None, None, None, &v_tris, &fab, &stale_ids, false, true, false, 16, Some(udim2)).unwrap();
+        assert_eq!((b.w, b.h), (8, 16));
+        assert_eq!(b.udim2, Some(Udim2::V(-1)));
+        let top_px = &b.px[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4];
+        let bot_px = &b.px[(12 * 8 + 4) * 4..(12 * 8 + 4) * 4 + 4];
+        assert!(top_px[2] > 180 && top_px[0] < 80, "top V[-1,0) tile must stay blue (sub 1), got {top_px:?}");
+        assert!(bot_px[0] > 180 && bot_px[2] < 80, "bottom V[0,1] tile must stay red (sub 0) despite stale materialid, got {bot_px:?}");
+
+        // unfold_udim2_v maps [-1, 1] and [0, 2] into [0, 1].
+        assert!((unfold_udim2_v(-0.5, -1) - 0.25).abs() < 1e-6);
+        assert!((unfold_udim2_v(0.5, -1) - 0.75).abs() < 1e-6);
+        assert!((unfold_udim2_v(0.5, 0) - 0.25).abs() < 1e-6);
+        assert!((unfold_udim2_v(1.5, 0) - 0.75).abs() < 1e-6);
+
+        // has_encoded_vertex_sub_ids accepts 4*id+2 (2, 6, ..., 30) and rejects unencoded 0 / 255 / arbitrary bytes.
+        assert!(has_encoded_vertex_sub_ids([2, 6, 10, 14, 18, 22, 26, 30]));
+        assert!(!has_encoded_vertex_sub_ids([0, 0, 0, 0]));
+        assert!(!has_encoded_vertex_sub_ids([255, 255, 255, 255]));
+        assert!(!has_encoded_vertex_sub_ids([34, 38, 42, 46]));
+        assert!(!has_encoded_vertex_sub_ids([]));
     }
 
     #[test]
