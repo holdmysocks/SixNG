@@ -6665,6 +6665,13 @@ fn part_skin_shaders(
 /// then the shared ped skeleton followed by the drawable's own bones. The own
 /// `GM_U01_*` helper bones hang under the shared bone their record names
 /// (`Bone::parent_hash`), with their parent-relative bind moved to model space.
+/// True when `body_shape` contains at least one non-synthetic body slider
+/// control (excluding direct `rig:<8-hex>` float inputs and `heel:<rig_path>`
+/// canonical heel rig markers).
+fn has_body_slider_controls(body_shape: &[(String, f32)]) -> bool {
+    body_shape.iter().any(|(k, _)| !k.starts_with("rig:") && !crate::bodyshape::is_heel_control(k))
+}
+
 fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::DrawableInfo, o: &ExportOptions, item: &mut ExportedItem) -> SkinSetup {
     use crate::gltf::Joint;
     let joint = |b: &crate::drawable::Bone, off: usize| Joint { name: b.name.clone(), parent: b.parent.map(|p| p as usize + off), bind: b.bind_matrix.unwrap(), pose: None };
@@ -6745,7 +6752,7 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
         // kid and infant bodies have no body-shape rig (only Mouth_Shapes_Kid / Mouth_Shapes_Infant)
         let dname = e.name.as_deref().unwrap_or("");
         let child = crate::pedskel::is_child_name(dname);
-        let has_body_controls = o.body_shape.iter().any(|(k, _)| !k.starts_with("rig:"));
+        let has_body_controls = has_body_slider_controls(&o.body_shape);
         if child && has_body_controls && animal.is_none() {
             item.warnings.push("body shape: kid and infant bodies have no body-shape rig; neutral body exported".into());
         }
@@ -6777,6 +6784,11 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
                 if let Ok(teeth) = crate::bodyshape::get_teeth(&root) {
                     if teeth.inputs.keys().any(|h| inputs.contains_key(h)) {
                         rigs.push(teeth);
+                    }
+                }
+                for hp in crate::bodyshape::heel_rig_paths_from_controls(&o.body_shape) {
+                    if let Ok(heel_rig) = crate::bodyshape::get_rig_by_path(&root, hp) {
+                        rigs.push(heel_rig);
                     }
                 }
             }
@@ -10415,5 +10427,120 @@ mod dictionary_tests {
             mk_model(0, false, 0x00, vec![1]),
         ];
         assert_eq!(proxy_models_to_skip(&legacy), vec![false, false]);
+    }
+
+    #[test]
+    fn neutral_body_heel_controls_pose_foot_helpers_without_body_sliders() {
+        let heel_only = vec![
+            ("heel:anim/rig/canonical/source/test/garment/heels/Heels_High_Close".to_string(), 1.0),
+            ("rig:11223344".to_string(), 0.5),
+        ];
+        assert!(!has_body_slider_controls(&heel_only), "heel: and rig: markers must not activate body-shape sliders");
+        assert!(has_body_slider_controls(&[
+            ("heel:anim/rig/canonical/source/test/garment/heels/Heels_High_Close".to_string(), 1.0),
+            ("gcweightbelly".to_string(), 0.25),
+        ]));
+        assert_eq!(crate::bodyshape::input_values(&heel_only).get(&0x1122_3344), Some(&0.5));
+        assert_eq!(
+            crate::bodyshape::heel_rig_paths_from_controls(&heel_only),
+            vec!["anim/rig/canonical/source/test/garment/heels/Heels_High_Close"]
+        );
+
+        // Minimal RIG0 matching canonical Heels_* (0x85 const 1.0 + 0x86 additive T on BM_L_Toe and R on BM_L_Foot).
+        let h_bm_foot = crate::meta7a::joaat("BM_L_Foot");
+        let h_bm_toe = crate::meta7a::joaat("BM_L_Toe");
+        let mut prog = Vec::new();
+        let b0 = prog.len();
+        prog.extend_from_slice(&0u16.to_le_bytes());
+        prog.extend_from_slice(&1u16.to_le_bytes());
+        prog.extend_from_slice(&1.0f32.to_le_bytes());
+        let b1 = prog.len();
+        prog.extend_from_slice(&1u16.to_le_bytes());
+        prog.extend_from_slice(&0u16.to_le_bytes());
+        prog.extend_from_slice(&1u16.to_le_bytes());
+        prog.extend_from_slice(&0u16.to_le_bytes());
+        prog.extend_from_slice(&1u16.to_le_bytes());
+        prog.extend_from_slice(&0u16.to_le_bytes());
+        prog.extend_from_slice(&1u16.to_le_bytes());
+        prog.extend_from_slice(&4u16.to_le_bytes());
+        prog.extend_from_slice(&0u16.to_le_bytes());
+        prog.extend_from_slice(&4u16.to_le_bytes());
+        for f in [0.0f32, -0.08, 0.0] {
+            prog.extend_from_slice(&f.to_le_bytes());
+        }
+        let half = 15.0f32.to_radians();
+        for f in [0.0f32, 0.0, half.sin(), half.cos()] {
+            prog.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"RIG0");
+        blob.extend_from_slice(&[0u8; 12]);
+        blob.extend_from_slice(&4u32.to_le_bytes());
+        let sec_offs_pos = blob.len();
+        blob.extend_from_slice(&[0u8; 16]);
+
+        let sec_blocks_off = blob.len() as u32;
+        blob.extend_from_slice(&0xe636_c3e9u32.to_le_bytes());
+        blob.extend_from_slice(&28u32.to_le_bytes());
+        blob.extend_from_slice(&3u32.to_le_bytes());
+        blob.extend_from_slice(&8u32.to_le_bytes());
+        blob.extend_from_slice(&((0x85u32 << 24) | (b0 as u32)).to_le_bytes());
+        blob.extend_from_slice(&((0x86u32 << 24) | (b1 as u32)).to_le_bytes());
+        blob.extend_from_slice(&0xff00_0000u32.to_le_bytes());
+
+        let write_ch_sec = |blob: &mut Vec<u8>, tag: u32| -> u32 {
+            let off = blob.len() as u32;
+            blob.extend_from_slice(&tag.to_le_bytes());
+            blob.extend_from_slice(&28u32.to_le_bytes());
+            blob.extend_from_slice(&2u32.to_le_bytes());
+            blob.push(0);
+            blob.push(3);
+            blob.extend_from_slice(&1u16.to_le_bytes());
+            blob.extend_from_slice(&h_bm_toe.to_le_bytes());
+            blob.push(1);
+            blob.push(3);
+            blob.extend_from_slice(&4u16.to_le_bytes());
+            blob.extend_from_slice(&h_bm_foot.to_le_bytes());
+            off
+        };
+        let sec_in_off = write_ch_sec(&mut blob, 0x2316_833f);
+        let sec_out_off = write_ch_sec(&mut blob, 0x7224_f987);
+
+        let sec_prog_off = blob.len() as u32;
+        blob.extend_from_slice(&0xb00f_0959u32.to_le_bytes());
+        blob.extend_from_slice(&((8 + prog.len()) as u32).to_le_bytes());
+        blob.extend_from_slice(&prog);
+
+        for (i, o) in [sec_blocks_off, sec_in_off, sec_out_off, sec_prog_off].into_iter().enumerate() {
+            blob[sec_offs_pos + 4 * i..sec_offs_pos + 4 * i + 4].copy_from_slice(&o.to_le_bytes());
+        }
+        let rig = crate::bodyshape::parse_rig(&blob).expect("valid synthetic heel RIG0");
+        let id = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let mk_bone = |index: u16, name: &str, parent: Option<u16>| crate::drawable::Bone {
+            index,
+            name: name.into(),
+            parent,
+            next_sibling: None,
+            flags: 0,
+            hash16: 0,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            translation: [0.0; 3],
+            scale: [1.0; 3],
+            bind_matrix: Some(id),
+            pivot: None,
+            parent_hash: None,
+        };
+        let bones = vec![
+            mk_bone(0, "SKEL_L_Foot", None),
+            mk_bone(1, "MH_L_Foot", Some(0)),
+            mk_bone(2, "BM_L_Foot", Some(0)),
+            mk_bone(3, "BM_L_Toe", Some(0)),
+        ];
+        let posed = crate::bodyshape::pose_chain(&bones, &[&rig], &std::collections::HashMap::new()).expect("heel rig poses neutral skeleton");
+        assert_eq!(posed.matrices[0], id, "SKEL_L_Foot must stay at bind pose for animations");
+        assert_eq!(posed.matrices[1], id, "MH_L_Foot (shoe) must stay fixed");
+        assert!((posed.matrices[2][1] - 0.5).abs() < 1e-4, "BM_L_Foot must rotate 30 deg");
+        assert!((posed.matrices[3][13] - (-0.08)).abs() < 1e-5, "BM_L_Toe must shift -0.08");
     }
 }

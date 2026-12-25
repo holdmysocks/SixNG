@@ -1759,7 +1759,15 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
             let muffin = e.rig.contains("MuffinDrape");
             let surface = e.rig.contains("GarmentSurface");
             let cull_shapes = e.rig.contains("Garment_Shapes") && e.rig.contains("Cull") && !e.rig.contains("SleeveRoll");
-            if acc_only || muffin || surface || cull_shapes || layer2_surface_base {
+            let shoe_shapes = e.rig.contains("Garment_Shapes")
+                && e.rig.contains("/shoes/")
+                && !e.rig.contains("LOD1_")
+                && !e.rig.contains("LOD2_")
+                && !e.rig.contains("LOD3_")
+                && !e.rig.contains("_LOD1")
+                && !e.rig.contains("_LOD2")
+                && !e.rig.contains("_LOD3");
+            if acc_only || muffin || surface || cull_shapes || shoe_shapes || layer2_surface_base {
                 picks.push((e.priority, e.rig.clone()));
             }
         }
@@ -2284,6 +2292,109 @@ pub fn outfit_accessory_controls(
     let Ok(asset_presets) = asset_rig_presets(game_root) else { return Vec::new() };
     let Ok(rig_floats) = preset_rig_floats_table(game_root) else { return Vec::new() };
     outfit_accessory_controls_from(drawable_names, state_rig_presets, state_asset_guids, asset_presets, rig_floats, &allowed)
+}
+
+/// Prefix for outfit-level canonical heel pose rig controls stored in
+/// `ExportOptions::body_shape` (e.g. `("heel:<rig_path>", 1.0)`).
+pub const HEEL_CONTROL_PREFIX: &str = "heel:";
+
+/// True when `key` is a synthetic outfit heel rig control (`heel:<rig_path>`).
+pub fn is_heel_control(key: &str) -> bool {
+    key.starts_with(HEEL_CONTROL_PREFIX)
+}
+
+/// Extract deduplicated canonical heel rig paths from `body_shape` /
+/// `extra_controls` entries (`("heel:<rig_path>", v)` with `v != 0.0`).
+pub fn heel_rig_paths_from_controls(controls: &[(String, f32)]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (k, v) in controls {
+        if *v == 0.0 {
+            continue;
+        }
+        if let Some(path) = k.strip_prefix(HEEL_CONTROL_PREFIX).filter(|p| !p.is_empty()) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Select non-LOD canonical heel pose rig paths (`canonical@source`,
+/// `Group == "identity"`, path containing `/heels/`) for a list of rig-set
+/// hashes, sorted by `(priority, rig)` ascending and deduplicated.
+///
+/// Excludes `*_LOD1*` / `*_LOD2*` / `*_LOD3*` companion rigs: each retail heel
+/// rig set lists both a LOD0 rig and a `*_LOD2_*` rig whose additive `0x86`
+/// pass writes the same `BM_{L,R}_Foot` / `BM_{L,R}_Toe` channels, so running
+/// both would double-rotate the foot.
+pub fn select_heel_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_hashes: &[u32]) -> Vec<String> {
+    let mut picks: Vec<(i32, String)> = Vec::new();
+    for &h in rigset_hashes {
+        let Some(entries) = table.get(&h) else { continue };
+        for e in entries {
+            if e.dictionary != "canonical@source" || e.group != "identity" {
+                continue;
+            }
+            let low = e.rig.to_ascii_lowercase();
+            if !low.contains("/heels/") {
+                continue;
+            }
+            if low.contains("_lod1") || low.contains("_lod2") || low.contains("_lod3") || low.contains("lod1_") || low.contains("lod2_") || low.contains("lod3_") {
+                continue;
+            }
+            picks.push((e.priority, e.rig.clone()));
+        }
+    }
+    picks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen = HashSet::new();
+    picks.into_iter().map(|(_, r)| r).filter(|r| seen.insert(r.clone())).collect()
+}
+
+/// Pure core of [`outfit_heel_rig_controls`]: resolves worn parts' `PROP_RIGSETS`
+/// through `rig_sets.zmt` and returns at most one `("heel:<rig_path>", 1.0)`
+/// entry (highest priority wins when multiple worn items name a heel rig, so
+/// additive `0x86` foot poses are never double-applied).
+pub fn outfit_heel_rig_controls_from(
+    part_names: &[&str],
+    assets: &HashMap<u64, Vec<u32>>,
+    table: &HashMap<u32, Vec<RigSetEntry>>,
+) -> Vec<(String, f32)> {
+    let mut hashes: Vec<u32> = Vec::new();
+    for name in part_names {
+        if name.is_empty() {
+            continue;
+        }
+        for h in garment_rig_hashes(assets, name) {
+            if !hashes.contains(&h) {
+                hashes.push(h);
+            }
+        }
+    }
+    if hashes.is_empty() {
+        return Vec::new();
+    }
+    match select_heel_rig_paths(table, &hashes).into_iter().last() {
+        Some(path) => vec![(format!("{HEEL_CONTROL_PREFIX}{path}"), 1.0)],
+        None => Vec::new(),
+    }
+}
+
+/// Resolve the worn outfit's canonical footwear/heel pose rig from `packs.rpf`
+/// `PROP_RIGSETS` and `anim.rpf` `rig_sets.zmt` (`canonical@source`,
+/// `Group == "identity"`, excluding `*_LOD2_*`). Emits at most one
+/// `("heel:<rig_path>", 1.0)` control after verifying the rig is loadable from
+/// `anim.facerigdict` (returns empty when `anim.rpf` is not indexed).
+pub fn outfit_heel_rig_controls(game_root: &Path, part_names: &[&str]) -> Vec<(String, f32)> {
+    if part_names.is_empty() {
+        return Vec::new();
+    }
+    let Ok(assets) = asset_rigsets(game_root) else { return Vec::new() };
+    let Ok(table) = rig_sets(game_root) else { return Vec::new() };
+    outfit_heel_rig_controls_from(part_names, assets, table)
+        .into_iter()
+        .filter(|(k, _)| k.strip_prefix(HEEL_CONTROL_PREFIX).is_some_and(|p| get_rig_by_path(game_root, p).is_ok()))
+        .collect()
 }
 
 /// Whether `drawable_name`'s garment/accessory rig chain consumes any float
@@ -3064,5 +3175,89 @@ mod tests {
         assert!(rig_uses_inputs(&rig, &HashMap::from([(0x1111_0001, 1.0)])));
         assert!(rig_uses_inputs(&rig, &HashMap::from([(0x3333_0003, 1.0)])));
         assert!(!rig_uses_inputs(&rig, &HashMap::from([(0x2222_0002, 1.0)])));
+    }
+
+    #[test]
+    fn select_heel_rig_paths_excludes_lod2_and_deduplicates() {
+        let xml = r#"<rage__crRigSetManager>
+  <RigSet>
+    <Item key="anim/rigset/test/heels_high">
+      <Entries>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/test/garment/heels/Heels_High_Close</Rig><Group>deformation[1]</Group><Priority value="2211"/></Item>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/test/garment/heels/Heels_High_Close_LOD2</Rig><Group>deformation[1]</Group><Priority value="2212"/></Item>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/test/garment/heels/Heels_High_Close</Rig><Group>identity</Group><Priority value="2211"/></Item>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/test/garment/heels/Heels_High_Close_LOD2</Rig><Group>identity</Group><Priority value="2212"/></Item>
+      </Entries>
+    </Item>
+    <Item key="anim/rigset/test/heels_flat">
+      <Entries>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/test/garment/heels/Heels_Flat_Close</Rig><Group>identity</Group><Priority value="2202"/></Item>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/test/garment/heels/Heels_Flat_Close_LOD2</Rig><Group>identity</Group><Priority value="2203"/></Item>
+      </Entries>
+    </Item>
+    <Item key="anim/rigset/test/barefoot_body">
+      <Entries>
+        <Item><Dictionary>canonical@source</Dictionary><Rig>anim/rig/canonical/source/test/garment/heels/Heels_BareFoot</Rig><Group>deformation</Group><Priority value="1210"/></Item>
+      </Entries>
+    </Item>
+  </RigSet>
+</rage__crRigSetManager>"#;
+        let table = parse_rig_sets_xml(xml);
+        let k_high = joaat("anim/rigset/test/heels_high");
+        let k_flat = joaat("anim/rigset/test/heels_flat");
+        let k_bare = joaat("anim/rigset/test/barefoot_body");
+
+        // Excludes LOD2 and deformation-only BareFoot rigs, deduplicates repeated hashes.
+        assert_eq!(
+            select_heel_rig_paths(&table, &[k_high, k_high, k_bare]),
+            vec!["anim/rig/canonical/source/test/garment/heels/Heels_High_Close"]
+        );
+
+        // Outfit resolution emits at most ONE heel rig even if two worn parts carry heel rig sets
+        // (highest priority wins), preventing additive double-rotation.
+        let mut assets = HashMap::new();
+        assets.insert(asset_id("shoe_flat_full"), vec![k_flat]);
+        assets.insert(asset_id("shoe_high_full"), vec![k_high]);
+        assets.insert(asset_id("body_skin_cull"), vec![k_bare]);
+        let ctrls = outfit_heel_rig_controls_from(&["body_skin_cull", "shoe_flat_full", "shoe_high_full"], &assets, &table);
+        assert_eq!(
+            ctrls,
+            vec![("heel:anim/rig/canonical/source/test/garment/heels/Heels_High_Close".to_string(), 1.0)]
+        );
+        assert_eq!(
+            heel_rig_paths_from_controls(&ctrls),
+            vec!["anim/rig/canonical/source/test/garment/heels/Heels_High_Close"]
+        );
+        // Zero-weighted or duplicate heel controls are filtered cleanly.
+        let dup = vec![
+            ("heel:anim/rig/canonical/source/test/garment/heels/Heels_High_Close".to_string(), 1.0),
+            ("heel:anim/rig/canonical/source/test/garment/heels/Heels_High_Close".to_string(), 1.0),
+            ("heel:anim/rig/canonical/source/test/garment/heels/Heels_Flat_Close".to_string(), 0.0),
+            ("gcweightbelly".to_string(), 0.5),
+        ];
+        assert_eq!(
+            heel_rig_paths_from_controls(&dup),
+            vec!["anim/rig/canonical/source/test/garment/heels/Heels_High_Close"]
+        );
+    }
+
+    #[test]
+    fn select_garment_rig_paths_includes_heel_strap_shoe_shapes() {
+        let xml = r#"<rage__crRigSetManager>
+  <RigSet>
+    <Item key="anim/rigset/test/heels_strap">
+      <Entries>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/test/garment/shoes/TestStrap_Shoes_Garment_Shapes</Rig><Group>deformation[1]</Group><Priority value="2210"/></Item>
+        <Item><Dictionary>generated@source</Dictionary><Rig>anim/rig/generated/source/test/garment/shoes/TestStrap_Shoes_Garment_PoseDeformation</Rig><Group>deformation[1]</Group><Priority value="2211"/></Item>
+      </Entries>
+    </Item>
+  </RigSet>
+</rage__crRigSetManager>"#;
+        let table = parse_rig_sets_xml(xml);
+        let paths = select_garment_rig_paths(&table, &[joaat("anim/rigset/test/heels_strap")]);
+        assert_eq!(
+            paths,
+            vec!["anim/rig/generated/source/test/garment/shoes/TestStrap_Shoes_Garment_Shapes"]
+        );
     }
 }
