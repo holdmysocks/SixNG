@@ -483,6 +483,10 @@ pub enum Space {
     /// fabric baking (or `udim_unfold`): each `W x H` half represents wrapped
     /// `[0, 1]` UV0, so `record_uv == 0` decals place at `((2u) mod 1, v)`.
     Tiled2X,
+    /// A 2-tile vertical UDIM garment canvas (`W x 2H`) already unfolded by
+    /// fabric baking (or `udim_unfold`): each `W x H` half represents wrapped
+    /// `[0, 1]` UV0, so `record_uv == 0` decals place at `(u, (2v) mod 1)`.
+    Tiled2Y,
 }
 
 impl Space {
@@ -491,6 +495,7 @@ impl Space {
             Space::Part | Space::SecondSet => (u, v),
             Space::BodyUpper => (2.0 * u, v),
             Space::Tiled2X => ((2.0 * u).rem_euclid(1.0), v),
+            Space::Tiled2Y => (u, (2.0 * v).rem_euclid(1.0)),
         }
     }
 }
@@ -1829,7 +1834,8 @@ pub fn bake_pbr_mapped(
         let blend = l.blend();
         // a whole sheet (no transform) is drawn in the part's own layout:
         // on the upper body that is its second UV set, both sides (never
-        // override `Space::Tiled2X`, where both halves represent `[0, 1]` UV0).
+        // override `Space::Tiled2X`/`Space::Tiled2Y`, where both halves
+        // represent `[0, 1]` UV0).
         let layer_space = if l.is_sheet() && space == Space::BodyUpper { Space::Part } else { space };
 
         // Evaluate layer UV + coverage at pixel `(x, y)` of any `(tw, th)` target,
@@ -2119,11 +2125,46 @@ pub fn has_negative_u_udim(tris: &[[([f32; 2], [f32; 2]); 3]]) -> bool {
     neg > 0 && pos > 0 && cross == 0
 }
 
+/// Whether a garment's `(UV0, record_UV)` triangles use a symmetric UDIM
+/// `[-1, 0)` + `[0, 1]` split on `UV0.v`, where inner and outer halves overlap
+/// under `REPEAT` wrapping unless unfolded onto a `W x 2H` double-tall canvas.
+pub fn has_negative_v_udim(tris: &[[([f32; 2], [f32; 2]); 3]]) -> bool {
+    let mut neg = 0usize;
+    let mut pos = 0usize;
+    let mut cross = 0usize;
+    for tri in tris {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &(uv0, _) in tri {
+            if !uv0[1].is_finite() || uv0[1] < -1.05 || uv0[1] > 1.05 {
+                return false;
+            }
+            lo = lo.min(uv0[1]);
+            hi = hi.max(uv0[1]);
+        }
+        if lo < -0.02 && hi > 0.02 {
+            cross += 1;
+        } else if lo < -0.01 {
+            neg += 1;
+        } else if hi > 0.01 {
+            pos += 1;
+        }
+    }
+    neg > 0 && pos > 0 && cross == 0
+}
+
 /// Remap a `[-1, 1]` UDIM `UV0.u` coordinate into `[0, 1]` on a `2W x H`
 /// horizontally-tiled canvas (`[-1, 0) -> [0, 0.5)`, `[0, 1] -> [0.5, 1]`).
 #[inline]
 pub fn unfold_udim_u(u: f32) -> f32 {
     (u + 1.0) * 0.5
+}
+
+/// Remap a `[-1, 1]` UDIM `UV0.v` coordinate into `[0, 1]` on a `W x 2H`
+/// vertically-tiled canvas (`[-1, 0) -> [0, 0.5)`, `[0, 1] -> [0.5, 1]`).
+#[inline]
+pub fn unfold_udim_v(v: f32) -> f32 {
+    (v + 1.0) * 0.5
 }
 
 /// Tile an RGBA8 image horizontally to `2W x H` (two identical side-by-side
@@ -2140,6 +2181,18 @@ pub fn tile_image_2x_wide(img: &Image) -> Image {
         rgba.extend_from_slice(row);
     }
     Image { w: img.w * 2, h: img.h, rgba, srgb: img.srgb }
+}
+
+/// Tile an RGBA8 image vertically to `W x 2H` (two identical stacked copies)
+/// so `[-1, 0)` and `[0, 1]` vertical UDIM halves sample identical base pixels
+/// while allowing asymmetric garment decals to bake onto each half separately.
+pub fn tile_image_2x_tall(img: &Image) -> Image {
+    let bytes = (img.w as usize) * (img.h as usize) * 4;
+    let src = &img.rgba[..bytes.min(img.rgba.len())];
+    let mut rgba = Vec::with_capacity(bytes * 2);
+    rgba.extend_from_slice(src);
+    rgba.extend_from_slice(src);
+    Image { w: img.w, h: img.h * 2, rgba, srgb: img.srgb }
 }
 
 #[cfg(test)]
@@ -3086,6 +3139,42 @@ mod tests {
             assert_eq!(canvas.rgba[7 * 4], 0, "expected right edge of left half untouched");
             assert_eq!(canvas.rgba[15 * 4], 0, "expected right edge of right half untouched");
         }
+    }
+
+    #[test]
+    fn negative_v_udim_and_tiled_2y_space_unfold_vertical_halves() {
+        let tris = [
+            [([0.25, -0.75], [0.1, 0.5]), ([0.75, -0.75], [0.4, 0.5]), ([0.5, -0.25], [0.25, 0.75])],
+            [([0.25, 0.25], [0.6, 0.5]), ([0.75, 0.25], [0.9, 0.5]), ([0.5, 0.75], [0.75, 0.75])],
+        ];
+        assert!(has_negative_v_udim(&tris));
+        assert!(!has_negative_v_udim(&tris[1..]));
+        assert!((unfold_udim_v(-0.75) - 0.125).abs() < 1e-6);
+        assert!((unfold_udim_v(0.25) - 0.625).abs() < 1e-6);
+
+        let src = Image { w: 2, h: 2, rgba: vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255], srgb: true };
+        let tall = tile_image_2x_tall(&src);
+        assert_eq!((tall.w, tall.h), (2, 4));
+        assert_eq!(&tall.rgba[0..16], &tall.rgba[16..32]);
+
+        assert_eq!(Space::Tiled2Y.place(0.5, 0.125), (0.5, 0.25));
+        assert_eq!(Space::Tiled2Y.place(0.5, 0.625), (0.5, 0.25));
+        assert_eq!(Space::Tiled2Y.place(0.5, 0.375), (0.5, 0.75));
+        assert_eq!(Space::Tiled2Y.place(0.5, 0.875), (0.5, 0.75));
+
+        // 2x2 decal with red in its top row (v < 0.5) and transparent bottom row.
+        let mut d_rgba = vec![0u8; 2 * 2 * 4];
+        for x in 0..2 {
+            d_rgba[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let decal = std::sync::Arc::new(Image { w: 2, h: 2, rgba: d_rgba, srgb: true });
+        let mut canvas = Image { w: 8, h: 16, rgba: vec![0, 0, 0, 255].repeat(8 * 16), srgb: true };
+        let l = layer();
+        bake(&mut canvas, &[(&l, None)], &|_| Some(decal.clone()), None, Space::Tiled2Y);
+        assert_eq!(&canvas.rgba[0..8 * 8 * 4], &canvas.rgba[8 * 8 * 4..16 * 8 * 4]);
+        assert!(canvas.rgba[0] > 200 && canvas.rgba[(8 * 8) * 4] > 200);
+        assert_eq!(canvas.rgba[(7 * 8) * 4], 0);
+        assert_eq!(canvas.rgba[(15 * 8) * 4], 0);
     }
 
     #[test]

@@ -87,7 +87,10 @@ pub fn bake(
     let mut stitch_tris = Vec::new();
     let want_stitches = stitch_atlas.is_some() && fab.stitches.blend > 0.0;
     for me in m.meshes.iter().filter(|me| me.material.is_some_and(|k| mats.contains(&k)) && me.uv_sets >= 2) {
-        let per_vertex = me.material.is_some_and(|k| by_vertex.contains(&k));
+        let is_muv = me.material.is_some_and(|k| sixng_core::fabric::is_muv_shader(&m.materials[k].shader_hash));
+        let has_vtx_ids = is_muv
+            && sixng_core::fabric::has_encoded_vertex_sub_ids(me.verts.iter().map(|v| v.col[1]));
+        let per_vertex = has_vtx_ids || me.material.is_some_and(|k| by_vertex.contains(&k));
         let cutout = me.material.is_some_and(|k| cutout.contains(&k));
         let glass = !cutout && me.material.is_some_and(|k| glass.contains(&k));
         let has_uv2 = want_stitches && me.uv_sets >= 3;
@@ -112,10 +115,10 @@ pub fn bake(
             }
         }
     }
-    let udim2_base = sixng_core::fabric::detect_udim2_u_base(&tris);
+    let udim2 = sixng_core::fabric::detect_udim2(&tris);
     let want_nrm = fab.has_tile_normal();
     let base_normal = normal.or_else(|| {
-        if !want_nrm && udim2_base.is_none() {
+        if !want_nrm && udim2.is_none() {
             return None;
         }
         mats.iter().find_map(|&k| m.materials[k].normal).and_then(|ni| {
@@ -148,28 +151,28 @@ pub fn bake(
         true,
         want_nrm,
         sixng_core::export::bake_res(),
-        udim2_base,
+        udim2,
     )?;
     let had_tile_nrm = b.nrm_px.is_some();
     let mut final_nrm: Option<(u32, u32, Vec<u8>)> = b.nrm_px.take().map(|px| (b.w, b.h, px));
     if let Some(atlas) = stitch_atlas.filter(|_| !stitch_tris.is_empty()) {
-        if let Some(base) = udim2_base {
+        if let Some(u2) = udim2 {
             for st in &mut stitch_tris {
                 for q in &mut st.uv0 {
-                    q[0] = sixng_core::fabric::unfold_udim2_u(q[0], base);
+                    *q = u2.unfold_uv(*q);
                 }
             }
         }
         let mut nrm = final_nrm.take().unwrap_or_else(|| {
             if let Some((nw, nh, npx)) = base_normal {
-                if udim2_base.is_some() {
-                    let tile_w = (b.w / 2).max(1);
-                    let (sw, sh, single) = if nw.max(nh) < tile_w.max(b.h) {
-                        (tile_w, b.h, sixng_core::export::resize_normal_rgba(&npx, nw, nh, tile_w, b.h))
+                if let Some(u2) = udim2 {
+                    let (tile_w, tile_h) = if u2.is_v() { (b.w, (b.h / 2).max(1)) } else { ((b.w / 2).max(1), b.h) };
+                    let (sw, sh, single) = if nw.max(nh) < tile_w.max(tile_h) {
+                        (tile_w, tile_h, sixng_core::export::resize_normal_rgba(&npx, nw, nh, tile_w, tile_h))
                     } else {
                         (nw, nh, npx)
                     };
-                    (sw * 2, sh, sixng_core::fabric::tile_rgba_2x_wide(&single, sw, sh))
+                    u2.tile_rgba(&single, sw, sh)
                 } else {
                     (nw, nh, npx)
                 }
@@ -194,19 +197,20 @@ pub fn bake(
         if painted > 0 || had_tile_nrm {
             final_nrm = Some(nrm);
         }
-    } else if final_nrm.is_none() && udim2_base.is_some() {
-        if let Some((nw, nh, npx)) = base_normal {
-            final_nrm = Some((nw * 2, nh, sixng_core::fabric::tile_rgba_2x_wide(&npx, nw, nh)));
+    } else if final_nrm.is_none() {
+        if let (Some(u2), Some((nw, nh, npx))) = (udim2, base_normal) {
+            final_nrm = Some(u2.tile_rgba(&npx, nw, nh));
         }
     }
-    if let Some(base) = udim2_base {
+    if let Some(u2) = udim2 {
         for me in m.meshes.iter_mut().filter(|me| me.material.is_some_and(|k| mats.contains(&k)) && me.uv_sets >= 2) {
             for v in &mut me.verts {
-                v.uv0[0] = sixng_core::fabric::unfold_udim2_u(v.uv0[0], base);
+                v.uv0 = u2.unfold_uv(v.uv0);
             }
         }
-        if !m.images[image].key.contains("#udim2") {
-            m.images[image].key.push_str("#udim2");
+        let udim_key = if u2.is_v() { "#udim2v" } else { "#udim2" };
+        if !m.images[image].key.contains(udim_key) {
+            m.images[image].key.push_str(udim_key);
         }
     }
     m.images[image].mips = glb::mip_chain(b.w, b.h, b.px);
@@ -260,7 +264,10 @@ pub fn bake_mr_only(
     let (sw, sh) = (m.images[image].mips[0].0, m.images[image].mips[0].1);
     let mut tris = Vec::new();
     for me in m.meshes.iter().filter(|me| me.material.is_some_and(|k| mats.contains(&k)) && me.uv_sets >= 2) {
-        let per_vertex = me.material.is_some_and(|k| by_vertex.contains(&k));
+        let is_muv = me.material.is_some_and(|k| sixng_core::fabric::is_muv_shader(&m.materials[k].shader_hash));
+        let has_vtx_ids = is_muv
+            && sixng_core::fabric::has_encoded_vertex_sub_ids(me.verts.iter().map(|v| v.col[1]));
+        let per_vertex = has_vtx_ids || me.material.is_some_and(|k| by_vertex.contains(&k));
         for t in me.indices.chunks_exact(3) {
             let v = [&me.verts[t[0] as usize], &me.verts[t[1] as usize], &me.verts[t[2] as usize]];
             let subs = v.map(|v| (v.col[1] >> 2) & 7);
