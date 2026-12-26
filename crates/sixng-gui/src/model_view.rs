@@ -1603,7 +1603,9 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
                 tris
             });
         }
-        let fabric_udim2 = if base_key.contains("#udim2v") {
+        let fabric_udim2 = if base_key.contains("#udim2uv") {
+            Some(sixng_core::fabric::Udim2::UV(-1, -1))
+        } else if base_key.contains("#udim2v") {
             Some(sixng_core::fabric::Udim2::V(-1))
         } else if base_key.contains("#udim2") {
             Some(sixng_core::fabric::Udim2::U(-1))
@@ -1624,11 +1626,13 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
         let bake_space = match fabric_udim2.or(udim_unfold) {
             Some(sixng_core::fabric::Udim2::U(_)) => peddeco::Space::Tiled2X,
             Some(sixng_core::fabric::Udim2::V(_)) => peddeco::Space::Tiled2Y,
+            Some(sixng_core::fabric::Udim2::UV(_, _)) => peddeco::Space::Tiled2XY,
             None => peddeco::Space::Part,
         };
         let (bw, bh) = match udim_unfold {
             Some(sixng_core::fabric::Udim2::U(_)) => (w * 2, h),
             Some(sixng_core::fabric::Udim2::V(_)) => (w, h * 2),
+            Some(sixng_core::fabric::Udim2::UV(_, _)) => (w * 2, h * 2),
             None => (w, h),
         };
         let mut part_maps: std::collections::HashMap<usize, peddeco::UvMap> = std::collections::HashMap::new();
@@ -1657,6 +1661,7 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
         let tile_img = |im: peddeco::Image, u2: Option<sixng_core::fabric::Udim2>| match u2 {
             Some(sixng_core::fabric::Udim2::U(_)) => peddeco::tile_image_2x_wide(&im),
             Some(sixng_core::fabric::Udim2::V(_)) => peddeco::tile_image_2x_tall(&im),
+            Some(sixng_core::fabric::Udim2::UV(_, _)) => peddeco::tile_image_2x_xy(&im),
             None => im,
         };
         let mut nrm_synthesized = false;
@@ -1730,7 +1735,7 @@ fn bake_garment_decorations(m: &mut glb::Model, names: &[u32], game: &Path) -> u
         m.images[ii].mips = glb::mip_chain(buf.w, buf.h, buf.rgba);
         m.images[ii].key += &tag;
         if let Some(u2) = udim_unfold {
-            m.images[ii].key += if u2.is_v() { "#udim2v" } else { "#udim2" };
+            m.images[ii].key += u2.key_tag();
             for me in m.meshes.iter_mut().filter(|me| me.material.is_some_and(|k| mats.contains(&k))) {
                 for v in &mut me.verts {
                     v.uv0 = u2.unfold_uv(v.uv0);
@@ -15725,41 +15730,53 @@ fn colour_part(m: &mut glb::Model, f: &PartFx, game: &Path, cache: &Path, used_c
         }
         for mi in 0..m.materials.len() {
             if !m.materials[mi].ped_shade {
-                // `srgb_painted` MUV wearable with a `GarmentPreset` and NO
-                // authored `metallicRoughnessTexture` (`verified_rg_pbr == false`):
-                // bake only the preset's MR map without touching its painted base.
-                if !m.materials[mi].verified_rg_pbr
-                    && sixng_core::fabric::is_muv_shader(&m.materials[mi].shader_hash)
-                {
+                // `srgb_painted` MUV wearable with a `GarmentPreset`: bake the
+                // preset's per-sub-material roughness/metallic (superseding any
+                // flat `*_muv_mr.png` Asset.Material spec map) AND RNM
+                // `tilenormalmap` micro-normals onto `bumptex` without touching
+                // its painted base diffuse.
+                if sixng_core::fabric::is_muv_shader(&m.materials[mi].shader_hash) {
                     if let (Some(i), Some(preset_id)) = (m.materials[mi].base, f.preset) {
-                        if m.images.get(i).is_some_and(|im| im.bc.is_none() && !im.mips.is_empty())
-                            && done.insert(i)
-                        {
+                        if m.images.get(i).is_some_and(|im| im.bc.is_none() && !im.mips.is_empty()) {
                             if let Some(fab) = crate::fabric::fabric(game, preset_id) {
-                                let mats: Vec<usize> = (0..m.materials.len())
-                                    .filter(|&k| m.materials[k].base == Some(i) && !m.materials[k].ped_shade && !m.materials[k].verified_rg_pbr)
-                                    .collect();
-                                let mat = m.materials[mi].clone();
-                                let by_vertex: Vec<usize> = mats
-                                    .iter()
-                                    .copied()
-                                    .filter(|&k| sub_material_map(&m.materials[k], &roots, 1, 1).is_none())
-                                    .collect();
-                                let spec = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR_PARAM);
-                                let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
-                                let spec2 = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR2_PARAM);
-                                let spec2_arg = spec2.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
-                                crate::fabric::bake_mr_only(
-                                    m,
-                                    &mats,
-                                    &by_vertex,
-                                    i,
-                                    spec_arg,
-                                    spec2_arg,
-                                    &fab,
-                                    preset_id,
-                                    &|w, h| sub_material_map(&mat, &roots, w, h),
-                                );
+                                let has_flat_muv_mr = m.materials[mi]
+                                    .packed
+                                    .and_then(|pi| m.images.get(pi))
+                                    .is_some_and(|im| im.key.contains("_muv_mr"));
+                                let needs_mr = !m.materials[mi].verified_rg_pbr || has_flat_muv_mr;
+                                let needs_nrm = fab.has_tile_normal()
+                                    && m.materials[mi]
+                                        .normal
+                                        .and_then(|ni| m.images.get(ni))
+                                        .is_none_or(|im| !im.key.contains("#fabric") && !im.key.contains("_nrm.png"));
+                                if (needs_mr || needs_nrm) && done.insert(i) {
+                                    let mats: Vec<usize> = (0..m.materials.len())
+                                        .filter(|&k| m.materials[k].base == Some(i) && !m.materials[k].ped_shade)
+                                        .collect();
+                                    let mat = m.materials[mi].clone();
+                                    let by_vertex: Vec<usize> = mats
+                                        .iter()
+                                        .copied()
+                                        .filter(|&k| sub_material_map(&m.materials[k], &roots, 1, 1).is_none())
+                                        .collect();
+                                    let spec = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR_PARAM);
+                                    let spec_arg = spec.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                                    let spec2 = slot_rgba_map(&mat, &roots, sixng_core::fabric::SPECULAR2_PARAM);
+                                    let spec2_arg = spec2.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                                    crate::fabric::bake_mr_only(
+                                        m,
+                                        &mats,
+                                        &by_vertex,
+                                        i,
+                                        spec_arg,
+                                        spec2_arg,
+                                        &fab,
+                                        preset_id,
+                                        &|w, h| sub_material_map(&mat, &roots, w, h),
+                                        needs_mr,
+                                        needs_nrm,
+                                    );
+                                }
                             }
                         }
                     }

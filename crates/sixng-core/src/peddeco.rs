@@ -487,6 +487,10 @@ pub enum Space {
     /// fabric baking (or `udim_unfold`): each `W x H` half represents wrapped
     /// `[0, 1]` UV0, so `record_uv == 0` decals place at `(u, (2v) mod 1)`.
     Tiled2Y,
+    /// A 2x2 UDIM garment canvas (`2W x 2H`) already unfolded by fabric baking:
+    /// each `W x H` quadrant represents wrapped `[0, 1]` UV0, so `record_uv == 0`
+    /// decals place at `((2u) mod 1, (2v) mod 1)`.
+    Tiled2XY,
 }
 
 impl Space {
@@ -496,6 +500,7 @@ impl Space {
             Space::BodyUpper => (2.0 * u, v),
             Space::Tiled2X => ((2.0 * u).rem_euclid(1.0), v),
             Space::Tiled2Y => (u, (2.0 * v).rem_euclid(1.0)),
+            Space::Tiled2XY => ((2.0 * u).rem_euclid(1.0), (2.0 * v).rem_euclid(1.0)),
         }
     }
 }
@@ -2193,6 +2198,12 @@ pub fn tile_image_2x_tall(img: &Image) -> Image {
     rgba.extend_from_slice(src);
     rgba.extend_from_slice(src);
     Image { w: img.w, h: img.h * 2, rgba, srgb: img.srgb }
+}
+
+/// Tile an RGBA8 image into a `2W x 2H` 2x2 grid (four identical quadrant copies).
+pub fn tile_image_2x_xy(img: &Image) -> Image {
+    let wide = tile_image_2x_wide(img);
+    tile_image_2x_tall(&wide)
 }
 
 #[cfg(test)]

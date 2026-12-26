@@ -737,6 +737,51 @@ pub fn bake_tall_target_dims(w: u32, h: u32, tall_k: u32, bake_res: u32) -> (u32
     (ow, oh)
 }
 
+/// Compute target dimensions `(out_w, out_h)` for a `(w * wide_k)` by
+/// `(h * tall_k)` 2D UDIM grid canvas under override `bake_res`, keeping
+/// `out_w` an exact multiple of `wide_k` and `out_h` an exact multiple of
+/// `tall_k` while capping the longer edge at `MAX_BAKE_RES`.
+pub fn bake_grid_target_dims(w: u32, h: u32, wide_k: u32, tall_k: u32, bake_res: u32) -> (u32, u32) {
+    let kw = wide_k.max(1);
+    let kh = tall_k.max(1);
+    let nat_w = w.saturating_mul(kw);
+    let nat_h = h.saturating_mul(kh);
+    if w == 0 || h == 0 {
+        return (nat_w, nat_h);
+    }
+    let (raw_w, raw_h) = if bake_res == 0 {
+        (nat_w, nat_h)
+    } else if is_bake_res_multiplier(bake_res) {
+        (nat_w.saturating_mul(bake_res), nat_h.saturating_mul(bake_res))
+    } else {
+        let cap = bake_res.min(MAX_BAKE_RES);
+        let target = cap.max(w.max(h)).min(MAX_BAKE_RES);
+        if nat_w >= nat_h {
+            let ow = target;
+            let oh = ((nat_h as u64 * ow as u64 + (nat_w as u64 / 2)) / nat_w as u64).max(1) as u32;
+            (ow, oh)
+        } else {
+            let oh = target;
+            let ow = ((nat_w as u64 * oh as u64 + (nat_h as u64 / 2)) / nat_h as u64).max(1) as u32;
+            (ow, oh)
+        }
+    };
+    let (cw, ch) = if raw_w.max(raw_h) <= MAX_BAKE_RES {
+        (raw_w, raw_h)
+    } else if raw_w >= raw_h {
+        let ow = MAX_BAKE_RES;
+        let oh = ((raw_h as u64 * ow as u64 + (raw_w as u64 / 2)) / raw_w as u64).max(1) as u32;
+        (ow, oh)
+    } else {
+        let oh = MAX_BAKE_RES;
+        let ow = ((raw_w as u64 * oh as u64 + (raw_h as u64 / 2)) / raw_h as u64).max(1) as u32;
+        (ow, oh)
+    };
+    let out_w = ((cw / kw).max(1) * kw).min(MAX_BAKE_RES);
+    let out_h = ((ch / kh).max(1) * kh).min(MAX_BAKE_RES);
+    (out_w, out_h)
+}
+
 /// Smooth cubic Hermite ramp `0.0 -> 1.0` over `[edge0, edge1]`.
 #[inline]
 fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -4192,7 +4237,7 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
     let mut fabric_udim2: Vec<(usize, crate::fabric::Udim2)> = Vec::new();
     let mut fabric_baked: Vec<usize> = Vec::new();
     if let Some(preset) = part_preset.filter(|&p| p != 0 && o.png) {
-        let (baked, tiled_uv1, udim2_unfolded) = bake_fabric(
+        let (baked, tiled_uv1, udim_plans) = bake_fabric(
             a,
             &mut shader_tex,
             &info.shaders,
@@ -4208,7 +4253,11 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
             &|si| stitch_triangles(&lod_groups, si),
         );
         fabric_baked.extend(&baked);
-        fabric_udim2.extend(&udim2_unfolded);
+        for &(si, ref plan) in &udim_plans {
+            if let Some(u2) = plan.udim {
+                fabric_udim2.push((si, u2));
+            }
+        }
         // the colour is in the texture now: no per-vertex preset colour on top
         for p in lod_groups.iter_mut().flatten().chain(part_groups.iter_mut()).flat_map(|g| g.prims.iter_mut()) {
             if p.material.is_some_and(|m| baked.contains(&m)) {
@@ -4221,12 +4270,9 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                     }
                 }
             }
-            if let Some(&(_, u2)) = p.material.and_then(|m| udim2_unfolded.iter().find(|&&(si, _)| si == m)) {
-                if let Some(u0) = p.uvs.first_mut() {
-                    for uv in u0.iter_mut() {
-                        *uv = u2.unfold_uv(*uv);
-                    }
-                }
+            if let Some((si, plan)) = p.material.and_then(|m| udim_plans.iter().find(|(si, _)| *si == m)) {
+                let is_muv = info.shaders.get(*si).is_some_and(|s| crate::fabric::is_muv_shader(&s.name_hash));
+                apply_udim_plan_to_prim(p, plan, is_muv);
             }
         }
         for mm in mesh_meta.iter_mut() {
@@ -4785,7 +4831,129 @@ fn stitch_triangles(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize) -
 /// texel comes from the shader's `materialid` texture, else from the
 /// triangle's part number. A lens (`ped_standard_muv_alpha`) takes the
 /// tile's material map alpha as its alpha. Returns the shaders baked.
-#[allow(clippy::too_many_arguments)]
+/// Apply a [`crate::fabric::UdimPlan`] (optional integer sub-material tile
+/// relocations + UDIM canvas unfolding) to a glTF primitive's `TEXCOORD_0`.
+/// Any vertex shared between triangles needing different integer tile shifts is
+/// cloned losslessly across all per-vertex attribute arrays.
+fn apply_udim_plan_to_prim(p: &mut crate::gltf::TriPrim, plan: &crate::fabric::UdimPlan, is_muv: bool) {
+    if !plan.is_active() || p.uvs.is_empty() {
+        return;
+    }
+    if !plan.shifts.is_empty() {
+        let per_vertex = is_muv
+            && p.colors
+                .as_deref()
+                .is_some_and(|cols| crate::fabric::has_encoded_vertex_sub_ids(cols.iter().map(|c| c[1])));
+        if per_vertex {
+            let n_orig = p.positions.len();
+            let mut vert_shift: Vec<Option<[i32; 2]>> = vec![None; n_orig];
+            let mut clones: std::collections::HashMap<(usize, [i32; 2]), u32> = std::collections::HashMap::new();
+            let tri_count = p.indices.len() / 3;
+            for ti in 0..tri_count {
+                let base_i = ti * 3;
+                let idx = [
+                    p.indices[base_i] as usize,
+                    p.indices[base_i + 1] as usize,
+                    p.indices[base_i + 2] as usize,
+                ];
+                if idx.iter().any(|&v| v >= p.uvs[0].len()) {
+                    continue;
+                }
+                let uv0 = [p.uvs[0][idx[0]], p.uvs[0][idx[1]], p.uvs[0][idx[2]]];
+                let cols = p.colors.as_deref();
+                let subs = idx.map(|v| cols.and_then(|c| c.get(v)).map_or(0u8, |c| (c[1] >> 2) & 7));
+                let mixed = subs[0] != subs[1] || subs[0] != subs[2];
+                let sh = plan.shift_for(uv0, subs[0], true, mixed);
+                for k in 0..3 {
+                    let v = idx[k];
+                    if v < vert_shift.len() {
+                        match vert_shift[v] {
+                            None => vert_shift[v] = Some(sh),
+                            Some(prev) if prev == sh => {}
+                            Some(_) => {
+                                let new_idx = *clones.entry((v, sh)).or_insert_with(|| {
+                                    let ni = p.positions.len() as u32;
+                                    let pos = p.positions[v];
+                                    p.positions.push(pos);
+                                    if let Some(a) = p.normals.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.tangents.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    for u in &mut p.uvs {
+                                        let x = u[v];
+                                        u.push(x);
+                                    }
+                                    if let Some(a) = p.colors.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.colors1.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.regions.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.tint.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.joints.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.weights.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.joints1.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    if let Some(a) = p.weights1.as_mut() {
+                                        let x = a[v];
+                                        a.push(x);
+                                    }
+                                    for (_, m) in &mut p.morphs {
+                                        if v < m.len() {
+                                            let x = m[v];
+                                            m.push(x);
+                                        }
+                                    }
+                                    vert_shift.push(Some(sh));
+                                    ni
+                                });
+                                p.indices[base_i + k] = new_idx;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(u0) = p.uvs.first_mut() {
+                for (uv, sh) in u0.iter_mut().zip(vert_shift.iter()) {
+                    if let Some([du, dv]) = *sh {
+                        uv[0] += du as f32;
+                        uv[1] += dv as f32;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(u2) = plan.udim {
+        if let Some(u0) = p.uvs.first_mut() {
+            for uv in u0.iter_mut() {
+                *uv = u2.unfold_uv(*uv);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn bake_fabric(
     a: &ArchiveInfo,
     shader_tex: &mut [ShaderTextures],
@@ -4797,10 +4965,10 @@ fn bake_fabric(
     warnings: &mut Vec<String>,
     triangles: &dyn Fn(usize) -> Vec<crate::fabric::Tri>,
     stitch_tris: &dyn Fn(usize) -> Vec<crate::fabric::StitchTri>,
-) -> (Vec<usize>, Vec<(usize, f32, (f32, f32))>, Vec<(usize, crate::fabric::Udim2)>) {
+) -> (Vec<usize>, Vec<(usize, f32, (f32, f32))>, Vec<(usize, crate::fabric::UdimPlan)>) {
     let mut done = Vec::new();
     let mut tiled_uv1 = Vec::new();
-    let mut udim2_unfolded = Vec::new();
+    let mut udim_plans = Vec::new();
     let bake_res = bake_res();
     let root = game_root(a);
     let Some(fab) = crate::fabric::fabric(&root, preset) else {
@@ -4809,7 +4977,7 @@ fn bake_fabric(
         } else {
             warnings.push(format!("fabric bake skipped for {part}: preset {preset:08x} not found in layered-material library"));
         }
-        return (done, tiled_uv1, udim2_unfolded);
+        return (done, tiled_uv1, udim_plans);
     };
     let stitch_atlas = (fab.stitches.blend > 0.0).then(|| crate::fabric::stitch_atlas(&root).ok()).flatten();
     let mut any_stitches = false;
@@ -4818,15 +4986,21 @@ fn bake_fabric(
     let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let Some(rec) = st.ped_tint.as_mut().filter(|r| r["preset_colours"].is_array() || r["cloth_preset"].is_number()) else {
-            // MR-only preset fallback for `srgb_painted` MUV wearables whose
-            // painted diffuse is already bound and that have no authored
-            // `Asset.Material` (`*_muv_mr.png`) spec map: bake only `_mr`
-            // without touching `st.base`. Skip grey-shade `ped_tint` materials
-            // (which the live viewer will fabric-bake in `colour_part`).
+            // Preset MR + detail-normal fallback for `srgb_painted` MUV wearables
+            // whose painted diffuse is already bound directly: bake the preset's
+            // per-sub-material roughness/metallic (`tilematerialmap.R`,
+            // `tintmaskroughness`, `speculartex2.G`, Toksvig variance) AND RNM
+            // `tilenormalmap` micro-normals onto `bumptex`, superseding any flat
+            // `Asset.Material` (`*_muv_mr.png`) spec map while leaving `st.base`
+            // untouched.
             let shader = shaders.get(si);
+            let replace_flat_muv_mr = st
+                .metallic_roughness
+                .as_deref()
+                .is_none_or(|p| p.ends_with("_muv_mr.png"));
             if st.base.is_some()
                 && st.ped_tint.is_none()
-                && st.metallic_roughness.is_none()
+                && replace_flat_muv_mr
                 && shader.is_some_and(|s| crate::fabric::is_muv_shader(&s.name_hash))
             {
                 let spec_img = st
@@ -4856,21 +5030,56 @@ fn bake_fabric(
                     let m = image::imageops::resize(&m, iw, ih, image::imageops::FilterType::Nearest);
                     Some(m.pixels().map(|p| ((p.0[0] as u32 * 63 + 127) / 255).min(7) as u8).collect())
                 };
+                let want_tile_nrm = fab.has_tile_normal() && !is_viewer_preview() && bake_detail();
                 let res_tag = bake_res_suffix(bake_res);
-                let key = crate::meta7a::joaat(&format!("v9mr:{part}/{si}/{preset:08x}/{}/{}/{}{res_tag}", ids_png.is_some(), spec_img.is_some(), spec2_img.is_some()));
+                let key = crate::meta7a::joaat(&format!(
+                    "v10mrn:{part}/{si}/{preset:08x}/{}/{}/{}/{}{res_tag}",
+                    ids_png.is_some(),
+                    spec_img.is_some(),
+                    spec2_img.is_some(),
+                    want_tile_nrm
+                ));
                 let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
-                if o.force || !p_mr.exists() {
+                let p_nrm = tdir.join(format!("fabric_{preset:08x}_{key:08x}_nrm.png"));
+                let need_nrm = want_tile_nrm && !p_nrm.exists();
+                let stale_mr = !p_mr.exists() || baked_png_cache_stale(&p_mr, bake_res);
+                if o.force || stale_mr || need_nrm {
                     let flat_shade = vec![128u8, 128, 128, 255].repeat((w as usize) * (h as usize));
                     let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
                     let spec2_arg = spec2_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
-                    if let Some(b) = crate::fabric::bake(w, h, &flat_shade, spec_arg, spec2_arg, &tris, &fab, &ids, false, true) {
+                    let base_nrm_img = want_tile_nrm
+                        .then(|| st.normal.as_ref().and_then(|uri| image::open(dir.join(uri)).ok()).map(|im| im.to_rgba8()))
+                        .flatten();
+                    let base_nrm_arg = base_nrm_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+                    if let Some(b) = crate::fabric::bake_with_normal_udim(
+                        w,
+                        h,
+                        &flat_shade,
+                        spec_arg,
+                        spec2_arg,
+                        base_nrm_arg,
+                        &tris,
+                        &fab,
+                        &ids,
+                        false,
+                        true,
+                        want_tile_nrm,
+                        bake_res,
+                        None,
+                    ) {
                         if let Some(mr) = &b.mr_px {
                             let _ = texture::save_png(&p_mr, mr, b.w, b.h);
+                        }
+                        if let Some(nrm) = &b.nrm_px {
+                            let _ = texture::save_png(&p_nrm, nrm, b.w, b.h);
                         }
                     }
                 }
                 if p_mr.exists() {
                     st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr)));
+                }
+                if p_nrm.exists() {
+                    st.normal = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_nrm)));
                 }
                 let sf = fab.specular_factor(0);
                 if (sf - 1.0).abs() > 0.01 {
@@ -4921,7 +5130,7 @@ fn bake_fabric(
             t.cutout = cutout;
             t.hard_alpha = hard_alpha;
         });
-        let st_tris = if stitch_atlas.is_some() && shader.is_none_or(|s| crate::material::is_clothing_shader(&s.name_hash)) {
+        let mut st_tris = if stitch_atlas.is_some() && shader.is_none_or(|s| crate::material::is_clothing_shader(&s.name_hash)) {
             stitch_tris(si)
         } else {
             Vec::new()
@@ -4936,10 +5145,15 @@ fn bake_fabric(
         };
         let res_tag = bake_res_suffix(bake_res);
         let want_tile_nrm = fab.has_tile_normal() && !is_viewer_preview() && bake_detail();
-        let udim2 = crate::fabric::detect_udim2(&tris);
-        let udim_tag = udim2.map_or_else(String::new, |u| u.cache_tag());
+        let udim_plan = crate::fabric::detect_udim_plan(&tris);
+        if !udim_plan.shifts.is_empty() {
+            udim_plan.apply_to_stitch_tris(&tris, &mut st_tris);
+            udim_plan.apply_to_tris(&mut tris);
+        }
+        let udim2 = udim_plan.udim;
+        let udim_tag = udim_plan.cache_tag();
         let key = crate::meta7a::joaat(&format!(
-            "v13:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}/{udim_tag}{res_tag}",
+            "v14:{part}/{si}/{preset:08x}/{}/{}/{}/{}/{}/{:.4}/{}/{}/{udim_tag}{res_tag}",
             ids_png.is_some(),
             spec_img.is_some(),
             spec2_img.is_some(),
@@ -5074,7 +5288,7 @@ fn bake_fabric(
                             let (nw, nh) = rgba.dimensions();
                             let raw = rgba.into_raw();
                             if let Some(u2) = udim2 {
-                                let (tile_w, tile_h) = if u2.is_v() { (b.w, (b.h / 2).max(1)) } else { ((b.w / 2).max(1), b.h) };
+                                let (tile_w, tile_h) = u2.tile_dims(b.w, b.h);
                                 let (sw, sh, single) = if nw.max(nh) < tile_w.max(tile_h) {
                                     (tile_w, tile_h, resize_normal_rgba(&raw, nw, nh, tile_w, tile_h))
                                 } else {
@@ -5145,7 +5359,7 @@ fn bake_fabric(
             if let Some(nrm_uri) = st.normal.clone() {
                 let nsrc = dir.join(&nrm_uri);
                 let nstem = nsrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let nout_name = if u2.is_v() { format!("{nstem}_udim2v.png") } else { format!("{nstem}_udim2.png") };
+                let nout_name = format!("{nstem}{}.png", u2.file_suffix());
                 let nout = nsrc.with_file_name(&nout_name);
                 if o.force || !nout.exists() {
                     if let Ok(im) = image::open(&nsrc) {
@@ -5160,8 +5374,8 @@ fn bake_fabric(
                 }
             }
         }
-        if let Some(u2) = udim2 {
-            udim2_unfolded.push((si, u2));
+        if udim_plan.is_active() {
+            udim_plans.push((si, udim_plan));
             rec["udim2_unfolded"] = true.into();
         }
         rec["png"] = rel(&o.out, &p).into();
@@ -5199,7 +5413,7 @@ fn bake_fabric(
             }
         }
     }
-    (done, tiled_uv1, udim2_unfolded)
+    (done, tiled_uv1, udim_plans)
 }
 
 /// A shader's triangle corners for the bake's region caps, placed in UV
@@ -5443,7 +5657,11 @@ fn bake_decorations(
         } else if legs && !triangles(si, 1).is_empty() {
             crate::peddeco::Space::SecondSet
         } else if let Some(u2) = fabric_u2 {
-            if u2.is_v() { crate::peddeco::Space::Tiled2Y } else { crate::peddeco::Space::Tiled2X }
+            match u2 {
+                crate::fabric::Udim2::U(_) => crate::peddeco::Space::Tiled2X,
+                crate::fabric::Udim2::V(_) => crate::peddeco::Space::Tiled2Y,
+                crate::fabric::Udim2::UV(_, _) => crate::peddeco::Space::Tiled2XY,
+            }
         } else {
             crate::peddeco::Space::Part
         };
@@ -5471,6 +5689,7 @@ fn bake_decorations(
             match fabric_u2.or(udim_unfold) {
                 Some(crate::fabric::Udim2::U(_)) => crate::peddeco::Space::Tiled2X,
                 Some(crate::fabric::Udim2::V(_)) => crate::peddeco::Space::Tiled2Y,
+                Some(crate::fabric::Udim2::UV(_, _)) => crate::peddeco::Space::Tiled2XY,
                 None => space,
             }
         } else {
@@ -5484,11 +5703,7 @@ fn bake_decorations(
         } else if second {
             "_uv1"
         } else {
-            match udim_unfold {
-                Some(crate::fabric::Udim2::U(_)) => "_udim2",
-                Some(crate::fabric::Udim2::V(_)) => "_udim2v",
-                None => "",
-            }
+            udim_unfold.map_or("", |u| u.file_suffix())
         };
         let base_mult_tag = if is_bake_res_multiplier(bake_res) && !uri_has_bake_res_multiplier(&stem) {
             bake_res_suffix(bake_res)
@@ -5566,8 +5781,8 @@ fn bake_decorations(
             "space": match space {
                 crate::peddeco::Space::Part if garment_uv.iter().any(|u| u.is_some()) => "part UV0 (garment print mapped from its record UV set, typically TEXCOORD_1)",
                 crate::peddeco::Space::Part => "part UV0",
-                crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y if garment_uv.iter().any(|u| u.is_some()) => "part UV0 (2-tile unfolded UDIM fabric canvas; record-UV prints mapped via mesh)",
-                crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y => "part UV0 (2-tile unfolded UDIM fabric canvas; UV0 decals tiled per half)",
+                crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y | crate::peddeco::Space::Tiled2XY if garment_uv.iter().any(|u| u.is_some()) => "part UV0 (unfolded UDIM fabric canvas; record-UV prints mapped via mesh)",
+                crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y | crate::peddeco::Space::Tiled2XY => "part UV0 (unfolded UDIM fabric canvas; UV0 decals tiled per tile)",
                 crate::peddeco::Space::BodyUpper => "upper body space: the texture is laid out in TEXCOORD_3 (twice the plain texture's width, preserving full-resolution hands and fingernails), with UV1 and projection-mesh decorations mapped onto TEXCOORD_3; gutters take the nearest covered texel's skin",
                 crate::peddeco::Space::SecondSet => "part UV1: the texture is laid out in TEXCOORD_1 (the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
             },
@@ -5624,7 +5839,7 @@ fn bake_decorations(
                             bake_wide_target_dims(w, h, 2, bake_res)
                         }
                     }
-                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y => bake_target_dims(w, h, base_eff_res),
+                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y | crate::peddeco::Space::Tiled2XY => bake_target_dims(w, h, base_eff_res),
                 };
                 let _high_res_guard = high_res_bake_guard(target_w, target_h);
                 let mut skin = crate::peddeco::Image { w, h, rgba: img.into_raw(), srgb: true };
@@ -5662,7 +5877,7 @@ fn bake_decorations(
                             skin = crate::peddeco::tile_image_2x_wide(&half);
                         }
                     }
-                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y => {
+                    crate::peddeco::Space::Part | crate::peddeco::Space::Tiled2X | crate::peddeco::Space::Tiled2Y | crate::peddeco::Space::Tiled2XY => {
                         if (target_w, target_h) != (skin.w, skin.h) {
                             skin.rgba = resize_rgba_bilinear(&skin.rgba, skin.w, skin.h, target_w, target_h);
                             skin.w = target_w;
@@ -9881,6 +10096,52 @@ mod dictionary_tests {
             0, 126, 127, 255,
         ];
         assert!(!is_three_row_tint_mask(&abrasion));
+    }
+
+    #[test]
+    fn bake_grid_target_dims_and_apply_udim_plan_to_prim_handle_2d_udim_and_sub_shifts() {
+        assert_eq!(bake_grid_target_dims(1024, 1024, 2, 2, 0), (2048, 2048));
+        assert_eq!(bake_grid_target_dims(1024, 1024, 2, 2, 2), (4096, 4096));
+        assert_eq!(bake_grid_target_dims(1024, 1024, 2, 2, 4), (8192, 8192));
+        assert_eq!(bake_grid_target_dims(1024, 1024, 2, 2, 8), (8192, 8192));
+        assert_eq!(bake_grid_target_dims(1024, 1024, 2, 2, 4096), (4096, 4096));
+
+        // Synthetic primitive with two triangles in tile (1, 0): sub 0 (verts 0,1,2) and
+        // sub 4 (verts 3,4,5) sharing the same UV0 region; shifting sub 4 by (0, -1) into
+        // (1, -1) and unfolding UV(0, -1) must separate their UV0 cleanly.
+        let mut prim = crate::gltf::TriPrim {
+            name: "test_udim".into(),
+            positions: vec![[0.0; 3]; 6],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 6]),
+            tangents: None,
+            uvs: vec![vec![
+                [1.2, 0.2], [1.4, 0.2], [1.3, 0.4],
+                [1.2, 0.2], [1.4, 0.2], [1.3, 0.4],
+            ]],
+            colors: Some(vec![
+                [0, 2, 0, 255], [0, 2, 0, 255], [0, 2, 0, 255],       // sub 0
+                [0, 18, 0, 255], [0, 18, 0, 255], [0, 18, 0, 255],    // sub 4
+            ]),
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2, 3, 4, 5],
+            material: Some(0),
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: Vec::new(),
+        };
+        let plan = crate::fabric::UdimPlan {
+            udim: Some(crate::fabric::Udim2::UV(0, -1)),
+            shifts: vec![crate::fabric::SubTileShift { src_u: 1, src_v: 0, sub: 4, du: 0, dv: -1 }],
+        };
+        apply_udim_plan_to_prim(&mut prim, &plan, true);
+        // Sub 0 stayed in (1, 0) -> unfolded to u in [0.5, 1.0], v in [0.5, 1.0]
+        assert!((prim.uvs[0][0][0] - 0.6).abs() < 1e-5 && (prim.uvs[0][0][1] - 0.6).abs() < 1e-5);
+        // Sub 4 shifted to (1, -1) -> unfolded to u in [0.5, 1.0], v in [0.0, 0.5]
+        assert!((prim.uvs[0][3][0] - 0.6).abs() < 1e-5 && (prim.uvs[0][3][1] - 0.1).abs() < 1e-5);
     }
 
     #[test]
