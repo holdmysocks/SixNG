@@ -38,7 +38,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// On-disk cache schema version (`<work>/index/shops_v1.json`).
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
+
+/// Lowercase 8-hex key of the `joaat("self")` self-cull hide mask in `35ff19d7`.
+pub const SELF_HIDE_LAYER_HEX: &str = "275822c4";
+
+/// Extract and normalize a non-zero `0x2758_22c4` (`joaat("self")`) 256-bit
+/// self-hide mask from a state's `(layer_hex, mask_hex)` hides table.
+pub fn extract_self_hide_mask(hides: &[(String, String)]) -> Option<String> {
+    hides
+        .iter()
+        .find(|(layer, mask)| {
+            layer.eq_ignore_ascii_case(SELF_HIDE_LAYER_HEX)
+                && mask.bytes().any(|b| b != b'0')
+        })
+        .map(|(_, mask)| mask.to_ascii_lowercase())
+}
 
 /// Maximum protected PSO size read while scanning the story archive for shop catalogs.
 const MAX_SHOP_PSO: u64 = 24 << 20;
@@ -307,15 +322,17 @@ pub struct CatalogItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rig_asset_guids: Vec<String>,
     /// Alternate wearable states of this item from `f795e8ba.States` (`0xebac_f18c`),
-    /// populated whenever >=2 distinct resolved state drawables exist (base state
-    /// first; empty for single-state items to keep the cache lean).
+    /// populated whenever >=2 distinct `(drawable, self_hide_mask)` states exist
+    /// OR a single state carries a non-zero `0x2758_22c4` (`self`) hide mask
+    /// (base state first; empty for plain single-state items without self-cull).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<CatalogItemState>,
 }
 
 /// One wearable state of a clothing item from `f795e8ba.States` (`0xebac_f18c`),
 /// e.g. tucked vs untucked, open vs half-open vs closed, sleeves rolled, hood up
-/// vs down, cap forwards vs backwards, or pants tucked into boots.
+/// vs down, cap forwards vs backwards, pants tucked into boots, or same-drawable
+/// `0x2758_22c4` (`self`) sub-mesh expression / variant culling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogItemState {
     /// Lowercase 8-hex `StateName` hash (or `"00000000"` for synthetic sibling fallbacks).
@@ -334,10 +351,34 @@ pub struct CatalogItemState {
     pub hides: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hides_sub: Vec<(String, u32, String)>,
+    /// Non-zero 256-bit `0x2758_22c4` (`joaat("self")`) self-cull bitmask (64
+    /// lowercase hex chars) from `hides`, tested against vertex stream 13 byte 1
+    /// (`_REGION.y` / `region2`), when this state culls sub-meshes on its own
+    /// drawable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_hide_mask: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rig_presets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rig_asset_guids: Vec<String>,
+}
+
+impl CatalogItemState {
+    /// Effective non-zero `0x2758_22c4` (`self`) hide mask, preferring
+    /// `self_hide_mask` and falling back to scanning `hides`.
+    pub fn effective_self_hide_mask(&self) -> Option<&str> {
+        if let Some(m) = self.self_hide_mask.as_deref() {
+            if m.bytes().any(|b| b != b'0') {
+                return Some(m);
+            }
+        }
+        self.hides
+            .iter()
+            .find(|(k, m)| {
+                k.eq_ignore_ascii_case(SELF_HIDE_LAYER_HEX) && m.bytes().any(|b| b != b'0')
+            })
+            .map(|(_, m)| m.as_str())
+    }
 }
 
 /// Derive a clean human-readable state label dynamically from a garment
@@ -467,8 +508,23 @@ fn simplify_state_labels(states: &mut [CatalogItemState]) {
                     .collect();
                 if !extra.is_empty() {
                     st.label = format!("{} ({})", st.label, extra.join("_"));
-                } else {
-                    st.label = format!("{} (#{})", st.label, i + 1);
+                }
+            }
+        }
+        // Multiple same-drawable self-cull states (e.g. expression masks with
+        // an `_alt_00` sibling) can still share identical labels after raw
+        // token expansion; disambiguate each colliding group with 1-based `#k`.
+        let mut after: HashMap<String, usize> = HashMap::new();
+        for s in states.iter() {
+            *after.entry(s.label.clone()).or_default() += 1;
+        }
+        if after.values().any(|&c| c > 1) {
+            let mut seen_idx: HashMap<String, usize> = HashMap::new();
+            for st in states.iter_mut() {
+                if after.get(&st.label).copied().unwrap_or(0) > 1 {
+                    let k = seen_idx.entry(st.label.clone()).or_insert(0);
+                    *k += 1;
+                    st.label = format!("{} (#{})", st.label, *k);
                 }
             }
         }
@@ -615,6 +671,7 @@ where
             layer: None,
             hides: Vec::new(),
             hides_sub: Vec::new(),
+            self_hide_mask: None,
             rig_presets: Vec::new(),
             rig_asset_guids: Vec::new(),
         })
@@ -688,10 +745,15 @@ impl CatalogItem {
             Some(s) if !s.rig_asset_guids.is_empty() => s.rig_asset_guids.clone(),
             _ => self.rig_asset_guids.clone(),
         };
+        let state = picked
+            .map(|s| s.state_id.clone())
+            .or_else(|| self.states.first().map(|s| s.state_id.clone()))
+            .filter(|s| !s.is_empty() && s != "00000000");
         Some(crate::pedlook::LookPart {
             slot: crate::pedlook::slot_of(&dr_low),
             drawable: dr_low,
             item: self.id.clone(),
+            state,
             strands,
             guid,
             tint: st.and_then(ItemStyling::to_part_tint),
@@ -971,12 +1033,12 @@ impl ShopCatalog {
     }
 
     /// Retail wearable states for `drawable_name` from the shop catalog (empty
-    /// when single-state or absent from the catalog).
+    /// when absent or single-state without a `0x2758_22c4` self-cull mask).
     pub fn states_for_drawable(&self, drawable_name: &str) -> Vec<&CatalogItemState> {
         let items = self.items_for_drawable(drawable_name);
         let Some(best) = items
             .into_iter()
-            .filter(|it| it.states.len() >= 2)
+            .filter(|it| !it.states.is_empty())
             .max_by_key(|it| it.states.len())
         else {
             return Vec::new();
@@ -1000,7 +1062,11 @@ impl ShopCatalog {
         if cat.len() >= 2 {
             return cat.into_iter().cloned().collect();
         }
-        sibling_drawable_states(drawable_name, archive_drawables)
+        let sibs = sibling_drawable_states(drawable_name, archive_drawables);
+        if sibs.len() >= 2 {
+            return sibs;
+        }
+        cat.into_iter().cloned().collect()
     }
 
     /// Lookup one catalog item by its `id_hash`.
@@ -3405,8 +3471,11 @@ fn looks_like_dialogue(s: &str) -> bool {
 }
 
 /// Resolve all distinct wearable garment states along an item's `TemplateName`
-/// inheritance chain, returning a non-empty list only when `>= 2` distinct
-/// non-FP, non-cull drawables exist (with the base state at index 0).
+/// inheritance chain, deduplicating by `(drawable_lower, self_hide_mask)` so
+/// same-drawable states with distinct `0x2758_22c4` (`self`) hide masks are
+/// preserved alongside sibling-drawable swaps. Returns a non-empty list when
+/// `>= 2` distinct states exist or when a single state carries a non-zero
+/// `0x2758_22c4` self-hide mask (base state at index 0).
 #[allow(clippy::too_many_arguments)]
 fn resolve_chain_states(
     chain: &[&RawWardrobeItem],
@@ -3428,8 +3497,9 @@ fn resolve_chain_states(
         }
     }
     let base_family = base_drawable.and_then(garment_base_key);
+    let base_self_mask = extract_self_hide_mask(base_hides);
     let mut out: Vec<CatalogItemState> = Vec::new();
-    let mut seen_drawables: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<(String, Option<String>)> = HashSet::new();
     for &sk in &state_keys {
         // Merge fields for `StateName == sk` along the chain (leaf wins).
         let matches: Vec<&RawWardrobeState> = chain
@@ -3454,9 +3524,6 @@ fn resolve_chain_states(
                 continue;
             }
         }
-        if !seen_drawables.insert(dr.clone()) {
-            continue;
-        }
         let layer = matches
             .iter()
             .find_map(|s| (s.layer != 0).then(|| format!("{:08x}", s.layer)))
@@ -3474,6 +3541,10 @@ fn resolve_chain_states(
                 .collect(),
             None => base_hides_sub.to_vec(),
         };
+        let self_hide_mask = extract_self_hide_mask(&hides);
+        if !seen_keys.insert((dr.clone(), self_hide_mask.clone())) {
+            continue;
+        }
         let mut rig_presets: Vec<String> = Vec::new();
         let mut rig_asset_guids: Vec<String> = Vec::new();
         for s in &matches {
@@ -3502,17 +3573,23 @@ fn resolve_chain_states(
             layer,
             hides,
             hides_sub,
+            self_hide_mask,
             rig_presets,
             rig_asset_guids,
         });
     }
-    if out.len() < 2 {
+    let keep = out.len() >= 2 || (out.len() == 1 && out[0].self_hide_mask.is_some());
+    if !keep {
         return Vec::new();
     }
-    // Keep the item's primary/base drawable at index 0 for predictable UI defaults.
+    // Keep the item's primary/base state at index 0 for predictable UI defaults.
     if let Some(bd) = base_drawable {
         let bd_low = bd.to_ascii_lowercase();
-        if let Some(pos) = out.iter().position(|s| s.drawable == bd_low) {
+        let pos = out
+            .iter()
+            .position(|s| s.drawable == bd_low && s.self_hide_mask == base_self_mask)
+            .or_else(|| out.iter().position(|s| s.drawable == bd_low));
+        if let Some(pos) = pos {
             if pos > 0 {
                 let first = out.remove(pos);
                 out.insert(0, first);
@@ -3839,6 +3916,7 @@ mod tests {
                             layer: Some("15793985".into()),
                             hides: vec![("189c9bf8".into(), "00060000".into())],
                             hides_sub: vec![("189c9bf8".into(), 1, "00060001".into())],
+                            self_hide_mask: None,
                             rig_presets: vec!["dead1234".into()],
                             rig_asset_guids: vec!["1111222233334444".into()],
                         },
@@ -3850,6 +3928,7 @@ mod tests {
                             layer: Some("752a6eba".into()),
                             hides: vec![("15793985".into(), "0000ffff".into())],
                             hides_sub: vec![],
+                            self_hide_mask: None,
                             rig_presets: vec!["dead5678".into()],
                             rig_asset_guids: vec![],
                         },
@@ -4293,6 +4372,7 @@ mod tests {
                 layer: None,
                 hides: vec![],
                 hides_sub: vec![],
+                self_hide_mask: None,
                 rig_presets: vec![],
                 rig_asset_guids: vec![],
             },
@@ -4304,6 +4384,7 @@ mod tests {
                 layer: None,
                 hides: vec![],
                 hides_sub: vec![],
+                self_hide_mask: None,
                 rig_presets: vec![],
                 rig_asset_guids: vec![],
             },
@@ -4315,6 +4396,7 @@ mod tests {
                 layer: None,
                 hides: vec![],
                 hides_sub: vec![],
+                self_hide_mask: None,
                 rig_presets: vec![],
                 rig_asset_guids: vec![],
             },
@@ -4720,5 +4802,193 @@ mod tests {
         assert!(cat
             .filter(&ShopQuery { fit: Some("mr1"), search: Some("red blazer"), ..Default::default() })
             .is_empty());
+    }
+
+    #[test]
+    fn resolve_chain_states_preserves_same_drawable_self_cull_and_single_state_masks() {
+        assert_eq!(SELF_HIDE_LAYER_HEX, crate::pedlook::SELF_HIDE_LAYER);
+        let self_layer_u32 = 0x2758_22c4u32;
+        let mask_a = "000000000000000000000000000000000000000000000000000000000000000f";
+        let mask_b = "00000000000000000000000000000000000000000000000000000000000000f0";
+        let mask_c = "0000000000000000000000000000000000000000000000000000000000000f00";
+        let mask_zero = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        let raw_state = |name: u32, guid: u64, hides: Vec<(u32, String)>| RawWardrobeState {
+            state_name: name,
+            asset_guid: guid,
+            albedo: 0,
+            normal: 0,
+            colour: None,
+            layer: 0x0000_1234,
+            hides,
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+        };
+        let raw_item = |id: u32, parent: u32, raw_states: Vec<RawWardrobeState>| RawWardrobeItem {
+            id,
+            parent,
+            category: 0,
+            preset: 0,
+            palette: 0,
+            tints: [255; 3],
+            tags: vec![],
+            asset_guid: 0,
+            albedo: 0,
+            normal: 0,
+            colour: None,
+            layer: 0,
+            hides: vec![],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+            raw_states,
+        };
+
+        let mut g2d = HashMap::new();
+        g2d.insert(0xaa01u64, "maskdemo_mr1_000_hc_un_full".to_string());
+        g2d.insert(0xaa02u64, "maskdemo_mr1_000_hc_un_alt_00".to_string());
+
+        // Parent template defines distinct `275822c4` self-cull masks per `StateName`;
+        // leaf overrides `Asset.Drawable` to the same drawable across 4 states
+        // (including 1 duplicate mask that must collapse) plus 1 sibling `_alt_00`.
+        let parent = raw_item(
+            1,
+            0,
+            vec![
+                raw_state(0x0000_aa01, 0x9999, vec![(self_layer_u32, mask_a.into())]),
+                raw_state(0x0000_aa02, 0x9999, vec![(self_layer_u32, mask_b.into())]),
+                raw_state(0x0000_aa03, 0x9999, vec![(self_layer_u32, mask_c.into())]),
+                raw_state(0x0000_aa04, 0x9999, vec![(self_layer_u32, mask_b.into())]),
+                raw_state(0x0000_bb01, 0x9998, vec![(self_layer_u32, mask_a.into())]),
+            ],
+        );
+        let leaf = raw_item(
+            2,
+            1,
+            vec![
+                raw_state(0x0000_aa02, 0xaa01, vec![]),
+                raw_state(0x0000_aa01, 0xaa01, vec![]),
+                raw_state(0x0000_aa03, 0xaa01, vec![]),
+                raw_state(0x0000_aa04, 0xaa01, vec![]),
+                raw_state(0x0000_bb01, 0xaa02, vec![]),
+            ],
+        );
+        let base_hides = vec![(SELF_HIDE_LAYER_HEX.into(), mask_a.into())];
+        let states = resolve_chain_states(
+            &[&leaf, &parent],
+            &g2d,
+            Some("maskdemo_mr1_000_hc_un_full"),
+            &None,
+            &base_hides,
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(states.len(), 4, "3 unique self-hide masks on _full + 1 _alt_00");
+        assert_eq!(states[0].state_id, "0000aa01", "base state matching base self-hide mask stays at index 0");
+        assert_eq!(states[0].self_hide_mask.as_deref(), Some(mask_a));
+        assert_eq!(states[1].self_hide_mask.as_deref(), Some(mask_b));
+        assert_eq!(states[2].self_hide_mask.as_deref(), Some(mask_c));
+        assert_eq!(states[3].drawable, "maskdemo_mr1_000_hc_un_alt_00");
+        assert_eq!(states[3].self_hide_mask.as_deref(), Some(mask_a));
+        // Every state must have a distinct label even with mixed `_full` + `_alt_00`.
+        let unique_labels: HashSet<&str> = states.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(unique_labels.len(), states.len());
+
+        // Single-state item WITH a non-zero `0x2758_22c4` self-hide mask is retained.
+        let single_masked = raw_item(
+            10,
+            0,
+            vec![raw_state(
+                0x0000_aa01,
+                0xaa01,
+                vec![(self_layer_u32, mask_b.into())],
+            )],
+        );
+        let kept_single = resolve_chain_states(
+            &[&single_masked],
+            &g2d,
+            Some("maskdemo_mr1_000_hc_un_full"),
+            &None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(kept_single.len(), 1);
+        assert_eq!(kept_single[0].state_id, "0000aa01");
+        assert_eq!(kept_single[0].self_hide_mask.as_deref(), Some(mask_b));
+        assert_eq!(kept_single[0].effective_self_hide_mask(), Some(mask_b));
+
+        // Single-state item with all-zero (or absent) self-hide mask still collapses to empty.
+        let single_zero = raw_item(
+            11,
+            0,
+            vec![raw_state(
+                0x0000_aa01,
+                0xaa01,
+                vec![(self_layer_u32, mask_zero.into())],
+            )],
+        );
+        assert!(resolve_chain_states(
+            &[&single_zero],
+            &g2d,
+            Some("maskdemo_mr1_000_hc_un_full"),
+            &None,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .is_empty());
+
+        // Catalog lookup surfaces single-state self-cull items via both `states_for_drawable`
+        // and `states_for_drawable_with_fallback`, and `to_look_part_for_state` carries `state`.
+        let item_single = CatalogItem {
+            id: "00009901".into(),
+            id_hash: 0x9901,
+            kind: CatalogKind::Clothing,
+            label: "Demo Mask".into(),
+            label_hash: None,
+            slot: "Masks".into(),
+            category: Some("masks".into()),
+            fit: "male".into(),
+            drawable: Some("maskdemo_mr1_000_hc_un_full".into()),
+            asset_guid: Some("000000000000aa01".into()),
+            styling: None,
+            grooms: vec![],
+            texture: None,
+            textures: vec![],
+            price: None,
+            stores: vec![],
+            shop_types: vec![],
+            menu_categories: vec![],
+            layer: None,
+            hides: vec![(SELF_HIDE_LAYER_HEX.into(), mask_b.into())],
+            hides_sub: vec![],
+            rig_presets: vec![],
+            rig_asset_guids: vec![],
+            states: kept_single,
+        };
+        let cat = ShopCatalog {
+            version: VERSION,
+            items: vec![item_single],
+            ..Default::default()
+        }
+        .indexed();
+        assert_eq!(cat.states_for_drawable("maskdemo_mr1_000_hc_un_full").len(), 1);
+        let fb = cat.states_for_drawable_with_fallback(
+            "maskdemo_mr1_000_hc_un_full",
+            ["maskdemo_mr1_000_hc_un_full"],
+        );
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].self_hide_mask.as_deref(), Some(mask_b));
+
+        let lp = cat.items[0]
+            .to_look_part_for_state(Path::new(""), Some("0x0000aa01"))
+            .expect("look part");
+        assert_eq!(lp.state.as_deref(), Some("0000aa01"));
+        assert_eq!(extract_self_hide_mask(&lp.hides).as_deref(), Some(mask_b));
     }
 }

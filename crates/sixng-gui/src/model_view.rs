@@ -23124,6 +23124,7 @@ fn minimal_look_part(drawable: &str) -> sixng_core::pedlook::LookPart {
         slot: sixng_core::pedlook::slot_of(drawable),
         drawable: drawable.to_string(),
         item: String::new(),
+        state: None,
         strands: false,
         guid: None,
         tint: None,
@@ -24065,6 +24066,7 @@ mod vehicle_lamp_tests {
                     slot: "badge".into(),
                     drawable: "badge_f_000_full".into(),
                     item: "1".into(),
+                    state: None,
                     strands: false,
                     guid: None,
                     tint: None,
@@ -24139,6 +24141,7 @@ mod vehicle_lamp_tests {
                     slot: "top".into(),
                     drawable: "shirt_test_full".into(),
                     item: "1".into(),
+                    state: None,
                     strands: false,
                     guid: None,
                     tint: None,
@@ -25645,6 +25648,7 @@ mod vehicle_lamp_tests {
             layer: Some("bbbb2222".into()),
             hides: Vec::new(),
             hides_sub: Vec::new(),
+            self_hide_mask: None,
             rig_presets: Vec::new(),
             rig_asset_guids: Vec::new(),
         };
@@ -25656,6 +25660,7 @@ mod vehicle_lamp_tests {
             layer: Some("bbbb2222".into()),
             hides: Vec::new(),
             hides_sub: Vec::new(),
+            self_hide_mask: None,
             rig_presets: Vec::new(),
             rig_asset_guids: Vec::new(),
         };
@@ -25898,6 +25903,7 @@ mod vehicle_lamp_tests {
             layer: Some(layer.into()),
             hides: vec![("aaaa1111".into(), "0f".into())],
             hides_sub: Vec::new(),
+            self_hide_mask: None,
             rig_presets: Vec::new(),
             rig_asset_guids: Vec::new(),
         };
@@ -26032,6 +26038,7 @@ mod vehicle_lamp_tests {
             layer: None,
             hides: Vec::new(),
             hides_sub: Vec::new(),
+            self_hide_mask: None,
             rig_presets: Vec::new(),
             rig_asset_guids: Vec::new(),
         };
@@ -26120,6 +26127,7 @@ mod vehicle_lamp_tests {
             layer: None,
             hides: Vec::new(),
             hides_sub: Vec::new(),
+            self_hide_mask: None,
             rig_presets: Vec::new(),
             rig_asset_guids: Vec::new(),
         };

@@ -4501,6 +4501,7 @@ mod tests {
                 slot: "hair".into(),
                 drawable: "hair_test_full".into(),
                 item: "1".into(),
+                state: None,
                 strands: true,
                 guid: None,
                 tint: None,
@@ -5337,6 +5338,7 @@ mod tests {
             scale: 1.0,
             parts: vec![crate::pedlook::LookPart {
                 item: "i".into(),
+                state: None,
                 drawable: "lashes_test_000_full".into(),
                 slot: "lashes".into(),
                 strands: true,
