@@ -931,37 +931,70 @@ pub struct Tri {
     pub hard_alpha: f32,
 }
 
-/// Which `UV0` axis and lower tile index (`-1` for `[-1, 0) + [0, 1]`, or `0`
-/// for `[0, 1) + [1, 2]`) a 2-tile UDIM fabric bake unfolds across.
+/// Which `UV0` axis/axes and lower tile indices (`-1` for `[-1, 0) + [0, 1]`,
+/// or `0` for `[0, 1) + [1, 2]`) a UDIM fabric bake unfolds across.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Udim2 {
     /// Horizontal 2-tile UDIM on `UV0.u` -> `2W × H` canvas.
     U(i32),
     /// Vertical 2-tile UDIM on `UV0.v` -> `W × 2H` canvas.
     V(i32),
+    /// 2D 2×2 UDIM on both `UV0.u` and `UV0.v` -> `2W × 2H` canvas.
+    UV(i32, i32),
 }
 
 impl Udim2 {
-    /// Lower UDIM tile index (`-1` or `0`).
+    /// Lower UDIM tile index (`-1` or `0`; U lower bound for `UV`).
     #[inline]
     pub fn base(self) -> i32 {
         match self {
-            Udim2::U(b) | Udim2::V(b) => b,
+            Udim2::U(b) | Udim2::V(b) | Udim2::UV(b, _) => b,
         }
     }
 
-    /// True when unfolding vertically (`W × 2H`).
+    /// True when unfolding vertically only (`W × 2H`).
     #[inline]
     pub fn is_v(self) -> bool {
         matches!(self, Udim2::V(_))
     }
 
-    /// Remap a `UV0` coordinate into `[0, 1]` on the unfolded 2-tile canvas.
+    /// True when unfolding both axes (`2W × 2H`).
+    #[inline]
+    pub fn is_uv(self) -> bool {
+        matches!(self, Udim2::UV(_, _))
+    }
+
+    /// Horizontal tile count (`2` for `U` / `UV`, `1` for `V`).
+    #[inline]
+    pub fn wide_k(self) -> u32 {
+        match self {
+            Udim2::U(_) | Udim2::UV(_, _) => 2,
+            Udim2::V(_) => 1,
+        }
+    }
+
+    /// Vertical tile count (`2` for `V` / `UV`, `1` for `U`).
+    #[inline]
+    pub fn tall_k(self) -> u32 {
+        match self {
+            Udim2::V(_) | Udim2::UV(_, _) => 2,
+            Udim2::U(_) => 1,
+        }
+    }
+
+    /// Single-tile dimensions `(tile_w, tile_h)` of an unfolded `(w, h)` canvas.
+    #[inline]
+    pub fn tile_dims(self, w: u32, h: u32) -> (u32, u32) {
+        ((w / self.wide_k()).max(1), (h / self.tall_k()).max(1))
+    }
+
+    /// Remap a `UV0` coordinate into `[0, 1]` on the unfolded UDIM canvas.
     #[inline]
     pub fn unfold_uv(self, uv: [f32; 2]) -> [f32; 2] {
         match self {
             Udim2::U(b) => [unfold_udim2_u(uv[0], b), uv[1]],
             Udim2::V(b) => [uv[0], unfold_udim2_v(uv[1], b)],
+            Udim2::UV(bu, bv) => [unfold_udim2_u(uv[0], bu), unfold_udim2_v(uv[1], bv)],
         }
     }
 
@@ -970,6 +1003,27 @@ impl Udim2 {
         match self {
             Udim2::U(b) => format!("u{b}"),
             Udim2::V(b) => format!("v{b}"),
+            Udim2::UV(bu, bv) => format!("u{bu}v{bv}"),
+        }
+    }
+
+    /// Viewer image-key suffix distinguishing unfolded UDIM layout.
+    #[inline]
+    pub fn key_tag(self) -> &'static str {
+        match self {
+            Udim2::U(_) => "#udim2",
+            Udim2::V(_) => "#udim2v",
+            Udim2::UV(_, _) => "#udim2uv",
+        }
+    }
+
+    /// Export filename suffix distinguishing unfolded UDIM layout.
+    #[inline]
+    pub fn file_suffix(self) -> &'static str {
+        match self {
+            Udim2::U(_) => "_udim2",
+            Udim2::V(_) => "_udim2v",
+            Udim2::UV(_, _) => "_udim2uv",
         }
     }
 
@@ -978,7 +1032,107 @@ impl Udim2 {
         match self {
             Udim2::U(_) => (w * 2, h, tile_rgba_2x_wide(px, w, h)),
             Udim2::V(_) => (w, h * 2, tile_rgba_2x_tall(px, w, h)),
+            Udim2::UV(_, _) => {
+                let wide = tile_rgba_2x_wide(px, w, h);
+                (w * 2, h * 2, tile_rgba_2x_tall(&wide, w * 2, h))
+            }
         }
+    }
+}
+
+/// Integer `(du, dv)` UDIM tile relocation applied to a colliding minority
+/// sub-material (`sub`) inside source tile `(src_u, src_v)` so overlapping
+/// same-tile shells (such as an inward-facing collar lining stacked on the
+/// outer shell's `UV0`) bake into a non-colliding quadrant while keeping
+/// wrapped `speculartex`/`speculartex2`/`bumptex` sampling identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubTileShift {
+    pub src_u: i32,
+    pub src_v: i32,
+    pub sub: u8,
+    pub du: i32,
+    pub dv: i32,
+}
+
+/// Complete UDIM unfolding plan for a garment fabric bake: optional 1D/2D
+/// canvas unfold plus optional integer tile relocations for same-tile
+/// multi-sub-material `UV0` overlaps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UdimPlan {
+    pub udim: Option<Udim2>,
+    pub shifts: Vec<SubTileShift>,
+}
+
+impl UdimPlan {
+    /// True when any UDIM unfolding or sub-material tile relocation is active.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.udim.is_some() || !self.shifts.is_empty()
+    }
+
+    /// Integer `[du, dv]` shift for a triangle with `uv0`, vertex sub-material
+    /// `sub`, `per_vertex`, and `mixed_sub`.
+    #[inline]
+    pub fn shift_for(&self, uv0: [[f32; 2]; 3], sub: u8, per_vertex: bool, mixed_sub: bool) -> [i32; 2] {
+        if self.shifts.is_empty() || !per_vertex || mixed_sub {
+            return [0, 0];
+        }
+        let cu = (uv0[0][0] + uv0[1][0] + uv0[2][0]) / 3.0;
+        let cv = (uv0[0][1] + uv0[1][1] + uv0[2][1]) / 3.0;
+        if !cu.is_finite() || !cv.is_finite() {
+            return [0, 0];
+        }
+        let tu = cu.floor() as i32;
+        let tv = cv.floor() as i32;
+        let s = sub & 7;
+        for sh in &self.shifts {
+            if sh.src_u == tu && sh.src_v == tv && sh.sub == s {
+                return [sh.du, sh.dv];
+            }
+        }
+        [0, 0]
+    }
+
+    /// Apply integer tile shifts to `tris` in place (call before `bake_with_normal_udim`).
+    pub fn apply_to_tris(&self, tris: &mut [Tri]) {
+        if self.shifts.is_empty() {
+            return;
+        }
+        for t in tris.iter_mut() {
+            let [du, dv] = self.shift_for(t.uv0, t.sub, t.per_vertex, t.mixed_sub);
+            if du != 0 || dv != 0 {
+                for q in &mut t.uv0 {
+                    q[0] += du as f32;
+                    q[1] += dv as f32;
+                }
+            }
+        }
+    }
+
+    /// Apply integer tile shifts matching `tris` to `stitch_tris` in place
+    /// (call before `Udim2::unfold_uv`).
+    pub fn apply_to_stitch_tris(&self, tris: &[Tri], stitch_tris: &mut [StitchTri]) {
+        if self.shifts.is_empty() {
+            return;
+        }
+        for (t, st) in tris.iter().zip(stitch_tris.iter_mut()) {
+            let [du, dv] = self.shift_for(t.uv0, t.sub, t.per_vertex, t.mixed_sub);
+            if du != 0 || dv != 0 {
+                for q in &mut st.uv0 {
+                    q[0] += du as f32;
+                    q[1] += dv as f32;
+                }
+            }
+        }
+    }
+
+    /// Deterministic cache-key tag encoding both `udim` and any sub-material shifts.
+    pub fn cache_tag(&self) -> String {
+        let mut s = self.udim.map_or_else(String::new, |u| u.cache_tag());
+        for sh in &self.shifts {
+            s.push_str(&format!("_s{}_{}_{}_{}_{}", sh.src_u, sh.src_v, sh.sub, sh.du, sh.dv));
+        }
+        s
     }
 }
 
@@ -1155,13 +1309,246 @@ pub fn detect_udim2_u_base(tris: &[Tri]) -> Option<i32> {
     detect_udim2_axis(tris, 0)
 }
 
-/// Detect whether `tris` span an adjacent 2-tile horizontal (`UV0.u`) or
-/// vertical (`UV0.v`) UDIM pair whose two tiles collide on wrapped `UV0` with
-/// differing `UV1` coordinates or sub-material IDs.
+/// Detect whether `tris` span an adjacent 2-tile horizontal (`UV0.u`),
+/// vertical (`UV0.v`), or 2D 2×2 (`UV0.u` + `UV0.v`) UDIM layout whose tiles
+/// collide on wrapped `UV0` with differing `UV1` coordinates or sub-material IDs.
 pub fn detect_udim2(tris: &[Tri]) -> Option<Udim2> {
-    detect_udim2_axis(tris, 0)
-        .map(Udim2::U)
-        .or_else(|| detect_udim2_axis(tris, 1).map(Udim2::V))
+    match (detect_udim2_axis(tris, 0), detect_udim2_axis(tris, 1)) {
+        (Some(bu), Some(bv)) => Some(Udim2::UV(bu, bv)),
+        (Some(bu), None) => Some(Udim2::U(bu)),
+        (None, Some(bv)) => Some(Udim2::V(bv)),
+        (None, None) => None,
+    }
+}
+
+/// Detect the complete UDIM unfolding + same-tile multi-sub-material relocation
+/// plan for `tris`.
+///
+/// In addition to cross-tile UDIM collisions ([`detect_udim2`]), `ped_standard_*muv*`
+/// garments can author two shells with distinct per-vertex sub-material IDs
+/// (`_COLOR0.g >> 2`) on the exact same wrapped `UV0` region inside the same
+/// UDIM tile (for example, an inward-facing inner collar lining stacked onto
+/// the outer collar's `UV0`). Because retail evaluates `_COLOR0.g >> 2` per pixel
+/// while baked atlases store one colour per `UV0` texel, relocating the minority
+/// colliding sub-material by an integer `(du, dv)` tile shift into a non-colliding
+/// quadrant of the unfolded UDIM canvas preserves both shells cleanly without
+/// changing `speculartex`/`speculartex2`/`bumptex` sampling.
+pub fn detect_udim_plan(tris: &[Tri]) -> UdimPlan {
+    const G: usize = 128;
+    const MIN_COLLISION_CELLS: usize = 8;
+
+    let mut udim = detect_udim2(tris);
+    if tris.is_empty() || !tris.iter().any(|t| t.per_vertex && !t.mixed_sub) {
+        return UdimPlan { udim, shifts: Vec::new() };
+    }
+
+    let multi_tri = tris.len() > 16;
+    // Per tile `(tu, tv)` -> `G*G` bitmask of `1 << sub` (bits 0..8)
+    let mut tile_masks: std::collections::BTreeMap<(i32, i32), Vec<u8>> = std::collections::BTreeMap::new();
+    // Per `(tu, tv, sub)` -> cell count in `G*G`
+    let mut sub_areas: HashMap<(i32, i32, u8), usize> = HashMap::new();
+    // All occupied integer tiles (even non-per_vertex) so upgrades never collide
+    let mut all_tiles: std::collections::BTreeSet<(i32, i32)> = std::collections::BTreeSet::new();
+
+    for t in tris {
+        let u_lo = t.uv0.iter().map(|q| q[0]).fold(f32::MAX, f32::min);
+        let u_hi = t.uv0.iter().map(|q| q[0]).fold(f32::MIN, f32::max);
+        let v_lo = t.uv0.iter().map(|q| q[1]).fold(f32::MAX, f32::min);
+        let v_hi = t.uv0.iter().map(|q| q[1]).fold(f32::MIN, f32::max);
+        let du0 = u_hi - u_lo;
+        let dv0 = v_hi - v_lo;
+        if !du0.is_finite()
+            || !dv0.is_finite()
+            || (t.mixed_sub && (du0 > 0.25 || dv0 > 0.25))
+            || (multi_tri && du0 > 0.30 && dv0 > 0.30)
+        {
+            continue;
+        }
+        let cu = (t.uv0[0][0] + t.uv0[1][0] + t.uv0[2][0]) / 3.0;
+        let cv = (t.uv0[0][1] + t.uv0[1][1] + t.uv0[2][1]) / 3.0;
+        if !cu.is_finite() || !cv.is_finite() {
+            continue;
+        }
+        let tu = cu.floor() as i32;
+        let tv = cv.floor() as i32;
+        if !(-1..=1).contains(&tu) || !(-1..=1).contains(&tv) {
+            return UdimPlan { udim, shifts: Vec::new() };
+        }
+        all_tiles.insert((tu, tv));
+        if !t.per_vertex || t.mixed_sub {
+            continue;
+        }
+        let p = t.uv0.map(|q| [q[0] * G as f32, q[1] * G as f32]);
+        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if !area.is_finite() || area.abs() < 1e-6 {
+            continue;
+        }
+        let x0 = p.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor() as i64;
+        let x1 = p.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil() as i64;
+        let y0 = p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor() as i64;
+        let y1 = p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil() as i64;
+        if (x1 - x0) > 4 * G as i64 || (y1 - y0) > 4 * G as i64 {
+            continue;
+        }
+        let s = t.sub & 7;
+        let bit = 1u8 << s;
+        let grid = tile_masks.entry((tu, tv)).or_insert_with(|| vec![0u8; G * G]);
+        let area_entry = sub_areas.entry((tu, tv, s)).or_insert(0);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let q = [x as f32 + 0.5, y as f32 + 0.5];
+                let b1 = ((q[0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (q[1] - p[0][1])) / area;
+                let b2 = ((p[1][0] - p[0][0]) * (q[1] - p[0][1]) - (q[0] - p[0][0]) * (p[1][1] - p[0][1])) / area;
+                if b1 < 0.0 || b2 < 0.0 || b1 + b2 > 1.0 {
+                    continue;
+                }
+                let k = (y.rem_euclid(G as i64) * G as i64 + x.rem_euclid(G as i64)) as usize;
+                if (grid[k] & bit) == 0 {
+                    grid[k] |= bit;
+                    *area_entry += 1;
+                }
+            }
+        }
+    }
+
+    // Identify minority colliding `(tu, tv, sub)` entries in each tile.
+    let mut to_relocate: Vec<(i32, i32, u8)> = Vec::new();
+    for (&(tu, tv), grid) in &tile_masks {
+        let mut pair_counts = [[0usize; 8]; 8];
+        for &m in grid {
+            if m.count_ones() < 2 {
+                continue;
+            }
+            for a in 0..8usize {
+                if (m & (1u8 << a)) == 0 {
+                    continue;
+                }
+                for b in (a + 1)..8usize {
+                    if (m & (1u8 << b)) != 0 {
+                        pair_counts[a][b] += 1;
+                    }
+                }
+            }
+        }
+        // Sort colliding pairs by overlap descending and greedily pick the
+        // minority sub-material in each unresolved pair.
+        let mut pairs: Vec<(usize, u8, u8)> = Vec::new();
+        for a in 0..8u8 {
+            for b in (a + 1)..8u8 {
+                let c = pair_counts[a as usize][b as usize];
+                if c >= MIN_COLLISION_CELLS {
+                    pairs.push((c, a, b));
+                }
+            }
+        }
+        pairs.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)).then_with(|| x.2.cmp(&y.2)));
+        let mut moved_mask = 0u8;
+        for (_, a, b) in pairs {
+            if (moved_mask & ((1u8 << a) | (1u8 << b))) != 0 {
+                continue;
+            }
+            let area_a = sub_areas.get(&(tu, tv, a)).copied().unwrap_or(0);
+            let area_b = sub_areas.get(&(tu, tv, b)).copied().unwrap_or(0);
+            // Relocate the smaller-area sub-material (tie-break: higher sub ID).
+            let victim = if area_a < area_b { a } else { b };
+            moved_mask |= 1u8 << victim;
+            to_relocate.push((tu, tv, victim));
+        }
+    }
+
+    if to_relocate.is_empty() {
+        return UdimPlan { udim, shifts: Vec::new() };
+    }
+
+    // Ensure `udim` covers all existing occupied tiles and provides room for
+    // relocated sub-materials without exceeding a 2×2 grid.
+    let min_u = all_tiles.iter().map(|&(u, _)| u).min().unwrap_or(0);
+    let max_u = all_tiles.iter().map(|&(u, _)| u).max().unwrap_or(0);
+    let min_v = all_tiles.iter().map(|&(_, v)| v).min().unwrap_or(0);
+    let max_v = all_tiles.iter().map(|&(_, v)| v).max().unwrap_or(0);
+    if max_u - min_u > 1 || max_v - min_v > 1 {
+        return UdimPlan { udim, shifts: Vec::new() };
+    }
+    let u_base = if max_u > 0 { 0 } else if min_u < 0 { -1 } else { 0 };
+    let v_base = if max_v > 0 { 0 } else if min_v < 0 { -1 } else { -1 };
+    let upgraded = match udim {
+        Some(Udim2::UV(bu, bv)) => Udim2::UV(bu, bv),
+        Some(Udim2::U(bu)) => Udim2::UV(bu, v_base),
+        Some(Udim2::V(bv)) => Udim2::UV(u_base, bv),
+        None => {
+            if min_u == 0 && max_u == 0 && min_v == 0 && max_v == 0 {
+                Udim2::U(0)
+            } else if min_u == max_u {
+                Udim2::U(u_base)
+            } else if min_v == max_v {
+                Udim2::V(v_base)
+            } else {
+                Udim2::UV(u_base, v_base)
+            }
+        }
+    };
+    let quadrants: Vec<(i32, i32)> = match upgraded {
+        Udim2::U(bu) => vec![(bu, min_v), (bu + 1, min_v)],
+        Udim2::V(bv) => vec![(min_u, bv), (min_u, bv + 1)],
+        Udim2::UV(bu, bv) => vec![(bu, bv), (bu + 1, bv), (bu, bv + 1), (bu + 1, bv + 1)],
+    };
+
+    // Track per-quadrant occupancy after removing victims from their source tile.
+    let mut quad_masks: HashMap<(i32, i32), Vec<u8>> = tile_masks.into_iter().collect();
+    let mut victim_cells: Vec<(i32, i32, u8, Vec<usize>)> = Vec::new();
+    for &(tu, tv, sub) in &to_relocate {
+        let bit = 1u8 << sub;
+        let mut cells = Vec::new();
+        if let Some(grid) = quad_masks.get_mut(&(tu, tv)) {
+            for (k, m) in grid.iter_mut().enumerate() {
+                if (*m & bit) != 0 {
+                    *m &= !bit;
+                    cells.push(k);
+                }
+            }
+        }
+        victim_cells.push((tu, tv, sub, cells));
+    }
+
+    let mut shifts = Vec::new();
+    for (tu, tv, sub, cells) in victim_cells {
+        let bit = 1u8 << sub;
+        // Prefer an empty quadrant, else any quadrant with `< MIN_COLLISION_CELLS`
+        // overlap against other sub-materials already in that quadrant.
+        let best_quad = quadrants
+            .iter()
+            .copied()
+            .filter(|&(qu, qv)| (qu, qv) != (tu, tv))
+            .map(|(qu, qv)| {
+                let is_empty = !all_tiles.contains(&(qu, qv))
+                    && quad_masks.get(&(qu, qv)).is_none_or(|g| g.iter().all(|&m| m == 0));
+                let conflicts = quad_masks.get(&(qu, qv)).map_or(0usize, |g| {
+                    cells.iter().filter(|&&k| (g[k] & !bit) != 0).count()
+                });
+                (qu, qv, is_empty, conflicts)
+            })
+            .filter(|&(_, _, _, conflicts)| conflicts < MIN_COLLISION_CELLS)
+            .min_by_key(|&(qu, qv, is_empty, conflicts)| (conflicts, !is_empty, (qu - tu).abs() + (qv - tv).abs()));
+
+        if let Some((qu, qv, _, _)) = best_quad {
+            let dest = quad_masks.entry((qu, qv)).or_insert_with(|| vec![0u8; G * G]);
+            for &k in &cells {
+                dest[k] |= bit;
+            }
+            shifts.push(SubTileShift { src_u: tu, src_v: tv, sub, du: qu - tu, dv: qv - tv });
+        } else {
+            // Restore cells if no collision-free quadrant exists.
+            let src = quad_masks.entry((tu, tv)).or_insert_with(|| vec![0u8; G * G]);
+            for &k in &cells {
+                src[k] |= bit;
+            }
+        }
+    }
+
+    if !shifts.is_empty() {
+        udim = Some(upgraded);
+    }
+    UdimPlan { udim, shifts }
 }
 
 /// Direct repeating tile texture for a single-sub `ped_standard_muv_cutout*`
@@ -1659,6 +2046,7 @@ pub fn bake_with_normal_udim(
     let (wide_k, tall_k, u_off, v_off) = match udim2 {
         Some(Udim2::U(b)) => (2u32, 1u32, b as f32, 0.0f32),
         Some(Udim2::V(b)) => (1u32, 2u32, 0.0f32, b as f32),
+        Some(Udim2::UV(bu, bv)) => (2u32, 2u32, bu as f32, bv as f32),
         None => (1u32, 1u32, 0.0f32, 0.0f32),
     };
     let (bw, bh) = match spec {
@@ -1673,7 +2061,12 @@ pub fn bake_with_normal_udim(
     // the weave wants more texels than most shade maps have
     let (w, h) = if target_res == 0 {
         let up = (2048 / bw.max(bh)).max(1);
-        (bw * up * wide_k, bh * up * tall_k)
+        let max_tile = (crate::export::MAX_BAKE_RES / wide_k.max(tall_k)).max(1);
+        let tw = (bw * up).min(max_tile);
+        let th = (bh * up).min(max_tile);
+        (tw * wide_k, th * tall_k)
+    } else if wide_k > 1 && tall_k > 1 {
+        crate::export::bake_grid_target_dims(bw, bh, wide_k, tall_k, target_res)
     } else if wide_k > 1 {
         crate::export::bake_wide_target_dims(bw, bh, wide_k, target_res)
     } else if tall_k > 1 {
@@ -4018,5 +4411,110 @@ mod tests {
         assert_eq!(rec["stitches"]["active"], true);
         assert_eq!(rec["stitches"]["uv_channel"], 2);
         assert_eq!(rec["stitches"]["diffuse"], "fabric/stitch_atlas_diffuse.png");
+    }
+
+    #[test]
+    fn udim2_uv_and_same_tile_sub_relocation_prevent_cross_and_same_tile_overwrites() {
+        let mk_quad = |u0: f32, v0: f32, u1: f32, v1: f32, uv1_o: [f32; 2], sub: u8| -> [Tri; 2] {
+            let a = [u0, v0];
+            let b = [u1, v0];
+            let c = [u1, v1];
+            let d = [u0, v1];
+            let t = |uv0: [[f32; 2]; 3]| Tri {
+                uv0,
+                uv1: [uv1_o, [uv1_o[0] + 0.1, uv1_o[1]], [uv1_o[0] + 0.1, uv1_o[1] + 0.1]],
+                sub,
+                mixed_sub: false,
+                per_vertex: true,
+                glass: false,
+                cutout: false,
+                hard_alpha: 0.0,
+            };
+            [t([a, b, c]), t([a, c, d])]
+        };
+
+        // 3 occupied UDIM tiles: (0, 0) sub 0, (1, 0) sub 0, (0, -1) sub 6 (collides with (0, 0)),
+        // PLUS a smaller sub 4 inner-lining strip stacked directly onto sub 0 inside tile (1, 0).
+        let mut tris = Vec::new();
+        tris.extend(mk_quad(0.10, 0.10, 0.60, 0.60, [0.1, 0.1], 0)); // tile (0, 0) sub 0
+        tris.extend(mk_quad(1.10, 0.10, 1.60, 0.60, [0.5, 0.1], 0)); // tile (1, 0) sub 0 (majority)
+        tris.extend(mk_quad(0.10, -0.90, 0.60, -0.40, [0.8, 0.8], 6)); // tile (0, -1) sub 6 (wraps onto (0, 0))
+        tris.extend(mk_quad(1.15, 0.15, 1.45, 0.35, [0.9, 0.9], 4)); // tile (1, 0) sub 4 (minority overlap!)
+
+        // Both U ([0,1]+[1,2]) and V ([-1,0)+[0,1]) collide -> 2D Udim2::UV(0, -1).
+        assert_eq!(detect_udim2(&tris), Some(Udim2::UV(0, -1)));
+
+        // UdimPlan keeps Udim2::UV(0, -1) and relocates minority (1, 0, sub 4) into empty quadrant (1, -1).
+        let plan = detect_udim_plan(&tris);
+        assert_eq!(plan.udim, Some(Udim2::UV(0, -1)));
+        assert_eq!(
+            plan.shifts,
+            vec![SubTileShift { src_u: 1, src_v: 0, sub: 4, du: 0, dv: -1 }]
+        );
+
+        plan.apply_to_tris(&mut tris);
+
+        // Bake with distinct solid colours for sub 0 (red), sub 4 (green), sub 6 (blue).
+        let mk_sub = |rgb: [f32; 3]| Sub {
+            stops: Some([rgb, rgb, rgb]),
+            alpha: 1.0,
+            scale: 1.0,
+            rot: (0.0, 1.0),
+            rough_mult: 1.0,
+            ..Default::default()
+        };
+        let mut subs: Vec<Sub> = (0..8).map(|_| Sub::default()).collect();
+        subs[0] = mk_sub([0.8, 0.05, 0.05]);
+        subs[4] = mk_sub([0.05, 0.8, 0.05]);
+        subs[6] = mk_sub([0.05, 0.05, 0.8]);
+        let fab = Fabric {
+            subs,
+            albedo_var: 0.0,
+            curv_pivot_lin: 0.214,
+            detail_pivot: 0.5,
+            rough_pivot: 0.5,
+            stitches: matlib::StitchParams::default(),
+        };
+        let shade = vec![128u8; 32 * 32 * 4];
+        let baked = bake_with_normal_udim(
+            32,
+            32,
+            &shade,
+            None,
+            None,
+            None,
+            &tris,
+            &fab,
+            &|_, _| None,
+            false,
+            false,
+            false,
+            64,
+            plan.udim,
+        )
+        .expect("2D UDIM bake");
+        assert_eq!((baked.w, baked.h), (64, 64));
+        assert_eq!(baked.udim2, Some(Udim2::UV(0, -1)));
+
+        let sample_px = |u_raw: f32, v_raw: f32| -> [u8; 4] {
+            let [uu, vv] = plan.udim.unwrap().unfold_uv([u_raw, v_raw]);
+            let x = ((uu * baked.w as f32).floor() as u32).min(baked.w - 1);
+            let y = ((vv * baked.h as f32).floor() as u32).min(baked.h - 1);
+            let i = ((y * baked.w + x) * 4) as usize;
+            [baked.px[i], baked.px[i + 1], baked.px[i + 2], baked.px[i + 3]]
+        };
+
+        // Quadrant (0, 0) stays red (sub 0, never overwritten by (0, -1) sub 6)
+        let p00 = sample_px(0.30, 0.30);
+        assert!(p00[0] > 180 && p00[2] < 90, "tile (0,0) should stay red sub 0, got {p00:?}");
+        // Quadrant (0, -1) stays blue (sub 6)
+        let p0n1 = sample_px(0.30, -0.70);
+        assert!(p0n1[2] > 180 && p0n1[0] < 90, "tile (0,-1) should be blue sub 6, got {p0n1:?}");
+        // Quadrant (1, 0) at (1.30, 0.25) stays red (sub 0, never overwritten by sub 4!)
+        let p10 = sample_px(1.30, 0.25);
+        assert!(p10[0] > 180 && p10[1] < 90, "tile (1,0) outer collar must stay red sub 0, got {p10:?}");
+        // Relocated quadrant (1, -1) at (1.30, -0.75) gets green (sub 4 inner lining!)
+        let p1n1 = sample_px(1.30, -0.75);
+        assert!(p1n1[1] > 180 && p1n1[0] < 90, "relocated tile (1,-1) must be green sub 4, got {p1n1:?}");
     }
 }
