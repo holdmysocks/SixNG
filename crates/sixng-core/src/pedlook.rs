@@ -2112,10 +2112,16 @@ pub(crate) fn merge_catalog_variants(
                 .into_iter()
                 .map(|(old, new)| (format!("{old:016x}"), format!("{new:016x}")))
                 .collect();
+        let state = item
+            .states
+            .first()
+            .map(|s| s.state_id.clone())
+            .filter(|s| !s.is_empty() && s != "00000000");
         let part = LookPart {
             slot: slot_of(&dname),
             drawable: dname,
             item: item.id.clone(),
+            state,
             strands: false,
             guid: item.asset_guid.clone(),
             tint: st.to_part_tint(),
@@ -2652,6 +2658,9 @@ pub struct LookPart {
     pub drawable: String,
     /// Wardrobe item id (hex).
     pub item: String,
+    /// Active wardrobe state hash (`StateName`, 8-hex) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     /// The drawable is a strand-hair placeholder (3 vertices): the hair is
     /// the groom asset `guid`.
     pub strands: bool,
@@ -3480,7 +3489,7 @@ fn look_stand_in(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) ->
                 let slot = slot_of(x);
                 let strands = is_strand_word(item_word(x));
                 o.parts.retain(|p| p.slot != slot);
-                o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands, slot, drawable: (*x).clone(), item: String::new(), guid: strands.then(|| format!("{:016x}", crate::meta7a::asset_id(x))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
+                o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands, slot, drawable: (*x).clone(), item: String::new(), state: None, guid: strands.then(|| format!("{:016x}", crate::meta7a::asset_id(x))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
             }
         }
         l.other_variations.clear();
@@ -3532,7 +3541,7 @@ fn look_stand_in_hair(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &st
     l.outfits.sort_by_key(|o| (!everyday(o), !wears(o)));
     for o in &mut l.outfits {
         o.parts.retain(|p| p.slot != "hair");
-        o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands: true, slot: "hair".into(), drawable: hair.clone(), item: String::new(), guid: Some(format!("{:016x}", crate::meta7a::asset_id(&hair))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
+        o.parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands: true, slot: "hair".into(), drawable: hair.clone(), item: String::new(), state: None, guid: Some(format!("{:016x}", crate::meta7a::asset_id(&hair))), tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, skin_from: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by: "own", category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, state_guids: vec![] });
     }
     l.other_variations.clear();
     let who = model_names(&crate::export::game_root(a)).ok().and_then(|m| m.names.get(&h).cloned()).unwrap_or_else(|| format!("ped_0x{h:08x}"));
@@ -3856,6 +3865,7 @@ fn look_by_cast(game_root: &Path, t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex
                 slot,
                 drawable: (*x).clone(),
                 item: String::new(),
+                state: None,
                 guid: strands.then(|| format!("{:016x}", crate::meta7a::asset_id(x))),
                 tint: None,
                 colour: None,
@@ -4027,7 +4037,7 @@ fn own_look(a: &ArchiveInfo, ix: &ArchiveIndex, model: &str) -> Option<Look> {
     let names: HashSet<String> = ix.entries.iter().filter(|e| e.rtype.as_deref() == Some("dr")).filter_map(|e| e.name.as_ref().map(|n| n.to_ascii_lowercase())).collect();
     let exists = |n: &str| names.contains(n);
     let mut parts: Vec<LookPart> = Vec::new();
-    let plain = |slot: String, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands: is_strand_word(item_word(&drawable)), slot, drawable, item: String::new(), guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
+    let plain = |slot: String, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], strands: is_strand_word(item_word(&drawable)), slot, drawable, item: String::new(), state: None, guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
     for o in opts.iter().filter(|o| o.default || is_strand_word(item_word(&o.name))) {
         let slot = slot_of(&o.name);
         // one hair, one beard …: the first of each
@@ -4294,10 +4304,11 @@ fn look_row(t: &Models, a: &ArchiveInfo, ix: &ArchiveIndex, model: &str, row: &M
                 let slot_is_hair = slot == "hair";
                 cats.insert(drawable.clone(), p.category_hash);
                 worn_states.insert(drawable.clone(), p.state.clone());
-                parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: p.rig_presets.clone(), rig_asset_guids: p.rig_asset_guids.clone(), strands: is_strand_word(item_word(&drawable)), slot, drawable, item: p.item.clone(), guid: p.guid.clone(), tint: p.tint.clone(), colour: p.colour, colour_tag: p.colour_tag, hair_preset: p.hair_preset.clone(), hair_colour_set: p.hair_colour_set.clone(), material_map_preset: p.material_map_preset.clone(), layer_set: p.layer_set.clone(), preset: p.preset.clone(), preset_colours: p.preset.as_deref().and_then(|h| presets?.colours(h)).map(|v| v.into_iter().map(|c| c.map(|c| [c[0], c[1], c[2]])).collect()).unwrap_or_default(), tex_remap: p.tex_remap.clone(), skins: p.skins.clone(), found_by, category: p.category.clone(), layer: p.layer.clone(), hides: p.hides.clone(), hides_sub: p.hides_sub.clone(), hair_state: None, skin_from: None, state_guids: if slot_is_hair { p.state_guids.clone() } else { vec![] } });
+                let part_state = (!p.state.is_empty() && p.state != "00000000").then(|| p.state.clone());
+                parts.push(LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: p.rig_presets.clone(), rig_asset_guids: p.rig_asset_guids.clone(), strands: is_strand_word(item_word(&drawable)), slot, drawable, item: p.item.clone(), state: part_state, guid: p.guid.clone(), tint: p.tint.clone(), colour: p.colour, colour_tag: p.colour_tag, hair_preset: p.hair_preset.clone(), hair_colour_set: p.hair_colour_set.clone(), material_map_preset: p.material_map_preset.clone(), layer_set: p.layer_set.clone(), preset: p.preset.clone(), preset_colours: p.preset.as_deref().and_then(|h| presets?.colours(h)).map(|v| v.into_iter().map(|c| c.map(|c| [c[0], c[1], c[2]])).collect()).unwrap_or_default(), tex_remap: p.tex_remap.clone(), skins: p.skins.clone(), found_by, category: p.category.clone(), layer: p.layer.clone(), hides: p.hides.clone(), hides_sub: p.hides_sub.clone(), hair_state: None, skin_from: None, state_guids: if slot_is_hair { p.state_guids.clone() } else { vec![] } });
             }
         }
-        let plain = |slot: &str, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], slot: slot.into(), drawable, item: String::new(), strands: false, guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
+        let plain = |slot: &str, drawable: String, found_by: &'static str| LookPart { decorations: vec![], skin_tone: None, skin_overlays: vec![], rig_presets: vec![], rig_asset_guids: vec![], slot: slot.into(), drawable, item: String::new(), state: None, strands: false, guid: None, tint: None, colour: None, colour_tag: None, hair_preset: None, hair_colour_set: None, material_map_preset: None, layer_set: None, preset_colours: vec![], preset: None, tex_remap: vec![], skins: vec![], found_by, category: None, layer: None, hides: vec![], hides_sub: vec![], hair_state: None, skin_from: None, state_guids: vec![] };
         // another variation of the wardrobe: only what it holds itself
         if !listed {
             let main: Vec<String> = parts.iter().filter(|p| ["full", "outer", "top", "bottom"].contains(&p.slot.as_str())).map(|p| pretty(item_word(&p.drawable))).collect();
@@ -4539,6 +4550,7 @@ mod tests {
             slot: "top".into(),
             drawable: d.into(),
             item: String::new(),
+            state: None,
             strands: false,
             guid: None,
             tint: None,
@@ -5051,6 +5063,7 @@ mod tests {
             slot: "badge".into(),
             drawable: "badge_f_000_full".into(),
             item: "1".into(),
+            state: Some("0000aa01".into()),
             strands: false,
             guid: None,
             tint: tint_spec.map(|(pal, rows)| crate::wardrobe::PartTint {
@@ -5101,6 +5114,9 @@ mod tests {
         // Both variants are used by named `cs_officer`, so variant 0 (shared by 2 peds) sorts first.
         assert_eq!(set.variants[0].users.len(), 2);
         assert_eq!(set.variants[0].users[0].ped, "cs_officer");
+        assert_eq!(set.variants[0].part.state.as_deref(), Some("0000aa01"));
+        let ser = serde_json::to_value(&set.variants[0].part).expect("serialize LookPart");
+        assert_eq!(ser["state"].as_str(), Some("0000aa01"));
         assert!(set.variants[0].label.contains("Officer (cs_officer)"));
         assert!(set.variants[0].label.contains("+1 peds"));
         assert!(set.variants[0].summary.contains("tint 11223344:0.0.0"));
@@ -5170,6 +5186,7 @@ mod tests {
             slot: "full".into(),
             drawable: "garmenttest_mr1_000_full".into(),
             item: "00000200".into(),
+            state: None,
             strands: false,
             guid: None,
             tint: Some(crate::wardrobe::PartTint {

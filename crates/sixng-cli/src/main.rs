@@ -7728,6 +7728,9 @@ fn apply_state_metadata_to_look_part(
 ) {
     lp.drawable = resolved.drawable.clone();
     lp.slot = sixng_core::pedlook::slot_of(&resolved.drawable);
+    if !resolved.state_id.is_empty() && resolved.state_id != "00000000" {
+        lp.state = Some(resolved.state_id.clone());
+    }
     if let Some(ref g) = resolved.asset_guid {
         lp.guid = Some(g.clone());
     }
@@ -7758,6 +7761,8 @@ fn build_state_look_part(
             slot: sixng_core::pedlook::slot_of(&resolved.drawable),
             drawable: resolved.drawable.clone(),
             item: String::new(),
+            state: (!resolved.state_id.is_empty() && resolved.state_id != "00000000")
+                .then(|| resolved.state_id.clone()),
             strands: false,
             guid: resolved.asset_guid.clone(),
             tint: None,
@@ -8707,6 +8712,7 @@ mod tests {
             slot: "top".into(),
             drawable: "shirtdemo_mr1_000_slim_h_oc_un_long_full".into(),
             item: "11223344".into(),
+            state: Some("00000001".into()),
             strands: false,
             guid: Some("0000000000001111".into()),
             tint: None,
@@ -8742,6 +8748,7 @@ mod tests {
             layer: Some("22222222".into()),
             hides: vec![("bbbb0000".into(), "00ff".into())],
             hides_sub: vec![],
+            self_hide_mask: None,
             rig_presets: vec!["22220000".into()],
             rig_asset_guids: vec![],
         };
@@ -8752,6 +8759,7 @@ mod tests {
         assert_eq!(built.skins, vec![("3333".into(), "4444".into())]);
         assert_eq!(built.decorations, vec!["deadbeef".to_string()]);
         assert_eq!(built.layer.as_deref(), Some("22222222"));
+        assert_eq!(built.state.as_deref(), Some("00000002"));
         assert_eq!(built.hides, vec![("bbbb0000".into(), "00ff".into())]);
         assert_eq!(built.rig_presets, vec!["22220000".to_string()]);
     }
