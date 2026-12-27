@@ -1257,15 +1257,31 @@ impl Library {
                                                     egui::Label::new(egui::RichText::new(&it.label).strong())
                                                         .truncate(),
                                                 );
+                                                crate::model_view::copyable_hex_pill(
+                                                    ui,
+                                                    "",
+                                                    &it.id,
+                                                    "wardrobe item ID",
+                                                );
                                                 if let Some(price) = it.price {
                                                     ui.colored_label(
                                                         egui::Color32::from_rgb(120, 210, 130),
                                                         format!("${price}"),
                                                     );
                                                 }
+                                                if let Some((badge_txt, badge_tip)) =
+                                                    crate::model_view::catalog_item_states_badge(it)
+                                                {
+                                                    ui.label(egui::RichText::new(badge_txt).small().weak())
+                                                        .on_hover_text(badge_tip);
+                                                }
                                                 if let Some(st) = &it.styling {
-                                                    if st.preset.is_some() {
-                                                        ui.label(egui::RichText::new("Preset").small().weak());
+                                                    if let Some(pr) = st.preset.as_deref() {
+                                                        let pr_tip = crate::model_view::format_hex_id(pr)
+                                                            .map(|h| format!("Garment preset {h}"))
+                                                            .unwrap_or_else(|| "Garment preset".into());
+                                                        ui.label(egui::RichText::new("Preset").small().weak())
+                                                            .on_hover_text(pr_tip);
                                                     }
                                                     if !st.decorations.is_empty() {
                                                         ui.label(
@@ -1505,13 +1521,17 @@ impl Library {
                                     .and_then(|c| c.get_by_str(sh))
                             })
                             .map(|it| match it.price {
-                                Some(p) => format!("{} (${p}) · 0x{sh}", it.label),
-                                None => format!("{} · 0x{sh}", it.label),
-                            })
-                            .unwrap_or_else(|| format!("0x{sh}"));
+                                Some(p) => format!("{} (${p})", it.label),
+                                None => it.label.clone(),
+                            });
                         ui.label("Shop item");
-                        ui.label(shop_info)
-                            .on_hover_text("Exporting from this page forwards --shop-item with this catalog item's styling.");
+                        ui.horizontal(|ui| {
+                            if let Some(lbl) = &shop_info {
+                                ui.label(lbl)
+                                    .on_hover_text("Exporting from this page forwards --shop-item with this catalog item's styling.");
+                            }
+                            crate::model_view::copyable_hex_pill(ui, "", sh, "wardrobe item ID");
+                        });
                         ui.end_row();
                     }
                     if let Some(it) = it {

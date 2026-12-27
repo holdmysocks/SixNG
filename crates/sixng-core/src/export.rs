@@ -3449,7 +3449,12 @@ pub fn export_entry(a: &ArchiveInfo, e: &Entry, o: &ExportOptions) -> Result<Exp
             }
             crate::atomic::write(dir.join("sys.bin"), &r.sys)?;
             item.files.push(rel(&o.out, &dir.join("sys.bin")));
-            let BuiltDrawable { lod_groups, part_groups, materials: mats, joints, mesh_meta, shader_tex, part_looks, head, garment_rigs } = build_drawable(a, e, &r, &info, &dir, requested_member.is_some(), o, &mut item);
+            let BuiltDrawable { mut lod_groups, mut part_groups, materials: mats, joints, mesh_meta, shader_tex, part_looks, head, garment_rigs } = build_drawable(a, e, &r, &info, &dir, requested_member.is_some(), o, &mut item);
+            if let Some(dname) = e.name.as_deref() {
+                if let Some((own, self_masks)) = o.part_hidden.get(&dname.to_ascii_lowercase()) {
+                    apply_part_hidden_to_groups(&mut lod_groups, &mut part_groups, own, self_masks);
+                }
+            }
             let available_lods: Vec<usize> = lod_exports(&lod_groups).into_iter().map(|(l, _)| l).collect();
             let (lods, lod_warns) = select_lod_exports(&lod_groups, &o.lod);
             item.warnings.extend(lod_warns);
@@ -7526,7 +7531,12 @@ fn export_entry_in_siblings(a: &ArchiveInfo, sibs: &SiblingIndex<'_>, e: &Entry,
                     }
                 }
             }
-            let b = build_drawable(a, src, &r, &info, &dir, false, o, &mut item);
+            let mut b = build_drawable(a, src, &r, &info, &dir, false, o, &mut item);
+            if let Some(dname) = src.name.as_deref().or(e.name.as_deref()) {
+                if let Some((own, self_masks)) = o.part_hidden.get(&dname.to_ascii_lowercase()) {
+                    apply_part_hidden_to_groups(&mut b.lod_groups, &mut b.part_groups, own, self_masks);
+                }
+            }
             built_cache.insert(src.off, (info, b));
         }
         let (info, b) = &built_cache[&src.off];
@@ -9291,6 +9301,50 @@ fn lod_exports(groups: &[Vec<crate::gltf::NodeGroup>]) -> Vec<(usize, String)> {
     lods
 }
 
+/// Cull triangles whose vertices all lie in hidden cross-layer (`regions[i][0]`)
+/// or self-cull (`regions[i][1]`, `SELF_HIDE_LAYER` `0x2758_22c4`) regions across
+/// standalone exported LOD and part groups.
+fn apply_part_hidden_to_groups(
+    lod_groups: &mut [Vec<crate::gltf::NodeGroup>],
+    part_groups: &mut [crate::gltf::NodeGroup],
+    own: &[String],
+    self_masks: &[String],
+) -> usize {
+    if own.is_empty() && self_masks.is_empty() {
+        return 0;
+    }
+    let hide: Vec<bool> = (0..256u32)
+        .map(|n| n != 0 && own.iter().any(|k| crate::wardrobe::mask_has(k, n)))
+        .collect();
+    let hide2: Vec<bool> = (0..256u32)
+        .map(|n| n != 0 && self_masks.iter().any(|k| crate::wardrobe::mask_has(k, n)))
+        .collect();
+    let mut hidden_tris = 0usize;
+    for g in lod_groups
+        .iter_mut()
+        .flat_map(|v| v.iter_mut())
+        .chain(part_groups.iter_mut())
+    {
+        for p in &mut g.prims {
+            let Some(r) = p.regions.as_ref() else { continue };
+            let gone = |i: u32| {
+                r.get(i as usize)
+                    .is_some_and(|reg| hide[reg[0] as usize] || hide2[reg[1] as usize])
+            };
+            let before = p.indices.len();
+            p.indices = p
+                .indices
+                .chunks_exact(3)
+                .filter(|t| !t.iter().all(|&i| gone(i)))
+                .flatten()
+                .copied()
+                .collect();
+            hidden_tris += (before - p.indices.len()) / 3;
+        }
+    }
+    hidden_tris
+}
+
 fn select_lod_exports(groups: &[Vec<crate::gltf::NodeGroup>], sel: &LodSelection) -> (Vec<(usize, String)>, Vec<String>) {
     match sel {
         LodSelection::Default | LodSelection::All => (lod_exports(groups), Vec::new()),
@@ -10896,5 +10950,45 @@ mod dictionary_tests {
         assert_eq!(posed.matrices[1], id, "MH_L_Foot (shoe) must stay fixed");
         assert!((posed.matrices[2][1] - 0.5).abs() < 1e-4, "BM_L_Foot must rotate 30 deg");
         assert!((posed.matrices[3][13] - (-0.08)).abs() < 1e-5, "BM_L_Toe must shift -0.08");
+    }
+
+    #[test]
+    fn standalone_part_hidden_culls_self_region_triangles_only() {
+        // Mask with 1-based bit 2 set (`0x02` in lowest byte of 256-bit hex mask).
+        let mask_region_2 = format!("{:064x}", 2u128);
+        let prim = crate::gltf::TriPrim {
+            name: "sample_mesh".into(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [2.0, 1.0, 0.0],
+            ],
+            normals: None,
+            tangents: None,
+            uvs: Vec::new(),
+            colors: None,
+            colors1: None,
+            // Tri 0 vertices all carry self-region 1 (kept); tri 1 vertices all carry self-region 2 (culled).
+            regions: Some(vec![[0, 1, 0, 0], [0, 1, 0, 0], [0, 1, 0, 0], [0, 2, 0, 0], [0, 2, 0, 0], [0, 2, 0, 0]]),
+            tint: None,
+            indices: vec![0, 1, 2, 3, 4, 5],
+            material: None,
+            joints: None,
+            weights: None,
+            joints1: None,
+            weights1: None,
+            morphs: Vec::new(),
+        };
+        let mut lod_groups = vec![vec![crate::gltf::NodeGroup {
+            name: "lod0".into(),
+            prims: vec![prim],
+        }]];
+        let mut part_groups = Vec::new();
+        let hidden = apply_part_hidden_to_groups(&mut lod_groups, &mut part_groups, &[], &[mask_region_2]);
+        assert_eq!(hidden, 1);
+        assert_eq!(lod_groups[0][0].prims[0].indices, vec![0, 1, 2]);
     }
 }

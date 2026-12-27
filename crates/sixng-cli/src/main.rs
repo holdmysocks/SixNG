@@ -199,6 +199,13 @@ struct OutArgs {
     /// preset/colours, flat colour, tint, decals, and texture remaps.
     #[arg(long, value_name = "HEX")]
     shop_item: Option<String>,
+    /// Apply a retail wearable state (`state_id` hex, sibling drawable name, or
+    /// state label, e.g. `--state 0x11223344`) to standalone clothing/accessory
+    /// drawables: swaps to a sibling state drawable when distinct and applies
+    /// its `0x2758_22c4` self-cull mask (`--state raw` or omitted keeps the raw
+    /// un-culled mesh).
+    #[arg(long, value_name = "STATE")]
+    state: Option<String>,
     /// Also write companion colored strand fur (`<model>.hair.glb`) for
     /// standalone clothing-with-fur drawables (animal costumes, novelty
     /// masks/gloves/shoes/tails, fuzzy sliders), tinted from the exported
@@ -3353,7 +3360,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, state: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
@@ -6057,7 +6064,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, state: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left, livery_active) = match livery {
                 Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
@@ -6234,6 +6241,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 rig: sixng_core::outfit::RigMode::Native,
                 variant: None,
                 shop_item: None,
+                state: None,
                 hair: false,
                 hair_abc: false,
                 abc_space: "ue".into(),
@@ -8204,19 +8212,127 @@ fn do_export_collect(
     export::set_rig_mode(oa.rig);
     let mut eo = oa.opts();
     let mut applied_variants: Vec<serde_json::Value> = Vec::new();
+    let mut applied_states: Vec<serde_json::Value> = Vec::new();
     let mut applied_shop_item_report: Option<serde_json::Value> = None;
     let mut applied_guids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Some(ref sid) = oa.shop_item {
-        let cat = sixng_core::shops::ShopCatalog::load_or_build(game_root, &ws.work)?;
+    let mut effective_sel: Vec<&sixng_core::scan::Entry> = sel.to_vec();
+    let base_names: Vec<Option<String>> = sel
+        .iter()
+        .map(|e| e.name.as_deref().map(str::to_string))
+        .collect();
+    let want_state = oa
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("raw"));
+    let loaded_shop_cat = if oa.shop_item.is_some() || want_state.is_some() {
+        sixng_core::shops::ShopCatalog::load_or_build(game_root, &ws.work).ok()
+    } else {
+        None
+    };
+    let resolved_shop_item = if let Some(ref sid) = oa.shop_item {
+        let cat = loaded_shop_cat
+            .as_ref()
+            .ok_or_else(|| anyhow!("--shop-item {sid:?}: failed to load shops catalog"))?;
         let item = cat
             .get_by_str(sid)
             .ok_or_else(|| anyhow!("--shop-item {sid:?}: no catalog item found in shops catalog"))?;
+        Some(item)
+    } else {
+        None
+    };
+    if let Some(st_q) = want_state {
+        let dr_names: Vec<&str> = ix
+            .entries
+            .iter()
+            .filter(|e| e.rtype.as_deref() == Some("dr"))
+            .filter_map(|e| e.name.as_deref())
+            .collect();
+        let mut by_name_lod0: Option<std::collections::BTreeMap<String, &sixng_core::scan::Entry>> = None;
+        for idx in 0..effective_sel.len() {
+            let Some(base_dname) = base_names[idx].as_deref() else { continue };
+            let resolved_state = resolved_shop_item
+                .and_then(|it| it.find_state(st_q).cloned())
+                .or_else(|| {
+                    let avail = match loaded_shop_cat.as_ref() {
+                        Some(cat) => cat.states_for_drawable_with_fallback(base_dname, dr_names.iter().copied()),
+                        None => sixng_core::shops::sibling_drawable_states(base_dname, dr_names.iter().copied()),
+                    };
+                    sixng_core::shops::find_state_in(&avail, st_q).cloned()
+                })
+                .or_else(|| {
+                    // Fallback: NPC-only self-cull states discovered via `drawable_variants`.
+                    let vset = sixng_core::pedlook::drawable_variants(game_root, a, ix, base_dname).ok()?;
+                    let q_hex = sixng_core::shops::parse_hex_id(st_q).map(|h| format!("{h:08x}"));
+                    vset.variants.into_iter().find_map(|v| {
+                        let mask = sixng_core::shops::extract_self_hide_mask(&v.part.hides)?;
+                        let sid = v.part.state.clone().unwrap_or_else(|| "00000000".into());
+                        let hit = q_hex
+                            .as_deref()
+                            .is_some_and(|hx| sid.eq_ignore_ascii_case(hx))
+                            || v.label.eq_ignore_ascii_case(st_q);
+                        hit.then(|| sixng_core::shops::CatalogItemState {
+                            state_id: sid,
+                            label: v.label,
+                            drawable: v.part.drawable,
+                            asset_guid: v.part.guid,
+                            layer: v.part.layer,
+                            hides: v.part.hides,
+                            hides_sub: v.part.hides_sub,
+                            self_hide_mask: Some(mask),
+                            rig_presets: v.part.rig_presets,
+                            rig_asset_guids: v.part.rig_asset_guids,
+                        })
+                    })
+                });
+            let Some(st) = resolved_state else {
+                bail!("--state {st_q:?}: no wearable state matching {st_q:?} for {base_dname}");
+            };
+            if !st.drawable.eq_ignore_ascii_case(base_dname) {
+                let map = by_name_lod0.get_or_insert_with(|| {
+                    sixng_core::outfit::dedupe_lod0(
+                        a,
+                        ix.entries
+                            .iter()
+                            .filter(|e| e.rtype.as_deref() == Some("dr"))
+                            .filter_map(|e| Some((e.name.as_deref()?.to_ascii_lowercase(), e))),
+                    )
+                });
+                if let Some(&sib) = map.get(&st.drawable.to_ascii_lowercase()) {
+                    effective_sel[idx] = sib;
+                }
+            }
+            let target_dname = effective_sel[idx]
+                .name
+                .as_deref()
+                .unwrap_or(st.drawable.as_str())
+                .to_ascii_lowercase();
+            if let Some(mask) = st.effective_self_hide_mask() {
+                let entry = eo.part_hidden.entry(target_dname.clone()).or_default();
+                if !entry.1.iter().any(|m| m.eq_ignore_ascii_case(mask)) {
+                    entry.1.push(mask.to_string());
+                }
+            }
+            if let Some(g) = st.asset_guid.as_deref() {
+                applied_guids.insert(target_dname.clone(), g.to_string());
+            }
+            eo.force = true;
+            applied_states.push(json!({
+                "base_drawable": base_dname,
+                "drawable": target_dname,
+                "state_id": st.state_id,
+                "label": st.label,
+                "self_hide_mask": st.effective_self_hide_mask(),
+            }));
+        }
+    }
+    if let Some(item) = resolved_shop_item {
         let mut styling_applied = false;
-        for e in sel {
+        for e in &effective_sel {
             let Some(dname) = e.name.as_deref() else { continue };
             styling_applied |= apply_shop_item_to_export_opts(&mut eo, game_root, &ws.work, dname, item);
             if let Some(g) = item.asset_guid.as_deref() {
-                applied_guids.insert(dname.to_ascii_lowercase(), g.to_string());
+                applied_guids.entry(dname.to_ascii_lowercase()).or_insert_with(|| g.to_string());
             }
         }
         eo.force = true;
@@ -8230,18 +8346,19 @@ fn do_export_collect(
         }));
     }
     if let Some(var_num) = oa.variant.filter(|&n| n >= 1) {
-        for e in sel {
-            let Some(dname) = e.name.as_deref() else { continue };
-            match sixng_core::pedlook::drawable_variants(game_root, a, ix, dname) {
+        for (idx, e) in effective_sel.iter().enumerate() {
+            let Some(target_dname) = e.name.as_deref() else { continue };
+            let lookup_dname = base_names[idx].as_deref().unwrap_or(target_dname);
+            match sixng_core::pedlook::drawable_variants(game_root, a, ix, lookup_dname) {
                 Ok(vset) if !vset.variants.is_empty() => {
                     if let Some(v) = vset.variants.get(var_num - 1) {
-                        apply_look_part_to_export_opts(&mut eo, game_root, dname, &v.part);
+                        apply_look_part_to_export_opts(&mut eo, game_root, target_dname, &v.part);
                         if let Some(g) = v.part.guid.as_deref() {
-                            applied_guids.insert(dname.to_ascii_lowercase(), g.to_string());
+                            applied_guids.insert(target_dname.to_ascii_lowercase(), g.to_string());
                         }
                         eo.force = true;
                         applied_variants.push(json!({
-                            "drawable": dname,
+                            "drawable": target_dname,
                             "variant": var_num,
                             "total": vset.variants.len(),
                             "label": v.label,
@@ -8249,34 +8366,34 @@ fn do_export_collect(
                         }));
                     } else {
                         eprintln!(
-                            "warning: --variant {var_num} out of range for {dname} (has {} variation(s)); exporting default",
+                            "warning: --variant {var_num} out of range for {lookup_dname} (has {} variation(s)); exporting default",
                             vset.variants.len()
                         );
                     }
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    eprintln!("warning: --variant {var_num} lookup failed for {dname}: {err}");
+                    eprintln!("warning: --variant {var_num} lookup failed for {lookup_dname}: {err}");
                 }
             }
         }
     }
-    let raw_dir = if sel.len() == 1 {
+    let raw_dir = if effective_sel.len() == 1 {
         oa.out
             .join("models")
             .join(sixng_core::game::index_stem(&a.id))
-            .join(export::export_base_name(sel[0]))
+            .join(export::export_base_name(effective_sel[0]))
             .join("raw_textures")
     } else {
         oa.out.join("raw_textures")
     };
     let raw_guard = oa.raw_textures.then(|| sixng_core::rawtex::enter(raw_dir));
-    let items = export::export_many_in_index(a, ix, sel, &eo, pr)?;
+    let items = export::export_many_in_index(a, ix, &effective_sel, &eo, pr)?;
     let raw_report = match raw_guard {
         Some(g) => g.finish()?,
         None => None,
     };
-    let hair_reports = export_standalone_hair(ws, a, ix, sel, &items, &applied_guids, oa)?;
+    let hair_reports = export_standalone_hair(ws, a, ix, &effective_sel, &items, &applied_guids, oa)?;
     let ok = items.iter().filter(|i| i.status == "ok").count();
     let skipped = items.iter().filter(|i| i.status == "skipped").count();
     // Keep the summary short: id + message only (full detail is in manifest.jsonl).
@@ -8285,11 +8402,14 @@ fn do_export_collect(
         .map(|i| json!({"id": i.id, "name": i.name, "error": i.error})).collect();
     let n_warn: usize = items.iter().map(|i| i.warnings.len()).sum();
     let warnings: Vec<_> = items.iter().flat_map(|i| i.warnings.iter().map(move |w| json!({"id": i.id, "warning": w}))).take(50).collect();
-    let mut summary = json!({"archive": a.id, "selected": sel.len(), "exported": ok, "skipped": skipped,
+    let mut summary = json!({"archive": a.id, "selected": effective_sel.len(), "exported": ok, "skipped": skipped,
         "error_count": n_err, "errors": errors, "warning_count": n_warn, "warnings": warnings, "seconds": t.elapsed().as_secs_f64(), "out": oa.out,
         "manifest": oa.out.join("manifest.jsonl"), "rig": oa.rig.as_str()});
     if !applied_variants.is_empty() {
         summary["variants"] = json!(applied_variants);
+    }
+    if !applied_states.is_empty() {
+        summary["states"] = json!(applied_states);
     }
     if let Some(si) = applied_shop_item_report {
         summary["shop_item"] = si;
@@ -8596,12 +8716,13 @@ mod tests {
     #[test]
     fn cli_parses_hair_colour_and_shop_item_flags() {
         let cli_ext = Cli::try_parse_from([
-            "sixng", "extract", "packs", "-o", "out", "--shop-item", "0x11223344", "--hair", "--hair-colour", "#AA4422",
+            "sixng", "extract", "packs", "-o", "out", "--shop-item", "0x11223344", "--state", "0x55667788", "--hair", "--hair-colour", "#AA4422",
         ])
-        .expect("extract --shop-item and --hair-colour parse");
+        .expect("extract --shop-item, --state, and --hair-colour parse");
         match cli_ext.cmd.expect("cmd") {
             Cmd::Extract { out, .. } => {
                 assert_eq!(out.shop_item.as_deref(), Some("0x11223344"));
+                assert_eq!(out.state.as_deref(), Some("0x55667788"));
                 assert_eq!(out.hair_colour.as_deref(), Some("#AA4422"));
             }
             _ => panic!("unexpected command variant"),
