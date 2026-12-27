@@ -1794,12 +1794,12 @@ enum Cmd {
         /// List the character's parts (group, name, default) and stop.
         #[arg(long)]
         list: bool,
-        /// Animation clip: <dictionary>/<clip>, the dictionary by name or
-        /// entry id (anim.rpf@…), e.g.
-        /// gameplay@locomotion@female_character@kat@normal@standing@walk@stance_neutral/move.
-        /// Repeat (or separate with commas) for several clips: each becomes
-        /// one glTF animation named <dictionary>/<clip>. `sixng clips` lists
-        /// dictionaries and clips.
+        /// Animation clip: <dictionary>[/<clip>], the dictionary by name or
+        /// entry id (anim.rpf@…). Omitting /<clip> selects the dictionary's
+        /// default playable clip (move or idle, else the first bound clip),
+        /// matching Model Viewer preview. Repeat (or separate with commas) for
+        /// several clips: each becomes one glTF animation named
+        /// <dictionary>/<clip>. `sixng clips` lists dictionaries and clips.
         #[arg(long, value_delimiter = ',')]
         clip: Vec<String>,
         /// Write only the skeleton and the --clip animations (no meshes, no
@@ -3406,7 +3406,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             for c in clip {
                 let is_scene = c.starts_with("cin@") || c.starts_with("cine@");
                 if !is_scene {
-                    let (dq, cq) = c.rsplit_once('/').ok_or_else(|| anyhow!("--clip wants <dictionary>/<clip>"))?;
+                    let (dq, cq) = parse_clip_spec(c)?;
                     wanted.push((dq.to_string(), cq.to_string()));
                     continue;
                 }
@@ -3446,11 +3446,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     }
                 };
                 let d = &dicts[di];
-                let ci = d.clip(cq).and_then(|want| d.clips.iter().position(|x| std::ptr::eq(x, want)));
-                let Some(ci) = ci else {
-                    let names: Vec<&str> = d.clips.iter().map(|c| c.short_name()).collect();
-                    bail!("no clip {cq:?} in {}; it has: {}", d.name, names.join(", "));
-                };
+                let ci = resolve_clip_in_dict(d, cq)?;
                 picks.push((di, ci));
             }
             let clip_refs: Vec<(&sixng_core::anim::ClipDictionary, &sixng_core::anim::Clip)> = picks.iter().map(|&(di, ci)| (&dicts[di], &dicts[di].clips[ci])).collect();
@@ -8516,6 +8512,53 @@ fn heightmap_check(m: &sixng_core::heightmap::HeightMap, dir: &std::path::Path) 
     }))
 }
 
+/// Split a non-cutscene `--clip` specifier `<dictionary>[/<clip>]` into
+/// `(dictionary, clip_name)`. An omitted or empty `/<clip>` selects the
+/// dictionary's default playable clip (`move` / `idle` / first bound clip),
+/// matching Model Viewer's clip picker.
+fn parse_clip_spec(raw: &str) -> Result<(&str, &str)> {
+    let trimmed = raw.trim();
+    let (dq, cq) = match trimmed.rsplit_once('/') {
+        Some((d, c)) => (d.trim(), c.trim()),
+        None => (trimmed, ""),
+    };
+    if dq.is_empty() {
+        bail!("--clip wants <dictionary>[/<clip>]");
+    }
+    Ok((dq, cq))
+}
+
+/// Resolve a clip index inside `d` for `cq`: empty `cq` picks `anim::default_clip(d)`
+/// (matching Model Viewer preview); explicit `cq` matches `d.clip(cq)` and rejects
+/// clips with no decoded animation bindings.
+fn resolve_clip_in_dict(d: &sixng_core::anim::ClipDictionary, cq: &str) -> Result<usize> {
+    let want = if cq.is_empty() {
+        sixng_core::anim::default_clip(d).ok_or_else(|| {
+            anyhow!(
+                "{} holds no clip with decoded animation data (its {} clip(s) bind none here)",
+                d.name,
+                d.clips.len()
+            )
+        })?
+    } else {
+        d.clip(cq).ok_or_else(|| {
+            let names: Vec<&str> = d.clips.iter().map(|c| c.short_name()).collect();
+            anyhow!("no clip {cq:?} in {}; it has: {}", d.name, names.join(", "))
+        })?
+    };
+    if want.bindings.is_empty() {
+        bail!(
+            "clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip",
+            want.short_name(),
+            d.name
+        );
+    }
+    d.clips
+        .iter()
+        .position(|x| std::ptr::eq(x, want))
+        .ok_or_else(|| anyhow!("clip {} missing from {}", want.short_name(), d.name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8952,5 +8995,60 @@ mod tests {
         assert!(should_emit_progress(false, 1, 10, 1000));
         // Completion always emits immediately.
         assert!(should_emit_progress(false, 10, 10, 5));
+    }
+
+    #[test]
+    fn clip_spec_parses_bare_dictionary_and_resolves_default_clip() {
+        assert_eq!(parse_clip_spec("demo@dict@idle").unwrap(), ("demo@dict@idle", ""));
+        assert_eq!(parse_clip_spec("demo@dict@walk/move").unwrap(), ("demo@dict@walk", "move"));
+        assert_eq!(parse_clip_spec("demo@dict@walk/").unwrap(), ("demo@dict@walk", ""));
+        assert_eq!(parse_clip_spec("  demo@dict@walk / idle  ").unwrap(), ("demo@dict@walk", "idle"));
+        assert!(parse_clip_spec("").is_err());
+        assert!(parse_clip_spec("   ").is_err());
+        assert!(parse_clip_spec("/idle").is_err());
+
+        let mk_clip = |name: &str, bound: bool| sixng_core::anim::Clip {
+            hash: 0,
+            kind: 1,
+            name: format!("pack:/{name}.clip"),
+            duration: 1.0,
+            bindings: if bound {
+                vec![sixng_core::anim::Binding {
+                    animation: 0,
+                    start: 0.0,
+                    end: 1.0,
+                    rate: 1.0,
+                    offset: 0.0,
+                }]
+            } else {
+                Vec::new()
+            },
+            pending: Vec::new(),
+            sections: 1,
+        };
+        let dict = sixng_core::anim::ClipDictionary {
+            name: "demo@locomotion@sample".into(),
+            clips: vec![
+                mk_clip("unbound_intro", false),
+                mk_clip("idle", true),
+                mk_clip("alt_pose", true),
+            ],
+            animations: Vec::new(),
+        };
+        // Empty clip name picks default playable clip (`idle`), skipping unbound clips.
+        assert_eq!(resolve_clip_in_dict(&dict, "").unwrap(), 1);
+        // Explicit clip name resolves normally.
+        assert_eq!(resolve_clip_in_dict(&dict, "alt_pose").unwrap(), 2);
+        // Explicit clip with no decoded bindings returns a clear error.
+        let err_unbound = resolve_clip_in_dict(&dict, "unbound_intro").unwrap_err().to_string();
+        assert!(err_unbound.contains("binds no animation"), "{err_unbound}");
+        // Dictionary with zero bound clips returns a clear error on bare dictionary selection.
+        let empty_dict = sixng_core::anim::ClipDictionary {
+            name: "demo@empty".into(),
+            clips: vec![mk_clip("unbound_only", false)],
+            animations: Vec::new(),
+        };
+        let err_empty = resolve_clip_in_dict(&empty_dict, "").unwrap_err().to_string();
+        assert!(err_empty.contains("no clip with decoded animation data"), "{err_empty}");
     }
 }
