@@ -5444,10 +5444,10 @@ impl ModelView {
                     std::collections::HashMap::new();
                 let mut mat_maps: std::collections::HashMap<u64, Option<sixng_core::groom::MatMap>> =
                     std::collections::HashMap::new();
-                let stored: usize = grooms.iter().map(|g| g.1.stored_strands()).sum();
+                let stored: usize = grooms.iter().map(|g| g.1.grown_strands()).sum();
                 let stored_segs: usize = grooms
                     .iter()
-                    .map(|g| g.1.stored_strands().saturating_mul(g.1.points_per_strand.saturating_sub(1).max(1)))
+                    .map(|g| g.1.grown_strands().saturating_mul(g.1.grown_points().saturating_sub(1).max(1)))
                     .sum();
                 let share = coat_share(density, stored, stored_segs);
                 let mut drawn = 0;
@@ -5521,8 +5521,10 @@ impl ModelView {
                         // grooms (lashes, brows <= 2,000 strands) from the
                         // global COAT_STRANDS throttle so dense scalp hair
                         // never thins eyelashes or eyebrows.
-                        let piece_share = if g.stored_strands() <= 2_000 { density } else { share };
-                        let piece_share = piece_share.min(750_000.0 / (g.stored_strands() * k).max(1) as f32);
+                        let eff_stored = g.grown_strands();
+                        let eff_k = g.grown_points().max(1);
+                        let piece_share = if eff_stored <= 2_000 { density } else { share };
+                        let piece_share = piece_share.min(750_000.0 / eff_stored.saturating_mul(eff_k).max(1) as f32);
                         let wardrobe_mm = groom_mat_map_preset
                             .get(&off)
                             .and_then(|&preset| game_tables.as_ref().and_then(|gt| sixng_core::hairtables::resolve_material_map_texture(gt, preset)))
@@ -5547,7 +5549,7 @@ impl ModelView {
                         // noise, curl and clumping move grown strands off the
                         // pressed guides: press them again
                         if let Some(h) = hat.as_ref().filter(|_| under_hat.contains(&off)) {
-                            h.press_strands(&mut coat.points, k, 0.003);
+                            h.press_strands(&mut coat.points, coat.k, 0.003);
                         }
                         drawn += coat.guides.len();
                         // fewer strands than stored: wider ones, for the same cover
@@ -5558,7 +5560,7 @@ impl ModelView {
                         // reads as 1 in the normal state (its per-instance scale is not fully read), and drawing fewer
                         // strands does not widen the rest
                         let share_widen = 1.0f32;
-                        if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { let mut h = [0usize; 4]; for s in 0..coat.guides.len() { h[var(s)] += 1; } let mut st: std::collections::BTreeMap<[u8; 4], usize> = Default::default(); for p in &g.pick_steps { *st.entry(*p).or_default() += 1; } eprintln!("coat {off:x}: stored {} k {} share {share:.3} width {:.2} mm (base {:.2} mm) tint weight {:.3} mat_map {:016x} ({}) variants {h:?} thresholds {:?}", g.stored_strands(), k, w * 1000.0, base * 1000.0, g.tint_weight, mm_hash, mat_map.is_some(), st.iter().take(6).collect::<Vec<_>>()); eprintln!("  head +0x20 {:x} +0x24 {:x} clump {} styles {:?}", g.head.get(0x20..0x24).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.head.get(0x24..0x28).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.clump_type, g.styles.iter().map(|s| (s.lo, s.hi, s.samples.len())).collect::<Vec<_>>()); }
+                        if std::env::var("SIXNG_DEBUG_HAIR").is_ok() { let mut h = [0usize; 4]; for s in 0..coat.guides.len() { h[var(s)] += 1; } let mut st: std::collections::BTreeMap<[u8; 4], usize> = Default::default(); for p in &g.pick_steps { *st.entry(*p).or_default() += 1; } eprintln!("coat {off:x}: stored {} (grown {}) k {} share {share:.3} width {:.2} mm (base {:.2} mm) tint weight {:.3} mat_map {:016x} ({}) variants {h:?} thresholds {:?}", g.stored_strands(), eff_stored, coat.k, w * 1000.0, base * 1000.0, g.tint_weight, mm_hash, mat_map.is_some(), st.iter().take(6).collect::<Vec<_>>()); eprintln!("  head +0x20 {:x} +0x24 {:x} clump {} styles {:?}", g.head.get(0x20..0x24).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.head.get(0x24..0x28).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())), g.clump_type, g.styles.iter().map(|s| (s.lo, s.hi, s.samples.len())).collect::<Vec<_>>()); }
                         // the atlas colour is stored sRGB-encoded: the linear base colour is its sRGB decode
                         let lin8 = |c: [f32; 3], m: [u8; 3]| -> [u8; 4] { [0, 1, 2].map(|q| ({ let x = c[q].clamp(0.0, 1.0); if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) } } * m[q] as f32 + 0.5) as u8).iter().copied().chain([255u8]).collect::<Vec<u8>>().try_into().unwrap() };
                         let blend = |s: usize| -> [u8; 3] {
@@ -5806,7 +5808,7 @@ impl ModelView {
                                 use_full_rig && rig.is_some(),
                             )
                             .map(|sim| {
-                                let deform = sixng_core::hairsim::CoatDeformer::from_coat(coat, &g.points);
+                                let deform = sixng_core::hairsim::CoatDeformer::from_coat_with_guide_k(coat, &g.points, g.points_per_strand);
                                 let base_verts = gm.meshes[0].verts.clone();
                                 let out_verts = base_verts.clone();
                                 let centrelines = vec![([0.0; 3], [0.0; 3], [0.0; 3]); coat.guides.len() * coat.k];
@@ -6094,8 +6096,10 @@ impl ModelView {
                                 }
                             };
                             let conformed = has_conform && conform_hook(e.off, &mut g);
+                            let game_root = sixng_core::export::game_root(&a);
+                            g.load_length_map(&game_root);
                             let mat_map = sixng_core::groom::MatMap::load(
-                                &sixng_core::export::game_root(&a),
+                                &game_root,
                                 g.mat_map,
                             );
                             let name = format!("groom_{:x}", e.off);
@@ -22885,6 +22889,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -22992,6 +22997,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -23137,6 +23143,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -23290,6 +23297,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: None,
         };
@@ -23467,6 +23475,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         assert!(gs.deform_groom(&mut g));
@@ -27036,6 +27045,7 @@ mod vehicle_lamp_tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         };
         assert!(super::build_standalone_groom_mesh_glb(

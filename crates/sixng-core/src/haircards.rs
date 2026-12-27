@@ -1921,6 +1921,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             sim: None,
         }
     }

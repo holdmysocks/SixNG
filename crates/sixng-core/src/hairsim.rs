@@ -321,7 +321,11 @@ impl LiveBoundRig {
 /// a generated [`Coat`] mesh cleanly from simulated guide strands each frame.
 #[derive(Clone)]
 pub struct CoatDeformer {
+    /// Points per generated coat strand (`coat.k`, may exceed `guide_k` on
+    /// shaped/braided grooms whose style curves have more steps than guides).
     pub k: usize,
+    /// Points per simulated guide strand (`groom.points_per_strand`).
+    pub guide_k: usize,
     /// Three guide strand indices and barycentric weights per generated strand.
     pub guides: Vec<([u32; 3], [f32; 3])>,
     /// Per generated point (`strands * k`): bind-pose offset in RAGE Z-up
@@ -342,20 +346,57 @@ pub struct CoatDeformer {
 
 impl CoatDeformer {
     /// Capture the bind-pose style/curl/clump offset of every generated coat
-    /// point relative to `guide_rest` (the guide positions used when building `coat`).
+    /// point relative to `guide_rest` (the guide positions used when building `coat`),
+    /// assuming `guide_rest` has stride `coat.k`. Use [`Self::from_coat_with_guide_k`]
+    /// whenever `coat.k` may differ from `groom.points_per_strand`.
     pub fn from_coat(coat: &Coat, guide_rest: &[[f32; 3]]) -> Self {
+        Self::from_coat_with_guide_k(coat, guide_rest, coat.k)
+    }
+
+    /// Capture the bind-pose style/curl/clump offset of every generated coat
+    /// point (`coat.k` per strand) relative to `guide_rest` (`guide_k` points
+    /// per guide strand). When `coat.k != guide_k` (e.g. braided/shaped grooms
+    /// whose style curves have more steps than guides), each rest guide is
+    /// linearly interpolated along its normalized curve parameter.
+    pub fn from_coat_with_guide_k(coat: &Coat, guide_rest: &[[f32; 3]], guide_k: usize) -> Self {
         let k = coat.k;
+        let gk = guide_k.max(1);
         let n = coat.guides.len();
         let mut rest_offsets = Vec::with_capacity(n * k);
         let mut strand_len = Vec::with_capacity(n);
+        let map: Vec<(usize, usize, f32)> = (0..k)
+            .map(|j| {
+                if k == gk {
+                    (j, j, 0.0)
+                } else if k > 1 && gk > 1 {
+                    let u = j as f32 * (gk - 1) as f32 / (k - 1) as f32;
+                    let lo = (u.floor() as usize).min(gk - 1);
+                    let hi = (lo + 1).min(gk - 1);
+                    (lo, hi, u - lo as f32)
+                } else {
+                    (0, 0, 0.0)
+                }
+            })
+            .collect();
         for (s, &(gd, wt)) in coat.guides.iter().enumerate() {
             let mut acc_len = 0.0f32;
             let mut prev_cp = [0.0f32; 3];
-            for j in 0..k {
+            for (j, &(lo, hi, frac)) in map.iter().enumerate() {
                 let mut g = [0.0f32; 3];
                 for i in 0..3 {
-                    let idx = gd[i] as usize * k + j;
-                    if let Some(p) = guide_rest.get(idx) {
+                    let base_g = gd[i] as usize * gk;
+                    if let Some(p0) = guide_rest.get(base_g + lo) {
+                        let p = if lo == hi {
+                            *p0
+                        } else if let Some(p1) = guide_rest.get(base_g + hi) {
+                            [
+                                p0[0] + (p1[0] - p0[0]) * frac,
+                                p0[1] + (p1[1] - p0[1]) * frac,
+                                p0[2] + (p1[2] - p0[2]) * frac,
+                            ]
+                        } else {
+                            *p0
+                        };
                         g[0] += p[0] * wt[i];
                         g[1] += p[1] * wt[i];
                         g[2] += p[2] * wt[i];
@@ -411,6 +452,7 @@ impl CoatDeformer {
         }
         Self {
             k,
+            guide_k: gk,
             guides: coat.guides.clone(),
             rest_offsets,
             normals: coat.normals.clone(),
@@ -1089,8 +1131,9 @@ impl HairSim {
         setup: &HairContextSetup,
         out: &mut [([f32; 3], [f32; 3], [f32; 3])],
     ) {
-        let k = self.k;
-        if deform.k != k || out.len() != deform.guides.len() * k {
+        let gk = self.k;
+        let ck = deform.k;
+        if deform.guide_k != gk || ck == 0 || gk == 0 || out.len() != deform.guides.len() * ck {
             return;
         }
         let x = &self.x;
@@ -1107,19 +1150,19 @@ impl HairSim {
         // Precompute per-guide-point local frame rotations (from bind tangent ->
         // live simulated tangent, anchored to the root bone rotation) so curl
         // and clump offsets follow curved/windblown strands cleanly without tip flaring.
-        let mut live_rots = vec![Mat3::IDENTITY; self.strands * k];
-        let mut live_tans = vec![Vec3::Z; self.strands * k];
+        let mut live_rots = vec![Mat3::IDENTITY; self.strands * gk];
+        let mut live_tans = vec![Vec3::Z; self.strands * gk];
         live_rots
-            .par_chunks_mut(k)
-            .zip(live_tans.par_chunks_mut(k))
+            .par_chunks_mut(gk)
+            .zip(live_tans.par_chunks_mut(gk))
             .enumerate()
             .for_each(|(g, (dst, td))| {
                 let root_r = rots.get(g).copied().unwrap_or(Mat3::IDENTITY);
-                let at = g * k;
-                for j in 0..k {
+                let at = g * gk;
+                for j in 0..gk {
                     let rt_world = (root_r * Vec3::from(rest_tans[at + j])).normalize_or_zero();
                     let a = Vec3::from(x[at + j.saturating_sub(1)]);
-                    let b = Vec3::from(x[at + (j + 1).min(k - 1)]);
+                    let b = Vec3::from(x[at + (j + 1).min(gk - 1)]);
                     let lt = (b - a).normalize_or_zero();
                     td[j] = if lt.length_squared() > 0.5 { lt } else { rt_world };
                     let bend_q = if rt_world.length_squared() > 0.5 && lt.length_squared() > 0.5 {
@@ -1130,6 +1173,25 @@ impl HairSim {
                     dst[j] = Mat3::from_quat(bend_q) * root_r;
                 }
             });
+        let live_quats: Vec<glam::Quat> = if ck != gk {
+            live_rots.iter().map(|m| glam::Quat::from_mat3(m).normalize()).collect()
+        } else {
+            Vec::new()
+        };
+        let map: Vec<(usize, usize, f32)> = (0..ck)
+            .map(|j| {
+                if ck == gk {
+                    (j, j, 0.0)
+                } else if ck > 1 && gk > 1 {
+                    let u = j as f32 * (gk - 1) as f32 / (ck - 1) as f32;
+                    let lo = (u.floor() as usize).min(gk - 1);
+                    let hi = (lo + 1).min(gk - 1);
+                    (lo, hi, u - lo as f32)
+                } else {
+                    (0, 0, 0.0)
+                }
+            })
+            .collect();
 
         // Pre-unpack context styling modifiers once outside the per-strand loop.
         let style_scale = setup.style_scale.clamp(0.0, 2.0);
@@ -1158,27 +1220,45 @@ impl HairSim {
         };
         let clump_dir_rand = setup.clump_direction_randomness.add.clamp(0.0, 0.5);
         let fly_dir_rand = setup.flyaway_direction_randomness.add.clamp(0.0, 0.5);
-        let inv_km1 = 1.0 / (k - 1).max(1) as f32;
+        let inv_km1 = 1.0 / (ck - 1).max(1) as f32;
 
-        out.par_chunks_mut(k).enumerate().for_each(|(s, dst)| {
+        out.par_chunks_mut(ck).enumerate().for_each(|(s, dst)| {
             let (gd, wt) = guides[s];
             let g0 = (gd[0] as usize).min(self.strands.saturating_sub(1));
             let root_rot = rots.get(g0).copied().unwrap_or(Mat3::IDENTITY);
             let nrm_r = root_rot * Vec3::from(nrms[s]);
             let nrm_unit = nrm_r.normalize_or_zero();
             let nrm_y = rage_to_yup(nrm_unit.to_array());
-            let base = s * k;
+            let base = s * ck;
+            let sample_guide = |lo: usize, hi: usize, frac: f32| -> Vec3 {
+                let mut p = Vec3::ZERO;
+                for i in 0..3 {
+                    let gbase = gd[i] as usize * gk;
+                    if let Some(&gp0) = x.get(gbase + lo) {
+                        let gp = if lo == hi {
+                            Vec3::from(gp0)
+                        } else if let Some(&gp1) = x.get(gbase + hi) {
+                            Vec3::from(gp0).lerp(Vec3::from(gp1), frac)
+                        } else {
+                            Vec3::from(gp0)
+                        };
+                        p += gp * wt[i];
+                    }
+                }
+                p
+            };
+            let sample_rot = |lo: usize, hi: usize, frac: f32| -> Mat3 {
+                if lo == hi || live_quats.is_empty() {
+                    live_rots[g0 * gk + lo]
+                } else {
+                    Mat3::from_quat(live_quats[g0 * gk + lo].slerp(live_quats[g0 * gk + hi], frac))
+                }
+            };
 
             if !styled {
-                for j in 0..k {
-                    let mut p = Vec3::ZERO;
-                    for i in 0..3 {
-                        let gi = gd[i] as usize * k + j;
-                        if let Some(&gp) = x.get(gi) {
-                            p += Vec3::from(gp) * wt[i];
-                        }
-                    }
-                    let local_r = live_rots[g0 * k + j];
+                for (j, &(lo, hi, frac)) in map.iter().enumerate() {
+                    let mut p = sample_guide(lo, hi, frac);
+                    let local_r = sample_rot(lo, hi, frac);
                     p += local_r * Vec3::from(offs[base + j]);
                     dst[j].0 = rage_to_yup(p.to_array());
                     dst[j].2 = nrm_y;
@@ -1193,17 +1273,11 @@ impl HairSim {
                 let promoted_flyaway = slot > 0 && bias < 0.0 && u_fly < -bias;
                 let wet_pulled_flyaway = slot == 0 && bias > 0.0 && u_fly < bias;
                 let is_clumped = slot > 0 && !promoted_flyaway;
-                let ca_base = if slot > 0 { (slot - 1) as usize * k } else { 0 };
+                let ca_base = if slot > 0 { (slot - 1) as usize * ck } else { 0 };
 
-                for j in 0..k {
-                    let mut p = Vec3::ZERO;
-                    for i in 0..3 {
-                        let gi = gd[i] as usize * k + j;
-                        if let Some(&gp) = x.get(gi) {
-                            p += Vec3::from(gp) * wt[i];
-                        }
-                    }
-                    let local_r = live_rots[g0 * k + j];
+                for (j, &(lo, hi, frac)) in map.iter().enumerate() {
+                    let mut p = sample_guide(lo, hi, frac);
+                    let local_r = sample_rot(lo, hi, frac);
                     let raw_off = Vec3::from(offs[base + j]);
                     if j == 0 {
                         // Root stays strictly pinned to the scalp/skin.
@@ -1233,7 +1307,12 @@ impl HairSim {
                         let dir_r = if is_clumped { clump_dir_rand } else { fly_dir_rand };
                         let extra_fly = if promoted_flyaway { 0.005 * (-bias) * t } else { 0.0 };
                         if !add_st.is_flat() || dir_r > 1e-5 || extra_fly > 1e-5 {
-                            let tn = live_tans[g0 * k + j];
+                            let tn = if lo == hi {
+                                live_tans[g0 * gk + lo]
+                            } else {
+                                let t_lerp = live_tans[g0 * gk + lo].lerp(live_tans[g0 * gk + hi], frac);
+                                t_lerp.try_normalize().unwrap_or(live_tans[g0 * gk + lo])
+                            };
                             let mut ax = nrm_unit - tn * nrm_unit.dot(tn);
                             if ax.length_squared() < 1e-6 {
                                 let fallback = if tn.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
@@ -1259,9 +1338,9 @@ impl HairSim {
                 }
             }
 
-            for j in 0..k {
+            for j in 0..ck {
                 let a = Vec3::from(dst[j.saturating_sub(1)].0);
-                let b = Vec3::from(dst[(j + 1).min(k - 1)].0);
+                let b = Vec3::from(dst[(j + 1).min(ck - 1)].0);
                 let t = (b - a).normalize_or_zero();
                 dst[j].1 = if t.length_squared() > 0.5 { t.to_array() } else { [0.0, 1.0, 0.0] };
             }
@@ -1315,6 +1394,7 @@ mod tests {
             tint_map: 0,
             length_map: 0,
             mat_map: 0,
+            limit: Default::default(),
             curl: Default::default(),
             sim: Some(SimData {
                 c: cs,
@@ -1586,5 +1666,118 @@ mod tests {
         let s_coiled = HairSim::new(&coiled, coiled.points.clone(), coiled.points.clone(), vec![([0; 4], [1.0, 0.0, 0.0, 0.0])], None, None, false).unwrap();
         assert!((s_straight.coil_stiffness[0] - 1.0).abs() < 1e-6);
         assert!(s_coiled.coil_stiffness[0] > 1.5, "expected coil stiffness boost, got {}", s_coiled.coil_stiffness[0]);
+    }
+
+    #[test]
+    fn shaped_coat_deformer_handles_coat_k_greater_than_guide_k() {
+        use crate::groom::{Coat, Style};
+        // 3 guides with k=4 points per strand, shaped by a 12-step zigzag braid style (coat.k=12 > guide_k=4).
+        let guide_k = 4usize;
+        let l = 0.04f32;
+        let mut pts = Vec::new();
+        for &(x, y) in &[(0.0f32, 0.0), (0.02, 0.0), (0.0, 0.02)] {
+            for j in 0..guide_k {
+                pts.push([x, y, 1.5 - j as f32 * l]);
+            }
+        }
+        let rest: Vec<f32> = (0..3).flat_map(|_| (0..guide_k).map(|j| if j == 0 { l * (guide_k - 1) as f32 } else { l })).collect();
+        let w: Vec<f32> = rest.iter().map(|r| r / 10.0).collect();
+        let cs: Vec<f32> = (0..3).flat_map(|_| (0..guide_k).map(|j| if j == 0 { 0.0 } else { 25.0 })).collect();
+        let pack = |x: u32, y: u32, z: u32| (x & 1023) | ((y & 1023) << 10) | ((z & 4095) << 20);
+        let style_samples: Vec<u32> = (0..12u32).map(|i| pack(if i % 2 == 0 { 1023 } else { 0 }, 512, i * 4095 / 11)).collect();
+        let mut head = vec![0u8; 0xC0];
+        head[0x50] = 0; // root edge frame
+        head[0x54] = 1; // 1 shape per set -> 2 sets = 2 plaits
+        let g = Groom {
+            tint_weight: 1.0,
+            strands: 3,
+            points_per_strand: guide_k,
+            points: pts.clone(),
+            w,
+            roots: vec![[0, 1, 2]],
+            lengths: vec![l * (guide_k - 1) as f32; 3],
+            root_uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            bones: vec![],
+            skin_bones: vec![],
+            skin_weights: vec![],
+            root_box: [[0.0; 3]; 2],
+            group_box: None,
+            tri_counts: vec![[4, 0, 0, 0]],
+            width: 0.0004,
+            taper: [255; 16],
+            pick_steps: vec![],
+            seed: 7,
+            length_var: [0.0, 1.0],
+            head,
+            corners: vec![],
+            clump_scale: [1.0; 2],
+            styles: vec![
+                Style { lo: [-0.01, -0.01], hi: [0.01, 0.01], samples: style_samples.clone() },
+                Style { lo: [-0.01, -0.01], hi: [0.01, 0.01], samples: style_samples },
+            ],
+            clump_type: 0,
+            guide_tri: vec![],
+            twist: vec![[128; 4]; 3],
+            style_steps: vec![],
+            cull_groups: vec![],
+            driver_bones: [0; 4],
+            context_preset: 0,
+            lod_preset: 0,
+            tint_map: 0,
+            length_map: 0,
+            mat_map: 0,
+            limit: Default::default(),
+            curl: Default::default(),
+            sim: Some(crate::groom::SimData {
+                c: cs,
+                bend: vec![0.0; 3 * guide_k],
+                bend_on: false,
+                rest,
+                velocity_clamping: 65504.0,
+                damping: 0.0,
+                leash: vec![],
+                leash_e: 0,
+            }),
+        };
+        let coat: Coat = g.coat(1.0);
+        assert_eq!(coat.k, 12, "shaped coat must expand to 12 points per strand");
+        assert_eq!(coat.guides.len(), 8, "4 base strands x 2 shape sets = 8 plaits");
+        let deform = CoatDeformer::from_coat_with_guide_k(&coat, &g.points, g.points_per_strand);
+        assert_eq!((deform.k, deform.guide_k), (12, 4));
+        let mut sim = HairSim::new(
+            &g,
+            pts.clone(),
+            pts.clone(),
+            vec![([0; 4], [1.0, 0.0, 0.0, 0.0]); 3],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        // 1. At rest, deform_coat_centrelines must reproduce every shaped coat point accurately (never collapse to 0).
+        let mut out = vec![([0.0; 3], [0.0; 3], [0.0; 3]); coat.guides.len() * coat.k];
+        sim.deform_coat_centrelines(&deform, &mut out);
+        for (idx, (&cp, &(pos, _, _))) in coat.points.iter().zip(&out).enumerate() {
+            let exp = rage_to_yup(cp);
+            let err = ((pos[0] - exp[0]).powi(2) + (pos[1] - exp[1]).powi(2) + (pos[2] - exp[2]).powi(2)).sqrt();
+            assert!(err < 1e-4, "rest point {idx} mismatch: got {pos:?}, expected {exp:?} (err={err})");
+        }
+        // 2. After stepping with bone translation + styled context (Wind/Wet), all points stay finite and move with bone.
+        let shift = Mat4::from_translation(Vec3::new(0.25, 0.0, 0.0));
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, &[shift], None, &HairSimConfig::default());
+        }
+        let mut out_moved = vec![([0.0; 3], [0.0; 3], [0.0; 3]); coat.guides.len() * coat.k];
+        let styled = HairContextSetup {
+            style_scale: 1.15,
+            clump_direction_randomness: crate::hairtables::AffineMod { mul: 1.0, add: 0.1 },
+            ..Default::default()
+        };
+        sim.deform_coat_centrelines_styled(&deform, &styled, &mut out_moved);
+        for (idx, &(pos, tan, _)) in out_moved.iter().enumerate() {
+            assert!(pos.iter().all(|v| v.is_finite()) && tan.iter().all(|v| v.is_finite()), "non-finite at {idx}");
+            assert!(pos[0] > 0.20, "expected shifted +X near 0.25 at pt {idx}, got {pos:?}");
+            assert!(pos[1] > 1.25, "expected Y-up height near 1.38..1.50 at pt {idx}, got {pos:?}");
+        }
     }
 }
