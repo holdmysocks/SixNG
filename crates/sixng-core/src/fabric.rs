@@ -2338,12 +2338,9 @@ pub fn bake_with_normal_udim(
                 } else {
                     bnpx[..((tile_w as usize) * (tile_h as usize) * 4)].to_vec()
                 };
-                if wide_k > 1 {
-                    tile_rgba_2x_wide(&single, tile_w, tile_h)
-                } else if tall_k > 1 {
-                    tile_rgba_2x_tall(&single, tile_w, tile_h)
-                } else {
-                    single
+                match udim2 {
+                    Some(u2) => u2.tile_rgba(&single, tile_w, tile_h).2,
+                    None => single,
                 }
             }
             None => {
@@ -3873,6 +3870,11 @@ mod tests {
         let b_udim_nodet = bake_with_normal_udim(16, 32, &shade_rect, None, None, Some((16, 32, &base_nrm)), &[tri], &fab, &|_, _| None, false, false, false, 4, Some(Udim2::U(0))).unwrap();
         assert_eq!((b_udim_nodet.w, b_udim_nodet.h), (128, 128));
         assert!(b_udim_nodet.nrm_px.is_none());
+        // The normal map fills the canvas whichever way it is unfolded, both ways at once included.
+        for u in [Udim2::U(0), Udim2::V(0), Udim2::UV(0, 0)] {
+            let b = bake_with_normal_udim(16, 32, &shade_rect, None, None, Some((16, 32, &base_nrm)), &[tri], &fab, &|_, _| None, false, false, true, 4, Some(u)).unwrap();
+            assert_eq!(b.nrm_px.as_ref().map(Vec::len), Some((b.w * b.h * 4) as usize), "{u:?}");
+        }
     }
 
     #[test]
