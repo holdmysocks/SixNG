@@ -817,17 +817,30 @@ fn decode_mesh_with(blob: &[u8], h: &MeshBlobHeader, ib: &[u8], repair: bool) ->
     // (left out of the axis and winding checks) and are rebuilt from the
     // faces at the end.
     let mut invalid: Vec<usize> = Vec::new();
+    let mut raw_normal_words: Option<Vec<u32>> = None;
     let mut normals = stream(2).filter(|s| s.1 == 0x21).and_then(|s| blob.get(s.0..s.0 + 4 * v)).map(|b| {
-        b.chunks_exact(4)
+        let mut words = if repair { Vec::with_capacity(v) } else { Vec::new() };
+        let out = b
+            .chunks_exact(4)
             .enumerate()
-            .map(|(i, c)| match octa_decode_checked(u32::from_le_bytes(c.try_into().unwrap())) {
-                Some(n) => n,
-                None => {
-                    invalid.push(i);
-                    [0.0; 3]
+            .map(|(i, c)| {
+                let w = u32::from_le_bytes(c.try_into().unwrap());
+                if repair {
+                    words.push(w);
+                }
+                match octa_decode_checked(w) {
+                    Some(n) => n,
+                    None => {
+                        invalid.push(i);
+                        [0.0; 3]
+                    }
                 }
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        if repair {
+            raw_normal_words = Some(words);
+        }
+        out
     });
     let mut uvs = Vec::new();
     for slot in UV_SLOTS {
@@ -1015,7 +1028,7 @@ fn decode_mesh_with(blob: &[u8], h: &MeshBlobHeader, ib: &[u8], repair: bool) ->
     // position-edge BFS for all-invalid clusters) and rebuild invalid normals
     // across UV/meshlet seams from all oriented neighbor faces.
     let (flipped, rebuilt_normals) = match normals.as_mut() {
-        Some(n) if repair => orient_and_rebuild_normals(&positions, n, &mut indices, &invalid),
+        Some(n) if repair => orient_and_rebuild_normals(&positions, n, &mut indices, &invalid, raw_normal_words.as_deref()),
         Some(_) => (0, 0),
         None => (0, 0),
     };
@@ -1029,16 +1042,23 @@ fn decode_mesh_with(blob: &[u8], h: &MeshBlobHeader, ib: &[u8], repair: bool) ->
     Mesh { positions, normals, uvs, colors, colors1, regions, indices, flipped, dropped, axis_order, joints, weights, joints1, weights1, joint_format, tangents, rebuilt_normals }
 }
 
+#[inline]
+fn octa_payload(w: u32) -> u32 {
+    if w >> 31 == 1 { w & 0x000f_ffff } else { w & 0xffff }
+}
+
 /// Orient triangle winding consistently against valid stored vertex normals,
 /// propagating consistent half-edge winding via strictly manifold (`deg == 2`)
 /// quantized-position-edge BFS into all-`invalid` triangle clusters, then
-/// rebuild `invalid` vertex normals by summing area-weighted face normals
-/// across ALL oriented triangles sharing each quantized position (`O(N)`).
+/// detect & rebuild invalid / inverted / proximity-transferred fold normals
+/// via same-hemisphere area-weighted face-normal welding across UV and meshlet
+/// seams (`O(V + T)`).
 fn orient_and_rebuild_normals(
     positions: &[[f32; 3]],
     normals: &mut [[f32; 3]],
     indices: &mut [u32],
     invalid: &[usize],
+    raw_normal_words: Option<&[u32]>,
 ) -> (usize, usize) {
     let v = positions.len();
     let nt = indices.len() / 3;
@@ -1070,6 +1090,51 @@ fn orient_and_rebuild_normals(
         let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
         [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
     };
+
+    // Pre-Pass 1 guard: some drawables store non-zero upper payload bits (e.g.
+    // bit 31 = 1 + tangent bits) with an all-zero octahedral payload that
+    // decodes to `(0, 0, -1)` across an entire curved surface. If left valid
+    // during Pass 1, those placeholder south-pole vectors can flip a curved
+    // shell inside-out. Detect unpopulated zero-payload runs via the
+    // orientation-invariant check `|fn_unit.z| < 0.7` so genuine flat `-Z`
+    // undersides stay untouched while unpopulated buffers are marked invalid
+    // before Pass 1 voting.
+    if let Some(words) = raw_normal_words.filter(|w| w.len() == v) {
+        let zero_octa: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| (!is_invalid[i] && w != 0 && octa_payload(w) == 0).then_some(i))
+            .collect();
+        if zero_octa.len() >= 16 {
+            let mut raw_acc = vec![[0.0f32; 3]; v];
+            for t in indices.chunks_exact(3) {
+                let f = face_normal(t);
+                for &vi in t {
+                    let e = &mut raw_acc[vi as usize];
+                    for k in 0..3 {
+                        e[k] += f[k];
+                    }
+                }
+            }
+            let mut active = 0usize;
+            let mut non_south = 0usize;
+            for &i in &zero_octa {
+                let a = raw_acc[i];
+                let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                if l > 1e-12 {
+                    active += 1;
+                    if (a[2] / l).abs() < 0.7 {
+                        non_south += 1;
+                    }
+                }
+            }
+            if active >= 16 && non_south * 2 > active {
+                for i in zero_octa {
+                    is_invalid[i] = true;
+                }
+            }
+        }
+    }
 
     // Pass 1: Build strictly manifold (`deg == 2`) quantized-position edge
     // adjacency and orient each connected manifold component consistently via
@@ -1180,46 +1245,171 @@ fn orient_and_rebuild_normals(
         }
     }
 
-    // Pass 2: O(N) same-hemisphere cross-seam welded normal rebuild across
-    // oriented faces. Each invalid vertex computes its own directly-incident
-    // face-normal sum `own_acc` and only accumulates coincident `pos_id`
-    // triangles in the same hemisphere (`dot(f, own_acc) >= -eps`), preventing
-    // front/back cancellation on zero-thickness double-sided sheets while
-    // preserving smooth cross-UV/meshlet-seam shading.
-    let mut rebuilt_normals = 0usize;
-    if !invalid.is_empty() {
-        let mut inv_verts: Vec<usize> = Vec::with_capacity(invalid.len());
-        let mut inv_slot: Vec<u32> = vec![u32::MAX; v];
-        let mut pos_inv: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
-        for &i in invalid {
-            if i < v && inv_slot[i] == u32::MAX {
-                let slot = inv_verts.len();
-                inv_slot[i] = slot as u32;
-                inv_verts.push(i);
-                pos_inv.entry(pos_id[i]).or_default().push(slot);
+    // Compute post-Pass-1 directly-incident area-weighted face normal sums for
+    // every vertex once, reused by Tier 1, Tier 2, and Pass 2.
+    let mut own_acc: Vec<[f32; 3]> = vec![[0.0; 3]; v];
+    for t in indices.chunks_exact(3) {
+        let f = face_normal(t);
+        for &vi in t {
+            let e = &mut own_acc[vi as usize];
+            for k in 0..3 {
+                e[k] += f[k];
             }
         }
-        let mut own_acc: Vec<[f32; 3]> = vec![[0.0; 3]; inv_verts.len()];
-        for t in indices.chunks_exact(3) {
-            let f = face_normal(t);
-            for &vi in t {
-                let slot = inv_slot[vi as usize];
-                if slot != u32::MAX {
-                    let e = &mut own_acc[slot as usize];
-                    for k in 0..3 {
-                        e[k] += f[k];
+    }
+    let own_unit: Vec<Option<[f32; 3]>> = own_acc
+        .iter()
+        .map(|o| {
+            let l = (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt();
+            (l > 1e-12).then_some([o[0] / l, o[1] / l, o[2] / l])
+        })
+        .collect();
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+    let initially_invalid = is_invalid.clone();
+
+    // Tier 1 (universal safety net): any vertex whose stored normal points into
+    // the back side of its own directly-incident oriented faces (`dot < 0.0`)
+    // is corrupted (e.g. copied across a closed lip seam or opposite wall) and
+    // is queued for Pass 2 same-hemisphere welded rebuild. Hard-edged creases
+    // split vertex indices so every valid hard-edge vertex has `dot > 0` and is
+    // untouched.
+    let mut tier1_inverted = 0usize;
+    for i in 0..v {
+        if !is_invalid[i] {
+            if let Some(ou) = own_unit[i] {
+                if dot3(normals[i], ou) < 0.0 {
+                    is_invalid[i] = true;
+                    tier1_inverted += 1;
+                }
+            }
+        }
+    }
+
+    // Tier 2 (proximity-transferred fold corruption on smooth organic meshes):
+    // morphable smooth shells can carry spatial-proximity-transferred normals
+    // across tight anatomical creases (closed lips, deeply folded upper eyelids)
+    // where adjacent vertices share identical octahedral normal payloads with
+    // opposing-fold faces, leaving 25-60 deg (`dot = 0.50..0.93`) alternating
+    // errors that become visible facets when unfolded (e.g. eyelid close).
+    // Trigger a full same-hemisphere welded smooth rebuild ONLY when:
+    //   1. `tier1_inverted >= 8` (significant strictly inverted opposing-fold normals),
+    //   2. intentional hard-edge normal splits are < 2% of unique positions
+    //      (preserves hard-edged vehicles, buildings, props, and crisp garments), and
+    //   3. `transfer_conflicts >= 12` (vertices sharing an exact octahedral
+    //      normal payload with an agreeing `dot > 0.70` vertex elsewhere while
+    //      disagreeing `dot < 0.60` with their own directly-incident faces).
+    if tier1_inverted >= 8 {
+        let unique_pos = pos_map.len();
+        let mut pos_verts: Vec<Vec<usize>> = vec![Vec::new(); unique_pos];
+        for i in 0..v {
+            if !initially_invalid[i] && own_unit[i].is_some() {
+                pos_verts[pos_id[i] as usize].push(i);
+            }
+        }
+        let mut hard_split_pos = 0usize;
+        for grp in &pos_verts {
+            if grp.len() < 2 {
+                continue;
+            }
+            'pair: for ai in 0..grp.len() {
+                let a = grp[ai];
+                let Some(oa) = own_unit[a] else { continue };
+                if dot3(normals[a], oa) <= 0.85 {
+                    continue;
+                }
+                for &b in &grp[ai + 1..] {
+                    let Some(ob) = own_unit[b] else { continue };
+                    if dot3(normals[b], ob) <= 0.85 {
+                        continue;
+                    }
+                    if dot3(normals[a], normals[b]) < 0.75 && dot3(oa, ob) > -0.80 {
+                        hard_split_pos += 1;
+                        break 'pair;
                     }
                 }
             }
         }
+        if hard_split_pos * 50 < unique_pos {
+            #[derive(Hash, Eq, PartialEq)]
+            enum NormalKey {
+                Raw(u32),
+                Quant([i16; 3]),
+            }
+            let raw_ok = raw_normal_words.filter(|w| w.len() == v);
+            let mut by_key: std::collections::HashMap<NormalKey, Vec<usize>> = std::collections::HashMap::with_capacity(v / 2);
+            for i in 0..v {
+                if initially_invalid[i] || own_unit[i].is_none() {
+                    continue;
+                }
+                let nk = match raw_ok {
+                    Some(words) => {
+                        let w = words[i];
+                        NormalKey::Raw(((w >> 31) << 20) | octa_payload(w))
+                    }
+                    None => NormalKey::Quant([
+                        (normals[i][0] * 256.0).round() as i16,
+                        (normals[i][1] * 256.0).round() as i16,
+                        (normals[i][2] * 256.0).round() as i16,
+                    ]),
+                };
+                by_key.entry(nk).or_default().push(i);
+            }
+            let mut transfer_conflicts = 0usize;
+            for grp in by_key.values() {
+                if grp.len() < 2 {
+                    continue;
+                }
+                let mut max_dot = f32::NEG_INFINITY;
+                for &j in grp {
+                    if let Some(oj) = own_unit[j] {
+                        let d = dot3(normals[j], oj);
+                        if d > max_dot {
+                            max_dot = d;
+                        }
+                    }
+                }
+                if max_dot > 0.70 {
+                    for &i in grp {
+                        if let Some(oi) = own_unit[i] {
+                            if dot3(normals[i], oi) < 0.60 {
+                                transfer_conflicts += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if transfer_conflicts >= 12 {
+                for i in 0..v {
+                    if own_unit[i].is_some() {
+                        is_invalid[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: O(V + T) same-hemisphere cross-seam welded normal rebuild across
+    // oriented faces. Each rebuilt vertex uses its own directly-incident
+    // face-normal sum `own_acc` and only accumulates coincident `pos_id`
+    // triangles in the same hemisphere (`dot(f, own_acc) >= -eps`), preventing
+    // front/back cancellation on zero-thickness double-sided sheets and closed
+    // lip seams while preserving smooth cross-UV/meshlet-seam shading.
+    let mut rebuilt_normals = 0usize;
+    let inv_verts: Vec<usize> = (0..v).filter(|&i| is_invalid[i]).collect();
+    if !inv_verts.is_empty() {
+        let mut pos_inv: Vec<Vec<usize>> = vec![Vec::new(); pos_map.len()];
+        for (slot, &i) in inv_verts.iter().enumerate() {
+            pos_inv[pos_id[i] as usize].push(slot);
+        }
         let mut weld_acc: Vec<[f32; 3]> = vec![[0.0; 3]; inv_verts.len()];
         for t in indices.chunks_exact(3) {
-            let p0 = pos_id[t[0] as usize];
-            let p1 = pos_id[t[1] as usize];
-            let p2 = pos_id[t[2] as usize];
-            let has_any = pos_inv.contains_key(&p0)
-                || (p1 != p0 && pos_inv.contains_key(&p1))
-                || (p2 != p0 && p2 != p1 && pos_inv.contains_key(&p2));
+            let p0 = pos_id[t[0] as usize] as usize;
+            let p1 = pos_id[t[1] as usize] as usize;
+            let p2 = pos_id[t[2] as usize] as usize;
+            let has_any = !pos_inv[p0].is_empty()
+                || (p1 != p0 && !pos_inv[p1].is_empty())
+                || (p2 != p0 && p2 != p1 && !pos_inv[p2].is_empty());
             if !has_any {
                 continue;
             }
@@ -1233,11 +1423,8 @@ fn orient_and_rebuild_normals(
                 if (c == 1 && p == p0) || (c == 2 && (p == p0 || p == p1)) {
                     continue;
                 }
-                let Some(slots) = pos_inv.get(&p) else {
-                    continue;
-                };
-                for &slot in slots {
-                    let o = own_acc[slot];
+                for &slot in &pos_inv[p] {
+                    let o = own_acc[inv_verts[slot]];
                     let o_len2 = o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
                     let same_hemi = if o_len2 == 0.0 {
                         true
@@ -1258,7 +1445,7 @@ fn orient_and_rebuild_normals(
             let mut g = weld_acc[slot];
             let mut l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
             if l <= 1e-12 {
-                g = own_acc[slot];
+                g = own_acc[i];
                 l = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
             }
             if l > 0.0 {
@@ -2023,7 +2210,7 @@ mod meshlet_tests {
         // Tri 3: (4,6,5) -> -Z (inverted! all 3 verts invalid, shares (1,1)-(2,0) with Tri 2)
         let mut indices = vec![0, 1, 2, 3, 2, 4, 3, 4, 5, 4, 6, 5];
 
-        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid, None);
         assert_eq!(flipped, 3, "all 3 inverted triangles must be flipped via BFS");
         assert_eq!(rebuilt, 4);
         for t in indices.chunks_exact(3) {
@@ -2063,7 +2250,7 @@ mod meshlet_tests {
         // Left face: (0,1,2) -> normal (-1, 0, +1); Right face: (3,5,4) -> normal (+1, 0, +1).
         let mut indices = vec![0, 1, 2, 3, 5, 4];
 
-        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid, None);
         assert_eq!(flipped, 0);
         assert_eq!(rebuilt, 1);
         assert!(normals[3][0].abs() < 1e-5 && normals[3][2] > 0.999, "cross-seam rebuilt normal must average both sides to +Z, got {:?}", normals[3]);
@@ -2095,7 +2282,7 @@ mod meshlet_tests {
         let invalid = vec![3, 4, 5, 6];
         let mut indices = vec![0, 1, 2, 3, 4, 5, 3, 4, 6];
 
-        let (flipped, _) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        let (flipped, _) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid, None);
         assert_eq!(flipped, 0, "degree-3 non-manifold edge must not be traversed by BFS");
     }
 
@@ -2208,11 +2395,276 @@ mod meshlet_tests {
             5, 6, 7,
             5, 7, 8,
         ];
-        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid);
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &invalid, None);
         assert_eq!(flipped, 0);
         assert_eq!(rebuilt, 2);
         assert!(normals[1][2] < -0.999, "front-sheet invalid vertex must rebuild to -Z, got {:?}", normals[1]);
         assert!(normals[6][2] > 0.999, "back-sheet invalid vertex must rebuild to +Z, got {:?}", normals[6]);
+    }
+
+    #[test]
+    fn rebuild_normals_tier1_repairs_inverted_normals_without_cancelling_opposing_seam() {
+        // Two touching quad strips meeting face-to-face at z = 0 with opposite
+        // normals (+Z lower lip, -Z upper lip). Vertex 2 on the lower lip carries
+        // the upper lip's inverted (-Z) stored normal, while all vertices are
+        // non-zero (invalid = []). Tier 1 must detect dot(n, own_fn) < 0 and
+        // rebuild only vertex 2 to +Z via same-hemisphere welding without
+        // cancelling against the coincident -Z upper lip.
+        let positions = vec![
+            // Lower lip (faces +Z)
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [1.0, 1.0, 0.0], // 2 (inverted normal!)
+            [0.0, 1.0, 0.0], // 3
+            // Upper lip (faces -Z, coincident touching sheet)
+            [0.0, 0.0, 0.0], // 4
+            [1.0, 0.0, 0.0], // 5
+            [1.0, 1.0, 0.0], // 6
+            [0.0, 1.0, 0.0], // 7
+        ];
+        let mut normals = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0], // corrupted: opposite lip's normal!
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let mut indices = vec![
+            0, 1, 2, 0, 2, 3, // lower lip: +Z
+            4, 6, 5, 4, 7, 6, // upper lip: -Z
+        ];
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &[], None);
+        assert_eq!(flipped, 0);
+        assert_eq!(rebuilt, 1);
+        assert!(normals[2][2] > 0.999, "Tier 1 must rebuild inverted seam vertex to +Z, got {:?}", normals[2]);
+        assert!(normals[6][2] < -0.999, "opposing seam vertex must remain -Z, got {:?}", normals[6]);
+    }
+
+    #[test]
+    fn rebuild_normals_tier2_repairs_proximity_transferred_fold_including_dot075() {
+        // Synthetic smooth folded mesh with 20 columns:
+        // - Lower sheet (y in [0, 1], z = 0) faces +Z (21+21 = 42 verts).
+        // - Upper fold (y in [1, 2], z = 0) faces -Z (21+21 = 42 verts).
+        // - Flat lid strip (y in [2, 3], z = 0) faces +Z (21+21 = 42 verts).
+        // Inject retail-like proximity-transfer corruption:
+        // - 14 vertices on the upper fold copy the +Z normal word of the lower sheet (dot = -1.0 -> Tier 1 + transfer conflict).
+        // - 4 vertices on the lid strip receive a ~41 deg tilted normal (dot = 0.75 against +Z) that Tier 1 alone would miss.
+        // Tier 2 must detect smooth surface (0 hard splits) + inverted seam + duplicate-payload conflicts and rebuild
+        // the smooth shell via same-hemisphere welding so even the dot=0.75 vertices recover +Z (> 0.999).
+        let cols = 20usize;
+        let stride = cols + 1;
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut raw_words = Vec::new();
+        let mut indices = Vec::new();
+        let pack10 = |ux: u32, uy: u32| (1u32 << 31) | ((uy & 1023) << 10) | (ux & 1023);
+        let w_pz = pack10(511, 511); // +Z
+        let w_nz = pack10(0, 0);     // -Z
+        let n_pz = octa_decode_checked(w_pz).unwrap();
+        let n_nz = octa_decode_checked(w_nz).unwrap();
+        // ~41 deg tilted normal: dot(n_tilt, +Z) ~= 0.75
+        let w_tilt = pack10(751, 511);
+        let n_tilt = octa_decode_checked(w_tilt).unwrap();
+        assert!((n_tilt[2] - 0.75).abs() < 0.05, "expected dot ~= 0.75, got {:?}", n_tilt);
+
+        let add_strip = |positions: &mut Vec<[f32; 3]>,
+                         normals: &mut Vec<[f32; 3]>,
+                         raw_words: &mut Vec<u32>,
+                         indices: &mut Vec<u32>,
+                         y0: f32,
+                         y1: f32,
+                         z: f32,
+                         up: bool|
+         -> usize {
+            let base = positions.len();
+            for row in 0..2 {
+                let y = if row == 0 { y0 } else { y1 };
+                for c in 0..=cols {
+                    positions.push([c as f32 * 0.1, y, z]);
+                    normals.push(if up { n_pz } else { n_nz });
+                    raw_words.push(if up { w_pz } else { w_nz });
+                }
+            }
+            for c in 0..cols {
+                let a = (base + c) as u32;
+                let b = (base + c + 1) as u32;
+                let d = (base + stride + c + 1) as u32;
+                let e = (base + stride + c) as u32;
+                if up {
+                    indices.extend_from_slice(&[a, b, d, a, d, e]);
+                } else {
+                    indices.extend_from_slice(&[a, d, b, a, e, d]);
+                }
+            }
+            base
+        };
+
+        let _lower = add_strip(&mut positions, &mut normals, &mut raw_words, &mut indices, 0.0, 1.0, 0.0, true);
+        let upper = add_strip(&mut positions, &mut normals, &mut raw_words, &mut indices, 1.0, 2.0, 0.001, false);
+        let lid = add_strip(&mut positions, &mut normals, &mut raw_words, &mut indices, 2.0, 3.0, 0.002, true);
+
+        // Corrupt 14 seam vertices on the -Z upper fold with the +Z lower-sheet normal word.
+        for c in 0..14 {
+            normals[upper + c] = n_pz;
+            raw_words[upper + c] = w_pz;
+        }
+        // Corrupt 4 vertices on the +Z lid strip with dot ~= 0.75 tilted normal.
+        for c in 4..8 {
+            normals[lid + c] = n_tilt;
+            raw_words[lid + c] = w_tilt;
+        }
+
+        let (flipped, rebuilt) =
+            orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &[], Some(&raw_words));
+        assert_eq!(flipped, 0);
+        assert_eq!(rebuilt, positions.len(), "Tier 2 must rebuild full smooth shell");
+        for c in 0..14 {
+            assert!(normals[upper + c][2] < -0.999, "upper fold vert {c} must rebuild to -Z, got {:?}", normals[upper + c]);
+        }
+        for c in 4..8 {
+            assert!(normals[lid + c][2] > 0.999, "lid dot=0.75 vert {c} must rebuild to +Z, got {:?}", normals[lid + c]);
+        }
+    }
+
+    #[test]
+    fn rebuild_normals_hard_edged_cube_preserves_split_normals() {
+        // Standard hard-edged unit cube: 6 faces * 4 split vertices = 24 vertices, 8 unique corners.
+        // Every vertex carries its face's exact normal; 100% of corners are intentional hard splits.
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+            ([0.0, 0.0, -1.0], [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            ([1.0, 0.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]]),
+            ([-1.0, 0.0, 0.0], [[0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
+            ([0.0, 1.0, 0.0], [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
+            ([0.0, -1.0, 0.0], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+        ];
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut indices = Vec::new();
+        for (n, verts) in &faces {
+            let b = positions.len() as u32;
+            positions.extend_from_slice(verts);
+            normals.extend_from_slice(&[*n; 4]);
+            indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let orig = normals.clone();
+        let (flipped, rebuilt) = orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &[], None);
+        assert_eq!(flipped, 0);
+        assert_eq!(rebuilt, 0, "hard-edged cube must not trigger any normal rebuild");
+        assert_eq!(normals, orig, "hard-edged split normals must stay verbatim");
+    }
+
+    #[test]
+    fn rebuild_normals_unpopulated_zero_octa_payload_preserves_outward_winding() {
+        // Curved dome (+Z-facing strip with outward-wound triangles) whose vertices
+        // carry bit 31 = 1 + non-zero tangent bits but all-zero 20-bit octahedral
+        // payload (decodes to (0, 0, -1)), plus 2 valid +Z anchor vertices.
+        // Pre-Pass 1 must detect the unpopulated placeholder words so Pass 1 does
+        // not flip the dome inside-out, and Pass 2 must rebuild all normals to +Z.
+        let cols = 12usize;
+        let stride = cols + 1;
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut raw_words = Vec::new();
+        let mut indices = Vec::new();
+        let w_placeholder = 0x8130_0000u32; // bit 31 = 1, bits[30:20] != 0, octa payload == 0 -> (0,0,-1)
+        let w_px = (1u32 << 31) | (511 << 10) | 1023; // +X
+        let n_placeholder = octa_decode_checked(w_placeholder).unwrap();
+        let n_px = octa_decode_checked(w_px).unwrap();
+        // Vertical wall facing +X (x = 0, y in [0, 1.2], z in [0, 1]) so |fn.z| = 0 < 0.7
+        for row in 0..2 {
+            let z = row as f32;
+            for c in 0..=cols {
+                positions.push([0.0, c as f32 * 0.1, z]);
+                if row == 0 && c < 2 {
+                    normals.push(n_px);
+                    raw_words.push(w_px);
+                } else {
+                    normals.push(n_placeholder);
+                    raw_words.push(w_placeholder);
+                }
+            }
+        }
+        for c in 0..cols {
+            let a = c as u32;
+            let b = (c + 1) as u32;
+            let d = (stride + c + 1) as u32;
+            let e = (stride + c) as u32;
+            // Wound for +X normal: (b - a) = +Y, (d - a) = +Y + +Z -> cross = +X
+            indices.extend_from_slice(&[a, b, d, a, d, e]);
+        }
+        let (flipped, rebuilt) =
+            orient_and_rebuild_normals(&positions, &mut normals, &mut indices, &[], Some(&raw_words));
+        assert_eq!(flipped, 0, "unpopulated zero-octa placeholders must not flip outward winding");
+        assert_eq!(rebuilt, positions.len() - 2);
+        for (i, n) in normals.iter().enumerate() {
+            assert!(n[0] > 0.99, "vert {i} must point +X after rebuild, got {n:?}");
+        }
+    }
+
+    #[test]
+    fn decode_mesh_strict_leaves_inverted_normals_untouched() {
+        // Minimal valid packed mesh blob + meshlet IB (1 triangle facing +Z, but
+        // all 3 vertices store -Z normal in stream 2).
+        // `decode_mesh_strict` (repair = false) must keep exact stored -Z normals
+        // and original winding without flipping or rebuilding.
+        let v = 3usize;
+        let off_nrm = 0x80 + 8 * v;
+        let mut blob = vec![0u8; off_nrm + 4 * v];
+        // mode = 2 (identity axis order) at +0x6c
+        blob[0x6c..0x70].copy_from_slice(&2u32.to_le_bytes());
+        // Pack 3 positions: (0,0,0), (1,0,0), (0,1,0) with base=0, step=1
+        let pack_pos = |x: u32, y: u32, z: u16| -> u64 {
+            ((z as u64) << 48)
+                | ((((y >> 8) & 0xffff) as u64) << 32)
+                | ((((x >> 8) & 0xffff) as u64) << 16)
+                | (((y & 0xff) as u64) << 8)
+                | ((x & 0xff) as u64)
+        };
+        let pts = [(0u32, 0u32, 0u16), (1, 0, 0), (0, 1, 0)];
+        for (i, &(x, y, z)) in pts.iter().enumerate() {
+            blob[0x80 + 8 * i..0x80 + 8 * i + 8].copy_from_slice(&pack_pos(x, y, z).to_le_bytes());
+        }
+        // Stored normal = -Z (bit31 = 1, ux = 0, uy = 0)
+        let w_nz: u32 = 1u32 << 31;
+        for i in 0..v {
+            blob[off_nrm + 4 * i..off_nrm + 4 * i + 4].copy_from_slice(&w_nz.to_le_bytes());
+        }
+        let h = MeshBlobHeader {
+            vertex_count_guess: Some(v as u32),
+            float_positions: false,
+            position_base: [0.0, 0.0, 0.0],
+            position_step: [1.0, 1.0, 1.0],
+            w: 0.0,
+            unk_5c: 0,
+            sections: vec![(0, 0x80, 0x42), (2, off_nrm as u32, 0x21)],
+        };
+        // Meshlet IB: 1 meshlet, 1 triangle (0, 1, 2 -> +Z face), 3 remap entries [0, 1, 2]
+        let mut ib = Vec::new();
+        ib.extend_from_slice(&1u16.to_le_bytes()); // meshlet count
+        ib.extend_from_slice(&0u16.to_le_bytes());
+        ib.extend_from_slice(&1u32.to_le_bytes()); // tri count
+        ib.extend_from_slice(&3u32.to_le_bytes()); // remap count
+        let mut desc = [0u8; 16];
+        desc[0..2].copy_from_slice(&2u16.to_le_bytes()); // local vertex count - 1 = 2 (3 verts)
+        ib.extend_from_slice(&desc); // descriptor: remap_start = 0 at +0x10
+        let tri_word: u32 = (0u32) | (1u32 << 7) | (2u32 << 14); // ml = 0, (0, 1, 2)
+        ib.extend_from_slice(&tri_word.to_le_bytes());
+        for r in 0u16..3 {
+            ib.extend_from_slice(&r.to_le_bytes());
+        }
+
+        let strict = decode_mesh_strict(&blob, &h, &ib).expect("strict decode must succeed");
+        assert_eq!(strict.flipped, 0);
+        assert_eq!(strict.rebuilt_normals, 0);
+        assert_eq!(strict.indices, vec![0, 1, 2], "strict decode must preserve exact raw winding");
+        let sn = strict.normals.expect("strict decode must return normals");
+        for n in &sn {
+            assert!(n[2] < -0.998, "strict decode must preserve raw -Z normal, got {n:?}");
+        }
     }
 
     #[test]
