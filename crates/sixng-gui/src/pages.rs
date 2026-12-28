@@ -191,6 +191,7 @@ impl App {
             updates_prompted: self.updates_prompted,
             export_bake_res: sixng_core::export::normalize_bake_res(self.bake_res),
             export_bake_detail: self.bake_detail,
+            export_hair_bake_color: self.hair_bake_color,
             tex_override,
             gpu_backend: crate::normalize_gpu_backend(&self.gpu_backend),
         }
@@ -203,6 +204,7 @@ impl App {
         self.model = crate::model_view::ModelView::new(&self.game, &self.work);
         self.model.export_bake_res = self.bake_res;
         self.model.export_bake_detail = self.bake_detail;
+        self.model.hair.export_bake_color = self.hair_bake_color;
         self.model.export_tex_override = self.tex_override.clone();
         self.map2d = crate::map2d::Map2D::new(&self.game, &self.work);
         self.map3d = crate::map3d::Map3D::new(&self.game, &self.work);

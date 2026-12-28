@@ -131,6 +131,9 @@ struct AppSettings {
     /// whether skin micro-detail, head micro-cavity, and fabric weave detail maps are baked on export (default `true`)
     #[serde(default = "default_true")]
     export_bake_detail: bool,
+    /// whether Alpha hair cards bake hair/beard/brow/lash colour directly into `*_cards_albedo.png` (default `false`)
+    #[serde(default)]
+    export_hair_bake_color: bool,
     /// optional folder of upscaled/edited `<hash>.png` source overrides (`--tex-override`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tex_override: Option<String>,
@@ -151,6 +154,7 @@ impl Default for AppSettings {
             updates_prompted: false,
             export_bake_res: 0,
             export_bake_detail: true,
+            export_hair_bake_color: false,
             tex_override: None,
             gpu_backend: String::new(),
         }
@@ -889,6 +893,7 @@ struct App {
     tex_dds: bool,
     bake_res: u32,
     bake_detail: bool,
+    hair_bake_color: bool,
     /// Optional folder of upscaled/edited `<hash>.png` source maps (`--tex-override`).
     tex_override: String,
     /// Body shape for ped clothing exports (`gcweightbelly=0.5,...`).
@@ -995,6 +1000,7 @@ impl App {
         let thumb_budget_mb = st.thumb_budget_mb.unwrap_or(512);
         let bake_res = sixng_core::export::normalize_bake_res(st.export_bake_res);
         let bake_detail = st.export_bake_detail;
+        let hair_bake_color = st.export_hair_bake_color;
         let gpu_backend = normalize_gpu_backend(&st.gpu_backend);
         let gpu_backend_initial = gpu_backend.clone();
         let tex_override = st
@@ -1083,6 +1089,7 @@ impl App {
             tex_dds: false,
             bake_res,
             bake_detail,
+            hair_bake_color,
             tex_override,
             body_shape: String::new(),
             head_skin: 0,
@@ -1091,6 +1098,7 @@ impl App {
         };
         a.model.export_bake_res = a.bake_res;
         a.model.export_bake_detail = a.bake_detail;
+        a.model.hair.export_bake_color = a.hair_bake_color;
         a.model.export_tex_override = a.tex_override.clone();
         a.map3d.load_settings();
         a.refresh();
@@ -1833,10 +1841,12 @@ impl App {
                 let prev_bake = self.bake_res;
                 let prev_detail = self.bake_detail;
                 let prev_ov = self.tex_override.clone();
+                let prev_hbc = self.hair_bake_color;
                 self.model.export_tex_png = self.tex_png;
                 self.model.export_tex_dds = self.tex_dds;
                 self.model.export_bake_res = self.bake_res;
                 self.model.export_bake_detail = self.bake_detail;
+                self.model.hair.export_bake_color = self.hair_bake_color;
                 self.model.export_tex_override = self.tex_override.clone();
                 let mut act = None;
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -1846,8 +1856,13 @@ impl App {
                 self.tex_dds = self.model.export_tex_dds;
                 self.bake_res = sixng_core::export::normalize_bake_res(self.model.export_bake_res);
                 self.bake_detail = self.model.export_bake_detail;
+                self.hair_bake_color = self.model.hair.export_bake_color;
                 self.tex_override = self.model.export_tex_override.clone();
-                if self.bake_res != prev_bake || self.bake_detail != prev_detail || self.tex_override != prev_ov {
+                if self.bake_res != prev_bake
+                    || self.bake_detail != prev_detail
+                    || self.hair_bake_color != prev_hbc
+                    || self.tex_override != prev_ov
+                {
                     let _ = save_settings(&self.settings());
                 }
                 match act {
@@ -1900,20 +1915,27 @@ impl App {
         if self.tab == Tab::Model {
             let prev_bake = self.bake_res;
             let prev_detail = self.bake_detail;
+            let prev_hbc = self.hair_bake_color;
             let prev_ov = self.tex_override.clone();
             self.model.out = self.out.clone();
             self.model.export_tex_png = self.tex_png;
             self.model.export_tex_dds = self.tex_dds;
             self.model.export_bake_res = self.bake_res;
             self.model.export_bake_detail = self.bake_detail;
+            self.model.hair.export_bake_color = self.hair_bake_color;
             self.model.export_tex_override = self.tex_override.clone();
             egui::CentralPanel::default().show(ui, |ui| self.model.ui(ui, render_state));
             self.tex_png = self.model.export_tex_png;
             self.tex_dds = self.model.export_tex_dds;
             self.bake_res = sixng_core::export::normalize_bake_res(self.model.export_bake_res);
             self.bake_detail = self.model.export_bake_detail;
+            self.hair_bake_color = self.model.hair.export_bake_color;
             self.tex_override = self.model.export_tex_override.clone();
-            if self.bake_res != prev_bake || self.bake_detail != prev_detail || self.tex_override != prev_ov {
+            if self.bake_res != prev_bake
+                || self.bake_detail != prev_detail
+                || self.hair_bake_color != prev_hbc
+                || self.tex_override != prev_ov
+            {
                 let _ = save_settings(&self.settings());
             }
             if let Some(h) = self.model.view_texture.take() {
@@ -3337,6 +3359,7 @@ mod gpu_loss_tests {
             updates_prompted: true,
             export_bake_res: 4,
             export_bake_detail: false,
+            export_hair_bake_color: true,
             tex_override: Some("/upscaled/textures".into()),
             gpu_backend: "vulkan".into(),
         };
@@ -3344,17 +3367,20 @@ mod gpu_loss_tests {
         let parsed: AppSettings = serde_json::from_slice(&raw).expect("deserialize AppSettings");
         assert_eq!(parsed.export_bake_res, 4);
         assert!(!parsed.export_bake_detail);
+        assert!(parsed.export_hair_bake_color);
         assert_eq!(parsed.tex_override.as_deref(), Some("/upscaled/textures"));
         assert_eq!(parsed.gpu_backend, "vulkan");
 
-        // Legacy settings JSON without the new fields defaults cleanly (`export_bake_detail == true`, `gpu_backend == ""`).
+        // Legacy settings JSON without the new fields defaults cleanly (`export_bake_detail == true`, `export_hair_bake_color == false`, `gpu_backend == ""`).
         let legacy: AppSettings = serde_json::from_str(r#"{"game":"/game","setup_done":true}"#)
             .expect("deserialize legacy AppSettings");
         assert_eq!(legacy.export_bake_res, 0);
         assert!(legacy.export_bake_detail);
+        assert!(!legacy.export_hair_bake_color);
         assert_eq!(legacy.tex_override, None);
         assert_eq!(legacy.gpu_backend, "");
         assert!(AppSettings::default().export_bake_detail);
+        assert!(!AppSettings::default().export_hair_bake_color);
         assert_eq!(AppSettings::default().gpu_backend, "");
     }
 

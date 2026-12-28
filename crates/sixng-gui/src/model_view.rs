@@ -4020,6 +4020,10 @@ pub struct Hair {
     pub export_points: usize,
     /// Character `--hair-no-guides`: omit guide strands.
     pub export_no_guides: bool,
+    /// Alpha hair cards `--hair-bake-color`: bake hair/beard/brow/lash root-to-tip
+    /// colour directly into `*_cards_albedo.png` (and clear/residual-normalize
+    /// `COLOR_0`) so `.obj` and Daz Studio import coloured hair out of the box.
+    pub export_bake_color: bool,
     exporting: bool,
     export_done: Arc<Mutex<Option<String>>>,
     export_status: String,
@@ -4117,6 +4121,7 @@ impl Default for Hair {
             export_max_strands: 0,
             export_points: 0,
             export_no_guides: false,
+            export_bake_color: false,
             exporting: false,
             export_done: Arc::new(Mutex::new(None)),
             export_status: String::new(),
@@ -4671,6 +4676,8 @@ pub(crate) struct StandaloneGroomExportCfg {
     pub points_per_strand: usize,
     /// Omit extra guide-strand overlays (`--hair-no-guides`).
     pub no_guides: bool,
+    /// Bake hair/beard/brow/lash colour directly into `*_cards_albedo.png` (`--hair-bake-color`).
+    pub bake_color: bool,
 }
 
 /// Write optional sidecar albedo + normal PNGs (`hair_cards_*`, `beard_cards_*`,
@@ -4738,13 +4745,17 @@ pub(crate) fn build_standalone_groom_mesh_glb(
     if tp.positions.is_empty() || tp.indices.is_empty() {
         return None;
     }
-    Some(sixng_core::hairexport::ribbons_glb_with_style(
-        name,
-        vec![tp],
-        &[],
-        style,
-        extras,
-    ))
+    Some(
+        sixng_core::hairexport::ribbons_glb_with_options(
+            name,
+            vec![tp],
+            &[],
+            style,
+            cfg.bake_color,
+            extras,
+        )
+        .0,
+    )
 }
 
 /// Compact reusable `Hair:` export-preset ComboBox synced 1:1 between the Model
@@ -4773,6 +4784,15 @@ pub(crate) fn hair_export_preset_combo_ui(
     if chosen != hair.export_preset {
         hair.apply_export_preset(chosen);
         changed = true;
+    }
+    if hair.export_ribbons && hair.export_mesh_style == sixng_core::hairexport::HairMeshStyle::Cards {
+        if ui
+            .checkbox(&mut hair.export_bake_color, "Bake hair color")
+            .on_hover_text("Export with `--hair-bake-color`: bake the selected hair/beard/brow/lash root-to-tip colour directly into `*_cards_albedo.png` (and clear/residual-normalize vertex `COLOR_0` to avoid double-tinting) so `.obj` and tools like Daz Studio import coloured hair out of the box. Automatically enabled for companion `.hair.obj` (`+OBJ`).")
+            .changed()
+        {
+            changed = true;
+        }
     }
     changed
 }
@@ -4845,6 +4865,9 @@ impl Hair {
             if self.export_ribbon_width_mm > 0.0 {
                 args.extend(["--hair-ribbons".into(), format!("{:.2}", self.export_ribbon_width_mm)]);
             }
+            if self.export_mesh_style == sixng_core::hairexport::HairMeshStyle::Cards && self.export_bake_color {
+                args.push("--hair-bake-color".into());
+            }
         }
     }
 
@@ -4862,6 +4885,7 @@ impl Hair {
             max_strands: self.export_max_strands,
             points_per_strand: self.export_points,
             no_guides: self.export_no_guides,
+            bake_color: self.export_bake_color,
         }
     }
 
@@ -27191,6 +27215,14 @@ mod vehicle_lamp_tests {
         assert_eq!(flag_val(&a_cards, "--hair-max"), Some("900"));
         assert_eq!(flag_val(&a_cards, "--hair-points"), Some("10"));
         assert!(a_cards.iter().any(|x| x == "--hair-no-guides"));
+        assert!(!a_cards.iter().any(|x| x == "--hair-bake-color"));
+
+        mv.hair.export_bake_color = true;
+        let (_, a_cards_baked) = mv
+            .outfit_export("packs.rpf#outfit:sample_ped", "/tmp/out", Some(0), false)
+            .expect("baked cards outfit_export args");
+        assert!(a_cards_baked.iter().any(|x| x == "--hair-bake-color"));
+        mv.hair.export_bake_color = false;
 
         mv.hair.export_preset = super::HairExportPreset::Custom;
         mv.hair.export_mesh_style = HairMeshStyle::Cards;

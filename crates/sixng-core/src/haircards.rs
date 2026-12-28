@@ -276,11 +276,354 @@ pub fn atlases_from_mask(mask: u8) -> Vec<CardAtlasKind> {
     out
 }
 
+/// Baked per-atlas PNG pairs `(kind, albedo_rgba_png, normal_rgb_png)` created
+/// when colour baking is enabled (`--hair-bake-color`), storing linear-space
+/// root-to-tip tinted albedo PNGs for every referenced [`CardAtlasKind`].
+#[derive(Debug, Clone, Default)]
+pub struct BakedCardAtlases {
+    pub entries: Vec<(CardAtlasKind, Vec<u8>, Vec<u8>)>,
+}
+
+impl BakedCardAtlases {
+    /// Look up the baked `(albedo_png, normal_png)` pair for `kind`.
+    pub fn get(&self, kind: CardAtlasKind) -> Option<(&[u8], &[u8])> {
+        self.entries
+            .iter()
+            .find(|(k, _, _)| *k == kind)
+            .map(|(_, a, n)| (a.as_slice(), n.as_slice()))
+    }
+}
+
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Number of vertical root-to-tip (`V in [0, 1]`) linear RGB ramp bins sampled
+/// per `(CardAtlasKind, column_idx)` when baking colour into card albedo PNGs.
+const BAKE_RAMP_BINS: usize = 64;
+
+/// Maximum per-channel cross-card linear deviation below which a column is
+/// treated as uniform / smooth root-to-tip gradient (clearing `COLOR_0`
+/// completely so glTF/Blender never double-multiplies). Above this threshold
+/// (e.g. spotted/striped animal fur or sharply multi-tone hair), the atlas
+/// bakes the per-row channelwise max envelope and writes the exact residual
+/// ratio `C_vertex / C_max(v)` into `COLOR_0`.
+const BAKE_UNIFORM_DEV_TOL: f32 = 0.10;
+
+fn fill_ramp_gaps(bins: &mut [[f32; 3]], counts: &[u32]) -> bool {
+    let populated: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| (c > 0).then_some(i))
+        .collect();
+    if populated.is_empty() {
+        return false;
+    }
+    let first = populated[0];
+    for b in 0..first {
+        bins[b] = bins[first];
+    }
+    for w in populated.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let ca = bins[a];
+        let cb = bins[b];
+        let span = (b - a) as f32;
+        for i in (a + 1)..b {
+            let f = (i - a) as f32 / span;
+            bins[i] = [
+                ca[0] + (cb[0] - ca[0]) * f,
+                ca[1] + (cb[1] - ca[1]) * f,
+                ca[2] + (cb[2] - ca[2]) * f,
+            ];
+        }
+    }
+    let last = *populated.last().unwrap();
+    for b in (last + 1)..bins.len() {
+        bins[b] = bins[last];
+    }
+    true
+}
+
+#[inline]
+fn sample_ramp_bins(bins: &[[f32; 3]], v: f32) -> [f32; 3] {
+    let n = bins.len();
+    if n == 0 {
+        return [1.0, 1.0, 1.0];
+    }
+    if n == 1 {
+        return bins[0];
+    }
+    let x = v.clamp(0.0, 1.0) * (n - 1) as f32;
+    let i0 = (x.floor() as usize).min(n - 1);
+    let i1 = (i0 + 1).min(n - 1);
+    let f = (x - i0 as f32).clamp(0.0, 1.0);
+    let (a, b) = (bins[i0], bins[i1]);
+    [
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
+    ]
+}
+
+/// Tint a cached neutral grayscale RGBA8 atlas PNG per `(column, y)` in linear
+/// space using `col_ramps[col][bin]`, preserving alpha and tinting dilated
+/// transparent border pixels so bilinear mipmaps never show grey/white halos.
+fn tint_atlas_albedo_png(neutral_png: &[u8], col_ramps: &[Vec<[f32; 3]>]) -> Vec<u8> {
+    let mut img = image::load_from_memory(neutral_png)
+        .expect("valid neutral card atlas PNG")
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let cols = col_ramps.len().max(1);
+    let col_w = (w as usize / cols).max(1);
+    for py in 0..h {
+        let v = (py as f32 + 0.5) / h as f32;
+        let row_tints: Vec<[f32; 3]> = col_ramps
+            .iter()
+            .map(|r| sample_ramp_bins(r, v))
+            .collect();
+        for px in 0..w {
+            let col = ((px as usize) / col_w).min(cols - 1);
+            let t = row_tints[col];
+            let p = img.get_pixel_mut(px, py);
+            // Neutral atlas is grayscale (R == G == B); convert sRGB -> linear,
+            // multiply by linear hair ramp, and re-encode to sRGB RGBA8.
+            let luma_lin = srgb_to_linear(p[0] as f32 / 255.0);
+            p[0] = (linear_to_srgb(luma_lin * t[0]) * 255.0).round().clamp(0.0, 255.0) as u8;
+            p[1] = (linear_to_srgb(luma_lin * t[1]) * 255.0).round().clamp(0.0, 255.0) as u8;
+            p[2] = (linear_to_srgb(luma_lin * t[2]) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode baked albedo PNG");
+    buf.into_inner()
+}
+
+/// Bake per-`(CardAtlasKind, column_idx)` root-to-tip linear RGB ramps from
+/// `prims`'s vertex tints (`TriPrim::tint` / `COLOR_0`) directly into the
+/// exported `*_cards_albedo.png` textures, and clear or residual-normalize
+/// `TriPrim::tint` so glTF / Blender never double-multiplies hair colour.
+///
+/// - Standard uniform or root-to-tip gradient hair (`max_dev <= 0.10`): bakes
+///   the exact per-column average root-to-tip ramp into the PNG and sets
+///   `prim.tint = None` (zero `COLOR_0`), giving identical colour in glTF,
+///   Blender, `.obj`, and Daz Studio.
+/// - Spatially variegated / spotted fur (`max_dev > 0.10`): bakes the per-row
+///   channelwise max envelope into the PNG and stores the exact linear residual
+///   `C_vertex / C_max(v)` in `prim.tint` so glTF preserves markings with zero
+///   double-tinting while `.obj` receives the dominant coat hue.
+/// - `PieceKind::Brows` uses `Col 2` exclusively inside `beard_cards_albedo.png`,
+///   so dark eyebrows and lighter beards bake completely independently without
+///   splitting material slots.
+pub fn bake_card_atlases(prims: &mut [TriPrim]) -> BakedCardAtlases {
+    let used = used_atlases_for_prims(prims);
+    let mut entries = Vec::with_capacity(used.len());
+
+    for kind in used {
+        let cols = kind.columns();
+        let mut col_sum = vec![vec![[0.0f32; 3]; BAKE_RAMP_BINS]; cols];
+        let mut col_max = vec![vec![[0.0f32; 3]; BAKE_RAMP_BINS]; cols];
+        let mut col_cnt = vec![vec![0u32; BAKE_RAMP_BINS]; cols];
+        let mut all_sum = vec![[0.0f32; 3]; BAKE_RAMP_BINS];
+        let mut all_cnt = vec![0u32; BAKE_RAMP_BINS];
+
+        for p in prims.iter() {
+            if p.positions.is_empty() || p.indices.is_empty() {
+                continue;
+            }
+            if CardAtlasKind::from_material_slot(p.material.unwrap_or(0)) != kind {
+                continue;
+            }
+            let Some(uvs) = p.uvs.first().filter(|u| u.len() == p.positions.len()) else {
+                continue;
+            };
+            let Some(tints) = p.tint.as_ref().filter(|t| t.len() == p.positions.len()) else {
+                continue;
+            };
+            for (&uv, &rgba) in uvs.iter().zip(tints.iter()) {
+                let col = ((uv[0].clamp(0.0, 0.9999) * cols as f32).floor() as usize).min(cols - 1);
+                let bin = ((uv[1].clamp(0.0, 1.0) * (BAKE_RAMP_BINS - 1) as f32).round() as usize)
+                    .min(BAKE_RAMP_BINS - 1);
+                let c = [rgba[0] as f32 / 255.0, rgba[1] as f32 / 255.0, rgba[2] as f32 / 255.0];
+                for ch in 0..3 {
+                    col_sum[col][bin][ch] += c[ch];
+                    col_max[col][bin][ch] = col_max[col][bin][ch].max(c[ch]);
+                    all_sum[bin][ch] += c[ch];
+                }
+                col_cnt[col][bin] += 1;
+                all_cnt[bin] += 1;
+            }
+        }
+
+        // Compute atlas-wide fallback ramp across all populated vertices.
+        let mut fallback_ramp = vec![[1.0f32; 3]; BAKE_RAMP_BINS];
+        for b in 0..BAKE_RAMP_BINS {
+            if all_cnt[b] > 0 {
+                let inv = 1.0 / all_cnt[b] as f32;
+                fallback_ramp[b] = [all_sum[b][0] * inv, all_sum[b][1] * inv, all_sum[b][2] * inv];
+            }
+        }
+        let has_any = fill_ramp_gaps(&mut fallback_ramp, &all_cnt);
+
+        // Compute per-column average & max ramps.
+        let mut col_avg_ramps = vec![fallback_ramp.clone(); cols];
+        let mut col_max_ramps = vec![fallback_ramp.clone(); cols];
+        for col in 0..cols {
+            let mut avg_b = vec![[1.0f32; 3]; BAKE_RAMP_BINS];
+            let mut max_b = vec![[1.0f32; 3]; BAKE_RAMP_BINS];
+            for b in 0..BAKE_RAMP_BINS {
+                if col_cnt[col][b] > 0 {
+                    let inv = 1.0 / col_cnt[col][b] as f32;
+                    avg_b[b] = [
+                        col_sum[col][b][0] * inv,
+                        col_sum[col][b][1] * inv,
+                        col_sum[col][b][2] * inv,
+                    ];
+                    max_b[b] = col_max[col][b];
+                }
+            }
+            if fill_ramp_gaps(&mut avg_b, &col_cnt[col]) {
+                col_avg_ramps[col] = avg_b;
+                fill_ramp_gaps(&mut max_b, &col_cnt[col]);
+                col_max_ramps[col] = max_b;
+            }
+        }
+
+        // Measure per-column spatial cross-card variance to distinguish uniform
+        // / smooth gradient hair from spotted / sharply multi-tone coats.
+        let mut col_max_dev = vec![0.0f32; cols];
+        for p in prims.iter() {
+            if p.positions.is_empty() || p.indices.is_empty() {
+                continue;
+            }
+            if CardAtlasKind::from_material_slot(p.material.unwrap_or(0)) != kind {
+                continue;
+            }
+            let Some(uvs) = p.uvs.first().filter(|u| u.len() == p.positions.len()) else {
+                continue;
+            };
+            let Some(tints) = p.tint.as_ref().filter(|t| t.len() == p.positions.len()) else {
+                continue;
+            };
+            for (&uv, &rgba) in uvs.iter().zip(tints.iter()) {
+                let col = ((uv[0].clamp(0.0, 0.9999) * cols as f32).floor() as usize).min(cols - 1);
+                let ref_c = sample_ramp_bins(&col_avg_ramps[col], uv[1]);
+                let c = [rgba[0] as f32 / 255.0, rgba[1] as f32 / 255.0, rgba[2] as f32 / 255.0];
+                let dev = (c[0] - ref_c[0])
+                    .abs()
+                    .max((c[1] - ref_c[1]).abs())
+                    .max((c[2] - ref_c[2]).abs());
+                if dev > col_max_dev[col] {
+                    col_max_dev[col] = dev;
+                }
+            }
+        }
+
+        let mut col_use_residual = vec![false; cols];
+        let mut baked_ramps = Vec::with_capacity(cols);
+        for col in 0..cols {
+            if col_max_dev[col] > BAKE_UNIFORM_DEV_TOL {
+                col_use_residual[col] = true;
+                let mut env = col_max_ramps[col].clone();
+                for rgb in &mut env {
+                    for ch in rgb.iter_mut() {
+                        *ch = ch.clamp(1e-3, 1.0);
+                    }
+                }
+                baked_ramps.push(env);
+            } else {
+                baked_ramps.push(col_avg_ramps[col].clone());
+            }
+        }
+
+        // Clear or residual-normalize `prim.tint` on every primitive of this atlas
+        // so glTF / Blender never double-multiplies `baseColorTexture * COLOR_0`.
+        if has_any {
+            for p in prims.iter_mut() {
+                if p.positions.is_empty() || p.indices.is_empty() {
+                    continue;
+                }
+                if CardAtlasKind::from_material_slot(p.material.unwrap_or(0)) != kind {
+                    continue;
+                }
+                let Some(uvs) = p.uvs.first().filter(|u| u.len() == p.positions.len()) else {
+                    continue;
+                };
+                let Some(tints) = p.tint.as_mut().filter(|t| t.len() == p.positions.len()) else {
+                    continue;
+                };
+                let needs_residual = uvs.iter().any(|uv| {
+                    let col = ((uv[0].clamp(0.0, 0.9999) * cols as f32).floor() as usize).min(cols - 1);
+                    col_use_residual[col]
+                });
+                if !needs_residual {
+                    p.tint = None;
+                } else {
+                    for (uv, rgba) in uvs.iter().zip(tints.iter_mut()) {
+                        let col = ((uv[0].clamp(0.0, 0.9999) * cols as f32).floor() as usize).min(cols - 1);
+                        if !col_use_residual[col] {
+                            *rgba = [255, 255, 255, 255];
+                        } else {
+                            let env = sample_ramp_bins(&baked_ramps[col], uv[1]);
+                            let r = ((rgba[0] as f32 / 255.0) / env[0].max(1e-3)).clamp(0.0, 1.0);
+                            let g = ((rgba[1] as f32 / 255.0) / env[1].max(1e-3)).clamp(0.0, 1.0);
+                            let b = ((rgba[2] as f32 / 255.0) / env[2].max(1e-3)).clamp(0.0, 1.0);
+                            *rgba = [
+                                (r * 255.0).round() as u8,
+                                (g * 255.0).round() as u8,
+                                (b * 255.0).round() as u8,
+                                255,
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+
+        let (neutral_albedo, neutral_normal) = kind.default_pngs();
+        let albedo_png = if has_any {
+            tint_atlas_albedo_png(neutral_albedo, &baked_ramps)
+        } else {
+            neutral_albedo.clone()
+        };
+        entries.push((kind, albedo_png, neutral_normal.clone()));
+    }
+
+    BakedCardAtlases { entries }
+}
+
 /// Write sidecar albedo + normal PNGs into `tex_dir` for every requested
 /// [`CardAtlasKind`], returning `(kind, albedo_path, normal_path)` per atlas.
 pub fn write_card_atlas_sidecars(
     tex_dir: &Path,
     kinds: &[CardAtlasKind],
+) -> std::io::Result<Vec<(CardAtlasKind, PathBuf, PathBuf)>> {
+    write_card_atlas_sidecars_with_baked(tex_dir, kinds, None)
+}
+
+/// Like [`write_card_atlas_sidecars`], substituting pre-baked coloured albedo
+/// PNGs from `baked` when present so `.obj` / Daz Studio / `.ytd` workflows
+/// receive the exact tinted card textures alongside the neutral normal maps.
+pub fn write_card_atlas_sidecars_with_baked(
+    tex_dir: &Path,
+    kinds: &[CardAtlasKind],
+    baked: Option<&BakedCardAtlases>,
 ) -> std::io::Result<Vec<(CardAtlasKind, PathBuf, PathBuf)>> {
     std::fs::create_dir_all(tex_dir)?;
     let list: Vec<CardAtlasKind> = if kinds.is_empty() {
@@ -298,7 +641,12 @@ pub fn write_card_atlas_sidecars(
     };
     let mut written = Vec::with_capacity(list.len());
     for kind in list {
-        let (albedo_png, normal_png) = kind.default_pngs();
+        let (albedo_png, normal_png): (&[u8], &[u8]) = baked
+            .and_then(|b| b.get(kind))
+            .unwrap_or_else(|| {
+                let (a, n) = kind.default_pngs();
+                (a.as_slice(), n.as_slice())
+            });
         let albedo_path = tex_dir.join(kind.albedo_uri());
         let normal_path = tex_dir.join(kind.normal_uri());
         crate::atomic::write(&albedo_path, albedo_png)?;
@@ -1943,8 +2291,10 @@ pub fn build_card_prim(
                 if strand_len >= median_len * 0.85 && (h & 7) != 0 { 0 } else { 1 }
             }
             PieceKind::Brows => {
-                // Col 2: feathered brow strokes; Col 3: airy edge transition.
-                if members.len() as f32 <= median_members * 0.60 || (h & 7) == 0 { 3 } else { 2 }
+                // Col 2 is reserved exclusively for feathered eyebrow strokes so
+                // baking colour into `beard_cards_albedo.png` keeps brows 100%
+                // independent of `FullBeard` / `ShortStubble` (Cols 0, 1, 3).
+                2
             }
             PieceKind::ShortStubble => {
                 // Col 1: short stubble bristle cluster; Col 3: wispy cheek/neck edge.
@@ -2817,5 +3167,200 @@ mod tests {
             .count();
         let pct = outward as f32 * 100.0 / rp.positions.len() as f32;
         assert!(pct >= 95.0, "compact-collar bun normals flipped inward: only {pct:.1}% outward");
+    }
+
+    #[test]
+    fn bake_card_atlases_preserves_root_to_tip_gradient_separates_brows_from_beard_and_avoids_double_tint() {
+        use super::super::{ribbons_glb_with_options, write_hair_cards_obj_mtl, HairColour};
+        use crate::hairtone::Preset;
+
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Cards,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+        let opts = Options { density: 1.0, max_strands: 20, points: 6, guides: false, settle: false };
+
+        let make_col = |a: [u8; 3], b: [u8; 3]| -> HairColour {
+            HairColour::Presets(Box::new(std::array::from_fn(|_| Preset {
+                a,
+                b,
+                texture: 0,
+                flag: false,
+                values: Default::default(),
+            })))
+        };
+        // Scalp: dark warm root -> bright golden tip (linear u8 inputs for `hairtone::ramp`).
+        let scalp_col = make_col([18, 10, 5], [160, 110, 42]);
+        // Beard: coppery auburn.
+        let beard_col = make_col([110, 38, 12], [140, 52, 18]);
+        // Brows: very dark charcoal (shares `beard_cards` material via exclusive Col 2).
+        let brow_col = make_col([10, 8, 7], [14, 11, 10]);
+        // Lashes: near-black.
+        let lash_col = make_col([6, 6, 6], [9, 9, 9]);
+
+        let g_scalp = synthetic_groom_len(0, 18, 8, 0.16, 4, 8, 1);
+        let g_beard = synthetic_groom_len(0, 18, 5, 0.022, 4, 8, 1);
+        let g_brows = synthetic_groom_len(0, 16, 4, 0.010, 4, 6, 1);
+        let g_lashes = synthetic_groom_len(1, 16, 3, 0.0045, 0, 6, 1);
+
+        let (_, p_scalp, _) = piece_with_ribbons(&g_scalp, "hair_main", &opts, Some(&scalp_col), None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let (_, p_beard, _) = piece_with_ribbons(&g_beard, "beard_main", &opts, Some(&beard_col), None, None, None, None, None, None, Some(&ro), json!({"slot": "beard"}));
+        let (_, p_brows, _) = piece_with_ribbons(&g_brows, "brows_main", &opts, Some(&brow_col), None, None, None, None, None, None, Some(&ro), json!({"slot": "brows"}));
+        let (_, p_lashes, _) = piece_with_ribbons(&g_lashes, "lashes_main", &opts, Some(&lash_col), None, None, None, None, None, None, Some(&ro), json!({"slot": "lashes"}));
+
+        let prims = vec![p_scalp.unwrap(), p_beard.unwrap(), p_brows.unwrap(), p_lashes.unwrap()];
+
+        // 1. Verify Brows exclusively occupies Col 2 (`u in [0.50, 0.75]`).
+        for &uv in &prims[2].uvs[0] {
+            assert!(
+                uv[0] >= 0.50 && uv[0] <= 0.75,
+                "brow card leaked outside exclusive Col 2: u={}",
+                uv[0]
+            );
+        }
+
+        let (glb, baked_opt) = ribbons_glb_with_options(
+            "baked_head",
+            prims.clone(),
+            &skel,
+            HairMeshStyle::Cards,
+            true,
+            json!({}),
+        );
+        let baked = baked_opt.expect("baked atlases returned");
+        let (doc, _) = glb_parts(&glb).expect("valid baked GLB");
+        assert_eq!(doc["scenes"][0]["extras"]["hair_card_color_baked"], true);
+
+        // 2. Uniform/gradient pieces omit `COLOR_0` so glTF/Blender never double-multiplies.
+        for mesh in doc["meshes"].as_array().unwrap() {
+            let attrs = &mesh["primitives"][0]["attributes"];
+            assert!(
+                attrs.get("COLOR_0").is_none(),
+                "uniform/gradient baked card mesh {} must omit COLOR_0 to prevent double-tint",
+                mesh["name"]
+            );
+        }
+
+        // 3. Verify scalp baked PNG has warm darker root (top) and brighter golden tip (bottom),
+        //    identical alpha to neutral, and warm-tinted transparent border pixels (no white halo).
+        let (scalp_png, _) = baked.get(CardAtlasKind::Scalp).expect("baked scalp PNG");
+        let scalp_img = image::load_from_memory(scalp_png).unwrap().to_rgba8();
+        let neutral_scalp = image::load_from_memory(&CardAtlasKind::Scalp.default_pngs().0).unwrap().to_rgba8();
+        assert_eq!(scalp_img.dimensions(), neutral_scalp.dimensions());
+
+        let (w, h) = scalp_img.dimensions();
+        let mean_rgb = |img: &image::RgbaImage, x0: u32, x1: u32, y0: u32, y1: u32, min_a: u8| -> [f32; 3] {
+            let mut sum = [0.0f32; 3];
+            let mut cnt = 0.0f32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = img.get_pixel(x, y);
+                    if p[3] >= min_a {
+                        sum[0] += p[0] as f32;
+                        sum[1] += p[1] as f32;
+                        sum[2] += p[2] as f32;
+                        cnt += 1.0;
+                    }
+                }
+            }
+            assert!(cnt > 0.0);
+            [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt]
+        };
+        let root_rgb = mean_rgb(&scalp_img, 0, w, (h as f32 * 0.06) as u32, (h as f32 * 0.14) as u32, 180);
+        let tip_rgb = mean_rgb(&scalp_img, 0, w, (h as f32 * 0.80) as u32, (h as f32 * 0.90) as u32, 180);
+        assert!(tip_rgb[0] > root_rgb[0] + 60.0, "expected brighter golden tip than dark root: root={root_rgb:?} tip={tip_rgb:?}");
+        assert!(tip_rgb[0] > tip_rgb[2] + 35.0, "expected warm golden hue (R > B): tip={tip_rgb:?}");
+
+        // Alpha must stay bit-for-bit identical to neutral atlas.
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(8) {
+                assert_eq!(scalp_img.get_pixel(x, y)[3], neutral_scalp.get_pixel(x, y)[3]);
+            }
+        }
+
+        // 4. Verify beard_cards_albedo.png keeps coppery beard (Col 0/1) cleanly independent of dark brows (Col 2).
+        let (beard_png, _) = baked.get(CardAtlasKind::Beard).expect("baked beard PNG");
+        let beard_img = image::load_from_memory(beard_png).unwrap().to_rgba8();
+        let col_w = beard_img.width() / 4;
+        let beard_col0 = mean_rgb(&beard_img, 0, col_w, 128, 800, 180);
+        let brow_col2 = mean_rgb(&beard_img, col_w * 2, col_w * 3, 128, 800, 180);
+        assert!(
+            beard_col0[0] > brow_col2[0] + 70.0 && beard_col0[0] > beard_col0[2] + 50.0,
+            "beard Col 0 should stay warm copper while brow Col 2 stays dark charcoal: beard={beard_col0:?} brow={brow_col2:?}"
+        );
+        assert!(brow_col2[0] < 75.0 && brow_col2[1] < 75.0 && brow_col2[2] < 75.0, "brows Col 2 too bright: {brow_col2:?}");
+
+        // 5. Verify companion `.hair.obj` + `.hair.mtl` + baked sidecars write cleanly on disk.
+        let tmp = std::env::temp_dir().join(format!("sixng_bake_obj_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let obj_path = tmp.join("sample.hair.obj");
+        let (op, mp) = write_hair_cards_obj_mtl(&obj_path, "sample_hair", &prims).expect("write hair OBJ/MTL");
+        let sidecars = write_card_atlas_sidecars_with_baked(&tmp.join("textures"), &used_atlases_for_prims(&prims), Some(&baked))
+            .expect("write baked sidecars");
+        assert_eq!(sidecars.len(), 3);
+        let mtl_txt = std::fs::read_to_string(&mp).unwrap();
+        assert!(mtl_txt.contains("map_Kd textures/hair_cards_albedo.png"));
+        assert!(mtl_txt.contains("map_d textures/hair_cards_albedo.png"));
+        assert!(mtl_txt.contains("map_Bump textures/hair_cards_normal.png"));
+        assert!(mtl_txt.contains("map_Kd textures/beard_cards_albedo.png"));
+        assert!(mtl_txt.contains("map_Kd textures/lash_cards_albedo.png"));
+        assert!(op.exists() && tmp.join("textures/hair_cards_albedo.png").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bake_card_atlases_preserves_spotted_multicolor_fur_via_residual_color0() {
+        // Construct a high-variance spotted coat (one card bright cream, another dark brown
+        // in the same atlas column) and verify `baked_linear * residual_COLOR_0 == original_linear`.
+        let make_card = |u0: f32, u1: f32, rgb: [u8; 4]| -> TriPrim {
+            TriPrim {
+                name: "spotted_fur".into(),
+                positions: vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, -0.05], [0.01, 0.0, -0.05]],
+                normals: Some(vec![[0.0, 1.0, 0.0]; 4]),
+                tangents: None,
+                uvs: vec![vec![[u0, 0.0], [u1, 0.0], [u0, 1.0], [u1, 1.0]]],
+                colors: None,
+                colors1: None,
+                regions: None,
+                tint: Some(vec![rgb; 4]),
+                indices: vec![0, 1, 2, 1, 3, 2],
+                material: Some(CardAtlasKind::Scalp.material_slot()),
+                joints: None,
+                weights: None,
+                joints1: None,
+                weights1: None,
+                morphs: Vec::new(),
+            }
+        };
+        let bright = [230u8, 210, 170, 255];
+        let dark = [30u8, 20, 15, 255];
+        let mut prims = vec![
+            make_card(0.05, 0.20, bright),
+            make_card(0.05, 0.20, dark),
+        ];
+        let baked = bake_card_atlases(&mut prims);
+        assert!(baked.get(CardAtlasKind::Scalp).is_some());
+        // High cross-card variance keeps residual `COLOR_0` where bright spot ~ 1.0 and dark spot ~ dark/bright.
+        let t_bright = prims[0].tint.as_ref().expect("bright card keeps residual tint")[0];
+        let t_dark = prims[1].tint.as_ref().expect("dark card keeps residual tint")[0];
+        assert!(t_bright[0] >= 250 && t_bright[1] >= 250 && t_bright[2] >= 250, "bright residual={t_bright:?}");
+        let expected_dark_r = (dark[0] as f32 / bright[0] as f32) * 255.0;
+        assert!(
+            (t_dark[0] as f32 - expected_dark_r).abs() <= 2.5,
+            "dark residual R={} expected ~{expected_dark_r:.1}",
+            t_dark[0]
+        );
     }
 }

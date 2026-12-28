@@ -258,6 +258,13 @@ struct OutArgs {
     /// name/hash, `ped_tint_hair` palette index, or `#RRGGBB`.
     #[arg(long, alias = "hair-color", value_name = "PRESET")]
     hair_colour: Option<String>,
+    /// With `--hair-mesh cards`: bake hair/beard/brow/lash root-to-tip colour
+    /// directly into the exported `*_cards_albedo.png` textures (and clear or
+    /// residual-normalize vertex `COLOR_0` to avoid double-tinting) so `.obj`
+    /// and apps like Daz Studio import coloured hair out of the box.
+    /// Automatically enabled when exporting companion `.hair.obj` (`--obj`).
+    #[arg(long, alias = "hair-bake-colour")]
+    hair_bake_color: bool,
 }
 
 impl OutArgs {
@@ -1958,6 +1965,13 @@ enum Cmd {
         /// or `list` to print all available presets and swatches).
         #[arg(long, alias = "hair-color", value_name = "PRESET")]
         hair_colour: Option<String>,
+        /// With `--hair-mesh cards`: bake hair/beard/brow/lash root-to-tip
+        /// colour directly into `*_cards_albedo.png` (and clear or residual-
+        /// normalize vertex `COLOR_0` to avoid double-tinting) so `.obj` and
+        /// apps like Daz Studio import coloured hair out of the box.
+        /// Automatically enabled when exporting companion `.hair.obj` (`--obj`).
+        #[arg(long, alias = "hair-bake-colour")]
+        hair_bake_color: bool,
         /// Equip/apply one or more shop catalog items by hex id (optional `0x`
         /// prefix, e.g. `--shop-item 0x11223344`): replaces conflicting
         /// clothing slots (preserving distinct retail upper-body layers such as
@@ -2850,7 +2864,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, shop_item, add_shop_item, part_state, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, bake_detail, no_bake_detail, tex_override } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, hair_bake_color, shop_item, add_shop_item, part_state, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, bake_detail, no_bake_detail, tex_override } => {
             export::set_bake_res(*bake_res);
             export::set_bake_detail(!*no_bake_detail);
             export::set_tex_override_dir(tex_override.clone());
@@ -3385,7 +3399,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, state: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
+            let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, state: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None, hair_bake_color: false };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
             if *anim_only && clip.is_empty() {
                 bail!("--anim-only needs at least one --clip");
@@ -4346,13 +4360,22 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     let mut rep = json!({"pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
                     if let Some((style, mm)) = hair_mesh_req {
                         let file = glb.with_extension("hair.glb");
+                        let out_is_obj = glb
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+                        let write_hair_obj = (*obj || out_is_obj) && style == sixng_core::hairexport::HairMeshStyle::Cards;
+                        let bake_color = style == sixng_core::hairexport::HairMeshStyle::Cards
+                            && (*hair_bake_color || write_hair_obj);
+                        let obj_prims = write_hair_obj.then(|| ribbon_prims.clone());
                         let total_verts: usize = ribbon_prims.iter().map(|p| p.positions.len()).sum();
                         let total_tris: usize = ribbon_prims.iter().map(|p| p.indices.len() / 3).sum();
-                        let bytes = sixng_core::hairexport::ribbons_glb_with_style(
+                        let (bytes, baked_atlases) = sixng_core::hairexport::ribbons_glb_with_options(
                             &format!("{prefix}_hair"),
                             ribbon_prims,
                             &ribbon_skeleton,
                             style,
+                            bake_color,
                             json!({
                                 "character": prefix,
                                 "format": style.as_str(),
@@ -4370,9 +4393,26 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         };
                         sixng_core::atomic::write(&file, bytes)?;
                         if style == sixng_core::hairexport::HairMeshStyle::Cards {
-                            if let Some(sidecars) = write_hair_card_sidecar_textures(&file, tex, &used_card_atlases)? {
+                            if let Some(sidecars) = write_hair_card_sidecar_textures(
+                                &file,
+                                tex,
+                                &used_card_atlases,
+                                baked_atlases.as_ref(),
+                                write_hair_obj,
+                            )? {
                                 rep["card_textures"] = sidecars;
                             }
+                            if let Some(oprims) = obj_prims.as_deref() {
+                                let obj_file = glb.with_extension("hair.obj");
+                                let (op, mp) = sixng_core::hairexport::write_hair_cards_obj_mtl(
+                                    &obj_file,
+                                    &format!("{prefix}_hair"),
+                                    oprims,
+                                )?;
+                                rep["obj"] = json!(op);
+                                rep["mtl"] = json!(mp);
+                            }
+                            rep["color_baked"] = json!(bake_color);
                         }
                         rep["file"] = json!(file);
                         rep["bytes"] = json!(size);
@@ -6085,7 +6125,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let Some(glb) = glb else { bail!("give the output file with -o <file.glb>") };
             let parts = |l: &[String]| -> Result<Vec<u32>> { l.iter().map(|p| u32::from_str_radix(p.trim(), 16).map_err(|_| anyhow::anyhow!("{p} is not a part name (8 hex digits, see --list-parts)"))).collect() };
             let (with, without) = (parts(with)?, parts(without)?);
-            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, state: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None };
+            let oa = OutArgs { out: dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape: None, head_skin: 0, animal_coat: 0, paint: paint.clone(), lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, state: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None, hair_bake_color: false };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(dir.join("raw_textures")));
             let (decals, left, livery_active) = match livery {
                 Some(f) if f.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off")) => (Vec::new(), Vec::new(), false),
@@ -6276,6 +6316,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 hair_no_guides: false,
                 hair_no_settle: false,
                 hair_colour: None,
+                hair_bake_color: false,
             };
             let presets = sixng_core::matlib::Index::load_or_build(&ws).ok();
             let eo = oa.opts();
@@ -7835,15 +7876,17 @@ fn clear_part_style_overrides(eo: &mut ExportOptions, key_low: &str) {
 
 /// Write sidecar albedo + normal PNGs into `<hair_glb_dir>/textures/` for every
 /// card atlas used in the exported `.hair.glb` (`hair_cards_*`, `beard_cards_*`,
-/// `lash_cards_*`) when `--tex` includes PNG output, so users targeting RAGE 8 /
-/// RDR2 `.ytd` packaging have direct PNG files alongside the embedded GLB.
+/// `lash_cards_*`) when `--tex` includes PNG output or when companion `.hair.obj`
+/// requires external textures (`force_png == true`).
 fn write_hair_card_sidecar_textures(
     hair_glb: &std::path::Path,
     tex_mode: &str,
     atlases: &[sixng_core::hairexport::haircards::CardAtlasKind],
+    baked: Option<&sixng_core::hairexport::haircards::BakedCardAtlases>,
+    force_png: bool,
 ) -> Result<Option<serde_json::Value>> {
     let mode = tex_mode.trim().to_ascii_lowercase();
-    if mode != "png" && mode != "both" {
+    if !force_png && mode != "png" && mode != "both" {
         return Ok(None);
     }
     let parent = hair_glb
@@ -7851,7 +7894,7 @@ fn write_hair_card_sidecar_textures(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let tdir = parent.join("textures");
-    let written = sixng_core::hairexport::haircards::write_card_atlas_sidecars(&tdir, atlases)?;
+    let written = sixng_core::hairexport::haircards::write_card_atlas_sidecars_with_baked(&tdir, atlases, baked)?;
     let mut map = serde_json::Map::new();
     for (kind, albedo_path, normal_path) in &written {
         map.insert(
@@ -8129,13 +8172,18 @@ fn export_standalone_hair(
         });
         if let Some((style, mm)) = hair_mesh_req {
             let file = glb_path.with_extension("hair.glb");
+            let write_hair_obj = oa.obj && style == sixng_core::hairexport::HairMeshStyle::Cards;
+            let bake_color = style == sixng_core::hairexport::HairMeshStyle::Cards
+                && (oa.hair_bake_color || write_hair_obj);
+            let obj_prims = write_hair_obj.then(|| ribbon_prims.clone());
             let total_verts: usize = ribbon_prims.iter().map(|p| p.positions.len()).sum();
             let total_tris: usize = ribbon_prims.iter().map(|p| p.indices.len() / 3).sum();
-            let bytes = sixng_core::hairexport::ribbons_glb_with_style(
+            let (bytes, baked_atlases) = sixng_core::hairexport::ribbons_glb_with_options(
                 &format!("{dname}_hair"),
                 ribbon_prims,
                 &ribbon_skeleton,
                 style,
+                bake_color,
                 json!({
                     "drawable": dname,
                     "format": style.as_str(),
@@ -8153,9 +8201,26 @@ fn export_standalone_hair(
             };
             sixng_core::atomic::write(&file, bytes)?;
             if style == sixng_core::hairexport::HairMeshStyle::Cards {
-                if let Some(sidecars) = write_hair_card_sidecar_textures(&file, &oa.tex, &used_card_atlases)? {
+                if let Some(sidecars) = write_hair_card_sidecar_textures(
+                    &file,
+                    &oa.tex,
+                    &used_card_atlases,
+                    baked_atlases.as_ref(),
+                    write_hair_obj,
+                )? {
                     rep["card_textures"] = sidecars;
                 }
+                if let Some(oprims) = obj_prims.as_deref() {
+                    let obj_file = glb_path.with_extension("hair.obj");
+                    let (op, mp) = sixng_core::hairexport::write_hair_cards_obj_mtl(
+                        &obj_file,
+                        &format!("{dname}_hair"),
+                        oprims,
+                    )?;
+                    rep["obj"] = json!(op);
+                    rep["mtl"] = json!(mp);
+                }
+                rep["color_baked"] = json!(bake_color);
             }
             rep["file"] = json!(file);
             rep["bytes"] = json!(size);
@@ -8756,6 +8821,25 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["sixng", "extract", "packs", "-o", "out", "--hair-mesh", "invalid"]).is_err());
+
+        for flag in ["--hair-bake-color", "--hair-bake-colour"] {
+            let cli_ext = Cli::try_parse_from([
+                "sixng", "extract", "packs", "-o", "out", "--hair-mesh", "cards", flag,
+            ])
+            .unwrap_or_else(|e| panic!("extract {flag} failed: {e}"));
+            match cli_ext.cmd.expect("cmd") {
+                Cmd::Extract { out, .. } => assert!(out.hair_bake_color),
+                _ => panic!("unexpected command variant"),
+            }
+            let cli_out = Cli::try_parse_from([
+                "sixng", "outfit", "sample_ped", "-o", "out.glb", "--hair-mesh", "cards", flag,
+            ])
+            .unwrap_or_else(|e| panic!("outfit {flag} failed: {e}"));
+            match cli_out.cmd.expect("cmd") {
+                Cmd::Outfit { hair_bake_color, .. } => assert!(hair_bake_color),
+                _ => panic!("unexpected command variant"),
+            }
+        }
     }
 
     #[test]
