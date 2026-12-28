@@ -62,7 +62,7 @@ pub const BEARD_ALPHA_CUTOFF: f32 = 0.42;
 /// Default glTF `alphaCutoff` for `alphaMode: "MASK"` eyelash materials.
 pub const LASH_ALPHA_CUTOFF: f32 = 0.40;
 
-/// Default maximum cards per main scalp/fur piece (`~9,000` tris at 6 pts/card).
+/// Default maximum cards per main scalp/fur piece.
 pub const DEFAULT_CARDS_PER_PIECE: usize = 900;
 /// Default maximum cards for medium beards & eyebrows.
 pub const DEFAULT_FACIAL_CARDS: usize = 320;
@@ -70,8 +70,10 @@ pub const DEFAULT_FACIAL_CARDS: usize = 320;
 pub const DEFAULT_STUBBLE_CARDS: usize = 450;
 /// Default maximum lash-fan cards for eyelashes (preserves natural upper/lower lash clusters).
 pub const DEFAULT_LASH_CARDS: usize = 120;
-/// Default control points per card strip when `--hair-points` is `0`.
-pub const DEFAULT_CARD_POINTS: usize = 6;
+/// Default control points per scalp card strip when stored strands are coarse or unspecified.
+pub const DEFAULT_CARD_POINTS: usize = 10;
+/// Upper control-point clamp per scalp hair card (allows smooth curved buns while staying `u16`-safe).
+pub const MAX_SCALP_CARD_POINTS: usize = 24;
 /// Maximum strands grown for clump-spread analysis before merging into cards.
 pub const CARD_ANALYSIS_MAX_STRANDS: usize = 24_000;
 /// Hard per-piece vertex ceiling kept safely below `u16::MAX` (`65,535`).
@@ -163,10 +165,10 @@ impl CardAtlasKind {
         }
     }
 
-    /// glTF `roughnessFactor` (matte for facial hair, slight sheen for scalp & lashes).
+    /// glTF `roughnessFactor` (matte for facial hair, soft silky sheen for scalp & lashes).
     pub fn roughness(self) -> f32 {
         match self {
-            Self::Scalp => 0.48,
+            Self::Scalp => 0.52,
             Self::Beard => 0.62,
             Self::Lashes => 0.38,
         }
@@ -529,9 +531,9 @@ fn rasterize_atlas(size: u32, specs: &[ColSpec]) -> (Vec<u8>, Vec<u8>) {
                     let z_cyl = (1.0 - uc * uc).max(0.05).sqrt();
                     let luma = (strand_luma * (0.86 + 0.14 * z_cyl) * root_ao).clamp(0.0, 1.0);
 
-                    let nx = uc * 0.78;
-                    let ny = (-dcx_dy * 0.30).clamp(-0.35, 0.35);
-                    let nz = (1.0 - nx * nx - ny * ny).max(0.16).sqrt();
+                    let nx = uc * 0.50;
+                    let ny = (-dcx_dy * 0.22).clamp(-0.28, 0.28);
+                    let nz = (1.0 - nx * nx - ny * ny).max(0.25).sqrt();
                     let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
                     let (nx, ny, nz) = (nx / nlen, ny / nlen, nz / nlen);
 
@@ -653,103 +655,104 @@ fn rasterize_atlas(size: u32, specs: &[ColSpec]) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Generate a deterministic 4-column procedural **scalp hair-card** atlas at
-/// `size x size` pixels (rounded to a multiple of 4).
+/// `size x size` pixels (rounded to a multiple of 4) with fine, high-density
+/// silky hair fibers and feathered roots & tips.
 pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
     let specs = [
-        // Col 0: Dense base/underlayer lock (feathered roots & tips, softened backing)
+        // Col 0: Dense silky base/underlayer lock (fine fibers, feathered roots & tips)
         ColSpec {
-            strands: 96,
+            strands: 148,
             x_lo: 0.08,
             x_hi: 0.92,
-            w_min: 0.013,
-            w_max: 0.026,
-            wave_amp: 0.018,
+            w_min: 0.0065,
+            w_max: 0.0125,
+            wave_amp: 0.013,
             wave_freq_lo: 3.5,
             wave_freq_hi: 7.5,
             y_start_min: 0.00,
-            y_start_max: 0.18,
+            y_start_max: 0.16,
             y_end_min: 0.78,
             y_end_max: 0.985,
-            min_len_frac: 0.62,
-            backing_alpha: 0.26,
+            min_len_frac: 0.64,
+            backing_alpha: 0.20,
             spindle: false,
             taper_root: true,
             lash_fan: false,
-            luma_lo: 0.76,
+            luma_lo: 0.80,
             luma_hi: 1.00,
-            root_ao_floor: 0.68,
+            root_ao_floor: 0.72,
             seed_salt: 0x51a7_3c01,
         },
-        // Col 1: Medium sculpted lock (distinct strands, split feathered tips)
+        // Col 1: Medium sculpted silky lock (fine distinct fibers, split feathered tips)
         ColSpec {
-            strands: 74,
+            strands: 116,
             x_lo: 0.08,
             x_hi: 0.92,
-            w_min: 0.011,
-            w_max: 0.022,
-            wave_amp: 0.026,
+            w_min: 0.0058,
+            w_max: 0.0115,
+            wave_amp: 0.019,
             wave_freq_lo: 4.5,
-            wave_freq_hi: 9.5,
+            wave_freq_hi: 9.0,
             y_start_min: 0.00,
-            y_start_max: 0.22,
-            y_end_min: 0.68,
+            y_start_max: 0.20,
+            y_end_min: 0.66,
             y_end_max: 0.985,
-            min_len_frac: 0.52,
-            backing_alpha: 0.10,
+            min_len_frac: 0.54,
+            backing_alpha: 0.06,
             spindle: false,
             taper_root: true,
             lash_fan: false,
-            luma_lo: 0.76,
+            luma_lo: 0.80,
             luma_hi: 1.00,
-            root_ao_floor: 0.70,
+            root_ao_floor: 0.74,
             seed_salt: 0x51a7_3c01,
         },
-        // Col 2: Light/wispy breakup card (airy gaps for silhouette & outer layer)
+        // Col 2: Fine wispy hairline/outer-layer breakup card (airy gaps, feathered roots)
         ColSpec {
-            strands: 48,
+            strands: 72,
             x_lo: 0.09,
             x_hi: 0.91,
-            w_min: 0.008,
-            w_max: 0.017,
-            wave_amp: 0.032,
+            w_min: 0.0048,
+            w_max: 0.0095,
+            wave_amp: 0.024,
             wave_freq_lo: 5.0,
-            wave_freq_hi: 11.0,
+            wave_freq_hi: 10.5,
             y_start_min: 0.00,
             y_start_max: 0.18,
-            y_end_min: 0.56,
+            y_end_min: 0.54,
             y_end_max: 0.985,
-            min_len_frac: 0.45,
+            min_len_frac: 0.46,
             backing_alpha: 0.0,
             spindle: false,
-            taper_root: false,
+            taper_root: true,
             lash_fan: false,
-            luma_lo: 0.76,
+            luma_lo: 0.80,
             luma_hi: 1.00,
-            root_ao_floor: 0.78,
+            root_ao_floor: 0.80,
             seed_salt: 0x51a7_3c01,
         },
-        // Col 3: Tapered single lock (dreadlocks / braids / ringlets)
+        // Col 3: Tapered sleek single lock (buns / braids / ringlets / dreadlocks)
         ColSpec {
-            strands: 60,
+            strands: 96,
             x_lo: 0.12,
             x_hi: 0.88,
-            w_min: 0.010,
-            w_max: 0.020,
-            wave_amp: 0.016,
+            w_min: 0.0055,
+            w_max: 0.0105,
+            wave_amp: 0.013,
             wave_freq_lo: 4.0,
-            wave_freq_hi: 8.5,
+            wave_freq_hi: 8.0,
             y_start_min: 0.00,
             y_start_max: 0.14,
             y_end_min: 0.72,
             y_end_max: 0.985,
-            min_len_frac: 0.55,
-            backing_alpha: 0.18,
+            min_len_frac: 0.56,
+            backing_alpha: 0.12,
             spindle: true,
-            taper_root: false,
+            taper_root: true,
             lash_fan: false,
-            luma_lo: 0.76,
+            luma_lo: 0.80,
             luma_hi: 1.00,
-            root_ao_floor: 0.76,
+            root_ao_floor: 0.78,
             seed_salt: 0x51a7_3c01,
         },
     ];
@@ -942,6 +945,97 @@ fn classify_piece(name: &str, slot: &str, median_len: f32) -> PieceKind {
     PieceKind::Scalp
 }
 
+/// Resample a 3D strand polyline into `dst_k` evenly arc-length-spaced points
+/// along a centripetal (`alpha = 0.5`) Catmull-Rom spline.
+///
+/// Strips consecutive near-duplicate points (`< 0.01 mm`) first so repeated
+/// cut-length tips never introduce degenerate tangents or `180°` tip folds.
+fn resample_catmull_rom(src: &[Vec3], dst_k: usize) -> Vec<Vec3> {
+    if dst_k == 0 || src.is_empty() {
+        return Vec::new();
+    }
+    if dst_k == 1 {
+        return vec![src[0]];
+    }
+    let mut clean: Vec<Vec3> = Vec::with_capacity(src.len());
+    clean.push(src[0]);
+    for &p in &src[1..] {
+        if (p - *clean.last().unwrap()).length_squared() > 1e-10 {
+            clean.push(p);
+        }
+    }
+    let m = clean.len();
+    if m < 2 {
+        return vec![clean[0]; dst_k];
+    }
+    if m == 2 {
+        let (a, b) = (clean[0], clean[1]);
+        return (0..dst_k)
+            .map(|i| a.lerp(b, i as f32 / (dst_k - 1) as f32))
+            .collect();
+    }
+
+    let sub_steps: usize = 4;
+    let mut fine: Vec<Vec3> = Vec::with_capacity((m - 1) * sub_steps + 1);
+    fine.push(clean[0]);
+
+    let eval_cr = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32| -> Vec3 {
+        let d01 = (p1 - p0).length().sqrt().max(1e-4);
+        let d12 = (p2 - p1).length().sqrt().max(1e-4);
+        let d23 = (p3 - p2).length().sqrt().max(1e-4);
+        let t0 = 0.0f32;
+        let t1 = t0 + d01;
+        let t2 = t1 + d12;
+        let t3 = t2 + d23;
+        let t = t1 + u * (t2 - t1);
+
+        let lerp_t = |a: Vec3, b: Vec3, ta: f32, tb: f32| -> Vec3 {
+            let denom = (tb - ta).max(1e-6);
+            a + (b - a) * ((t - ta) / denom)
+        };
+        let a1 = lerp_t(p0, p1, t0, t1);
+        let a2 = lerp_t(p1, p2, t1, t2);
+        let a3 = lerp_t(p2, p3, t2, t3);
+        let b1 = lerp_t(a1, a2, t0, t2);
+        let b2 = lerp_t(a2, a3, t1, t3);
+        lerp_t(b1, b2, t1, t2)
+    };
+
+    for seg in 0..(m - 1) {
+        let p1 = clean[seg];
+        let p2 = clean[seg + 1];
+        let p0 = if seg == 0 { p1 * 2.0 - p2 } else { clean[seg - 1] };
+        let p3 = if seg + 2 < m { clean[seg + 2] } else { p2 * 2.0 - p1 };
+        for s in 1..=sub_steps {
+            let u = s as f32 / sub_steps as f32;
+            fine.push(eval_cr(p0, p1, p2, p3, u));
+        }
+    }
+
+    let mut acc = Vec::with_capacity(fine.len());
+    acc.push(0.0f32);
+    for w in fine.windows(2) {
+        acc.push(*acc.last().unwrap() + (w[1] - w[0]).length());
+    }
+    let total = *acc.last().unwrap();
+    if total <= 1e-8 {
+        return vec![clean[0]; dst_k];
+    }
+
+    let mut out = Vec::with_capacity(dst_k);
+    let mut seg = 0usize;
+    for i in 0..dst_k {
+        let target = total * i as f32 / (dst_k - 1) as f32;
+        while seg + 2 < acc.len() && acc[seg + 1] < target {
+            seg += 1;
+        }
+        let span = (acc[seg + 1] - acc[seg]).max(1e-12);
+        let f = ((target - acc[seg]) / span).clamp(0.0, 1.0);
+        out.push(fine[seg].lerp(fine[seg + 1], f));
+    }
+    out
+}
+
 /// Resample a strand's linear RGB colour array (`src_k` samples) to `dst_k` samples.
 fn sample_strand_colour(src: &[[f32; 4]], dst_k: usize, j: usize) -> Vec3 {
     if src.is_empty() {
@@ -1028,14 +1122,29 @@ pub fn build_card_prim(
         );
     }
 
+    // Prefer native high-resolution strand points (`coat.points` / `g.points`)
+    // before `hairexport::prim`'s piecewise-linear downsampling so curved buns
+    // and hairlines preserve their full curvature for spline resampling.
+    let (raw_pts, raw_k): (&[[f32; 3]], usize) = if let Some(c) = coat {
+        if c.k >= 2 && c.points.len() == n * c.k {
+            (&c.points, c.k)
+        } else {
+            (&sp.positions, src_k)
+        }
+    } else if g.points_per_strand >= 2 && g.points.len() == n * g.points_per_strand {
+        (&g.points, g.points_per_strand)
+    } else {
+        (&sp.positions, src_k)
+    };
+
     // Measure median raw strand length before choosing piece kind & adaptive segment count.
     let sample_step = (n / 256).max(1);
     let mut raw_lens = Vec::with_capacity((n + sample_step - 1) / sample_step);
     for s in (0..n).step_by(sample_step) {
-        let base = s * src_k;
+        let base = s * raw_k;
         let mut l = 0.0f32;
-        for j in 1..src_k {
-            l += (Vec3::from_array(sp.positions[base + j]) - Vec3::from_array(sp.positions[base + j - 1])).length();
+        for j in 1..raw_k {
+            l += (Vec3::from_array(raw_pts[base + j]) - Vec3::from_array(raw_pts[base + j - 1])).length();
         }
         raw_lens.push(l);
     }
@@ -1044,60 +1153,92 @@ pub fn build_card_prim(
 
     let piece_kind = classify_piece(&sp.name, slot, median_len);
     let atlas_kind = piece_kind.atlas();
+    let arched = piece_kind == PieceKind::Scalp;
+    let verts_per_row: usize = if arched { 3 } else { 2 };
+    let tris_per_seg: usize = if arched { 4 } else { 2 };
+
     let base_kk = if requested_points >= 2 {
-        requested_points.clamp(2, 16)
+        requested_points.clamp(2, MAX_SCALP_CARD_POINTS)
     } else {
-        DEFAULT_CARD_POINTS
+        // `requested_points == 0` ("0 = as stored"): preserve stored curve
+        // resolution up to `MAX_SCALP_CARD_POINTS` (with at least
+        // `DEFAULT_CARD_POINTS` so coarse guides get Catmull-Rom smoothed).
+        raw_k.clamp(DEFAULT_CARD_POINTS, MAX_SCALP_CARD_POINTS)
     };
     let kk = match piece_kind {
         PieceKind::ShortStubble => base_kk.min(3).max(2),
         PieceKind::Lashes | PieceKind::Brows => base_kk.min(4).max(2),
         PieceKind::FullBeard if median_len < 0.016 => base_kk.min(4).max(2),
-        _ => base_kk,
+        PieceKind::FullBeard => base_kk.min(10).max(2),
+        PieceKind::Scalp => base_kk,
     };
 
     let has_col = sp.colour.len() == sp.positions.len();
     let clumps_attr: Option<&[f32]> = sp.attrs.iter().find(|(k, _)| k == "_CLUMP").map(|(_, v)| v.as_slice());
 
-    // Resample every strand once into `kk` Vec3 points for fast clustering & spread fitting.
+    // Arc-length resample every strand from native high-res points into `kk`
+    // Vec3 samples for fast clustering, spread fitting, and volumetric bounds.
+    // Use the volumetric centroid across all strand points (not roots alone)
+    // so buns/ponytails rooted in a compact stem collar orient outward around
+    // the bun volume rather than flipping against the stem disk.
     let mut pts: Vec<Vec3> = Vec::with_capacity(n * kk);
     let mut csum = Vec3::ZERO;
     let mut rmin = Vec3::splat(f32::INFINITY);
     let mut rmax = Vec3::splat(f32::NEG_INFINITY);
     for s in 0..n {
-        let src = &sp.positions[s * src_k..s * src_k + src_k];
-        if kk == src_k {
-            for &p in src {
-                pts.push(Vec3::from_array(p));
-            }
-        } else {
-            for p in resample(src, kk) {
-                pts.push(Vec3::from_array(p));
-            }
+        let src = &raw_pts[s * raw_k..s * raw_k + raw_k];
+        for p in resample(src, kk) {
+            let v = Vec3::from_array(p);
+            pts.push(v);
+            csum += v;
         }
         let r = pts[s * kk];
-        csum += r;
         rmin = rmin.min(r);
         rmax = rmax.max(r);
     }
-    let centroid = csum / n as f32;
+    let centroid = csum / (n * kk) as f32;
     let bbox_ext = (rmax - rmin).max(Vec3::splat(0.01));
     let scalp_area = (2.0 * (bbox_ext.x * bbox_ext.y + bbox_ext.y * bbox_ext.z + bbox_ext.z * bbox_ext.x) * 0.45)
         .max(0.001);
 
-    // Per-strand scalp outward normal.
-    let strand_normals: Vec<Vec3> = (0..n)
+    // Per-strand outward scalp normal.
+    // Retail groom root triangles are frequently wound inward into the skull;
+    // orient the piece's normals outward away from `centroid` so cards never
+    // render as inverted backfaces with flipped normal-map lighting.
+    let mut coat_dot_sum = 0.0f32;
+    let mut coat_nrm_count = 0usize;
+    let raw_strand_normals: Vec<(Vec3, bool)> = (0..n)
         .map(|s| {
+            let rad = (pts[s * kk] - centroid).normalize_or(Vec3::Z);
             if let Some(c) = coat {
                 if let Some(&nr) = c.normals.get(s) {
                     let v = Vec3::from_array(nr);
                     if v.length_squared() > 1e-8 {
-                        return v.normalize();
+                        let vn = v.normalize();
+                        coat_dot_sum += vn.dot(rad);
+                        coat_nrm_count += 1;
+                        return (vn, true);
                     }
                 }
             }
-            let d = pts[s * kk] - centroid;
-            if d.length_squared() > 1e-8 { d.normalize() } else { Vec3::Z }
+            (rad, false)
+        })
+        .collect();
+    let piece_nrm_flip = coat_nrm_count > 0 && coat_dot_sum < 0.0;
+    let strand_normals: Vec<Vec3> = raw_strand_normals
+        .into_iter()
+        .enumerate()
+        .map(|(s, (mut vn, from_coat))| {
+            if from_coat {
+                if piece_nrm_flip {
+                    vn = -vn;
+                }
+                let rad = (pts[s * kk] - centroid).normalize_or(Vec3::Z);
+                if vn.dot(rad) < -0.15 {
+                    vn = -vn;
+                }
+            }
+            vn
         })
         .collect();
 
@@ -1141,9 +1282,9 @@ pub fn build_card_prim(
         .collect();
 
     // 2. Determine target card budget (strictly u16-safe & within tri budget).
-    let u16_max_cards = (MAX_CARD_VERTS_U16_SAFE / (2 * kk)).max(16);
+    let u16_max_cards = (MAX_CARD_VERTS_U16_SAFE / (verts_per_row * kk)).max(16);
     let tri_cap = if ro.max_triangles > 0 {
-        (ro.max_triangles / (2 * (kk - 1))).max(16)
+        (ro.max_triangles / (tris_per_seg * (kk - 1))).max(16)
     } else {
         usize::MAX
     };
@@ -1243,23 +1384,26 @@ pub fn build_card_prim(
         }
         clusters = merged;
     } else if clusters.len() < target_cards && piece_kind == PieceKind::Scalp {
-        // Split oversized scalp clusters (> 2.5 cm lateral RMS spread) into layered
-        // strips along their principal transverse axis (up to 2 passes).
-        for _ in 0..2 {
+        // Split oversized scalp clusters (> 9 mm lateral RMS spread) into finer
+        // skull-conforming strips along their principal transverse axis, always
+        // splitting the widest clusters first so dense scalps use their card budget.
+        for _ in 0..4 {
             let prev_len = clusters.len();
-            let mut next_clusters = Vec::with_capacity(prev_len);
-            let mut budget_left = target_cards.saturating_sub(prev_len);
-            for members in clusters {
-                if budget_left == 0 || members.len() < 12 {
-                    next_clusters.push(members);
+            let budget_left_total = target_cards.saturating_sub(prev_len);
+            if budget_left_total == 0 {
+                break;
+            }
+            let mid_j = kk / 2;
+            let mut candidates: Vec<(usize, f32, Vec3, Vec3)> = Vec::new();
+            for (ci, members) in clusters.iter().enumerate() {
+                if members.len() < 6 {
                     continue;
                 }
-                let mid_j = kk / 2;
                 let inv = 1.0 / members.len() as f32;
                 let mut mean_mid = Vec3::ZERO;
                 let mut mean_root = Vec3::ZERO;
                 let mut mean_tip = Vec3::ZERO;
-                for &s in &members {
+                for &s in members {
                     mean_root += pts[s * kk];
                     mean_mid += pts[s * kk + mid_j];
                     mean_tip += pts[s * kk + kk - 1];
@@ -1271,7 +1415,7 @@ pub fn build_card_prim(
                 let mut best_v = Vec3::ZERO;
                 let mut best_l2 = 0.0f32;
                 let mut sum_r2 = 0.0f32;
-                for &s in &members {
+                for &s in members {
                     let off = pts[s * kk + mid_j] - mean_mid;
                     let lat = off - dir * off.dot(dir);
                     let l2 = lat.length_squared();
@@ -1282,12 +1426,26 @@ pub fn build_card_prim(
                     }
                 }
                 let rms = (sum_r2 * inv).sqrt();
-                if rms > 0.025 && best_l2 > 1e-8 {
-                    let axis = best_v.normalize();
+                if rms > 0.009 && best_l2 > 1e-8 {
+                    candidates.push((ci, rms, mean_mid, best_v.normalize()));
+                }
+            }
+            if candidates.is_empty() {
+                break;
+            }
+            // Split the widest clusters first (deterministic tie-break by index).
+            candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut split_info: HashMap<usize, (Vec3, Vec3)> = HashMap::new();
+            for (ci, _, mean_mid, axis) in candidates.into_iter().take(budget_left_total) {
+                split_info.insert(ci, (mean_mid, axis));
+            }
+            let mut next_clusters = Vec::with_capacity(prev_len + split_info.len());
+            for (ci, members) in clusters.into_iter().enumerate() {
+                if let Some((mean_mid, axis)) = split_info.get(&ci) {
                     let mut left = Vec::with_capacity(members.len() / 2);
                     let mut right = Vec::with_capacity(members.len() / 2);
                     for &s in &members {
-                        if (pts[s * kk + mid_j] - mean_mid).dot(axis) >= 0.0 {
+                        if (pts[s * kk + mid_j] - *mean_mid).dot(*axis) >= 0.0 {
                             right.push(s);
                         } else {
                             left.push(s);
@@ -1296,7 +1454,6 @@ pub fn build_card_prim(
                     if left.len() >= 3 && right.len() >= 3 {
                         next_clusters.push(left);
                         next_clusters.push(right);
-                        budget_left -= 1;
                     } else {
                         next_clusters.push(members);
                     }
@@ -1348,9 +1505,18 @@ pub fn build_card_prim(
         PieceKind::Brows => 0.36,
         PieceKind::ShortStubble => 0.52,
         PieceKind::FullBeard => 0.44,
-        PieceKind::Scalp => 0.55,
+        PieceKind::Scalp => 0.52,
     };
-    let spacing_floor_raw = (scalp_area / num_cards as f32).sqrt() * spacing_factor;
+    let spacing_floor_raw = if piece_kind == PieceKind::Scalp {
+        // Density-aware width floor: dense base scalp coats (~110k+ strands/m^2)
+        // keep shingled coverage while sparse hairline/wispy breakup layers
+        // (~5k-30k strands/m^2) stay slender instead of inflating into 20 mm boards.
+        let strand_density = n as f32 / scalp_area.max(0.002);
+        let density_scale = (strand_density / 110_000.0).sqrt().clamp(0.28, 0.85);
+        (scalp_area / num_cards as f32).sqrt() * spacing_factor * density_scale
+    } else {
+        (scalp_area / num_cards as f32).sqrt() * spacing_factor
+    };
 
     // Skeleton lookup (identical to `build_ribbon_prim`).
     let mut skel_by_hash: HashMap<u32, u16> = HashMap::with_capacity(ro.skeleton.len() * 2);
@@ -1476,8 +1642,8 @@ pub fn build_card_prim(
     };
 
     let explicit_hw = ro.half_width_m.filter(|&w| w > 0.0);
-    let vcount = num_cards * kk * 2;
-    let icount = num_cards * (kk - 1) * 6;
+    let vcount = num_cards * kk * verts_per_row;
+    let icount = num_cards * (kk - 1) * tris_per_seg * 3;
     let mut positions = Vec::with_capacity(vcount);
     let mut normals = Vec::with_capacity(vcount);
     let mut tangents = Vec::with_capacity(vcount);
@@ -1489,13 +1655,42 @@ pub fn build_card_prim(
 
     let atlas_cols = atlas_kind.columns();
     let u_pad = 2.0 / atlas_kind.resolution() as f32;
-    // Milder normal fan on compact facial cards so short bristles/lashes shade smoothly with skin.
+    // Gentle normal fan on arched scalp cards (combined with spherical dome blend)
+    // and mild fan on compact facial cards so bristles/lashes shade smoothly with skin.
     let normal_fan = match piece_kind {
-        PieceKind::Scalp => 0.40f32,
+        PieceKind::Scalp => 0.22f32,
         PieceKind::FullBeard => 0.24f32,
         PieceKind::Brows | PieceKind::ShortStubble | PieceKind::Lashes => 0.16f32,
     };
 
+    // Blend a scalp card vertex normal toward the smooth radial hair-dome normal
+    // (projected perpendicular to the strand tangent so long hanging hair stays
+    // horizontally lit instead of tilting down toward the floor).
+    let blend_dome_normal = |card_n: Vec3, p_v: Vec3, d: Vec3| -> Vec3 {
+        let rad_v = p_v - centroid;
+        let rad_len = rad_v.length();
+        if rad_len <= 1e-4 {
+            return card_n;
+        }
+        let r_dir = rad_v / rad_len;
+        let perp = r_dir - d * r_dir.dot(d);
+        let perp_len = perp.length();
+        if perp_len <= 0.20 {
+            return card_n;
+        }
+        let dome = perp / perp_len;
+        let align = dome.dot(card_n);
+        if align <= 0.05 {
+            return card_n;
+        }
+        let perp_w = ((perp_len - 0.20) / 0.55).clamp(0.0, 1.0);
+        let w = 0.62 * perp_w * align.clamp(0.0, 1.0);
+        (card_n * (1.0 - w) + dome * w).normalize_or(card_n)
+    };
+
+    let spine_src_k = raw_k.clamp(2, 28);
+    let mut raw_spine = vec![Vec3::ZERO; spine_src_k];
+    let mut raw_rad_sum = vec![0.0f32; spine_src_k];
     let mut spine = vec![Vec3::ZERO; kk];
     let mut dirs = vec![Vec3::Z; kk];
     let mut sides = vec![Vec3::X; kk];
@@ -1505,12 +1700,47 @@ pub fn build_card_prim(
 
     for (ci, members) in clusters.iter().enumerate() {
         let inv_m = 1.0 / members.len() as f32;
-        for j in 0..kk {
-            let mut sum = Vec3::ZERO;
+        if arched {
+            // Average members at full native arc-length resolution with chord-sagitta
+            // restoration so curved skull/bun clusters never sink inside the head,
+            // then smooth-resample along a centripetal Catmull-Rom spline into `kk`.
+            raw_spine.fill(Vec3::ZERO);
+            raw_rad_sum.fill(0.0);
             for &s in members {
-                sum += pts[s * kk + j];
+                let src = &raw_pts[s * raw_k..s * raw_k + raw_k];
+                let aligned = resample(src, spine_src_k);
+                for j in 0..spine_src_k {
+                    let q = Vec3::from_array(aligned[j]);
+                    raw_spine[j] += q;
+                    raw_rad_sum[j] += (q - centroid).length();
+                }
             }
-            spine[j] = sum * inv_m;
+            for j in 0..spine_src_k {
+                let mean_p = raw_spine[j] * inv_m;
+                let mean_rad = raw_rad_sum[j] * inv_m;
+                let cur_off = mean_p - centroid;
+                let cur_rad = cur_off.length();
+                raw_spine[j] = if members.len() >= 2
+                    && cur_rad > 1e-4
+                    && mean_rad > cur_rad
+                    && cur_rad > mean_rad * 0.55
+                {
+                    let lift = (mean_rad - cur_rad).min(0.012);
+                    mean_p + cur_off * (lift / cur_rad)
+                } else {
+                    mean_p
+                };
+            }
+            let smooth_spine = resample_catmull_rom(&raw_spine, kk);
+            spine.copy_from_slice(&smooth_spine);
+        } else {
+            for j in 0..kk {
+                let mut sum = Vec3::ZERO;
+                for &s in members {
+                    sum += pts[s * kk + j];
+                }
+                spine[j] = sum * inv_m;
+            }
         }
 
         let mut strand_len = 0.0f32;
@@ -1521,11 +1751,15 @@ pub fn build_card_prim(
         for &s in members {
             scalp_n += strand_normals[s];
         }
-        let scalp_n = if scalp_n.length_squared() > 1e-8 {
+        let root_rad = (spine[0] - centroid).normalize_or(Vec3::Z);
+        let mut scalp_n = if scalp_n.length_squared() > 1e-8 {
             scalp_n.normalize()
         } else {
-            (spine[0] - centroid).normalize_or(Vec3::Z)
+            root_rad
         };
+        if scalp_n.dot(root_rad) < -0.10 {
+            scalp_n = -scalp_n;
+        }
 
         for j in 0..kk {
             let d = if j == 0 {
@@ -1596,6 +1830,23 @@ pub fn build_card_prim(
                 sd = d.cross(alt);
             }
             sd = sd.normalize();
+            // On curved scalp buns & crowns, gently steer the parallel-transported
+            // width axis back toward the local outward radial tangent plane so cards
+            // never roll edge-on around tight bends.
+            if arched {
+                let rad_j = spine[j] - centroid;
+                let n_rad = rad_j - d * rad_j.dot(d);
+                if n_rad.length_squared() > 0.04 {
+                    let sd_target = d.cross(n_rad.normalize()).normalize_or(sd);
+                    if sd_target.dot(sd) > -0.15 {
+                        let mixed = sd * 0.60 + sd_target * 0.40;
+                        let proj = mixed - d * mixed.dot(d);
+                        if proj.length_squared() > 1e-8 {
+                            sd = proj.normalize();
+                        }
+                    }
+                }
+            }
             prev_side = sd;
             sides[j] = sd;
             nrms[j] = sd.cross(d).normalize_or(scalp_n);
@@ -1608,7 +1859,7 @@ pub fn build_card_prim(
         }
 
         // Aspect-ratio-safe per-row card half-width by piece kind so short lashes,
-        // brows, and stubble never bloat into 1:1 discs/scales.
+        // brows, stubble, and wispy scalp layers stay slender rather than wide planks.
         let (min_hw, max_hw) = match piece_kind {
             PieceKind::Lashes => (
                 (strand_len * 0.08).clamp(0.00035, 0.0012),
@@ -1627,12 +1878,17 @@ pub fn build_card_prim(
                 (strand_len * 0.28).clamp(0.0020, 0.0090),
             ),
             PieceKind::Scalp => (
-                (strand_len * 0.05).clamp(0.0018, 0.0065),
-                (strand_len * 0.28).clamp(0.0045, 0.024),
+                (strand_len * 0.032).clamp(0.0012, 0.0038),
+                (strand_len * 0.14).clamp(0.0035, 0.0095),
             ),
         };
         let min_hw = min_hw.min(max_hw);
-        let floor_hw = spacing_floor_raw.clamp(min_hw, max_hw);
+        let cluster_density_scale = if arched {
+            (members.len() as f32 / median_members).sqrt().clamp(0.55, 1.0)
+        } else {
+            1.0
+        };
+        let floor_hw = (spacing_floor_raw * cluster_density_scale).clamp(min_hw, max_hw);
 
         for j in 0..kk {
             let t = j as f32 / (kk - 1) as f32;
@@ -1651,7 +1907,8 @@ pub fn build_card_prim(
                     let overlap = match piece_kind {
                         PieceKind::Lashes => 1.05,
                         PieceKind::Brows | PieceKind::ShortStubble => 1.15,
-                        _ => 1.25,
+                        PieceKind::Scalp => 1.15,
+                        PieceKind::FullBeard => 1.25,
                     };
                     p85 * overlap
                 } else {
@@ -1661,6 +1918,7 @@ pub fn build_card_prim(
                 let tip_taper = match piece_kind {
                     // Lashes fan gently wider toward tips so curved lash needles stay separated.
                     PieceKind::Lashes => 0.85 + 0.25 * t,
+                    PieceKind::Scalp => 1.0 - 0.35 * t * t,
                     _ => 1.0 - 0.20 * t * t,
                 };
                 (raw * tip_taper).clamp(min_hw, max_hw)
@@ -1674,7 +1932,7 @@ pub fn build_card_prim(
         }
         if piece_kind == PieceKind::Scalp {
             // Gently narrow hairline root row so card roots blend cleanly into the scalp.
-            hw_row[0] *= 0.78;
+            hw_row[0] *= 0.72;
         }
 
         // Select column within this piece's dedicated atlas & deterministic U flip.
@@ -1722,6 +1980,7 @@ pub fn build_card_prim(
         let u_max = (col_idx + 1) as f32 / atlas_cols as f32 - u_pad;
         let flip_u = (h >> 8) & 1 != 0;
         let (u0, u1) = if flip_u { (u_max, u_min) } else { (u_min, u_max) };
+        let u_mid = 0.5 * (u0 + u1);
         let tan_w = if flip_u { -1.0f32 } else { 1.0f32 };
 
         let (j4, w4) = cluster_skin(members, spine[0]);
@@ -1740,38 +1999,16 @@ pub fn build_card_prim(
         for j in 0..kk {
             let t = j as f32 / (kk - 1) as f32;
             let p = spine[j];
+            let d = dirs[j];
             let sd = sides[j];
             let nr = nrms[j];
             let hw = hw_row[j];
 
-            let mut n_l = (nr - sd * normal_fan).normalize_or(nr);
-            let mut n_r = (nr + sd * normal_fan).normalize_or(nr);
             let mut p_l = p - sd * hw;
             let mut p_r = p + sd * hw;
+            let mut n_l = (nr - sd * normal_fan).normalize_or(nr);
+            let mut n_r = (nr + sd * normal_fan).normalize_or(nr);
             let mut t_vec = if flip_u { -sd } else { sd };
-
-            if let (Some(m), Some(nm), Some(m3)) = (post_mat, post_nmat, post_m3) {
-                let ql = m.transform_point3(p_l);
-                if ql.is_finite() {
-                    p_l = ql;
-                }
-                let qr = m.transform_point3(p_r);
-                if qr.is_finite() {
-                    p_r = qr;
-                }
-                let nl = nm * n_l;
-                if nl.length_squared() > 1e-12 && nl.is_finite() {
-                    n_l = nl.normalize();
-                }
-                let nr2 = nm * n_r;
-                if nr2.length_squared() > 1e-12 && nr2.is_finite() {
-                    n_r = nr2.normalize();
-                }
-                let tv = m3 * t_vec;
-                if tv.length_squared() > 1e-12 && tv.is_finite() {
-                    t_vec = tv.normalize();
-                }
-            }
 
             let rgba = if has_col {
                 let mut csum_row = Vec3::ZERO;
@@ -1790,30 +2027,128 @@ pub fn build_card_prim(
                 [255, 255, 255, 255]
             };
 
-            positions.push(p_l.to_array());
-            positions.push(p_r.to_array());
-            normals.push(n_l.to_array());
-            normals.push(n_r.to_array());
-            tangents.push([t_vec.x, t_vec.y, t_vec.z, tan_w]);
-            tangents.push([t_vec.x, t_vec.y, t_vec.z, tan_w]);
-            uvs.push([u0, t]);
-            uvs.push([u1, t]);
-            tint.push(rgba);
-            tint.push(rgba);
-            if has_skel {
-                joints.push(j4);
-                joints.push(j4);
-                weights.push(w4);
-                weights.push(w4);
+            if arched {
+                let root_arch_fade = if j == 0 { 0.45 } else { 1.0 };
+                let mut p_m = p + nr * (hw * 0.22 * root_arch_fade);
+                n_l = blend_dome_normal(n_l, p_l, d);
+                let mut n_m = blend_dome_normal(nr, p_m, d);
+                n_r = blend_dome_normal(n_r, p_r, d);
+
+                if let (Some(m), Some(nm), Some(m3)) = (post_mat, post_nmat, post_m3) {
+                    let ql = m.transform_point3(p_l);
+                    if ql.is_finite() {
+                        p_l = ql;
+                    }
+                    let qm = m.transform_point3(p_m);
+                    if qm.is_finite() {
+                        p_m = qm;
+                    }
+                    let qr = m.transform_point3(p_r);
+                    if qr.is_finite() {
+                        p_r = qr;
+                    }
+                    let nl = nm * n_l;
+                    if nl.length_squared() > 1e-12 && nl.is_finite() {
+                        n_l = nl.normalize();
+                    }
+                    let nm2 = nm * n_m;
+                    if nm2.length_squared() > 1e-12 && nm2.is_finite() {
+                        n_m = nm2.normalize();
+                    }
+                    let nr2 = nm * n_r;
+                    if nr2.length_squared() > 1e-12 && nr2.is_finite() {
+                        n_r = nr2.normalize();
+                    }
+                    let tv = m3 * t_vec;
+                    if tv.length_squared() > 1e-12 && tv.is_finite() {
+                        t_vec = tv.normalize();
+                    }
+                }
+
+                positions.push(p_l.to_array());
+                positions.push(p_m.to_array());
+                positions.push(p_r.to_array());
+                normals.push(n_l.to_array());
+                normals.push(n_m.to_array());
+                normals.push(n_r.to_array());
+                tangents.push([t_vec.x, t_vec.y, t_vec.z, tan_w]);
+                tangents.push([t_vec.x, t_vec.y, t_vec.z, tan_w]);
+                tangents.push([t_vec.x, t_vec.y, t_vec.z, tan_w]);
+                uvs.push([u0, t]);
+                uvs.push([u_mid, t]);
+                uvs.push([u1, t]);
+                tint.push(rgba);
+                tint.push(rgba);
+                tint.push(rgba);
+                if has_skel {
+                    joints.push(j4);
+                    joints.push(j4);
+                    joints.push(j4);
+                    weights.push(w4);
+                    weights.push(w4);
+                    weights.push(w4);
+                }
+            } else {
+                if let (Some(m), Some(nm), Some(m3)) = (post_mat, post_nmat, post_m3) {
+                    let ql = m.transform_point3(p_l);
+                    if ql.is_finite() {
+                        p_l = ql;
+                    }
+                    let qr = m.transform_point3(p_r);
+                    if qr.is_finite() {
+                        p_r = qr;
+                    }
+                    let nl = nm * n_l;
+                    if nl.length_squared() > 1e-12 && nl.is_finite() {
+                        n_l = nl.normalize();
+                    }
+                    let nr2 = nm * n_r;
+                    if nr2.length_squared() > 1e-12 && nr2.is_finite() {
+                        n_r = nr2.normalize();
+                    }
+                    let tv = m3 * t_vec;
+                    if tv.length_squared() > 1e-12 && tv.is_finite() {
+                        t_vec = tv.normalize();
+                    }
+                }
+
+                positions.push(p_l.to_array());
+                positions.push(p_r.to_array());
+                normals.push(n_l.to_array());
+                normals.push(n_r.to_array());
+                tangents.push([t_vec.x, t_vec.y, t_vec.z, tan_w]);
+                tangents.push([t_vec.x, t_vec.y, t_vec.z, tan_w]);
+                uvs.push([u0, t]);
+                uvs.push([u1, t]);
+                tint.push(rgba);
+                tint.push(rgba);
+                if has_skel {
+                    joints.push(j4);
+                    joints.push(j4);
+                    weights.push(w4);
+                    weights.push(w4);
+                }
             }
         }
 
-        for j in 0..(kk - 1) as u32 {
-            let a = base_v + j * 2;
-            let b = a + 1;
-            let c = a + 2;
-            let d = a + 3;
-            indices.extend_from_slice(&[a, b, c, b, d, c]);
+        if arched {
+            for j in 0..(kk - 1) as u32 {
+                let l0 = base_v + j * 3;
+                let m0 = l0 + 1;
+                let r0 = l0 + 2;
+                let l1 = l0 + 3;
+                let m1 = l0 + 4;
+                let r1 = l0 + 5;
+                indices.extend_from_slice(&[l0, m0, l1, m0, m1, l1, m0, r0, m1, r0, r1, m1]);
+            }
+        } else {
+            for j in 0..(kk - 1) as u32 {
+                let a = base_v + j * 2;
+                let b = a + 1;
+                let c = a + 2;
+                let d = a + 3;
+                indices.extend_from_slice(&[a, b, c, b, d, c]);
+            }
         }
     }
 
@@ -2033,8 +2368,9 @@ mod tests {
             let rp = rp_opt.unwrap_or_else(|| panic!("{label}: missing card prim"));
             let cards = sum["cards"].as_u64().unwrap() as usize;
             assert!(cards >= 1 && cards <= cap, "{label}: cards={cards} cap={cap}");
-            assert_eq!(rp.positions.len(), cards * 6 * 2, "{label}: vert count");
-            assert_eq!(rp.indices.len(), cards * 5 * 6, "{label}: index count");
+            // Scalp cards use a 3-vertex arched cross-section (`3 * kk` verts, `4 * (kk - 1)` tris/card).
+            assert_eq!(rp.positions.len(), cards * 6 * 3, "{label}: vert count");
+            assert_eq!(rp.indices.len(), cards * 5 * 12, "{label}: index count");
             assert!(rp.positions.len() < 65_535, "{label}: u16 safe");
             assert_eq!(sum["mesh_style"], "cards");
             assert_eq!(rp.material, Some(CardAtlasKind::Scalp.material_slot()));
@@ -2053,7 +2389,7 @@ mod tests {
                 assert_eq!(wsum, 255);
             }
             for c in 0..cards {
-                let root_z = 0.5 * (rp.positions[c * 12][2] + rp.positions[c * 12 + 1][2]);
+                let root_z = rp.positions[c * 18 + 1][2];
                 assert!(root_z > 1.85, "{label}: post_skin_rage not applied to card {c}: z={root_z}");
             }
 
@@ -2170,5 +2506,316 @@ mod tests {
         assert_eq!(doc2["images"].as_array().unwrap().len(), 4);
         assert_eq!(doc2["meshes"][0]["primitives"][0]["material"], 0);
         assert_eq!(doc2["meshes"][1]["primitives"][0]["material"], 1);
+    }
+
+    #[test]
+    fn inverted_coat_normals_are_oriented_outward_and_blended_with_smooth_dome() {
+        // Build a spherical scalp coat whose stored `coat.normals` point 100% inward
+        // (matching inward-wound root triangles in retail grooms).
+        let mut g = synthetic_groom_len(0, 24, 12, 0.14, 0, 0, 0);
+        g.roots.clear();
+        g.tri_counts.clear();
+        let n = g.strands;
+        let k = g.points_per_strand;
+        let mut pts = Vec::with_capacity(n * k);
+        let mut inward_nrms = Vec::with_capacity(n);
+        let center = Vec3::new(0.0, 0.0, 1.60);
+        for gi in 0..n {
+            let az = std::f32::consts::TAU * gi as f32 / n as f32;
+            let el = 0.15 + 0.65 * ((gi % 4) as f32 / 3.0);
+            let dir_out = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()).normalize();
+            let tang = Vec3::new(-az.sin(), az.cos(), -0.45).normalize();
+            for j in 0..k {
+                let t = j as f32 / (k - 1) as f32;
+                let arc = (dir_out * (0.09 + 0.004 * t) + tang * (0.12 * t)).normalize() * 0.095;
+                pts.push((center + arc).to_array());
+            }
+            // Deliberately inverted inward normal (`-dir_out`).
+            inward_nrms.push((-dir_out).to_array());
+        }
+        g.points = pts.clone();
+
+        let sp = StrandPrim {
+            name: "scalp_inverted".into(),
+            k,
+            positions: pts.clone(),
+            uv: vec![[0.5, 0.5]; n * k],
+            colour: Vec::new(),
+            attrs: Vec::new(),
+            transform: None,
+            extras: json!({}),
+        };
+        let coat = Coat {
+            k,
+            points: pts,
+            guides: (0..n).map(|i| ([i as u32, i as u32, i as u32], [1.0, 0.0, 0.0])).collect(),
+            normals: inward_nrms,
+            clumps: vec![0; n],
+            variants: vec![0; n],
+            stored: n,
+        };
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Cards,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+
+        let (rp, cards) = build_card_prim(&g, &sp, Some(&coat), &ro, "hair", 10, 24, None);
+        assert!(cards >= 8);
+        let nrms = rp.normals.as_ref().unwrap();
+        let mut outward = 0usize;
+        for (p, nrm) in rp.positions.iter().zip(nrms.iter()) {
+            let rad = (Vec3::from_array(*p) - center).normalize();
+            if Vec3::from_array(*nrm).dot(rad) > 0.0 {
+                outward += 1;
+            }
+        }
+        let outward_pct = outward as f32 * 100.0 / rp.positions.len() as f32;
+        assert!(
+            outward_pct >= 98.0,
+            "expected >= 98% outward scalp normals after orientation + dome blend, got {outward_pct:.1}%"
+        );
+    }
+
+    #[test]
+    fn catmull_rom_spline_smooths_curved_bun_and_pts_increases_curve_resolution_within_u16() {
+        // Curved circular bun (180-degree wrap) with 24 native points and repeated tip points.
+        let mut g = synthetic_groom_len(0, 18, 24, 0.16, 0, 0, 0);
+        g.roots.clear();
+        g.tri_counts.clear();
+        let n = g.strands;
+        let k = g.points_per_strand;
+        let bun_center = Vec3::new(0.0, -0.10, 1.66);
+        let mut pts = Vec::with_capacity(n * k);
+        for gi in 0..n {
+            let phi0 = std::f32::consts::TAU * gi as f32 / n as f32;
+            let lat = ((gi % 3) as f32 - 1.0) * 0.014;
+            for j in 0..k {
+                // Repeat final 3 points to simulate retail cut-length tail padding.
+                let jj = j.min(k - 4);
+                let u = jj as f32 / (k - 4) as f32;
+                let ang = phi0 + std::f32::consts::PI * u;
+                let r = 0.045;
+                pts.push([
+                    bun_center.x + r * ang.cos(),
+                    bun_center.y + r * ang.sin(),
+                    bun_center.z + lat + 0.010 * (u * std::f32::consts::PI).sin(),
+                ]);
+            }
+        }
+        g.points = pts;
+
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Cards,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+
+        let opts6 = Options { density: 1.0, max_strands: 18, points: 6, guides: false, settle: false };
+        let opts16 = Options { density: 1.0, max_strands: 18, points: 16, guides: false, settle: false };
+        let opts0 = Options { density: 1.0, max_strands: 18, points: 0, guides: false, settle: false };
+
+        let (_, rp6, s6) = piece_with_ribbons(&g, "bun", &opts6, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let (_, rp16, s16) = piece_with_ribbons(&g, "bun", &opts16, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let (_, rp0, s0) = piece_with_ribbons(&g, "bun", &opts0, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+
+        let rp6 = rp6.unwrap();
+        let rp16 = rp16.unwrap();
+        let rp0 = rp0.unwrap();
+        let c6 = s6["cards"].as_u64().unwrap() as usize;
+        let c16 = s16["cards"].as_u64().unwrap() as usize;
+        let c0 = s0["cards"].as_u64().unwrap() as usize;
+
+        assert_eq!(rp6.positions.len(), c6 * 6 * 3);
+        assert_eq!(rp16.positions.len(), c16 * 16 * 3);
+        // `pts = 0` ("as stored") honors native 24 points instead of collapsing to 6.
+        assert_eq!(rp0.positions.len(), c0 * 24 * 3);
+        assert!(rp0.positions.len() < 65_535);
+
+        // Measure max segment-to-segment bend angle along center ridge: `pts = 16`
+        // must be substantially smoother (smaller per-step turn angle) than `pts = 6`,
+        // with zero `180°` tip folds from repeated cut points.
+        let max_step_deg = |rp: &TriPrim, kk: usize, cards: usize| -> f32 {
+            let mut worst = 0.0f32;
+            for c in 0..cards {
+                let mut prev_d: Option<Vec3> = None;
+                for j in 1..kk {
+                    let a = Vec3::from_array(rp.positions[(c * kk + j - 1) * 3 + 1]);
+                    let b = Vec3::from_array(rp.positions[(c * kk + j) * 3 + 1]);
+                    let d = (b - a).normalize_or(Vec3::Z);
+                    if let Some(pd) = prev_d {
+                        let deg = pd.dot(d).clamp(-1.0, 1.0).acos().to_degrees();
+                        worst = worst.max(deg);
+                    }
+                    prev_d = Some(d);
+                }
+            }
+            worst
+        };
+        let deg6 = max_step_deg(&rp6, 6, c6);
+        let deg16 = max_step_deg(&rp16, 16, c16);
+        assert!(
+            deg16 < deg6 * 0.55 && deg16 < 25.0,
+            "expected pts=16 bun to be much smoother than pts=6 (deg6={deg6:.1}°, deg16={deg16:.1}°)"
+        );
+
+        // Verify subtle 3-vertex arch lift on center ridge (`p_m` sits outward of `0.5 * (p_l + p_r)`).
+        let mid_j = 8usize;
+        let l = Vec3::from_array(rp16.positions[mid_j * 3]);
+        let m = Vec3::from_array(rp16.positions[mid_j * 3 + 1]);
+        let r = Vec3::from_array(rp16.positions[mid_j * 3 + 2]);
+        let arch_h = (m - 0.5 * (l + r)).length();
+        assert!(arch_h > 0.0002 && arch_h < 0.005, "unexpected scalp card arch height: {arch_h:.5} m");
+    }
+
+    #[test]
+    fn sparse_wispy_scalp_layer_stays_slender_and_u16_cap_holds_at_high_points() {
+        // Sparse wispy hairline layer spread over a wide head bbox (only 36 strands).
+        let mut g = synthetic_groom_len(0, 36, 10, 0.14, 0, 0, 0);
+        g.roots.clear();
+        g.tri_counts.clear();
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Cards,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+        let opts = Options { density: 1.0, max_strands: 900, points: 10, guides: false, settle: false };
+        let (_, rp_opt, _) = piece_with_ribbons(&g, "hair_wispy", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let rp = rp_opt.unwrap();
+        let mut max_full_w = 0.0f32;
+        for row in rp.positions.chunks_exact(3) {
+            let w = (Vec3::from_array(row[2]) - Vec3::from_array(row[0])).length();
+            max_full_w = max_full_w.max(w);
+        }
+        assert!(
+            max_full_w <= 0.012,
+            "sparse wispy scalp layer inflated too wide: {:.2} mm (expected <= 12 mm)",
+            max_full_w * 1000.0
+        );
+
+        // Stress u16 vertex safety when requesting 2,000 cards at 24 points (3 verts/row).
+        let g_big = synthetic_groom_len(0, 60, 24, 0.16, 20, 20, 4);
+        let opts_max = Options { density: 1.0, max_strands: 2_000, points: 24, guides: false, settle: false };
+        let (_, rp_big, _) = piece_with_ribbons(&g_big, "hair_dense", &opts_max, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let rp_big = rp_big.unwrap();
+        assert!(
+            rp_big.positions.len() < 65_535,
+            "high-point scalp cards exceeded u16 vertex limit: {}",
+            rp_big.positions.len()
+        );
+    }
+
+    #[test]
+    fn compact_root_collar_bun_preserves_outward_normals_around_bun_volume() {
+        // Simulate a spherical bun whose roots sit in a tight 1.5 cm stem collar on
+        // the front of the bun while the strands wrap around a 4.5 cm sphere behind it,
+        // and whose `coat.normals` already point outward from the bun center.
+        let mut g = synthetic_groom_len(0, 24, 16, 0.14, 0, 0, 0);
+        g.roots.clear();
+        g.tri_counts.clear();
+        let n = g.strands;
+        let k = g.points_per_strand;
+        let bun_center = Vec3::new(0.0, -0.10, 1.68);
+        let mut pts = Vec::with_capacity(n * k);
+        let mut coat_nrms = Vec::with_capacity(n);
+        for gi in 0..n {
+            let az = std::f32::consts::TAU * gi as f32 / n as f32;
+            // Tight stem collar on the +Y (skull-facing) side of the bun sphere.
+            let root = bun_center + Vec3::new(0.008 * az.cos(), 0.038, 0.008 * az.sin());
+            coat_nrms.push((root - bun_center).normalize().to_array());
+            for j in 0..k {
+                let u = j as f32 / (k - 1) as f32;
+                let theta = 0.25 + u * (std::f32::consts::PI - 0.35);
+                let phi = az + u * 0.9;
+                let r = 0.042;
+                let p = bun_center
+                    + Vec3::new(
+                        r * theta.sin() * phi.cos(),
+                        r * theta.cos(),
+                        r * theta.sin() * phi.sin(),
+                    );
+                pts.push(p.to_array());
+            }
+        }
+        g.points = pts.clone();
+
+        let sp = StrandPrim {
+            name: "hair_bun_collar".into(),
+            k,
+            positions: pts.clone(),
+            uv: vec![[0.5, 0.5]; n * k],
+            colour: Vec::new(),
+            attrs: Vec::new(),
+            transform: None,
+            extras: json!({}),
+        };
+        let coat = Coat {
+            k,
+            points: pts,
+            guides: (0..n).map(|i| ([i as u32, i as u32, i as u32], [1.0, 0.0, 0.0])).collect(),
+            normals: coat_nrms,
+            clumps: vec![0; n],
+            variants: vec![0; n],
+            stored: n,
+        };
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Cards,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+
+        let (rp, _) = build_card_prim(&g, &sp, Some(&coat), &ro, "hair", 10, 24, None);
+        let nrms = rp.normals.as_ref().unwrap();
+        let outward = rp
+            .positions
+            .iter()
+            .zip(nrms.iter())
+            .filter(|(p, n)| {
+                let rad = (Vec3::from_array(**p) - bun_center).normalize();
+                Vec3::from_array(**n).dot(rad) > 0.0
+            })
+            .count();
+        let pct = outward as f32 * 100.0 / rp.positions.len() as f32;
+        assert!(pct >= 95.0, "compact-collar bun normals flipped inward: only {pct:.1}% outward");
     }
 }

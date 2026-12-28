@@ -4796,7 +4796,7 @@ impl Hair {
                 self.export_ribbon_width_mm = 0.0;
                 self.density = 0.50;
                 self.export_max_strands = 900;
-                self.export_points = 6;
+                self.export_points = 10;
                 self.export_no_guides = true;
             }
             HairExportPreset::GameRibbons => {
@@ -26977,7 +26977,7 @@ mod vehicle_lamp_tests {
         assert_eq!(cfg_cards.mesh_style, Some(HairMeshStyle::Cards));
         assert_eq!(cfg_cards.full_density, Some(0.50));
         assert_eq!(cfg_cards.max_strands, 900);
-        assert_eq!(cfg_cards.points_per_strand, 6);
+        assert_eq!(cfg_cards.points_per_strand, 10);
         assert!(cfg_cards.no_guides);
         assert_eq!(cfg_cards.half_width_m, None);
 
@@ -27189,7 +27189,7 @@ mod vehicle_lamp_tests {
         assert!(!a_cards.iter().any(|x| x == "--hair-ribbons"));
         assert_eq!(flag_val(&a_cards, "--hair-density"), Some("0.500"));
         assert_eq!(flag_val(&a_cards, "--hair-max"), Some("900"));
-        assert_eq!(flag_val(&a_cards, "--hair-points"), Some("6"));
+        assert_eq!(flag_val(&a_cards, "--hair-points"), Some("10"));
         assert!(a_cards.iter().any(|x| x == "--hair-no-guides"));
 
         mv.hair.export_preset = super::HairExportPreset::Custom;
