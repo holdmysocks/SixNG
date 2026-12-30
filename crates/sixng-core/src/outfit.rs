@@ -508,9 +508,109 @@ pub fn load_human_facial_rigs(game_root: &Path, female: bool) -> Vec<&'static cr
 /// `FACIAL_TRANSLATION` tracks (1-D floats and 2-D `Vector2` controls, channels
 /// 4 and 5) and append bone channels for every driven tongue, ear-canal, and
 /// facial retargeting bone that is present on `joints` and not already animated
-/// directly by the clip. Returns a JSON summary when the clip carries facial
-/// controls read by at least one rig, or `None` otherwise.
+/// directly by the clip, then turn the eyeballs from the gaze controls (see
+/// [`add_eye_gaze`]; no rig is needed for them). Returns a JSON summary when the
+/// clip carries facial controls read by at least one rig or eyeball, or `None`
+/// otherwise.
 pub fn add_facial_rigs(
+    channels: &mut Vec<AnimChannel>,
+    d: &crate::anim::ClipDictionary,
+    c: &crate::anim::Clip,
+    joints: &[Joint],
+    rigs: &[&crate::bodyshape::Rig],
+) -> Option<serde_json::Value> {
+    let from_rigs = add_rig_channels(channels, d, c, joints, rigs);
+    let eyes = add_eye_gaze(channels, d, c, joints);
+    if eyes == 0 {
+        return from_rigs;
+    }
+    let mut rep = from_rigs.unwrap_or_else(|| serde_json::json!({ "controls_read": 0, "bones_driven": 0, "channels_added": 0 }));
+    // One control, one bone and one channel per eyeball.
+    for k in ["controls_read", "bones_driven", "channels_added"] {
+        rep[k] = (rep[k].as_u64().unwrap_or(0) + eyes as u64).into();
+    }
+    rep["applied"] = true.into();
+    rep["eyeballs_driven"] = eyes.into();
+    Some(rep)
+}
+
+/// Eyeball yaw at `face_*_eye` x = 1, degrees (+x = the character's left).
+pub const EYE_GAZE_YAW_DEG: f32 = 40.0;
+/// Eyeball pitch at `face_*_eye` y = 1, degrees (+y = up).
+pub const EYE_GAZE_PITCH_DEG: f32 = 30.0;
+
+/// Turn `FB_L_Eyeball` / `FB_R_Eyeball` from the clip's 2-D gaze controls
+/// `face_l_eye` / `face_r_eye`. No loaded rig writes these bones; the angles were
+/// fitted on clips that store both the controls and the eyeball rotation.
+///
+/// The gaze is a turn in model space (Y up, +Z forward), so it is conjugated by
+/// the eyeball's rest orientation: this gives the same gaze whether the bone
+/// hangs from `FACIAL_C_FacialRoot` or from `SKEL_Head`. An eyeball the clip
+/// already rotates, or one that never leaves its rest rotation, gets no channel.
+/// Returns the number of eyeballs driven.
+fn add_eye_gaze(channels: &mut Vec<AnimChannel>, d: &crate::anim::ClipDictionary, c: &crate::anim::Clip, joints: &[Joint]) -> usize {
+    use glam::{Mat4, Quat};
+    let controls = crate::anim::clip_facial_controls(d, c);
+    let mut driven = 0;
+    for (control, bone) in [("face_l_eye", "FB_L_Eyeball"), ("face_r_eye", "FB_R_Eyeball")] {
+        let hash = crate::meta7a::joaat(control);
+        let Some(tr) = controls.iter().find(|t| t.bone == hash) else { continue };
+        let Some(ji) = joints.iter().position(|j| j.name == bone) else { continue };
+        if channels.iter().any(|ch| ch.joint == ji && ch.path == AnimPath::Rotation) {
+            continue;
+        }
+        let model = joints[ji].pose.unwrap_or(joints[ji].bind);
+        let (rest, qw) = if model == [0.0; 16] {
+            (Quat::IDENTITY, Quat::IDENTITY)
+        } else {
+            let (_, qw, _) = Mat4::from_cols_array(&crate::gltf::yup_mat(&model)).to_scale_rotation_translation();
+            (Quat::from_array(rest_local_trs(joints, ji).1), qw)
+        };
+        if !rest.is_finite() || !qw.is_finite() {
+            continue;
+        }
+        let mut times: Vec<f32> = Vec::with_capacity(tr.times.len());
+        let mut values: Vec<[f32; 4]> = Vec::with_capacity(tr.times.len());
+        for (&t, v) in tr.times.iter().zip(&tr.values) {
+            // Sections joined end to end repeat a key at the seam.
+            if times.last().is_some_and(|&l| t - l < 1e-4) {
+                continue;
+            }
+            times.push(t);
+            let gaze = Quat::from_rotation_y((EYE_GAZE_YAW_DEG * v[0]).to_radians()) * Quat::from_rotation_x((-EYE_GAZE_PITCH_DEG * v[1]).to_radians());
+            let y = (qw.inverse() * gaze * qw).normalize();
+            let q = (rest * Quat::from_xyzw(y.x, -y.z, y.y, y.w)).normalize();
+            // Same hemisphere as the previous key, for clean slerp.
+            let flip = values.last().is_some_and(|&p| Quat::from_array(p).dot(q) < 0.0);
+            values.push(if flip { -q } else { q }.to_array());
+        }
+        if !values.iter().any(|&q| 1.0 - Quat::from_array(q).dot(rest).abs() > 1e-6) {
+            continue;
+        }
+        channels.push(AnimChannel { joint: ji, path: AnimPath::Rotation, times, values });
+        driven += 1;
+    }
+    driven
+}
+
+/// Rest transform of a joint relative to its parent (RAGE axes); identity when
+/// the joint has no matrix.
+fn rest_local_trs(joints: &[Joint], ji: usize) -> crate::bodyshape::Trs {
+    let m = joints[ji].pose.unwrap_or(joints[ji].bind);
+    if m == [0.0; 16] {
+        return ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+    }
+    let local = match joints[ji].parent {
+        Some(p) if p < joints.len() => {
+            let pm = joints[p].pose.unwrap_or(joints[p].bind);
+            if pm == [0.0; 16] { m } else { crate::bodyshape::mul(&crate::drawable::affine_inverse(&pm), &m) }
+        }
+        _ => m,
+    };
+    crate::bodyshape::to_trs(&local)
+}
+
+fn add_rig_channels(
     channels: &mut Vec<AnimChannel>,
     d: &crate::anim::ClipDictionary,
     c: &crate::anim::Clip,
@@ -545,19 +645,7 @@ pub fn add_facial_rigs(
     let mut rest_locals: HashMap<u32, crate::bodyshape::Trs> = HashMap::new();
     for &bh in &rig_bones {
         let Some(&ji) = by_hash.get(&bh) else { continue };
-        let m = joints[ji].pose.unwrap_or(joints[ji].bind);
-        if m == [0.0; 16] {
-            rest_locals.insert(bh, ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
-            continue;
-        }
-        let local = match joints[ji].parent {
-            Some(p) if p < joints.len() => {
-                let pm = joints[p].pose.unwrap_or(joints[p].bind);
-                if pm == [0.0; 16] { m } else { crate::bodyshape::mul(&crate::drawable::affine_inverse(&pm), &m) }
-            }
-            _ => m,
-        };
-        rest_locals.insert(bh, crate::bodyshape::to_trs(&local));
+        rest_locals.insert(bh, rest_local_trs(joints, ji));
     }
     if rest_locals.is_empty() {
         return None;
@@ -3714,6 +3802,95 @@ mod tests {
         let rep2 = add_facial_rigs(&mut ch, &d, &d.clips[0], &joints, &[&rig]).unwrap();
         assert_eq!(rep2["channels_added"], 0);
         assert_eq!(ch.len(), 1);
+    }
+
+    /// A clip with the two gaze controls: each eye holds rest, then the given key.
+    fn gaze_clip(left: [f32; 2], right: [f32; 2]) -> crate::anim::ClipDictionary {
+        use crate::anim::{Animation, Binding, Clip, ClipDictionary, Track, ValueType};
+        let track = |name: &str, v: [f32; 2]| Track {
+            bone: crate::meta7a::joaat(name),
+            kind: crate::facecontrols::FACIAL_TRANSLATION,
+            value: ValueType::Vector2,
+            frames: vec![[0.0; 4], [v[0], v[1], 0.0, 0.0]],
+        };
+        let a = Animation { hash: 1, name: "gaze".into(), frames: 2, duration: 1.0, tracks: vec![track("face_l_eye", left), track("face_r_eye", right)] };
+        let c = Clip {
+            hash: 1,
+            kind: 1,
+            name: "pack:/gaze.clip".into(),
+            duration: 1.0,
+            bindings: vec![Binding { animation: 0, start: 0.0, end: 1.0, rate: 1.0, offset: 0.0 }],
+            pending: Vec::new(),
+            sections: 1,
+        };
+        ClipDictionary { name: "t".into(), clips: vec![c], animations: vec![a] }
+    }
+
+    /// Head and eyeballs; `turned` gives each of them its own rest rotation.
+    fn eye_joints(turned: bool) -> Vec<Joint> {
+        use glam::{Mat4, Quat, Vec3};
+        let m = |x: f32, a: f32, b: f32| {
+            let q = if turned { Quat::from_rotation_z(a) * Quat::from_rotation_x(b) } else { Quat::IDENTITY };
+            Mat4::from_rotation_translation(q, Vec3::new(x, 0.0, 1.6)).to_cols_array()
+        };
+        vec![
+            Joint { name: "SKEL_Head".into(), parent: None, bind: m(0.0, 1.2, 0.4), pose: None },
+            Joint { name: "FB_L_Eyeball".into(), parent: Some(0), bind: m(0.03, -0.7, 1.5), pose: None },
+            Joint { name: "FB_R_Eyeball".into(), parent: Some(0), bind: m(-0.03, 2.1, -0.3), pose: None },
+        ]
+    }
+
+    /// Where an eye that rests looking at +Z looks at a key, Y up.
+    fn gaze_direction(joints: &[Joint], ch: &AnimChannel, key: usize) -> glam::Vec3 {
+        use glam::{Mat4, Quat, Vec3};
+        let rest = Mat4::from_cols_array(&joints[ch.joint].bind);
+        let head = Mat4::from_cols_array(&joints[0].bind);
+        let posed = head.to_scale_rotation_translation().1 * Quat::from_array(ch.values[key]);
+        let turn = posed * rest.to_scale_rotation_translation().1.inverse();
+        // Forward is +Z with Y up, which is -Y in RAGE axes.
+        let f = turn * Vec3::NEG_Y;
+        Vec3::new(f.x, f.z, -f.y)
+    }
+
+    #[test]
+    fn gaze_controls_turn_eyeballs_without_rigs() {
+        for turned in [false, true] {
+            let joints = eye_joints(turned);
+            // Left eye: full left. Right eye: half right and full up.
+            let d = gaze_clip([1.0, 0.0], [-0.5, 1.0]);
+            let mut ch = Vec::new();
+            let rep = add_facial_rigs(&mut ch, &d, &d.clips[0], &joints, &[]).unwrap();
+            assert_eq!(rep["applied"], true);
+            assert_eq!(rep["eyeballs_driven"], 2);
+            assert_eq!(rep["channels_added"], 2);
+            assert_eq!(ch.len(), 2);
+            for c in &ch {
+                assert_eq!(c.path, AnimPath::Rotation);
+                assert!((gaze_direction(&joints, c, 0) - glam::Vec3::Z).length() < 1e-5, "rest key moves the eye (turned {turned})");
+            }
+            let (yaw, pitch) = (40f32.to_radians(), 30f32.to_radians());
+            let left = glam::Vec3::new(yaw.sin(), 0.0, yaw.cos());
+            assert!((gaze_direction(&joints, &ch[0], 1) - left).length() < 1e-5, "left eye (turned {turned})");
+            let half = -yaw / 2.0;
+            let right = glam::Vec3::new(half.sin() * pitch.cos(), pitch.sin(), half.cos() * pitch.cos());
+            assert!((gaze_direction(&joints, &ch[1], 1) - right).length() < 1e-5, "right eye (turned {turned})");
+        }
+    }
+
+    #[test]
+    fn gaze_controls_keep_clip_eyeball_tracks_and_skip_static_eyes() {
+        let joints = eye_joints(true);
+        // The left eyeball already has its own rotation; the right one never moves.
+        let d = gaze_clip([1.0, 0.0], [0.0, 0.0]);
+        let own = AnimChannel { joint: 1, path: AnimPath::Rotation, times: vec![0.0], values: vec![[0.0, 0.0, 0.0, 1.0]] };
+        let mut ch = vec![own];
+        assert!(add_facial_rigs(&mut ch, &d, &d.clips[0], &joints, &[]).is_none());
+        assert_eq!(ch.len(), 1);
+        assert_eq!(ch[0].values, vec![[0.0, 0.0, 0.0, 1.0]]);
+        // No eyeball bones on the skeleton: nothing to drive.
+        let mut none = Vec::new();
+        assert!(add_facial_rigs(&mut none, &d, &d.clips[0], &joints[..1], &[]).is_none());
+        assert!(none.is_empty());
     }
 
     #[test]
