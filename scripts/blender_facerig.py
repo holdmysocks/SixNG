@@ -68,6 +68,10 @@ WIDGET_COLLECTION_PREFIX = "WGT_"
 
 # Standard linear slider travel (metres): +-0.01 m * 100 = 0..1 shape-key value.
 SLIDER_TRAVEL = 0.01
+# Eyeball travel at full EyeDir slider (radians): the game turns the eyeballs
+# 40 deg sideways and 30 deg up/down at full `face_l_eye` / `face_r_eye`.
+EYE_YAW_MAX = math.radians(40.0)
+EYE_PITCH_MAX = math.radians(30.0)
 # Standard lip-funnel / lip-suck rotation travel (radians): +-1/3 rad * 3 = 0..1.
 ROT_TRAVEL = 1.0 / 3.0
 
@@ -1151,8 +1155,9 @@ def build_procedural_facerig(
             c_dt.subtarget = tgt_name
             c_dt.track_axis = "TRACK_Y"
 
-            # Also let the 2D EyeDir slider add +-25 deg pitch/yaw onto EyeTrack
-            # so artists can animate eyes from either the 2D board or 3D targets.
+            # Also let the 2D EyeDir slider add +-40 deg yaw / +-30 deg pitch
+            # (the game's own range) onto EyeTrack so artists can animate eyes
+            # from either the 2D board or 3D targets.
             c_tr = tr_pb.constraints.new("TRANSFORM")
             c_tr.name = f"{CONSTRAINT_PREFIX}DirDrive"
             c_tr.target = rig
@@ -1167,20 +1172,19 @@ def build_procedural_facerig(
             c_tr.from_min_z = -SLIDER_TRAVEL
             c_tr.from_max_z = SLIDER_TRAVEL
             # On FB_*_Eyeball: local +X = left, +Y = forward, +Z = down.
-            # Pitch up (+dir Y) rotates around +X by +25 deg.
+            # Pitch up (+dir Y) rotates around +X by +30 deg.
             # Yaw right/inward (+dir Z on .L, -dir Z on .R): rotating around +Z (down)
             # by +angle turns +Y (forward) toward -X (character's right).
             c_tr.map_to_x_from = "Y"
             c_tr.map_to_z_from = "Z"
-            max_rad = math.radians(25.0)
-            c_tr.to_min_x_rot = -max_rad
-            c_tr.to_max_x_rot = max_rad
+            c_tr.to_min_x_rot = -EYE_PITCH_MAX
+            c_tr.to_max_x_rot = EYE_PITCH_MAX
             if track_name.endswith(".L"):
-                c_tr.to_min_z_rot = -max_rad
-                c_tr.to_max_z_rot = max_rad
+                c_tr.to_min_z_rot = -EYE_YAW_MAX
+                c_tr.to_max_z_rot = EYE_YAW_MAX
             else:
-                c_tr.to_min_z_rot = max_rad
-                c_tr.to_max_z_rot = -max_rad
+                c_tr.to_min_z_rot = EYE_YAW_MAX
+                c_tr.to_max_z_rot = -EYE_YAW_MAX
             if hasattr(c_tr, "mix_mode_rot"):
                 c_tr.mix_mode_rot = "AFTER"
 
