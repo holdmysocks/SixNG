@@ -93,6 +93,32 @@ impl ClipPicker {
         self.all_loading || self.clips_loading.is_some()
     }
 
+    /// Current dictionary-picker filter text.
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Whether the user enabled "all dictionaries" in the picker.
+    pub fn show_all(&self) -> bool {
+        self.show_all
+    }
+
+    /// Number of loaded fitting dictionaries matching `query` (`pattern_matches`),
+    /// returning `(matched, total_fit)` or `None` while the dictionary list is
+    /// still loading or unavailable.
+    pub fn matching_dict_count(&self, query: &str) -> Option<(usize, usize)> {
+        if !matches!(self.all, Some(Ok(_))) || self.fit_key.is_none() {
+            return None;
+        }
+        let q = query.trim();
+        let matched = if q.is_empty() {
+            self.fit.len()
+        } else {
+            self.fit.iter().filter(|n| anim::pattern_matches(n, q)).count()
+        };
+        Some((matched, self.fit.len()))
+    }
+
     /// Playable clip specs (`<dict>/<clip>`) in the currently loaded dictionary,
     /// when `want` names an `anim.rpf` dictionary whose clip list has finished loading.
     pub fn playable_clips_in_dict(&self, want: &str) -> Option<(String, Vec<String>)> {
@@ -163,7 +189,7 @@ impl ClipPicker {
             }
         }
         if self.shown_for.as_deref() != Some(self.filter.as_str()) {
-            self.shown = self.fit.iter().enumerate().filter(|(_, n)| anim::name_matches(n, &self.filter)).map(|(k, _)| k).collect();
+            self.shown = self.fit.iter().enumerate().filter(|(_, n)| anim::pattern_matches(n, &self.filter)).map(|(k, _)| k).collect();
             self.shown_for = Some(self.filter.clone());
         }
         let mut picked = false;
@@ -280,5 +306,26 @@ mod tests {
         assert!(p.playable_clips_in_dict("ANIM@DEMO").is_some());
         assert!(p.playable_clips_in_dict("cin@some_scene").is_none());
         assert!(p.playable_clips_in_dict("").is_none());
+    }
+
+    #[test]
+    fn matching_dict_count_tracks_loaded_fit_list_and_patterns() {
+        let mut p = ClipPicker::default();
+        assert_eq!(p.matching_dict_count("locomotion"), None);
+        p.all = Some(Ok(vec![
+            DictEntry { name: "gameplay@locomotion@biped@walk".into(), id: "anim.rpf@1".into() },
+            DictEntry { name: "gameplay@locomotion@biped@run".into(), id: "anim.rpf@2".into() },
+            DictEntry { name: "gameplay@combat@biped@melee".into(), id: "anim.rpf@3".into() },
+        ]));
+        p.fit_key = Some(ClipFit::Person);
+        p.fit = vec![
+            "gameplay@locomotion@biped@walk".into(),
+            "gameplay@locomotion@biped@run".into(),
+            "gameplay@combat@biped@melee".into(),
+        ];
+        assert_eq!(p.matching_dict_count(""), Some((3, 3)));
+        assert_eq!(p.matching_dict_count("locomotion"), Some((2, 3)));
+        assert_eq!(p.matching_dict_count("locomotion*walk"), Some((1, 3)));
+        assert_eq!(p.matching_dict_count("swim"), Some((0, 3)));
     }
 }

@@ -1259,6 +1259,46 @@ pub fn name_matches(name: &str, query: &str) -> bool {
     query.split_whitespace().all(|w| name.contains(&w.to_ascii_lowercase()))
 }
 
+/// Like [`name_matches`], also supporting `*` wildcards inside any whitespace-
+/// separated token (ordered case-insensitive match of the `*`-delimited parts,
+/// e.g. `locomotion male_*@walk` or `*walk*`). An empty query matches everything.
+pub fn pattern_matches(name: &str, query: &str) -> bool {
+    let hay = name.to_ascii_lowercase();
+    query.split_whitespace().all(|tok| {
+        let low = tok.to_ascii_lowercase();
+        if !low.contains('*') {
+            return hay.contains(&low);
+        }
+        let mut rest = hay.as_str();
+        for seg in low.split('*') {
+            if seg.is_empty() {
+                continue;
+            }
+            let Some(pos) = rest.find(seg) else {
+                return false;
+            };
+            rest = &rest[pos + seg.len()..];
+        }
+        true
+    })
+}
+
+/// Indices into `d.clips` for every playable animation clip (`kind == 1` with
+/// decoded animation bindings), sorted deterministically by `short_name()` and
+/// deduplicated by name (matching [`clip_list`]).
+pub fn playable_clips(d: &ClipDictionary) -> Vec<usize> {
+    let mut v: Vec<(String, usize)> = d
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind == 1 && !c.bindings.is_empty() && !c.short_name().is_empty())
+        .map(|(i, c)| (c.short_name().to_string(), i))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    v.dedup_by(|a, b| a.0 == b.0);
+    v.into_iter().map(|(_, i)| i).collect()
+}
+
 /// A clip of a dictionary as a picker lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipInfo {
@@ -1351,6 +1391,38 @@ mod tests {
         assert_eq!(default_clip(&d).map(|c| c.short_name()), Some("walk"));
         d.clips[0].bindings.clear();
         assert!(default_clip(&d).is_none());
+    }
+
+    #[test]
+    fn pattern_matches_supports_words_and_globs() {
+        let n = "demo@locomotion@biped_a@normal@standing@walk_fast@stance_left";
+        assert!(pattern_matches(n, ""));
+        assert!(pattern_matches(n, "locomotion biped_a"));
+        assert!(pattern_matches(n, "locomotion@biped_*@walk*"));
+        assert!(pattern_matches(n, "*standing*left"));
+        assert!(!pattern_matches(n, "walk*standing"));
+        assert!(!pattern_matches(n, "locomotion crouch"));
+    }
+
+    #[test]
+    fn playable_clips_sorted_deduped_and_skips_unplayable() {
+        let bd = || vec![Binding { animation: 0, start: 0.0, end: 1.0, rate: 1.0, offset: 0.0 }];
+        let clip = |name: &str, kind: u32, bindings: Vec<Binding>| Clip { hash: 0, kind, name: name.into(), duration: 1.0, bindings, pending: Vec::new(), sections: 1 };
+        let d = ClipDictionary {
+            name: "demo_dict".into(),
+            clips: vec![
+                clip("pack:/walk.clip", 1, bd()),
+                clip("pack:/empty.clip", 1, Vec::new()),
+                clip("pack:/idle.clip", 1, bd()),
+                clip("pack:/walk.clip", 1, bd()),
+                clip("", 2, Vec::new()),
+            ],
+            animations: Vec::new(),
+        };
+        let idxs = playable_clips(&d);
+        let names: Vec<&str> = idxs.iter().map(|&i| d.clips[i].short_name()).collect();
+        assert_eq!(names, vec!["idle", "walk"]);
+        assert_eq!(idxs, vec![2, 0]);
     }
 
     #[test]

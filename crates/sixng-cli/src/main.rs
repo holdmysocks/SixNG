@@ -1804,11 +1804,38 @@ enum Cmd {
         /// Animation clip: <dictionary>[/<clip>], the dictionary by name or
         /// entry id (anim.rpf@…). Omitting /<clip> selects the dictionary's
         /// default playable clip (move or idle, else the first bound clip),
-        /// matching Model Viewer preview. Repeat (or separate with commas) for
-        /// several clips: each becomes one glTF animation named
+        /// matching Model Viewer preview. Pass `<dictionary>/*` to export all
+        /// playable clips in that dictionary. Repeat (or separate with commas)
+        /// for several clips: each becomes one glTF animation named
         /// <dictionary>/<clip>. `sixng clips` lists dictionaries and clips.
         #[arg(long, value_delimiter = ',')]
         clip: Vec<String>,
+        /// Bulk-select clip dictionaries matching a word/glob filter (e.g.
+        /// `--clip-filter "locomotion walk"` or `--clip-filter "male_*@run"`).
+        /// Repeatable (multiple flags are unioned). Matches dictionaries that
+        /// fit this character/animal unless `--clip-all-dicts` is also given.
+        #[arg(long, value_name = "QUERY")]
+        clip_filter: Vec<String>,
+        /// With `--clip-filter` or `--clip <dict>/*`: keep only playable clips
+        /// whose short name matches this word/glob filter (e.g. `walk` or `idle*`).
+        #[arg(long, value_name = "QUERY")]
+        clip_name: Option<String>,
+        /// With `--clip-filter`: match across all dictionaries in `anim.rpf`
+        /// instead of restricting to dictionaries that fit this character/animal.
+        #[arg(long)]
+        clip_all_dicts: bool,
+        /// With `--clip-filter` / bulk animation export: maximum number of
+        /// matched dictionaries to export (`0` = unlimited).
+        #[arg(long, default_value_t = 0)]
+        clip_max: usize,
+        /// Output layout for animation exports: `single` (all animations in one
+        /// `.glb`), `dict` (one `--anim-only` `.glb` per dictionary inside an
+        /// output folder, plus `<character>.glb` once when `--anim-only` is not
+        /// set), or `clip` (one `.glb` per clip in `<dict>/<clip>.glb`).
+        /// Defaults to `dict` when `--clip-filter` is used with a directory
+        /// output path, otherwise `single`.
+        #[arg(long, value_parser = sixng_core::outfit::AnimSplitMode::parse, value_name = "MODE")]
+        anim_split: Option<sixng_core::outfit::AnimSplitMode>,
         /// Write only the skeleton and the --clip animations (no meshes, no
         /// textures): small clip files for the full model, whose joints
         /// have the same names.
@@ -2864,7 +2891,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, hair_bake_color, shop_item, add_shop_item, part_state, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, bake_detail, no_bake_detail, tex_override } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, clip_filter, clip_name, clip_all_dicts, clip_max, anim_split, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_colour, hair_bake_color, shop_item, add_shop_item, part_state, part_variant, part_preset, part_colour, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, bake_detail, no_bake_detail, tex_override } => {
             export::set_bake_res(*bake_res);
             export::set_bake_detail(!*no_bake_detail);
             export::set_tex_override_dir(tex_override.clone());
@@ -3394,22 +3421,38 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 },
                 (None, None, None) => None,
             };
-            let out_dir = glb
+            let split_mode = resolve_anim_split_mode(&glb, *anim_split, !clip_filter.is_empty());
+            let (model_glb_base, batch_anim_dir) = resolve_anim_batch_paths(&glb, &prefix, split_mode);
+            let out_dir = model_glb_base
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
             let oa = OutArgs { out: out_dir.clone(), tex: tex.clone(), raw: false, force: true, no_embedded_textures: false, dry_run: false, body_shape, head_skin: *head_skin, animal_coat: *coat, paint: None, lod: lod.clone(), obj: *obj, raw_textures: *raw_textures, bake_res: *bake_res, bake_detail: *bake_detail, no_bake_detail: *no_bake_detail, tex_override: tex_override.clone(), rig: sixng_core::outfit::RigMode::Native, variant: None, shop_item: None, state: None, hair: false, hair_abc: false, abc_space: "ue".into(), abc_origin: "none".into(), abc_offset: None, hair_ribbons: None, hair_mesh: None, hair_density: 1.0, hair_max: 0, hair_points: 0, hair_no_guides: false, hair_no_settle: false, hair_colour: None, hair_bake_color: false };
             let raw_guard = raw_textures.then(|| sixng_core::rawtex::enter(out_dir.join("raw_textures")));
-            if *anim_only && clip.is_empty() {
-                bail!("--anim-only needs at least one --clip");
+            if *anim_only && clip.is_empty() && clip_filter.is_empty() {
+                bail!("--anim-only needs at least one --clip or --clip-filter");
             }
+            let has_wildcard_clip = clip.iter().any(|c| {
+                !c.starts_with("cin@")
+                    && !c.starts_with("cine@")
+                    && parse_clip_spec(c).is_ok_and(|(_, cq)| cq == "*")
+            });
+            let use_bulk_anim = !clip_filter.is_empty()
+                || split_mode != sixng_core::outfit::AnimSplitMode::Single
+                || has_wildcard_clip
+                || clip_name.is_some();
+
+            enum BulkSource {
+                /// Explicit single clip or cutscene clip (strict errors if missing/unbound).
+                Explicit { dict_query: String, clip_query: String, is_scene: bool },
+                /// All playable clips in a dictionary (gracefully skips unplayable/empty clips).
+                AllInDict { dict_query: String },
+            }
+
+            let mut bulk_sources: Vec<BulkSource> = Vec::new();
             let mut dicts: Vec<sixng_core::anim::ClipDictionary> = Vec::new();
             let mut picks: Vec<(usize, usize)> = Vec::new();
-            // cutscene clips: `cin@<scene>` = this character's own clips in
-            // that scene; `cin@<scene>/<clip>` = one clip of the scene. Their
-            // dictionaries are loaded with the scene's sections joined in.
-            let mut wanted: Vec<(String, String)> = Vec::new();
             let mut cat: Option<sixng_core::cutscene::Catalog> = None;
             let scene_dict = |dicts: &mut Vec<sixng_core::anim::ClipDictionary>, c: &sixng_core::cutscene::Catalog, sd: &sixng_core::cutscene::SceneDict| -> Result<()> {
                 if !dicts.iter().any(|x| x.name == sd.name) {
@@ -3417,51 +3460,120 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 }
                 Ok(())
             };
-            for c in clip {
-                let is_scene = c.starts_with("cin@") || c.starts_with("cine@");
-                if !is_scene {
-                    let (dq, cq) = parse_clip_spec(c)?;
-                    wanted.push((dq.to_string(), cq.to_string()));
-                    continue;
-                }
-                if cat.is_none() {
-                    cat = Some(sixng_core::cutscene::catalog(&ws, sixng_core::cutscene::STORY_ARCHIVE, false, pr.clone())?);
-                }
-                let c_ = cat.as_ref().unwrap();
-                match c.split_once('/') {
-                    Some((dq, cq)) => {
-                        let sd = c_.dicts.iter().find(|d| d.name.eq_ignore_ascii_case(dq)).ok_or_else(|| anyhow!("no cutscene dictionary {dq:?}"))?;
-                        scene_dict(&mut dicts, c_, sd)?;
-                        wanted.push((sd.name.clone(), cq.to_string()));
-                    }
-                    None => {
-                        for (d, cl) in sixng_core::cutscene::model_clips(c_, c, &prefix)? {
-                            eprintln!("--clip {c}: {}/{cl}", d.name);
-                            scene_dict(&mut dicts, c_, d)?;
-                            wanted.push((d.name.clone(), cl));
+
+            if use_bulk_anim {
+                let mut seen_wild: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for c in clip {
+                    let is_scene = c.starts_with("cin@") || c.starts_with("cine@");
+                    if is_scene {
+                        if cat.is_none() {
+                            cat = Some(sixng_core::cutscene::catalog(&ws, sixng_core::cutscene::STORY_ARCHIVE, false, pr.clone())?);
+                        }
+                        let c_ = cat.as_ref().unwrap();
+                        match c.split_once('/') {
+                            Some((dq, cq)) => {
+                                let sd = c_.dicts.iter().find(|d| d.name.eq_ignore_ascii_case(dq)).ok_or_else(|| anyhow!("no cutscene dictionary {dq:?}"))?;
+                                scene_dict(&mut dicts, c_, sd)?;
+                                bulk_sources.push(BulkSource::Explicit { dict_query: sd.name.clone(), clip_query: cq.to_string(), is_scene: true });
+                            }
+                            None => {
+                                for (d, cl) in sixng_core::cutscene::model_clips(c_, c, &prefix)? {
+                                    eprintln!("--clip {c}: {}/{cl}", d.name);
+                                    scene_dict(&mut dicts, c_, d)?;
+                                    bulk_sources.push(BulkSource::Explicit { dict_query: d.name.clone(), clip_query: cl, is_scene: true });
+                                }
+                            }
+                        }
+                    } else {
+                        let (dq, cq) = parse_clip_spec(c)?;
+                        if cq == "*" {
+                            let low = dq.to_ascii_lowercase();
+                            if seen_wild.insert(low) {
+                                bulk_sources.push(BulkSource::AllInDict { dict_query: dq.to_string() });
+                            }
+                        } else {
+                            bulk_sources.push(BulkSource::Explicit { dict_query: dq.to_string(), clip_query: cq.to_string(), is_scene: false });
                         }
                     }
                 }
-            }
-            for (dq, cq) in &wanted {
-                let (dq, cq) = (dq.as_str(), cq.as_str());
-                // scene dictionaries are loaded above, by name
-                let di = match dicts.iter().position(|x| x.name == dq) {
-                    Some(i) => i,
-                    None => {
-                        let (_, d) = sixng_core::anim::load_dictionary(&game, &ws.work, dq)?;
-                        match dicts.iter().position(|x| x.name == d.name) {
-                            Some(i) => i,
-                            None => {
-                                dicts.push(d);
-                                dicts.len() - 1
+                if !clip_filter.is_empty() {
+                    pr("listing clip dictionaries", 0, 0);
+                    let all_dicts = sixng_core::anim::dictionaries(&game, &ws.work)?;
+                    let fit = if *clip_all_dicts {
+                        sixng_core::anim::ClipFit::Any
+                    } else if animal {
+                        sixng_core::anim::ClipFit::Animal(prefix.clone())
+                    } else {
+                        sixng_core::anim::ClipFit::Person
+                    };
+                    let matched = match_bulk_dictionaries(&all_dicts, &fit, clip_filter, *clip_max);
+                    if matched.is_empty() && bulk_sources.is_empty() {
+                        bail!(
+                            "no clip dictionaries matched --clip-filter {:?}{}",
+                            clip_filter,
+                            if *clip_all_dicts { "" } else { " (try --clip-all-dicts to search all dictionaries)" }
+                        );
+                    }
+                    for de in matched {
+                        let low = de.name.to_ascii_lowercase();
+                        if seen_wild.insert(low) {
+                            bulk_sources.push(BulkSource::AllInDict { dict_query: de.name.clone() });
+                        }
+                    }
+                } else if *clip_max > 0 && bulk_sources.len() > *clip_max {
+                    bulk_sources.truncate(*clip_max);
+                }
+                if bulk_sources.is_empty() {
+                    bail!("--anim-split requires at least one --clip or --clip-filter");
+                }
+            } else {
+                // Legacy single-GLB explicit `--clip` path (100% preserved behavior).
+                let mut wanted: Vec<(String, String)> = Vec::new();
+                for c in clip {
+                    let is_scene = c.starts_with("cin@") || c.starts_with("cine@");
+                    if !is_scene {
+                        let (dq, cq) = parse_clip_spec(c)?;
+                        wanted.push((dq.to_string(), cq.to_string()));
+                        continue;
+                    }
+                    if cat.is_none() {
+                        cat = Some(sixng_core::cutscene::catalog(&ws, sixng_core::cutscene::STORY_ARCHIVE, false, pr.clone())?);
+                    }
+                    let c_ = cat.as_ref().unwrap();
+                    match c.split_once('/') {
+                        Some((dq, cq)) => {
+                            let sd = c_.dicts.iter().find(|d| d.name.eq_ignore_ascii_case(dq)).ok_or_else(|| anyhow!("no cutscene dictionary {dq:?}"))?;
+                            scene_dict(&mut dicts, c_, sd)?;
+                            wanted.push((sd.name.clone(), cq.to_string()));
+                        }
+                        None => {
+                            for (d, cl) in sixng_core::cutscene::model_clips(c_, c, &prefix)? {
+                                eprintln!("--clip {c}: {}/{cl}", d.name);
+                                scene_dict(&mut dicts, c_, d)?;
+                                wanted.push((d.name.clone(), cl));
                             }
                         }
                     }
-                };
-                let d = &dicts[di];
-                let ci = resolve_clip_in_dict(d, cq)?;
-                picks.push((di, ci));
+                }
+                for (dq, cq) in &wanted {
+                    let (dq, cq) = (dq.as_str(), cq.as_str());
+                    let di = match dicts.iter().position(|x| x.name == dq) {
+                        Some(i) => i,
+                        None => {
+                            let (_, d) = sixng_core::anim::load_dictionary(&game, &ws.work, dq)?;
+                            match dicts.iter().position(|x| x.name == d.name) {
+                                Some(i) => i,
+                                None => {
+                                    dicts.push(d);
+                                    dicts.len() - 1
+                                }
+                            }
+                        }
+                    };
+                    let d = &dicts[di];
+                    let ci = resolve_clip_in_dict(d, cq)?;
+                    picks.push((di, ci));
+                }
             }
             let clip_refs: Vec<(&sixng_core::anim::ClipDictionary, &sixng_core::anim::Clip)> = picks.iter().map(|&(di, ci)| (&dicts[di], &dicts[di].clips[ci])).collect();
             let t = Instant::now();
@@ -3838,8 +3950,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let want_hair_export = (*hair || *hair_abc || hair_mesh.is_some() || hair_ribbons.is_some()) && !*anim_only;
             let total_steps = (target_lods.len() + usize::from(want_hair_export)).max(1) as u64;
             let mut results = Vec::with_capacity(target_lods.len());
-            let mut first_glb = glb.clone();
+            let mut first_glb = model_glb_base.clone();
             let mut baked_skin_by_hash_rage = std::collections::HashMap::new();
+            let mut batch_report: Option<serde_json::Value> = None;
             for (li, &lod_level) in target_lods.iter().enumerate() {
                 pr(&format!("exporting LOD {lod_level}"), li as u64, total_steps);
                 let mut hidden_lod: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = Default::default();
@@ -3862,31 +3975,275 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     }
                 }
                 eo.part_hidden = hidden_lod;
-                let target_path = export::LodSelection::glb_path_for_lod(&glb, lod_level, multi_lod);
+                let target_path = export::LodSelection::glb_path_for_lod(&model_glb_base, lod_level, multi_lod);
                 if li == 0 {
                     first_glb = target_path.clone();
                 }
                 let cloth_path = (*cloth && !*anim_only && li == 0).then(|| target_path.with_extension("cloth.glb"));
-                let r = sixng_core::outfit::export_outfit_lod_complete_with_baked_skins(
-                    &a,
-                    Some(&ix),
-                    &sel,
-                    lod_level,
-                    &prefix,
-                    &target_path,
-                    &eo,
-                    &clip_refs,
-                    *anim_only,
-                    *in_place,
-                    parsed_pose.as_ref(),
-                    &parsed_expr,
-                    &under_paints,
-                    rig_mode,
-                    cloth_path.as_deref().map(|p| (ws.work.as_path(), p)),
-                    &skin_overlay_layers,
-                    (li == 0 && (*hair || *hair_abc)).then_some(&mut baked_skin_by_hash_rage),
-                )?;
-                results.push(r);
+                if use_bulk_anim && li == 0 {
+                    let prep_dir = target_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(std::path::Path::new("."));
+                    let mut prepared = sixng_core::outfit::PreparedOutfit::prepare(
+                        &a,
+                        Some(&ix),
+                        &sel,
+                        lod_level,
+                        &prefix,
+                        prep_dir,
+                        &eo,
+                        *anim_only,
+                        parsed_pose.as_ref(),
+                        &under_paints,
+                        rig_mode,
+                        cloth_path.is_some(),
+                        &skin_overlay_layers,
+                        (*hair || *hair_abc).then_some(&mut baked_skin_by_hash_rage),
+                    )?;
+
+                    let mut exported_dicts = 0usize;
+                    let mut exported_clips = 0usize;
+                    let mut skipped_unplayable = 0usize;
+                    let mut skipped_errors = 0usize;
+                    let mut files_written = 0usize;
+                    let mut single_anims: Vec<sixng_core::gltf::Animation> = Vec::new();
+                    let mut single_clip_reports: Vec<serde_json::Value> = Vec::new();
+                    let mut single_est_bytes = 0usize;
+                    let mut split_files: Vec<String> = Vec::new();
+
+                    if split_mode != sixng_core::outfit::AnimSplitMode::Single {
+                        std::fs::create_dir_all(&batch_anim_dir)?;
+                    }
+                    let total_sources = bulk_sources.len().max(1) as u64;
+                    let clip_name_q = clip_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    for (si, src) in bulk_sources.iter().enumerate() {
+                        pr(
+                            &format!("exporting animations ({}/{})", si + 1, bulk_sources.len()),
+                            si as u64,
+                            total_sources,
+                        );
+                        match src {
+                            BulkSource::Explicit { dict_query, clip_query, is_scene } => {
+                                let owned;
+                                let d: &sixng_core::anim::ClipDictionary = if *is_scene {
+                                    dicts
+                                        .iter()
+                                        .find(|x| x.name == *dict_query)
+                                        .ok_or_else(|| anyhow!("missing loaded cutscene dictionary {dict_query:?}"))?
+                                } else {
+                                    let (_, loaded) = sixng_core::anim::load_dictionary(&game, &ws.work, dict_query)?;
+                                    owned = loaded;
+                                    &owned
+                                };
+                                let ci = resolve_clip_in_dict(d, clip_query)?;
+                                let c = &d.clips[ci];
+                                if let Some(q) = clip_name_q {
+                                    if !sixng_core::anim::pattern_matches(c.short_name(), q) {
+                                        continue;
+                                    }
+                                }
+                                let (an, stats) = prepared.bake_clip(&a, d, c, *in_place, parsed_pose.as_ref())?;
+                                exported_dicts += 1;
+                                exported_clips += 1;
+                                match split_mode {
+                                    sixng_core::outfit::AnimSplitMode::Single => {
+                                        single_est_bytes = single_est_bytes.saturating_add(sixng_core::outfit::estimate_anim_bin_bytes(&an));
+                                        if single_est_bytes > sixng_core::outfit::MAX_SINGLE_GLB_ANIM_BYTES {
+                                            bail!(
+                                                "combined animation data exceeded {:.1} GiB ({} clips so far); re-run with `--anim-split dict` or `--anim-split clip` to write separate animation GLBs",
+                                                sixng_core::outfit::MAX_SINGLE_GLB_ANIM_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+                                                single_anims.len()
+                                            );
+                                        }
+                                        single_anims.push(an);
+                                        single_clip_reports.push(stats);
+                                    }
+                                    sixng_core::outfit::AnimSplitMode::Dict => {
+                                        let p = batch_anim_dir.join(format!("{}.glb", sixng_core::outfit::sanitize_anim_filename(&d.name)));
+                                        prepared.write_anim_only_glb(&p, &[an], &parsed_expr)?;
+                                        files_written += 1;
+                                        if split_files.len() < 64 {
+                                            split_files.push(p.display().to_string());
+                                        }
+                                    }
+                                    sixng_core::outfit::AnimSplitMode::Clip => {
+                                        let p = batch_anim_dir
+                                            .join(sixng_core::outfit::sanitize_anim_filename(&d.name))
+                                            .join(format!("{}.glb", sixng_core::outfit::sanitize_anim_filename(c.short_name())));
+                                        prepared.write_anim_only_glb(&p, &[an], &parsed_expr)?;
+                                        files_written += 1;
+                                        if split_files.len() < 64 {
+                                            split_files.push(p.display().to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            BulkSource::AllInDict { dict_query } => {
+                                let d = match sixng_core::anim::load_dictionary(&game, &ws.work, dict_query) {
+                                    Ok((_, d)) => d,
+                                    Err(e) => {
+                                        skipped_errors += 1;
+                                        prepared.warnings.push(format!("skipped dictionary {dict_query}: {e}"));
+                                        continue;
+                                    }
+                                };
+                                let total_named = d.clips.iter().filter(|c| !c.short_name().is_empty()).count();
+                                let playable_idxs = sixng_core::anim::playable_clips(&d);
+                                skipped_unplayable += total_named.saturating_sub(playable_idxs.len());
+                                let filtered_idxs: Vec<usize> = playable_idxs
+                                    .into_iter()
+                                    .filter(|&ci| clip_name_q.is_none_or(|q| sixng_core::anim::pattern_matches(d.clips[ci].short_name(), q)))
+                                    .collect();
+                                if filtered_idxs.is_empty() {
+                                    continue;
+                                }
+                                let mut dict_anims: Vec<sixng_core::gltf::Animation> = Vec::with_capacity(filtered_idxs.len());
+                                let mut dict_ok = 0usize;
+                                for ci in filtered_idxs {
+                                    let c = &d.clips[ci];
+                                    match prepared.bake_clip(&a, &d, c, *in_place, parsed_pose.as_ref()) {
+                                        Ok((an, stats)) => {
+                                            dict_ok += 1;
+                                            exported_clips += 1;
+                                            match split_mode {
+                                                sixng_core::outfit::AnimSplitMode::Single => {
+                                                    single_est_bytes = single_est_bytes.saturating_add(sixng_core::outfit::estimate_anim_bin_bytes(&an));
+                                                    if single_est_bytes > sixng_core::outfit::MAX_SINGLE_GLB_ANIM_BYTES {
+                                                        bail!(
+                                                            "combined animation data exceeded {:.1} GiB ({} clips so far); re-run with `--anim-split dict` or `--anim-split clip` to write separate animation GLBs",
+                                                            sixng_core::outfit::MAX_SINGLE_GLB_ANIM_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+                                                            single_anims.len()
+                                                        );
+                                                    }
+                                                    single_anims.push(an);
+                                                    single_clip_reports.push(stats);
+                                                }
+                                                sixng_core::outfit::AnimSplitMode::Dict => {
+                                                    dict_anims.push(an);
+                                                }
+                                                sixng_core::outfit::AnimSplitMode::Clip => {
+                                                    let p = batch_anim_dir
+                                                        .join(sixng_core::outfit::sanitize_anim_filename(&d.name))
+                                                        .join(format!("{}.glb", sixng_core::outfit::sanitize_anim_filename(c.short_name())));
+                                                    prepared.write_anim_only_glb(&p, &[an], &parsed_expr)?;
+                                                    files_written += 1;
+                                                    if split_files.len() < 64 {
+                                                        split_files.push(p.display().to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            skipped_errors += 1;
+                                            prepared.warnings.push(format!("skipped {}/{}: {e}", d.name, c.short_name()));
+                                        }
+                                    }
+                                }
+                                if dict_ok > 0 {
+                                    exported_dicts += 1;
+                                    if split_mode == sixng_core::outfit::AnimSplitMode::Dict {
+                                        let p = batch_anim_dir.join(format!("{}.glb", sixng_core::outfit::sanitize_anim_filename(&d.name)));
+                                        prepared.write_anim_only_glb(&p, &dict_anims, &parsed_expr)?;
+                                        files_written += 1;
+                                        if split_files.len() < 64 {
+                                            split_files.push(p.display().to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if exported_clips == 0 {
+                        bail!(
+                            "no playable clips exported (matched_dicts={}, skipped_unplayable={}, skipped_errors={})",
+                            bulk_sources.len(),
+                            skipped_unplayable,
+                            skipped_errors
+                        );
+                    }
+                    let r = match split_mode {
+                        sixng_core::outfit::AnimSplitMode::Single => {
+                            if single_anims.len() > 250 {
+                                prepared.warnings.push(format!(
+                                    "packed {} animations into one GLB; consider `--anim-split dict` or `--anim-split clip` for faster DCC import",
+                                    single_anims.len()
+                                ));
+                            }
+                            files_written = 1;
+                            prepared.write_output(
+                                &a,
+                                Some(&ix),
+                                &target_path,
+                                &single_anims,
+                                single_clip_reports,
+                                *anim_only,
+                                eo.obj,
+                                parsed_pose.as_ref(),
+                                &parsed_expr,
+                                cloth_path.as_deref().map(|p| (ws.work.as_path(), p)),
+                            )?
+                        }
+                        sixng_core::outfit::AnimSplitMode::Dict | sixng_core::outfit::AnimSplitMode::Clip => {
+                            if !*anim_only {
+                                prepared.write_output(
+                                    &a,
+                                    Some(&ix),
+                                    &target_path,
+                                    &[],
+                                    vec![],
+                                    false,
+                                    eo.obj,
+                                    parsed_pose.as_ref(),
+                                    &parsed_expr,
+                                    cloth_path.as_deref().map(|p| (ws.work.as_path(), p)),
+                                )?
+                            } else {
+                                json!({
+                                    "glb": serde_json::Value::Null,
+                                    "outfit": prepared.name,
+                                    "lod": prepared.lod,
+                                    "joints": prepared.joints.len(),
+                                    "anim_only": true,
+                                    "warnings": prepared.warnings,
+                                })
+                            }
+                        }
+                    };
+                    batch_report = Some(json!({
+                        "split": split_mode.as_str(),
+                        "out_dir": if split_mode == sixng_core::outfit::AnimSplitMode::Single { out_dir.display().to_string() } else { batch_anim_dir.display().to_string() },
+                        "matched_dicts": bulk_sources.len(),
+                        "exported_dicts": exported_dicts,
+                        "exported_clips": exported_clips,
+                        "skipped_unplayable": skipped_unplayable,
+                        "skipped_errors": skipped_errors,
+                        "files_written": files_written,
+                        "sample_files": split_files,
+                    }));
+                    results.push(r);
+                } else {
+                    let r = sixng_core::outfit::export_outfit_lod_complete_with_baked_skins(
+                        &a,
+                        Some(&ix),
+                        &sel,
+                        lod_level,
+                        &prefix,
+                        &target_path,
+                        &eo,
+                        if use_bulk_anim { &[] } else { &clip_refs },
+                        *anim_only,
+                        *in_place,
+                        parsed_pose.as_ref(),
+                        &parsed_expr,
+                        &under_paints,
+                        rig_mode,
+                        cloth_path.as_deref().map(|p| (ws.work.as_path(), p)),
+                        &skin_overlay_layers,
+                        (li == 0 && (*hair || *hair_abc)).then_some(&mut baked_skin_by_hash_rage),
+                    )?;
+                    results.push(r);
+                }
             }
             let hair_mesh_req: Option<(sixng_core::hairexport::HairMeshStyle, f32)> = match (*hair_mesh, *hair_ribbons) {
                 (Some(style), Some(mm)) => Some((style, mm)),
@@ -4359,8 +4716,8 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                     }
                     let mut rep = json!({"pieces": rows, "colliders": colliders.as_ref().map(|c| c.1.clone())});
                     if let Some((style, mm)) = hair_mesh_req {
-                        let file = glb.with_extension("hair.glb");
-                        let out_is_obj = glb
+                        let file = model_glb_base.with_extension("hair.glb");
+                        let out_is_obj = model_glb_base
                             .extension()
                             .and_then(|s| s.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
@@ -4403,7 +4760,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                                 rep["card_textures"] = sidecars;
                             }
                             if let Some(oprims) = obj_prims.as_deref() {
-                                let obj_file = glb.with_extension("hair.obj");
+                                let obj_file = model_glb_base.with_extension("hair.obj");
                                 let (op, mp) = sixng_core::hairexport::write_hair_cards_obj_mtl(
                                     &obj_file,
                                     &format!("{prefix}_hair"),
@@ -4424,7 +4781,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         rep["triangles"] = json!(total_tris);
                         rep["skinned"] = json!(!ribbon_skeleton.is_empty());
                     } else if *hair {
-                        let file = glb.with_extension("hair.glb");
+                        let file = model_glb_base.with_extension("hair.glb");
                         let bytes = sixng_core::gltf::strands_glb(
                             &format!("{prefix}_hair"),
                             &prims,
@@ -4458,7 +4815,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                             origin_off[2] + user_off[2],
                         ];
                         let abc_opts = sixng_core::alembic::AbcOptions { space, offset_cm };
-                        let abc_file = glb.with_extension("hair.abc");
+                        let abc_file = model_glb_base.with_extension("hair.abc");
                         let abc_bytes = sixng_core::alembic::strands_abc_with(&format!("{prefix}_hair"), &prims, abc_opts);
                         let abc_size = abc_bytes.len();
                         sixng_core::atomic::write(&abc_file, abc_bytes)?;
@@ -4487,6 +4844,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             };
             if results.len() == 1 {
                 let mut r = results.pop().unwrap();
+                if let Some(br) = batch_report {
+                    r["batch"] = br;
+                }
                 if !hair_report.is_null() {
                     r["hair"] = hair_report;
                 }
@@ -4497,6 +4857,9 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "result": r}));
             } else {
                 let mut resp = json!({"ok": true, "results": results, "seconds": t.elapsed().as_secs_f64()});
+                if let Some(br) = batch_report {
+                    resp["batch"] = br;
+                }
                 if !hair_report.is_null() {
                     resp["hair"] = hair_report;
                 }
@@ -8577,10 +8940,92 @@ fn heightmap_check(m: &sixng_core::heightmap::HeightMap, dir: &std::path::Path) 
     }))
 }
 
+/// Resolve effective `AnimSplitMode` for `sixng outfit`: explicit `--anim-split`
+/// wins; otherwise `--clip-filter` targeting a directory (no `.glb`/`.obj`
+/// extension) defaults to `Dict`, and everything else defaults to `Single`.
+fn resolve_anim_split_mode(
+    out: &std::path::Path,
+    explicit: Option<sixng_core::outfit::AnimSplitMode>,
+    has_clip_filter: bool,
+) -> sixng_core::outfit::AnimSplitMode {
+    if let Some(m) = explicit {
+        return m;
+    }
+    let has_mesh_ext = out
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("obj"));
+    if has_clip_filter && !has_mesh_ext {
+        sixng_core::outfit::AnimSplitMode::Dict
+    } else {
+        sixng_core::outfit::AnimSplitMode::Single
+    }
+}
+
+/// Resolve `(model_glb_path, anim_dir)` for an outfit export under `split`.
+/// - `Single`: model writes to `out`, parent dir holds textures.
+/// - `Dict` / `Clip` with a `.glb`/`.obj` `out`: model writes to `out`, split
+///   animations write inside `out.with_extension("")`.
+/// - `Dict` / `Clip` with a directory `out`: model writes to `out/<prefix>.glb`,
+///   split animations write directly inside `out`.
+fn resolve_anim_batch_paths(
+    out: &std::path::Path,
+    prefix: &str,
+    split: sixng_core::outfit::AnimSplitMode,
+) -> (PathBuf, PathBuf) {
+    let has_mesh_ext = out
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("obj"));
+    match split {
+        sixng_core::outfit::AnimSplitMode::Single => {
+            let dir = out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            (out.to_path_buf(), dir)
+        }
+        sixng_core::outfit::AnimSplitMode::Dict | sixng_core::outfit::AnimSplitMode::Clip => {
+            if has_mesh_ext {
+                (out.to_path_buf(), out.with_extension(""))
+            } else {
+                let model = out.join(format!("{}.glb", sixng_core::outfit::sanitize_anim_filename(prefix)));
+                (model, out.to_path_buf())
+            }
+        }
+    }
+}
+
+/// Match clip dictionaries in `all` fitting `fit` against one or more
+/// `--clip-filter` queries (union across queries, deduped in stable order,
+/// capped by `max_dicts` when `> 0`).
+fn match_bulk_dictionaries<'a>(
+    all: &'a [sixng_core::anim::DictEntry],
+    fit: &sixng_core::anim::ClipFit,
+    queries: &[String],
+    max_dicts: usize,
+) -> Vec<&'a sixng_core::anim::DictEntry> {
+    let fitting = sixng_core::anim::fitting_dictionaries(all, fit);
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for de in fitting {
+        if queries.iter().any(|q| sixng_core::anim::pattern_matches(&de.name, q)) {
+            if seen.insert(de.name.to_ascii_lowercase()) {
+                out.push(de);
+                if max_dicts > 0 && out.len() >= max_dicts {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Split a non-cutscene `--clip` specifier `<dictionary>[/<clip>]` into
 /// `(dictionary, clip_name)`. An omitted or empty `/<clip>` selects the
 /// dictionary's default playable clip (`move` / `idle` / first bound clip),
-/// matching Model Viewer's clip picker.
+/// matching Model Viewer's clip picker; `/*` expands to all playable clips.
 fn parse_clip_spec(raw: &str) -> Result<(&str, &str)> {
     let trimmed = raw.trim();
     let (dq, cq) = match trimmed.rsplit_once('/') {
@@ -9134,5 +9579,90 @@ mod tests {
         };
         let err_empty = resolve_clip_in_dict(&empty_dict, "").unwrap_err().to_string();
         assert!(err_empty.contains("no clip with decoded animation data"), "{err_empty}");
+    }
+
+    #[test]
+    fn bulk_anim_cli_flags_parse_and_resolve_paths() {
+        use sixng_core::outfit::AnimSplitMode;
+
+        // Parse `--clip-filter`, `--clip-name`, `--clip-all-dicts`, `--clip-max`, `--anim-split`, and `--clip <dict>/*`.
+        let cli = Cli::try_parse_from([
+            "sixng",
+            "outfit",
+            "demo_ped",
+            "-o",
+            "out/loco",
+            "--clip",
+            "demo@walk/*",
+            "--clip-filter",
+            "locomotion demo",
+            "--clip-filter",
+            "combat*melee",
+            "--clip-name",
+            "walk*",
+            "--clip-all-dicts",
+            "--clip-max",
+            "12",
+            "--anim-split",
+            "clip",
+            "--anim-only",
+            "--in-place",
+        ])
+        .expect("parse bulk outfit flags");
+        match cli.cmd {
+            Some(Cmd::Outfit { clip, clip_filter, clip_name, clip_all_dicts, clip_max, anim_split, anim_only, in_place, .. }) => {
+                assert_eq!(clip, vec!["demo@walk/*"]);
+                assert_eq!(parse_clip_spec(&clip[0]).unwrap(), ("demo@walk", "*"));
+                assert_eq!(clip_filter, vec!["locomotion demo", "combat*melee"]);
+                assert_eq!(clip_name.as_deref(), Some("walk*"));
+                assert!(clip_all_dicts);
+                assert_eq!(clip_max, 12);
+                assert_eq!(anim_split, Some(AnimSplitMode::Clip));
+                assert!(anim_only);
+                assert!(in_place);
+            }
+            _ => panic!("expected Cmd::Outfit"),
+        }
+
+        // Default split mode: directory + `--clip-filter` -> Dict; `.glb` -> Single.
+        assert_eq!(resolve_anim_split_mode(std::path::Path::new("out/loco"), None, true), AnimSplitMode::Dict);
+        assert_eq!(resolve_anim_split_mode(std::path::Path::new("out/loco.glb"), None, true), AnimSplitMode::Single);
+        assert_eq!(resolve_anim_split_mode(std::path::Path::new("out/loco"), Some(AnimSplitMode::Clip), true), AnimSplitMode::Clip);
+
+        // Path resolution for directory vs `.glb` target.
+        let (m_dir, a_dir) = resolve_anim_batch_paths(std::path::Path::new("out/loco"), "demo_ped", AnimSplitMode::Dict);
+        assert_eq!(m_dir, PathBuf::from("out/loco/demo_ped.glb"));
+        assert_eq!(a_dir, PathBuf::from("out/loco"));
+
+        let (m_glb, a_glb) = resolve_anim_batch_paths(std::path::Path::new("out/demo.glb"), "demo_ped", AnimSplitMode::Clip);
+        assert_eq!(m_glb, PathBuf::from("out/demo.glb"));
+        assert_eq!(a_glb, PathBuf::from("out/demo"));
+
+        // Dictionary matching respects ClipFit, union across filters, dedup, and cap.
+        let dicts = vec![
+            sixng_core::anim::DictEntry { name: "gameplay@locomotion@biped@walk".into(), id: "anim.rpf@1".into() },
+            sixng_core::anim::DictEntry { name: "gameplay@locomotion@biped@run".into(), id: "anim.rpf@2".into() },
+            sixng_core::anim::DictEntry { name: "gameplay@creatures@land@cat@walk".into(), id: "anim.rpf@3".into() },
+            sixng_core::anim::DictEntry { name: "gameplay@combat@biped@melee".into(), id: "anim.rpf@4".into() },
+        ];
+        let person = match_bulk_dictionaries(
+            &dicts,
+            &sixng_core::anim::ClipFit::Person,
+            &["locomotion".into(), "combat*melee".into()],
+            0,
+        );
+        let pnames: Vec<&str> = person.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            pnames,
+            vec![
+                "gameplay@locomotion@biped@walk",
+                "gameplay@locomotion@biped@run",
+                "gameplay@combat@biped@melee",
+            ]
+        );
+        let capped = match_bulk_dictionaries(&dicts, &sixng_core::anim::ClipFit::Any, &["walk".into()], 1);
+        assert_eq!(capped.len(), 1);
+        let all_walk = match_bulk_dictionaries(&dicts, &sixng_core::anim::ClipFit::Any, &["walk".into()], 0);
+        assert_eq!(all_walk.len(), 2);
     }
 }

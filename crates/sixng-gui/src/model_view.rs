@@ -519,6 +519,28 @@ pub struct PedClip {
     travel: Vec3,
 }
 
+/// UI state for bulk animation export in the Character / Animal Animation panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BulkAnimExportState {
+    pub dict_filter: String,
+    pub clip_filter: String,
+    pub split: sixng_core::outfit::AnimSplitMode,
+    pub include_mesh: bool,
+    pub max_dicts: usize,
+}
+
+impl Default for BulkAnimExportState {
+    fn default() -> Self {
+        Self {
+            dict_filter: String::new(),
+            clip_filter: String::new(),
+            split: sixng_core::outfit::AnimSplitMode::Dict,
+            include_mesh: false,
+            max_dicts: 0,
+        }
+    }
+}
+
 /// A character's pose: shared with `sixng outfit --pose`.
 pub use sixng_core::pedpose::PedPose;
 
@@ -2265,6 +2287,8 @@ pub struct ModelView {
     /// Animals: the clip dictionaries of the species shown (root name, the
     /// names), from the cached dictionary list.
     clip_picker: crate::clip_picker::ClipPicker,
+    /// Bulk animation export controls inside the Animation panel.
+    bulk_anim: BulkAnimExportState,
     /// Pose of the character shown (degrees), see `PedPose`.
     pub ped_pose: PedPose,
     /// Body shape of the character shown (`BODY_SHAPE` when it was loaded).
@@ -5113,6 +5137,7 @@ impl ModelView {
             ped_clip: PedClip::default(),
             anim_phys: AnimPhysics::default(),
             clip_picker: Default::default(),
+            bulk_anim: BulkAnimExportState::default(),
             ped_pose: PedPose::default(),
             body_shape_shown: NEUTRAL_BODY,
             expr: Vec::new(),
@@ -8464,6 +8489,25 @@ impl ModelView {
             ) {
                 req = Some(r);
             }
+            if let Some(r) = bulk_anim_export_ui(
+                ui,
+                "animal_bulk_anim",
+                l,
+                &out_root,
+                &self.ped_clip,
+                &self.clip_picker,
+                &mut self.bulk_anim,
+                self.export_rig_mode,
+                &self.body_shape_shown,
+                &self.ped_pose,
+                &self.expr,
+                self.export_tex_png,
+                self.export_tex_dds,
+                self.export_bake_res,
+                self.export_bake_detail,
+            ) {
+                req = Some(r);
+            }
             if !self.ped_clip.status.is_empty() {
                 ui.label(egui::RichText::new(&self.ped_clip.status).weak().small());
             }
@@ -8650,6 +8694,25 @@ impl ModelView {
                 self.export_rig_mode,
                 &self.body_shape_shown,
                 &self.ped_pose,
+            ) {
+                clip_export_req = Some(r);
+            }
+            if let Some(r) = bulk_anim_export_ui(
+                ui,
+                "ped_bulk_anim",
+                l,
+                &out_root,
+                &self.ped_clip,
+                &self.clip_picker,
+                &mut self.bulk_anim,
+                self.export_rig_mode,
+                &self.body_shape_shown,
+                &self.ped_pose,
+                &self.expr,
+                self.export_tex_png,
+                self.export_tex_dds,
+                self.export_bake_res,
+                self.export_bake_detail,
             ) {
                 clip_export_req = Some(r);
             }
@@ -21563,10 +21626,11 @@ fn clip_export_buttons_ui(
         .filter(|(_, clips)| clips.len() > 1)
         .and_then(|(dict, clips)| {
             let n = clips.len();
+            let wild = vec![format!("{dict}/*")];
             build_clip_export_for_loaded(
                 l,
                 out_root,
-                &clips,
+                &wild,
                 Some(&dict),
                 ped_clip.in_place,
                 rig_mode,
@@ -21594,7 +21658,7 @@ fn clip_export_buttons_ui(
         }
         if let Some((dict, n, (file, args))) = dict_batch {
             let tip = format!(
-                "Queue `sixng outfit --anim-only` exporting all {n} playable clips in `{dict}` into one multi-animation GLB: {out_root}/animations/<model>/{file}."
+                "Queue `sixng outfit --anim-only` exporting all {n} playable clips in `{dict}` (`--clip {dict}/*`) into one multi-animation GLB: {out_root}/animations/<model>/{file}."
             );
             if ui
                 .button(format!("⬇ Export dict ({n})"))
@@ -21605,6 +21669,260 @@ fn clip_export_buttons_ui(
             }
         }
     });
+    queued
+}
+
+/// Build a single `sixng outfit --clip-filter ...` background job command for
+/// bulk animation export on a loaded character or animal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bulk_anim_export_for_loaded(
+    l: &Loaded,
+    out_root: &str,
+    state: &BulkAnimExportState,
+    in_place: bool,
+    all_dicts: bool,
+    rig_mode: sixng_core::outfit::RigMode,
+    body_shape: &BodyShape,
+    ped_pose: &PedPose,
+    expr: &[(String, f32)],
+    export_tex_png: bool,
+    export_tex_dds: bool,
+    bake_res: u32,
+    bake_detail: bool,
+) -> Option<(String, Vec<String>)> {
+    let filter = state.dict_filter.trim();
+    if filter.is_empty() {
+        return None;
+    }
+    let (archive, prefix, is_character) = if let Some((arch, pref)) = l.base.split_once("#outfit:") {
+        let pref = pref.split('#').next().unwrap_or(pref).trim();
+        if pref.is_empty() {
+            return None;
+        }
+        (arch.to_string(), pref.to_string(), true)
+    } else if let Some(look) = &l.look {
+        if look.model.trim().is_empty() {
+            return None;
+        }
+        ("packs.rpf".to_string(), look.model.trim().to_string(), true)
+    } else if !l.model.joints.is_empty() {
+        let first_tok = l.source.split_whitespace().next().unwrap_or("");
+        let archive = first_tok
+            .split_once('@')
+            .map(|(a, _)| a)
+            .filter(|a| !a.is_empty())
+            .unwrap_or("packs.rpf");
+        let name_tok = l.source.split_whitespace().nth(1).unwrap_or(first_tok);
+        let root = sixng_core::partskin::animal_root(name_tok)
+            .map(str::to_string)
+            .unwrap_or_else(|| name_tok.to_string());
+        if !sixng_core::outfit::is_animal(&root) {
+            return None;
+        }
+        (archive.to_string(), root, false)
+    } else {
+        return None;
+    };
+
+    let stem = sixng_core::outfit::sanitize_anim_filename(filter);
+    let base_dir = Path::new(out_root)
+        .join("animations")
+        .join(export_sanitize(&prefix));
+    let (label_target, out_path) = match state.split {
+        sixng_core::outfit::AnimSplitMode::Single => {
+            let fname = format!("{stem}.glb");
+            (fname.clone(), base_dir.join(fname))
+        }
+        sixng_core::outfit::AnimSplitMode::Dict | sixng_core::outfit::AnimSplitMode::Clip => {
+            (format!("{stem}/"), base_dir.join(&stem))
+        }
+    };
+
+    let mut args: Vec<String> = vec![
+        "outfit".into(),
+        prefix,
+        "--archive".into(),
+        archive,
+        "-o".into(),
+        out_path.display().to_string(),
+        "--clip-filter".into(),
+        filter.to_string(),
+        "--anim-split".into(),
+        state.split.as_str().into(),
+    ];
+    let clip_q = state.clip_filter.trim();
+    if !clip_q.is_empty() {
+        args.extend(["--clip-name".into(), clip_q.to_string()]);
+    }
+    if all_dicts {
+        args.push("--clip-all-dicts".into());
+    }
+    if state.max_dicts > 0 {
+        args.extend(["--clip-max".into(), state.max_dicts.to_string()]);
+    }
+    if !state.include_mesh {
+        args.push("--anim-only".into());
+    } else {
+        args.extend(["--tex".into(), tex_cli_arg(export_tex_png, export_tex_dds).into()]);
+        if let Some(br) = bake_res_cli_arg(bake_res) {
+            args.extend(["--bake-res".into(), br.into()]);
+        }
+        if let Some(bd) = bake_detail_cli_arg(bake_detail) {
+            args.push(bd.into());
+        }
+        let expr_spec = sixng_core::pedpose::format_expr_spec(expr);
+        if !expr_spec.is_empty() {
+            args.extend(["--expr".into(), expr_spec]);
+        }
+    }
+    if in_place {
+        args.push("--in-place".into());
+    }
+    if is_character {
+        if let Some(li) = &l.look {
+            args.extend(["--look".into(), li.current.to_string()]);
+            args.extend(["--body-shape".into(), body_shape_spec(body_shape)]);
+        }
+        match rig_mode {
+            sixng_core::outfit::RigMode::Native => {}
+            sixng_core::outfit::RigMode::Clean => {
+                args.extend(["--rig".into(), "clean".into()]);
+            }
+            sixng_core::outfit::RigMode::BakedHelpers => {
+                args.extend(["--rig".into(), "helpers".into()]);
+            }
+            sixng_core::outfit::RigMode::Simple => {
+                args.extend(["--rig".into(), "simple".into()]);
+            }
+        }
+        if !ped_pose.is_zero() {
+            args.extend(["--pose".into(), ped_pose.spec()]);
+        }
+    }
+    Some((label_target, args))
+}
+
+/// Collapsible `Bulk export` controls inside the Character & Animal Animation
+/// panels for exporting all dictionaries matching a filter in one Job.
+#[allow(clippy::too_many_arguments)]
+fn bulk_anim_export_ui(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    l: &Loaded,
+    out_root: &str,
+    ped_clip: &PedClip,
+    clip_picker: &crate::clip_picker::ClipPicker,
+    state: &mut BulkAnimExportState,
+    rig_mode: sixng_core::outfit::RigMode,
+    body_shape: &BodyShape,
+    ped_pose: &PedPose,
+    expr: &[(String, f32)],
+    export_tex_png: bool,
+    export_tex_dds: bool,
+    bake_res: u32,
+    bake_detail: bool,
+) -> Option<(String, Vec<String>)> {
+    let mut queued = None;
+    egui::CollapsingHeader::new("Bulk export")
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.dict_filter)
+                        .hint_text("dict filter (e.g. locomotion walk)")
+                        .desired_width(195.0),
+                );
+                let picker_q = clip_picker.filter().trim();
+                if ui
+                    .add_enabled(!picker_q.is_empty(), egui::Button::new("Use picker filter"))
+                    .on_hover_text("Copy the current filter text from the dictionary picker above.")
+                    .clicked()
+                {
+                    state.dict_filter = picker_q.to_string();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.clip_filter)
+                        .hint_text("optional clip name filter (e.g. walk*)")
+                        .desired_width(195.0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut state.max_dicts)
+                        .range(0..=50_000)
+                        .prefix("max "),
+                )
+                .on_hover_text("Maximum matched dictionaries to export (0 = all matching).");
+            });
+            ui.horizontal_wrapped(|ui| {
+                let split_label = match state.split {
+                    sixng_core::outfit::AnimSplitMode::Dict => "Per dictionary (.glb)",
+                    sixng_core::outfit::AnimSplitMode::Clip => "Per clip (.glb)",
+                    sixng_core::outfit::AnimSplitMode::Single => "Single combined (.glb)",
+                };
+                egui::ComboBox::from_id_salt((id_salt, "split_mode"))
+                    .selected_text(split_label)
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.split, sixng_core::outfit::AnimSplitMode::Dict, "Per dictionary (.glb)");
+                        ui.selectable_value(&mut state.split, sixng_core::outfit::AnimSplitMode::Clip, "Per clip (.glb)");
+                        ui.selectable_value(&mut state.split, sixng_core::outfit::AnimSplitMode::Single, "Single combined (.glb)");
+                    });
+                ui.checkbox(&mut state.include_mesh, "Include model mesh").on_hover_text(
+                    "Off (default): lightweight skeleton + animation GLBs (`--anim-only`). On: also exports the full rigged model mesh (embedded in Single mode, or once as `<model>.glb` alongside split animation files).",
+                );
+            });
+            let match_info = clip_picker.matching_dict_count(&state.dict_filter);
+            let effective_count = match_info.map(|(m, _)| {
+                if state.max_dicts > 0 { m.min(state.max_dicts) } else { m }
+            });
+            let status_txt = match (state.dict_filter.trim().is_empty(), match_info) {
+                (true, Some((_, total))) => format!("Type words or * globs to filter {total} fitting dictionaries."),
+                (true, None) => "Type words or * globs (dictionary list still loading …).".to_string(),
+                (false, Some((matched, total))) if state.max_dicts > 0 && matched > state.max_dicts => {
+                    format!("Matched: {matched} of {total} dicts (capped to {})", state.max_dicts)
+                }
+                (false, Some((matched, total))) => format!("Matched: {matched} of {total} dicts"),
+                (false, None) => "Filter ready (dictionary count loads with the picker above).".to_string(),
+            };
+            ui.label(egui::RichText::new(status_txt).weak().small());
+
+            let req = build_bulk_anim_export_for_loaded(
+                l,
+                out_root,
+                state,
+                ped_clip.in_place,
+                clip_picker.show_all(),
+                rig_mode,
+                body_shape,
+                ped_pose,
+                expr,
+                export_tex_png,
+                export_tex_dds,
+                bake_res,
+                bake_detail,
+            );
+            let btn_label = match effective_count {
+                Some(n) if !state.dict_filter.trim().is_empty() => format!("⬇ Export {n} matching dict(s)"),
+                _ => "⬇ Export matching dicts".to_string(),
+            };
+            let enabled = req.is_some() && effective_count != Some(0);
+            if let Some((target, args)) = req {
+                let tip = format!(
+                    "Queue one `sixng outfit --clip-filter` background job -> {out_root}/animations/<model>/{target} (assembles character skeleton once and streams all matching dictionaries)."
+                );
+                if ui
+                    .add_enabled(enabled, egui::Button::new(btn_label))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    queued = Some((format!("bulk anim export {target}"), args));
+                }
+            } else {
+                ui.add_enabled(false, egui::Button::new(btn_label));
+            }
+        });
     queued
 }
 
@@ -22105,6 +22423,134 @@ mod tests {
         assert!(aargs.iter().any(|a| a == "--anim-only"));
         assert!(!aargs.iter().any(|a| a == "--in-place"));
         assert!(!aargs.iter().any(|a| a == "--rig"));
+    }
+
+    #[test]
+    fn bulk_anim_export_builds_args_for_dict_clip_single_and_mesh_modes() {
+        use sixng_core::outfit::{AnimSplitMode, RigMode};
+
+        let l = super::Loaded {
+            model: crate::glb::Model {
+                path: std::path::PathBuf::new(),
+                meshes: Vec::new(),
+                materials: Vec::new(),
+                images: Vec::new(),
+                joints: vec![crate::glb::Joint {
+                    name: "SKEL_ROOT".into(),
+                    parent: None,
+                    local: glam::Mat4::IDENTITY.to_cols_array(),
+                    ibm: glam::Mat4::IDENTITY.to_cols_array(),
+                }],
+                bbox: [[0.0; 3]; 2],
+                extras: serde_json::Value::Null,
+                triangles: 0,
+                vertices: 0,
+            },
+            lods: Vec::new(),
+            lod: 0,
+            out_root: std::path::PathBuf::new(),
+            source: "packs.rpf#outfit:demo_ped".into(),
+            info: serde_json::json!({}),
+            parts: Vec::new(),
+            selected: Vec::new(),
+            base: "packs.rpf#outfit:demo_ped#look=1".into(),
+            fur: None,
+            fur_skin: Default::default(),
+            garment_skins: Default::default(),
+            look: Some(super::LookInfo {
+                model: "demo_ped".into(),
+                labels: vec!["A".into(), "B".into()],
+                current: 1,
+                ..Default::default()
+            }),
+            standalone_hair: Vec::new(),
+            hair_bounds: None,
+        };
+
+        // Empty filter -> None
+        let empty = super::BulkAnimExportState::default();
+        assert!(super::build_bulk_anim_export_for_loaded(
+            &l,
+            "/tmp/out",
+            &empty,
+            false,
+            false,
+            RigMode::Native,
+            &super::NEUTRAL_BODY,
+            &super::PedPose::default(),
+            &[],
+            true,
+            false,
+            0,
+            true,
+        )
+        .is_none());
+
+        // Per-dictionary anim-only export with clip name filter, cap, in-place, and rig mode
+        let st_dict = super::BulkAnimExportState {
+            dict_filter: "locomotion biped".into(),
+            clip_filter: "walk*".into(),
+            split: AnimSplitMode::Dict,
+            include_mesh: false,
+            max_dicts: 25,
+        };
+        let (target, args) = super::build_bulk_anim_export_for_loaded(
+            &l,
+            "/tmp/out",
+            &st_dict,
+            true,
+            true,
+            RigMode::Simple,
+            &super::NEUTRAL_BODY,
+            &super::PedPose::default(),
+            &[],
+            true,
+            false,
+            0,
+            true,
+        )
+        .expect("dict bulk export");
+        assert_eq!(target, "locomotion_biped/");
+        assert!(args.windows(2).any(|w| w == ["--clip-filter", "locomotion biped"]));
+        assert!(args.windows(2).any(|w| w == ["--clip-name", "walk*"]));
+        assert!(args.windows(2).any(|w| w == ["--anim-split", "dict"]));
+        assert!(args.windows(2).any(|w| w == ["--clip-max", "25"]));
+        assert!(args.iter().any(|a| a == "--clip-all-dicts"));
+        assert!(args.iter().any(|a| a == "--anim-only"));
+        assert!(args.iter().any(|a| a == "--in-place"));
+        assert!(args.windows(2).any(|w| w == ["--rig", "simple"]));
+        assert!(args.windows(2).any(|w| w == ["--look", "1"]));
+
+        // Single combined GLB WITH model mesh (no --anim-only, includes --tex/--bake-res/--no-bake-detail)
+        let st_single = super::BulkAnimExportState {
+            dict_filter: "locomotion*walk".into(),
+            clip_filter: String::new(),
+            split: AnimSplitMode::Single,
+            include_mesh: true,
+            max_dicts: 0,
+        };
+        let (starget, sargs) = super::build_bulk_anim_export_for_loaded(
+            &l,
+            "/tmp/out",
+            &st_single,
+            false,
+            false,
+            RigMode::Native,
+            &super::NEUTRAL_BODY,
+            &super::PedPose::default(),
+            &[],
+            true,
+            true,
+            2,
+            false,
+        )
+        .expect("single combined export");
+        assert_eq!(starget, "locomotion_walk.glb");
+        assert!(sargs.windows(2).any(|w| w == ["--anim-split", "single"]));
+        assert!(!sargs.iter().any(|a| a == "--anim-only"));
+        assert!(sargs.windows(2).any(|w| w == ["--tex", "both"]));
+        assert!(sargs.windows(2).any(|w| w == ["--bake-res", "2x"]));
+        assert!(sargs.iter().any(|a| a == "--no-bake-detail"));
     }
 
     #[test]

@@ -15,11 +15,11 @@
 //! joaat(lowercase name) is the track's bone id.
 use crate::export::{ExportOptions, ExportedItem};
 use crate::game::ArchiveInfo;
-use crate::gltf::{AnimChannel, AnimPath, Joint, NodeGroup, TriPrim};
+use crate::gltf::{AnimChannel, AnimPath, Joint, Material, NodeGroup, TriPrim};
 use crate::scan::{ArchiveIndex, Entry};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Animal roots: `cr` + class letter (m mammal, b bird, f fish, r reptile,
 /// a amphibian, c crustacean, i insect).
@@ -2654,6 +2654,723 @@ pub fn export_outfit_lod_complete(
     export_outfit_lod_complete_with_baked_skins(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, under, rig, cloth_out, skin_overlays, None)
 }
 
+/// Output layout when exporting animations on a character or animal outfit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimSplitMode {
+    /// Pack all matched animations into one multi-animation `.glb` (with the
+    /// model mesh unless `--anim-only` is set).
+    #[default]
+    Single,
+    /// Write one multi-animation `--anim-only` `.glb` per dictionary
+    /// (`<out_dir>/<dict>.glb`), plus `<out_dir>/<character>.glb` once when
+    /// `--anim-only` is not set.
+    Dict,
+    /// Write one `--anim-only` `.glb` per clip
+    /// (`<out_dir>/<dict>/<clip>.glb`), plus `<out_dir>/<character>.glb` once
+    /// when `--anim-only` is not set.
+    Clip,
+}
+
+impl AnimSplitMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "single" | "combined" | "one" => Ok(Self::Single),
+            "dict" | "dictionary" | "dicts" | "per-dict" => Ok(Self::Dict),
+            "clip" | "clips" | "per-clip" => Ok(Self::Clip),
+            other => bail!("unknown --anim-split {other:?} (expected: single, dict, or clip)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Dict => "dict",
+            Self::Clip => "clip",
+        }
+    }
+}
+
+/// Conservative ceiling (~1.5 GiB) for raw animation keyframe bytes inside a
+/// single `.glb` so bulk `--anim-split single` exports fail cleanly before
+/// hitting glTF 2.0's 32-bit BIN chunk limit.
+pub const MAX_SINGLE_GLB_ANIM_BYTES: usize = 1_500_000_000;
+
+/// Estimate the binary glTF buffer bytes contributed by one baked animation.
+pub fn estimate_anim_bin_bytes(a: &crate::gltf::Animation) -> usize {
+    let joint_bytes: usize = a
+        .channels
+        .iter()
+        .map(|ch| {
+            let comps = match ch.path {
+                AnimPath::Rotation => 4usize,
+                AnimPath::Translation | AnimPath::Scale => 3,
+            };
+            ch.times.len() * 4 + ch.values.len().max(ch.times.len()) * comps * 4
+        })
+        .sum();
+    let morph_bytes: usize = a
+        .morph_channels
+        .iter()
+        .map(|mc| mc.times.len() * 4 + mc.weights.len() * 4)
+        .sum();
+    joint_bytes + morph_bytes
+}
+
+/// Sanitize a dictionary or clip name into a deterministic, Windows-safe file
+/// or directory stem, capping overly long names (`> 88` chars) with a stable
+/// 8-hex hash suffix so long RAGE dictionary names never collide or trip
+/// Windows `MAX_PATH`.
+pub fn sanitize_anim_filename(raw: &str) -> String {
+    let mut s: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    let trimmed = s.trim_matches(|c| c == '_' || c == '.');
+    if trimmed.is_empty() {
+        return "anim".into();
+    }
+    const MAX_LEN: usize = 88;
+    if trimmed.len() <= MAX_LEN {
+        return trimmed.to_string();
+    }
+    let h = crate::meta7a::joaat(&raw.trim().to_ascii_lowercase());
+    let prefix = &trimmed[..MAX_LEN - 9];
+    format!("{}_{h:08x}", prefix.trim_end_matches('_'))
+}
+
+/// Reusable assembled character/animal outfit (meshes, materials, merged &
+/// rig-mode-processed skeleton, and cached facial solvers) built **once** so
+/// single and bulk animation exports share identical joint order and avoid
+/// reloading `packs.rpf` or re-solving the rig per dictionary/clip.
+pub struct PreparedOutfit {
+    pub name: String,
+    pub lod: usize,
+    pub rig: RigMode,
+    pub part_names: Vec<String>,
+    pub groups: Vec<NodeGroup>,
+    pub materials: Vec<Material>,
+    pub joints: Vec<Joint>,
+    pub reports: Vec<serde_json::Value>,
+    pub warnings: Vec<String>,
+    pub max_available_lods: usize,
+    pub attached: Vec<(String, String, String)>,
+    pub jaw_keys: serde_json::Value,
+    pub simple_rig: Option<SimpleRigReport>,
+    pub cloth_joints_snap: Option<Vec<Joint>>,
+    pub pose_joints_turned: usize,
+    pub under_report: Option<serde_json::Value>,
+    female: bool,
+    is_animal: bool,
+    jaw_joint: Option<usize>,
+    facial_rigs: Option<Vec<&'static crate::bodyshape::Rig>>,
+    face_solver: Option<Option<std::sync::Arc<crate::facegraph::FaceSolver>>>,
+    animal_face_solver: Option<Option<std::sync::Arc<crate::facegraph::AnimalFaceSolver>>>,
+}
+
+impl PreparedOutfit {
+    /// Assemble parts, textures (unless `anim_only`), merged skeleton, body
+    /// shape, optional `RigMode`, and static `PedPose` once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        a: &ArchiveInfo,
+        ix: Option<&ArchiveIndex>,
+        parts: &[&Entry],
+        lod: usize,
+        name: &str,
+        out_dir: &Path,
+        o: &ExportOptions,
+        anim_only: bool,
+        pose: Option<&crate::pedpose::PedPose>,
+        under: &[crate::hairtone::UnderPaint],
+        rig: RigMode,
+        want_cloth_snap: bool,
+        skin_overlays: &[(u8, crate::skinoverlay::OverlayLayer)],
+        baked_skins_out: Option<&mut std::collections::HashMap<u32, glam::Mat4>>,
+    ) -> Result<Self> {
+        if parts.is_empty() {
+            bail!("no parts selected");
+        }
+        let dir = if out_dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            out_dir.to_path_buf()
+        };
+        std::fs::create_dir_all(&dir)?;
+        let mut o = o.clone();
+        o.out = dir.clone();
+        let part_names_ref: Vec<&str> = parts.iter().filter_map(|e| e.name.as_deref()).collect();
+        let root = crate::export::game_root(a);
+        for (k, v) in crate::bodyshape::head_mouth_teeth_controls(&root, &part_names_ref) {
+            if !o.body_shape.iter().any(|(ek, _)| ek == &k) {
+                o.body_shape.push((k, v));
+            }
+        }
+        if !o.body_shape.iter().any(|(ek, _)| crate::bodyshape::is_heel_control(ek)) {
+            for (k, v) in crate::bodyshape::outfit_heel_rig_controls(&root, &part_names_ref) {
+                o.body_shape.push((k, v));
+            }
+        }
+        if anim_only {
+            o.png = false;
+            o.dds = false;
+            o.skip_embedded_textures = true;
+        }
+        let mut groups: Vec<NodeGroup> = Vec::new();
+        let mut materials = Vec::new();
+        let mut part_joints: Vec<Vec<Joint>> = Vec::new();
+        let mut reports = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut max_available_lods = 1usize;
+        let mut under_report: Option<serde_json::Value> = None;
+        let main = a;
+        for e in parts {
+            let a = &*crate::packparts::archive_of(main, e);
+            let chain: Vec<(&Entry, usize)> = match ix {
+                Some(ix) => part_lod_chain(a, ix, e),
+                None if crate::packparts::is_pack_key(e.off) => {
+                    if let Some(copies) = crate::packparts::loaded().and_then(|t| t.copies_of(e)) {
+                        let refs: Vec<&Entry> = copies.iter().collect();
+                        rank_entries_lods(a, &refs)
+                    } else {
+                        rank_entries_lods(a, &[e])
+                    }
+                }
+                None => rank_entries_lods(a, &[e]),
+            };
+            let avail = chain.len().max(1);
+            max_available_lods = max_available_lods.max(avail);
+            let actual_lod = lod.min(avail - 1);
+            let (chosen, want_ilod) = chain.get(actual_lod).copied().unwrap_or((*e, 0));
+            let mut item = ExportedItem { id: chosen.id.clone(), archive: a.id.clone(), kind: chosen.kind.name(), rtype: chosen.rtype.clone(), name: chosen.name.clone(), status: "ok".into(), files: vec![], error: None, warnings: vec![] };
+            if actual_lod != lod {
+                item.warnings.push(format!("requested LOD {lod}; part has {avail} LOD(s), exported LOD {actual_lod}"));
+            }
+            let r = crate::resource::Resource::load(&a.path, chosen)?;
+            let info = crate::drawable::describe(&r);
+            let mut b = crate::export::build_drawable(a, chosen, &r, &info, &dir, false, &o, &mut item);
+            let pname = chosen.name.clone().unwrap_or_else(|| chosen.id.clone());
+            let (source_lod, mut prims) = crate::export::pick_lod_prims(&mut b.lod_groups, want_ilod);
+            let mut hidden_tris = 0;
+            let unculled_indices: Vec<Vec<u32>> = if !skin_overlays.is_empty() && o.png && !anim_only {
+                prims.iter().map(|p| p.indices.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            if let Some((own, waist)) = o.part_hidden.get(&pname.to_ascii_lowercase()) {
+                let hide: Vec<bool> = (0..256u32).map(|n| n != 0 && own.iter().any(|k| crate::wardrobe::mask_has(k, n))).collect();
+                let hide2: Vec<bool> = (0..256u32).map(|n| n != 0 && waist.iter().any(|k| crate::wardrobe::mask_has(k, n))).collect();
+                for p in &mut prims {
+                    let Some(r) = p.regions.as_ref() else { continue };
+                    let gone = |i: u32| r.get(i as usize).is_some_and(|r| hide[r[0] as usize] || hide2[r[1] as usize]);
+                    let before = p.indices.len();
+                    p.indices = p.indices.chunks_exact(3).filter(|t| !t.iter().all(|&i| gone(i))).flatten().copied().collect();
+                    hidden_tris += (before - p.indices.len()) / 3;
+                }
+            }
+            let off = materials.len();
+            let part_zone = crate::hairtone::part_skin_zone(&pname, "");
+            let part_tag = (crate::meta7a::joaat(&pname.to_ascii_lowercase()) & 0xffff) as u16;
+            if !skin_overlays.is_empty() && o.png && !anim_only {
+                if let Some(pz) = part_zone {
+                    let zone_ovs: Vec<crate::skinoverlay::OverlayLayer> = skin_overlays.iter().filter(|(z, _)| *z == pz).map(|(_, l)| l.clone()).collect();
+                    if !zone_ovs.is_empty() {
+                        let game = crate::export::game_root(main);
+                        if let Some(sink) = crate::rawtex::current() {
+                            crate::skinoverlay::export_overlay_raw_textures(&sink, &pname, pz, &zone_ovs, &game);
+                        }
+                        let base_chromo = crate::skinoverlay::get(&game)
+                            .map(|t| t.chromophore((o.skin_tone != 0).then_some(o.skin_tone)))
+                            .unwrap_or(crate::skinoverlay::DEFAULT_CHROMOPHORE);
+                        let fp = crate::skinoverlay::fingerprint(&zone_ovs, base_chromo) as u32;
+                        let want_normal = zone_ovs.iter().any(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4);
+                        let bake_res = crate::export::bake_res();
+                        for (mi, m) in b.materials.iter_mut().enumerate() {
+                            let Some(uri) = m.base_color_uri.clone() else { continue };
+                            let Some(stem) = uri.strip_suffix(".png") else { continue };
+                            let matching: Vec<(usize, &TriPrim)> = prims.iter().enumerate().filter(|(_, p)| p.material == Some(mi) && !p.uvs.is_empty()).collect();
+                            if matching.is_empty() {
+                                continue;
+                            }
+                            let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
+                            let Ok(img) = image::open(dir.join(&uri)) else { continue };
+                            let rgba = img.to_rgba8();
+                            let (src_w, src_h) = rgba.dimensions();
+                            let eff_bake_res = crate::export::effective_chained_bake_res(&uri, bake_res);
+                            let res_tag = crate::export::bake_res_suffix(eff_bake_res);
+                            let (tw, th) = crate::export::bake_target_dims(src_w, src_h, eff_bake_res);
+                            let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
+                            let (w, h) = (tw as usize, th as usize);
+                            let mut px = if (tw, th) != (src_w, src_h) {
+                                crate::export::resize_rgba_bilinear(rgba.as_raw(), src_w, src_h, tw, th)
+                            } else {
+                                rgba.into_raw()
+                            };
+                            let mut norm_buf = if want_normal {
+                                m.normal_uri.as_deref().and_then(|nu| {
+                                    let nimg = image::open(dir.join(nu)).ok()?.to_rgba8();
+                                    let (snw, snh) = nimg.dimensions();
+                                    let eff_nrm_res = crate::export::effective_chained_bake_res(nu, bake_res);
+                                    let nrm_res_tag = crate::export::bake_res_suffix(eff_nrm_res);
+                                    let (tnw, tnh) = crate::export::bake_target_dims(snw, snh, eff_nrm_res);
+                                    let raw = if (tnw, tnh) != (snw, snh) {
+                                        crate::export::resize_normal_rgba(nimg.as_raw(), snw, snh, tnw, tnh)
+                                    } else {
+                                        nimg.into_raw()
+                                    };
+                                    Some((nu.to_string(), nrm_res_tag, tnw as usize, tnh as usize, raw.clone(), raw))
+                                })
+                            } else {
+                                None
+                            };
+                            let mut painted = 0usize;
+                            for (pi, p) in matching {
+                                let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
+                                let Some(uv2) = p.uvs.get(2) else { continue };
+                                let uv_norm = (base_uv_idx != 0).then(|| p.uvs.first().map(Vec::as_slice)).flatten();
+                                let bake_idx = unculled_indices.get(pi).map(Vec::as_slice).unwrap_or(&p.indices);
+                                let ntarget = norm_buf.as_mut().map(|(_, _, nw, nh, _, cur)| crate::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
+                                painted += crate::skinoverlay::bake_rgba_ex(&mut px, ntarget, w, h, true, uv_base, uv_norm, uv2, bake_idx, &zone_ovs, base_chromo, &game);
+                            }
+                            if painted > 0 {
+                                let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
+                                if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
+                                    m.base_color_uri = Some(baked_uri.clone());
+                                    let mut baked_norm: Option<String> = None;
+                                    if let Some((nu, nrm_res_tag, nw, nh, orig_n, cur_n)) = norm_buf {
+                                        if cur_n != orig_n {
+                                            if let Some(nstem) = nu.strip_suffix(".png") {
+                                                let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}{nrm_res_tag}.png");
+                                                if crate::texture::save_png(&dir.join(&n_uri), &cur_n, nw as u32, nh as u32).is_ok() {
+                                                    m.normal_uri = Some(n_uri.clone());
+                                                    baked_norm = Some(n_uri);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    m.extras["skin_overlays"] = serde_json::json!({
+                                        "zone": pz,
+                                        "baked_diffuse": baked_uri,
+                                        "original_diffuse": uri,
+                                        "baked_normal": baked_norm,
+                                        "layers_baked": painted,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !under.is_empty() && o.png && !anim_only {
+                if let Some(pz) = part_zone {
+                    let zone_under: Vec<crate::hairtone::UnderPaint> = under.iter().filter(|u| u.layer.zone == pz).cloned().collect();
+                    if !zone_under.is_empty() {
+                        let game = crate::export::game_root(main);
+                        if let Some(sink) = crate::rawtex::current() {
+                            crate::hairtone::export_under_raw_textures(&sink, &pname, &zone_under, &game);
+                        }
+                        let fp = crate::hairtone::under_paint_fingerprint(&zone_under) as u32;
+                        let raw_meta = if pz == 0 { crate::hairtone::export_under_layer_textures(&dir, &zone_under, &game) } else { Vec::new() };
+                        let bake_res = crate::export::bake_res();
+                        for (mi, m) in b.materials.iter_mut().enumerate() {
+                            let Some(uri) = m.base_color_uri.clone() else { continue };
+                            let Some(stem) = uri.strip_suffix(".png") else { continue };
+                            let matching: Vec<&TriPrim> = prims.iter().filter(|p| p.material == Some(mi) && !p.uvs.is_empty()).collect();
+                            if matching.is_empty() {
+                                continue;
+                            }
+                            let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
+                            let Ok(img) = image::open(dir.join(&uri)) else { continue };
+                            let rgba = img.to_rgba8();
+                            let (src_w, src_h) = rgba.dimensions();
+                            let eff_bake_res = crate::export::effective_chained_bake_res(&uri, bake_res);
+                            let res_tag = crate::export::bake_res_suffix(eff_bake_res);
+                            let (tw, th) = crate::export::bake_target_dims(src_w, src_h, eff_bake_res);
+                            let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
+                            let (w, h) = (tw as usize, th as usize);
+                            let mut px = if (tw, th) != (src_w, src_h) {
+                                crate::export::resize_rgba_bilinear(rgba.as_raw(), src_w, src_h, tw, th)
+                            } else {
+                                rgba.into_raw()
+                            };
+                            let mut overlay = (pz == 0).then(|| vec![0u8; w * h * 4]);
+                            let mut painted = 0usize;
+                            for p in matching {
+                                let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
+                                let uv_face = p.uvs.get(2).map(Vec::as_slice).unwrap_or(&[]);
+                                let uv_scalp = p.uvs.get(3).map(Vec::as_slice).unwrap_or(&[]);
+                                painted += crate::hairtone::bake_under_rgba(&mut px, overlay.as_deref_mut(), w, h, true, uv_base, uv_face, uv_scalp, &p.indices, &zone_under, &game);
+                            }
+                            if painted > 0 {
+                                let baked_uri = if pz == 0 {
+                                    format!("{stem}_hairunder_{fp:08x}{res_tag}.png")
+                                } else {
+                                    format!("{stem}_hairunder_{fp:08x}_{part_tag:04x}{res_tag}.png")
+                                };
+                                if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
+                                    let overlay_uri = overlay.as_ref().and_then(|ov| {
+                                        let u = format!("{stem}_scalp_overlay_{fp:08x}{res_tag}.png");
+                                        crate::texture::save_png(&dir.join(&u), ov, w as u32, h as u32).ok().map(|()| u)
+                                    });
+                                    m.base_color_uri = Some(baked_uri.clone());
+                                    let meta = serde_json::json!({
+                                        "zone": pz,
+                                        "baked_diffuse": baked_uri,
+                                        "original_diffuse": uri,
+                                        "overlay_png": overlay_uri,
+                                        "layers_baked": painted,
+                                        "layers": raw_meta,
+                                    });
+                                    m.extras["hair_under_layers"] = meta.clone();
+                                    if pz == 0 && under_report.is_none() {
+                                        under_report = Some(meta);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for p in &mut prims {
+                p.material = p.material.map(|m| m + off);
+                p.name = format!("{pname}/{}", p.name);
+            }
+            let verts: usize = prims.iter().map(|p| p.positions.len()).sum();
+            let skinned = prims.iter().any(|p| p.joints.is_some()) && !b.joints.is_empty();
+            let mut rep = serde_json::json!({"name": pname, "id": chosen.id, "lod": actual_lod, "available_lods": avail, "source_lod": source_lod, "vertices": verts, "triangles": prims.iter().map(|p| p.indices.len() / 3).sum::<usize>(), "joints": b.joints.len(), "skinned": skinned, "hidden_triangles": hidden_tris, "warnings": item.warnings});
+            if !b.garment_rigs.is_empty() {
+                rep["garment_rigs"] = serde_json::json!(b.garment_rigs);
+            }
+            reports.push(rep);
+            warnings.extend(item.warnings.iter().map(|w| format!("{pname}: {w}")));
+            materials.extend(b.materials.drain(..).map(|mut m| {
+                m.name = format!("{pname}/{}", m.name);
+                m
+            }));
+            part_joints.push(if skinned { b.joints } else { Vec::new() });
+            groups.push(NodeGroup { name: pname, prims });
+        }
+        let feet_culled = cull_footwear_masks(&mut groups, &o.part_layers);
+        for (r, g) in reports.iter_mut().zip(&groups) {
+            if let Some((_, hidden)) = feet_culled.iter().find(|(name, _)| name == &g.name) {
+                r["hidden_triangles"] = (r["hidden_triangles"].as_u64().unwrap_or(0) + *hidden as u64).into();
+                r["triangles"] = g.prims.iter().map(|p| p.indices.len() / 3).sum::<usize>().into();
+            }
+        }
+        let inserts = hide_inserts(&mut groups, &o.part_layers, &o.part_hidden);
+        for (r, g) in reports.iter_mut().zip(&groups) {
+            if let Some(x) = inserts.iter().find(|x| x.part == g.name) {
+                r["hidden_triangles"] = (r["hidden_triangles"].as_u64().unwrap_or(0) + (x.masked + x.covered) as u64).into();
+                r["insert"] = serde_json::json!({"regions_inherited": x.inherited, "masked_triangles": x.masked, "covered_triangles": x.covered});
+                r["triangles"] = g.prims.iter().map(|p| p.indices.len() / 3).sum::<usize>().into();
+            }
+        }
+        let (mut joints, maps) = merge_skeletons(&part_joints);
+        for (g, map) in groups.iter_mut().zip(&maps) {
+            for p in &mut g.prims {
+                if map.is_empty() {
+                    p.joints = None;
+                    p.joints1 = None;
+                } else {
+                    remap_joints(p, map);
+                }
+            }
+        }
+        let attached = attach_accessories(&mut joints, &groups);
+        let jaw_keys = crate::jawkeys::follow_jaw(&mut groups, &joints);
+        let cloth_joints_snap = if want_cloth_snap && !anim_only {
+            let mut cj: Vec<Joint> = joints.iter().map(|j| Joint { name: j.name.clone(), parent: j.parent, bind: j.bind, pose: j.pose }).collect();
+            if let Some(p) = pose.filter(|p| !p.is_zero()) {
+                p.apply_to_joints(&mut cj);
+            }
+            Some(cj)
+        } else {
+            None
+        };
+        let simple_rig = match rig {
+            RigMode::Native => None,
+            RigMode::Clean | RigMode::Simple | RigMode::BakedHelpers => {
+                let rep = simplify_rig_with(&mut groups, &mut joints, rig);
+                if rep.is_none() {
+                    warnings.push(format!("rig={}: no core SKEL_* humanoid bones found; native skeleton kept", rig.as_str()));
+                }
+                if let (Some(sr), Some(dst)) = (rep.as_ref(), baked_skins_out) {
+                    for (&h, arr) in &sr.baked_skin_by_hash_rage {
+                        dst.insert(h, glam::Mat4::from_cols_array(arr));
+                    }
+                }
+                rep
+            }
+        };
+        let pose_joints_turned = pose.filter(|p| !p.is_zero()).map_or(0, |p| p.apply_to_joints(&mut joints));
+        let part_names: Vec<String> = parts.iter().filter_map(|e| e.name.clone()).collect();
+        let female = part_names.iter().any(|n| crate::pedskel::is_female_name(n));
+        let is_animal = part_names.iter().any(|n| crate::partskin::animal_root(n).is_some()) || crate::partskin::animal_root(name).is_some();
+        let jaw_joint = joints.iter().position(|j| j.name.eq_ignore_ascii_case("FB_Jaw"));
+        Ok(Self {
+            name: name.to_string(),
+            lod,
+            rig,
+            part_names,
+            groups,
+            materials,
+            joints,
+            reports,
+            warnings,
+            max_available_lods,
+            attached,
+            jaw_keys,
+            simple_rig,
+            cloth_joints_snap,
+            pose_joints_turned,
+            under_report,
+            female,
+            is_animal,
+            jaw_joint,
+            facial_rigs: None,
+            face_solver: None,
+            animal_face_solver: None,
+        })
+    }
+
+    /// Bake one clip onto this prepared skeleton/meshes, lazily caching facial
+    /// rigs and solvers across all clips in a batch.
+    pub fn bake_clip(
+        &mut self,
+        a: &ArchiveInfo,
+        d: &crate::anim::ClipDictionary,
+        c: &crate::anim::Clip,
+        in_place: bool,
+        pose: Option<&crate::pedpose::PedPose>,
+    ) -> Result<(crate::gltf::Animation, serde_json::Value)> {
+        if c.kind != 1 {
+            bail!("clip {} has type {} (only animation clips, type 1, are decoded)", c.short_name(), c.kind);
+        }
+        if c.bindings.is_empty() && !c.pending.is_empty() {
+            bail!("clip {} of {}: all {} of its animation windows are streamed in dictionaries that are not loaded (a cutscene's `-N` sections: pick it as cin@<scene>/<clip>)", c.short_name(), d.name, c.pending.len());
+        }
+        if c.bindings.is_empty() {
+            bail!("clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip", c.short_name(), d.name);
+        }
+        let (mut channels, mut stats) = clip_channels(d, c, &self.joints);
+        let mut morph_channels = Vec::new();
+        let has_facial = stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0;
+        if has_facial && !self.is_animal {
+            let rigs = self.facial_rigs.get_or_insert_with(|| load_human_facial_rigs(&crate::export::game_root(a), self.female));
+            if let Some(fr) = add_facial_rigs(&mut channels, d, c, &self.joints, rigs) {
+                stats["facial_rig"] = fr;
+                stats["channels"] = channels.len().into();
+            }
+            let solver = self.face_solver.get_or_insert_with(|| {
+                self.part_names
+                    .iter()
+                    .find_map(|nm| crate::facegraph::solver_for_head(a, nm, self.lod > 0))
+                    .or_else(|| {
+                        self.part_names
+                            .iter()
+                            .find_map(|nm| crate::facegraph::base_solver_for_head(a, nm, self.lod > 0))
+                    })
+            });
+            if let Some(solver) = solver.as_deref() {
+                let jaw_animated = self.jaw_joint.is_some_and(|ji| channels.iter().any(|ch| ch.joint == ji));
+                if let Some(fe) = add_facial_expressions(&mut morph_channels, &self.groups, d, c, solver, jaw_animated) {
+                    stats["facial_expressions"] = fe;
+                }
+            }
+        } else if self.is_animal {
+            let asolver = self.animal_face_solver.get_or_insert_with(|| {
+                self.part_names
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(self.name.as_str()))
+                    .find_map(|nm| crate::facegraph::animal_solver_for(a, nm))
+            });
+            if let Some(asolver) = asolver.as_deref() {
+                if let Some(afe) = add_animal_facial_expressions(&mut channels, d, c, &self.joints, asolver) {
+                    stats["animal_facial_expressions"] = afe;
+                    stats["channels"] = channels.len().into();
+                }
+            }
+        }
+        stats["ground_movement"] = match (in_place, if in_place { None } else { add_mover(&mut channels, d, c, &self.joints) }) {
+            (true, _) => serde_json::json!({"applied": false, "note": "left out (--in-place)"}),
+            (_, Some((metres, degrees))) => serde_json::json!({"applied": true, "metres": metres, "turn_degrees": degrees, "note": "the mover's absolute translation and rotation since the clip's start, on the root joint's translation and rotation; --in-place leaves it out"}),
+            (_, None) => serde_json::json!({"applied": false, "note": "the clip has no mover tracks"}),
+        };
+        if let Some(p) = pose.filter(|p| !p.is_zero()) {
+            p.apply_to_channels(&self.joints, &mut channels);
+        }
+        stats["dictionary"] = d.name.clone().into();
+        stats["clip"] = c.short_name().into();
+        stats["duration"] = c.duration.into();
+        if c.sections > 1 || !c.pending.is_empty() {
+            stats["sections"] = c.sections.into();
+            stats["missing_windows"] = c.pending.len().into();
+        }
+        stats["frames"] = channels
+            .iter()
+            .map(|ch| ch.times.len())
+            .chain(morph_channels.iter().map(|mc| mc.times.len()))
+            .max()
+            .unwrap_or(0)
+            .into();
+        Ok((crate::gltf::Animation { name: format!("{}/{}", d.name, c.short_name()), channels, morph_channels }, stats))
+    }
+
+    /// Write a lightweight `--anim-only` GLB containing this prepared outfit's
+    /// exact skeleton (matching joint names/order/bind/rig of the full model)
+    /// and the supplied animations.
+    pub fn write_anim_only_glb(
+        &self,
+        out: &Path,
+        anims: &[crate::gltf::Animation],
+        expr: &[(String, f32)],
+    ) -> Result<usize> {
+        if let Some(p) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut extras = serde_json::json!({
+            "outfit": self.name,
+            "lod": self.lod,
+            "rig": self.rig.as_str(),
+            "parts": self.part_names,
+            "coordinate_system": crate::export::COORDS,
+            "anim_only": true
+        });
+        if let Some(sr) = &self.simple_rig {
+            if let Some(hs) = sr.baked_head_skin_gltf {
+                extras["baked_head_skin"] = serde_json::json!(hs);
+            }
+        }
+        let opt = crate::gltf::GlbOptions { animations: anims, trs_joints: true, skinned_meshes_at_root: true, morph_weights: expr };
+        let glb = crate::gltf::mesh_glb_with(&self.name, &[], &[], &self.joints, extras, &opt);
+        crate::atomic::write(out, &glb)?;
+        Ok(glb.len())
+    }
+
+    /// Write the full-model (or `anim_only`) GLB, optional `.obj`/`.mtl`, and
+    /// optional `.cloth.glb`, returning the standard outfit JSON report.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_output(
+        &mut self,
+        main: &ArchiveInfo,
+        ix: Option<&ArchiveIndex>,
+        out: &Path,
+        anims: &[crate::gltf::Animation],
+        mut clip_reports: Vec<serde_json::Value>,
+        anim_only: bool,
+        want_obj: bool,
+        pose: Option<&crate::pedpose::PedPose>,
+        expr: &[(String, f32)],
+        cloth_out: Option<(&Path, &Path)>,
+    ) -> Result<serde_json::Value> {
+        if let Some(p) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p)?;
+        }
+        let clip_report = match clip_reports.len() {
+            0 => serde_json::Value::Null,
+            1 => clip_reports.pop().unwrap(),
+            _ => serde_json::Value::Array(clip_reports),
+        };
+        let empty_groups: [NodeGroup; 0] = [];
+        let empty_mats: [Material; 0] = [];
+        let use_groups: &[NodeGroup] = if anim_only { &empty_groups } else { &self.groups };
+        let use_mats: &[Material] = if anim_only { &empty_mats } else { &self.materials };
+        let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+        let write_obj = out_is_obj || want_obj;
+        let glb_len = if !out_is_obj {
+            let mut extras = serde_json::json!({"outfit": self.name, "lod": self.lod, "rig": self.rig.as_str(), "parts": self.part_names, "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
+            if let Some(sr) = &self.simple_rig {
+                if let Some(hs) = sr.baked_head_skin_gltf {
+                    extras["baked_head_skin"] = serde_json::json!(hs);
+                }
+            }
+            let opt = crate::gltf::GlbOptions { animations: anims, trs_joints: true, skinned_meshes_at_root: true, morph_weights: expr };
+            let glb = crate::gltf::mesh_glb_with(&self.name, use_groups, use_mats, &self.joints, extras, &opt);
+            crate::atomic::write(out, &glb)?;
+            Some(glb.len())
+        } else {
+            None
+        };
+        let (obj_written, mtl_written) = if write_obj {
+            if anim_only {
+                self.warnings.push("OBJ export skipped: --anim-only writes skeleton/animation only (OBJ has no skeleton)".into());
+                (None, None)
+            } else {
+                let obj_path = if out_is_obj { out.to_path_buf() } else { out.with_extension("obj") };
+                let (op, mp) = if expr.is_empty() {
+                    crate::obj::write_obj_mtl(&obj_path, &self.name, use_groups, use_mats)?
+                } else {
+                    let mut obj_groups = use_groups.to_vec();
+                    crate::pedpose::bake_expr_into_groups(&mut obj_groups, expr);
+                    crate::obj::write_obj_mtl(&obj_path, &self.name, &obj_groups, use_mats)?
+                };
+                (Some(op), Some(mp))
+            }
+        } else {
+            (None, None)
+        };
+        let unresolved_of = |p: &TriPrim| -> usize {
+            let sets = [(&p.joints, &p.weights), (&p.joints1, &p.weights1)];
+            sets.iter().filter_map(|(j, w)| j.as_ref().zip(w.as_ref())).map(|(j, w)| j.iter().zip(w).flat_map(|(a, b)| a.iter().zip(b)).filter(|(&j, &w)| j == u16::MAX && w > 0).count()).sum()
+        };
+        for (g, r) in use_groups.iter().zip(self.reports.iter_mut()) {
+            r["unresolved_influences"] = g.prims.iter().map(unresolved_of).sum::<usize>().into();
+        }
+        let unresolved: usize = use_groups.iter().flat_map(|g| &g.prims).map(unresolved_of).sum();
+        let mut rep = serde_json::json!({
+            "glb": (!out_is_obj).then_some(out), "bytes": glb_len.unwrap_or(0), "outfit": self.name, "lod": self.lod, "available_lods": self.max_available_lods, "parts": self.reports, "joints": self.joints.len(),
+            "renamed_joints": self.joints.iter().filter(|j| j.name.contains('.')).map(|j| j.name.clone()).collect::<Vec<_>>(),
+            "joint_roots": self.joints.iter().filter(|j| j.parent.is_none()).map(|j| j.name.clone()).collect::<Vec<_>>(),
+            "unresolved_influences": unresolved,
+            "attached": self.attached.iter().map(|(part, root, at)| serde_json::json!({"part": part, "root": root, "on": at})).collect::<Vec<_>>(),
+            "jaw_keys": self.jaw_keys,
+            "clip": clip_report, "warnings": self.warnings,
+        });
+        if let Some(sr) = &self.simple_rig {
+            rep["rig"] = serde_json::json!({
+                "mode": self.rig.as_str(),
+                "original_joints": sr.original_joints,
+                "kept_joints": sr.kept_joints,
+                "baked_body_shape": sr.baked_body_shape,
+                "baked_head_skin_rage": sr.baked_head_skin_rage,
+                "baked_head_skin_gltf": sr.baked_head_skin_gltf,
+                "remapped_primitives": sr.remapped_primitives,
+            });
+        }
+        if let Some(p) = pose.filter(|p| !p.is_zero()) {
+            rep["pose"] = serde_json::json!({"spec": p.spec(), "joints_turned": self.pose_joints_turned});
+        }
+        if !expr.is_empty() {
+            rep["expressions"] = serde_json::json!(expr.iter().map(|(k, v)| serde_json::json!({"name": k, "weight": v})).collect::<Vec<_>>());
+        }
+        if let Some(u) = &self.under_report {
+            rep["hair_under_layers"] = u.clone();
+        }
+        if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
+            rep["obj"] = serde_json::json!(op);
+            rep["mtl"] = serde_json::json!(mp);
+        }
+        if let (Some((work_dir, cloth_path)), Some(ix), Some(cj)) = (cloth_out, ix, self.cloth_joints_snap.as_ref()) {
+            match crate::cloth::export_outfit_cloth(main, &ix.entries, work_dir, &self.name, &self.part_names, cj, cloth_path) {
+                Ok(cr) => rep["cloth"] = cr,
+                Err(e) => self.warnings.push(format!("--cloth export failed: {e}")),
+            }
+            rep["warnings"] = serde_json::json!(self.warnings);
+        }
+        Ok(rep)
+    }
+}
+
 /// Like [`export_outfit_lod_complete`], optionally writing all non-identity
 /// RAGE-space body-shape skinning matrices baked out by `Simple` / `BakedHelpers`
 /// into `baked_skins_out` (for `--hair` multi-bone garment fur deformation).
@@ -2677,521 +3394,31 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     skin_overlays: &[(u8, crate::skinoverlay::OverlayLayer)],
     baked_skins_out: Option<&mut std::collections::HashMap<u32, glam::Mat4>>,
 ) -> Result<serde_json::Value> {
-    if parts.is_empty() {
-        bail!("no parts selected");
-    }
-    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
-    std::fs::create_dir_all(&dir)?;
-    let mut o = o.clone();
-    o.out = dir.clone();
-    // Apply per-character mouth/teeth shape presets (`Mouth_Shapes_*` + `Teeth_Shapes_Male`)
-    // from the outfit's head / eyes `20e0f6ed` asset-registry `179c8d5c` tags so shared
-    // `teethmodular_*` meshes fit inside sculpted heads even on neutral bodies or custom `--body-shape`.
-    let part_names: Vec<&str> = parts.iter().filter_map(|e| e.name.as_deref()).collect();
-    let root = crate::export::game_root(a);
-    for (k, v) in crate::bodyshape::head_mouth_teeth_controls(&root, &part_names) {
-        if !o.body_shape.iter().any(|(ek, _)| ek == &k) {
-            o.body_shape.push((k, v));
-        }
-    }
-    if !o.body_shape.iter().any(|(ek, _)| crate::bodyshape::is_heel_control(ek)) {
-        for (k, v) in crate::bodyshape::outfit_heel_rig_controls(&root, &part_names) {
-            o.body_shape.push((k, v));
-        }
-    }
-    if anim_only {
-        o.png = false;
-        o.dds = false;
-        o.skip_embedded_textures = true;
-    }
-    let mut groups: Vec<NodeGroup> = Vec::new();
-    let mut materials = Vec::new();
-    let mut part_joints: Vec<Vec<Joint>> = Vec::new();
-    let mut reports = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut max_available_lods = 1usize;
-    let mut under_report: Option<serde_json::Value> = None;
-    let main = a;
-    for e in parts {
-        // a content-pack part (the anatomical inserts, `packparts`) is read from its own archive
-        let a = &*crate::packparts::archive_of(main, e);
-        let chain: Vec<(&Entry, usize)> = match ix {
-            Some(ix) => part_lod_chain(a, ix, e),
-            None if crate::packparts::is_pack_key(e.off) => {
-                if let Some(copies) = crate::packparts::loaded().and_then(|t| t.copies_of(e)) {
-                    let refs: Vec<&Entry> = copies.iter().collect();
-                    rank_entries_lods(a, &refs)
-                } else {
-                    rank_entries_lods(a, &[e])
-                }
-            }
-            None => rank_entries_lods(a, &[e]),
-        };
-        let avail = chain.len().max(1);
-        max_available_lods = max_available_lods.max(avail);
-        let actual_lod = lod.min(avail - 1);
-        let (chosen, want_ilod) = chain.get(actual_lod).copied().unwrap_or((*e, 0));
-        let mut item = ExportedItem { id: chosen.id.clone(), archive: a.id.clone(), kind: chosen.kind.name(), rtype: chosen.rtype.clone(), name: chosen.name.clone(), status: "ok".into(), files: vec![], error: None, warnings: vec![] };
-        if actual_lod != lod {
-            item.warnings.push(format!("requested LOD {lod}; part has {avail} LOD(s), exported LOD {actual_lod}"));
-        }
-        let r = crate::resource::Resource::load(&a.path, chosen)?;
-        let info = crate::drawable::describe(&r);
-        let mut b = crate::export::build_drawable(a, chosen, &r, &info, &dir, false, &o, &mut item);
-        let pname = chosen.name.clone().unwrap_or_else(|| chosen.id.clone());
-        let (source_lod, mut prims) = crate::export::pick_lod_prims(&mut b.lod_groups, want_ilod);
-        // worn under something: the triangles whose vertices all lie in
-        // regions the other parts hide (skin, and clothes drawn as their
-        // `_cull_00` twin)
-        let mut hidden_tris = 0;
-        // Keep pre-cull indices for texture-space skin-overlay baking so hidden
-        // regions (e.g. feet inside boots) do not leave a sharp UV cutoff in
-        // exported `*_skinov_*.png` maps.
-        let unculled_indices: Vec<Vec<u32>> = if !skin_overlays.is_empty() && o.png && !anim_only {
-            prims.iter().map(|p| p.indices.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        if let Some((own, waist)) = o.part_hidden.get(&pname.to_ascii_lowercase()) {
-            let hide: Vec<bool> = (0..256u32).map(|n| n != 0 && own.iter().any(|k| crate::wardrobe::mask_has(k, n))).collect();
-            let hide2: Vec<bool> = (0..256u32).map(|n| n != 0 && waist.iter().any(|k| crate::wardrobe::mask_has(k, n))).collect();
-            for p in &mut prims {
-                let Some(r) = p.regions.as_ref() else { continue };
-                let gone = |i: u32| r.get(i as usize).is_some_and(|r| hide[r[0] as usize] || hide2[r[1] as usize]);
-                let before = p.indices.len();
-                p.indices = p.indices.chunks_exact(3).filter(|t| !t.iter().all(|&i| gone(i))).flatten().copied().collect();
-                hidden_tris += (before - p.indices.len()) / 3;
-            }
-        }
-        let off = materials.len();
-        let part_zone = crate::hairtone::part_skin_zone(&pname, "");
-        // Short per-part tag so two parts sharing a base diffuse/normal PNG
-        // (e.g. `feet_*_nude_cull` + `bodygenitalsgen_*`, or `hand_*_nude_cull`
-        // + `bodynipplesgen_*`) never overwrite each other's baked textures.
-        let part_tag = (crate::meta7a::joaat(&pname.to_ascii_lowercase()) & 0xffff) as u16;
-        // Bake retail ped skin overlays (areolae/nipples, genital pigmentation,
-        // freckles, moles, scars) onto matching skin parts in TEXCOORD_2 space.
-        if !skin_overlays.is_empty() && o.png && !anim_only {
-            if let Some(pz) = part_zone {
-                let zone_ovs: Vec<crate::skinoverlay::OverlayLayer> = skin_overlays.iter().filter(|(z, _)| *z == pz).map(|(_, l)| l.clone()).collect();
-                if !zone_ovs.is_empty() {
-                    let game = crate::export::game_root(main);
-                    if let Some(sink) = crate::rawtex::current() {
-                        crate::skinoverlay::export_overlay_raw_textures(&sink, &pname, pz, &zone_ovs, &game);
-                    }
-                    let base_chromo = crate::skinoverlay::get(&game)
-                        .map(|t| t.chromophore((o.skin_tone != 0).then_some(o.skin_tone)))
-                        .unwrap_or(crate::skinoverlay::DEFAULT_CHROMOPHORE);
-                    let fp = crate::skinoverlay::fingerprint(&zone_ovs, base_chromo) as u32;
-                    let want_normal = zone_ovs.iter().any(|l| matches!(l.mode, 1 | 2 | 5 | 6 | 8) && l.normal != 0 && l.normal_strength.abs() > 1e-4);
-                    let bake_res = crate::export::bake_res();
-                    for (mi, m) in b.materials.iter_mut().enumerate() {
-                        let Some(uri) = m.base_color_uri.clone() else { continue };
-                        let Some(stem) = uri.strip_suffix(".png") else { continue };
-                        let matching: Vec<(usize, &TriPrim)> = prims.iter().enumerate().filter(|(_, p)| p.material == Some(mi) && !p.uvs.is_empty()).collect();
-                        if matching.is_empty() {
-                            continue;
-                        }
-                        let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
-                        let Ok(img) = image::open(dir.join(&uri)) else { continue };
-                        let rgba = img.to_rgba8();
-                        let (src_w, src_h) = rgba.dimensions();
-                        let eff_bake_res = crate::export::effective_chained_bake_res(&uri, bake_res);
-                        let res_tag = crate::export::bake_res_suffix(eff_bake_res);
-                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, eff_bake_res);
-                        let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
-                        let (w, h) = (tw as usize, th as usize);
-                        let mut px = if (tw, th) != (src_w, src_h) {
-                            crate::export::resize_rgba_bilinear(rgba.as_raw(), src_w, src_h, tw, th)
-                        } else {
-                            rgba.into_raw()
-                        };
-                        let mut norm_buf = if want_normal {
-                            m.normal_uri.as_deref().and_then(|nu| {
-                                let nimg = image::open(dir.join(nu)).ok()?.to_rgba8();
-                                let (snw, snh) = nimg.dimensions();
-                                let eff_nrm_res = crate::export::effective_chained_bake_res(nu, bake_res);
-                                let nrm_res_tag = crate::export::bake_res_suffix(eff_nrm_res);
-                                let (tnw, tnh) = crate::export::bake_target_dims(snw, snh, eff_nrm_res);
-                                let raw = if (tnw, tnh) != (snw, snh) {
-                                    crate::export::resize_normal_rgba(nimg.as_raw(), snw, snh, tnw, tnh)
-                                } else {
-                                    nimg.into_raw()
-                                };
-                                Some((nu.to_string(), nrm_res_tag, tnw as usize, tnh as usize, raw.clone(), raw))
-                            })
-                        } else {
-                            None
-                        };
-                        let mut painted = 0usize;
-                        for (pi, p) in matching {
-                            let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
-                            let Some(uv2) = p.uvs.get(2) else { continue };
-                            let uv_norm = (base_uv_idx != 0).then(|| p.uvs.first().map(Vec::as_slice)).flatten();
-                            let bake_idx = unculled_indices.get(pi).map(Vec::as_slice).unwrap_or(&p.indices);
-                            let ntarget = norm_buf.as_mut().map(|(_, _, nw, nh, _, cur)| crate::skinoverlay::NormalTarget { px: cur, w: *nw, h: *nh });
-                            painted += crate::skinoverlay::bake_rgba_ex(&mut px, ntarget, w, h, true, uv_base, uv_norm, uv2, bake_idx, &zone_ovs, base_chromo, &game);
-                        }
-                        if painted > 0 {
-                            let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
-                            if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
-                                m.base_color_uri = Some(baked_uri.clone());
-                                let mut baked_norm: Option<String> = None;
-                                if let Some((nu, nrm_res_tag, nw, nh, orig_n, cur_n)) = norm_buf {
-                                    if cur_n != orig_n {
-                                        if let Some(nstem) = nu.strip_suffix(".png") {
-                                            let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}{nrm_res_tag}.png");
-                                            if crate::texture::save_png(&dir.join(&n_uri), &cur_n, nw as u32, nh as u32).is_ok() {
-                                                m.normal_uri = Some(n_uri.clone());
-                                                baked_norm = Some(n_uri);
-                                            }
-                                        }
-                                    }
-                                }
-                                m.extras["skin_overlays"] = serde_json::json!({
-                                    "zone": pz,
-                                    "baked_diffuse": baked_uri,
-                                    "original_diffuse": uri,
-                                    "baked_normal": baked_norm,
-                                    "layers_baked": painted,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Bake painted hair under-layers onto matching skin diffuse PNGs (zone 0
-        // scalp/brows/beard on head, zone 1 chest/armpit hair on upper body,
-        // zone 2 leg/genital hair on lower body + genitals). For the head, also
-        // export a standalone UV0 RGBA overlay PNG and raw mask/direction/detail PNGs.
-        if !under.is_empty() && o.png && !anim_only {
-            if let Some(pz) = part_zone {
-                let zone_under: Vec<crate::hairtone::UnderPaint> = under.iter().filter(|u| u.layer.zone == pz).cloned().collect();
-                if !zone_under.is_empty() {
-                    let game = crate::export::game_root(main);
-                    if let Some(sink) = crate::rawtex::current() {
-                        crate::hairtone::export_under_raw_textures(&sink, &pname, &zone_under, &game);
-                    }
-                    let fp = crate::hairtone::under_paint_fingerprint(&zone_under) as u32;
-                    let raw_meta = if pz == 0 { crate::hairtone::export_under_layer_textures(&dir, &zone_under, &game) } else { Vec::new() };
-                    let bake_res = crate::export::bake_res();
-                    for (mi, m) in b.materials.iter_mut().enumerate() {
-                        let Some(uri) = m.base_color_uri.clone() else { continue };
-                        let Some(stem) = uri.strip_suffix(".png") else { continue };
-                        let matching: Vec<&TriPrim> = prims.iter().filter(|p| p.material == Some(mi) && !p.uvs.is_empty()).collect();
-                        if matching.is_empty() {
-                            continue;
-                        }
-                        let base_uv_idx = m.extras["base_uv"].as_u64().unwrap_or(0) as usize;
-                        let Ok(img) = image::open(dir.join(&uri)) else { continue };
-                        let rgba = img.to_rgba8();
-                        let (src_w, src_h) = rgba.dimensions();
-                        let eff_bake_res = crate::export::effective_chained_bake_res(&uri, bake_res);
-                        let res_tag = crate::export::bake_res_suffix(eff_bake_res);
-                        let (tw, th) = crate::export::bake_target_dims(src_w, src_h, eff_bake_res);
-                        let _high_res_guard = crate::export::high_res_bake_guard(tw, th);
-                        let (w, h) = (tw as usize, th as usize);
-                        let mut px = if (tw, th) != (src_w, src_h) {
-                            crate::export::resize_rgba_bilinear(rgba.as_raw(), src_w, src_h, tw, th)
-                        } else {
-                            rgba.into_raw()
-                        };
-                        let mut overlay = (pz == 0).then(|| vec![0u8; w * h * 4]);
-                        let mut painted = 0usize;
-                        for p in matching {
-                            let Some(uv_base) = p.uvs.get(base_uv_idx).or_else(|| p.uvs.first()) else { continue };
-                            let uv_face = p.uvs.get(2).map(Vec::as_slice).unwrap_or(&[]);
-                            let uv_scalp = p.uvs.get(3).map(Vec::as_slice).unwrap_or(&[]);
-                            painted += crate::hairtone::bake_under_rgba(&mut px, overlay.as_deref_mut(), w, h, true, uv_base, uv_face, uv_scalp, &p.indices, &zone_under, &game);
-                        }
-                        if painted > 0 {
-                            let baked_uri = if pz == 0 {
-                                format!("{stem}_hairunder_{fp:08x}{res_tag}.png")
-                            } else {
-                                format!("{stem}_hairunder_{fp:08x}_{part_tag:04x}{res_tag}.png")
-                            };
-                            if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
-                                let overlay_uri = overlay.as_ref().and_then(|ov| {
-                                    let u = format!("{stem}_scalp_overlay_{fp:08x}{res_tag}.png");
-                                    crate::texture::save_png(&dir.join(&u), ov, w as u32, h as u32).ok().map(|()| u)
-                                });
-                                m.base_color_uri = Some(baked_uri.clone());
-                                let meta = serde_json::json!({
-                                    "zone": pz,
-                                    "baked_diffuse": baked_uri,
-                                    "original_diffuse": uri,
-                                    "overlay_png": overlay_uri,
-                                    "layers_baked": painted,
-                                    "layers": raw_meta,
-                                });
-                                m.extras["hair_under_layers"] = meta.clone();
-                                if pz == 0 && under_report.is_none() {
-                                    under_report = Some(meta);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for p in &mut prims {
-            p.material = p.material.map(|m| m + off);
-            p.name = format!("{pname}/{}", p.name);
-        }
-        let verts: usize = prims.iter().map(|p| p.positions.len()).sum();
-        let skinned = prims.iter().any(|p| p.joints.is_some()) && !b.joints.is_empty();
-        let mut rep = serde_json::json!({"name": pname, "id": chosen.id, "lod": actual_lod, "available_lods": avail, "source_lod": source_lod, "vertices": verts, "triangles": prims.iter().map(|p| p.indices.len() / 3).sum::<usize>(), "joints": b.joints.len(), "skinned": skinned, "hidden_triangles": hidden_tris, "warnings": item.warnings});
-        if !b.garment_rigs.is_empty() {
-            rep["garment_rigs"] = serde_json::json!(b.garment_rigs);
-        }
-        reports.push(rep);
-        warnings.extend(item.warnings.iter().map(|w| format!("{pname}: {w}")));
-        materials.extend(b.materials.drain(..).map(|mut m| {
-            m.name = format!("{pname}/{}", m.name);
-            m
-        }));
-        part_joints.push(if skinned { b.joints } else { Vec::new() });
-        groups.push(NodeGroup { name: pname, prims });
-    }
-    let feet_culled = cull_footwear_masks(&mut groups, &o.part_layers);
-    for (r, g) in reports.iter_mut().zip(&groups) {
-        if let Some((_, hidden)) = feet_culled.iter().find(|(name, _)| name == &g.name) {
-            r["hidden_triangles"] = (r["hidden_triangles"].as_u64().unwrap_or(0) + *hidden as u64).into();
-            r["triangles"] = g.prims.iter().map(|p| p.indices.len() / 3).sum::<usize>().into();
-        }
-    }
-    let inserts = hide_inserts(&mut groups, &o.part_layers, &o.part_hidden);
-    for (r, g) in reports.iter_mut().zip(&groups) {
-        if let Some(x) = inserts.iter().find(|x| x.part == g.name) {
-            r["hidden_triangles"] = (r["hidden_triangles"].as_u64().unwrap_or(0) + (x.masked + x.covered) as u64).into();
-            r["insert"] = serde_json::json!({"regions_inherited": x.inherited, "masked_triangles": x.masked, "covered_triangles": x.covered});
-            r["triangles"] = g.prims.iter().map(|p| p.indices.len() / 3).sum::<usize>().into();
-        }
-    }
-    let (mut joints, maps) = merge_skeletons(&part_joints);
-    for (g, map) in groups.iter_mut().zip(&maps) {
-        for p in &mut g.prims {
-            if map.is_empty() {
-                p.joints = None;
-                p.joints1 = None;
-            } else {
-                remap_joints(p, map);
-            }
-        }
-    }
-    let attached = attach_accessories(&mut joints, &groups);
-    // the head's jaw shape keys on the teeth, tongue and inner mouth
-    let jaw_keys = crate::jawkeys::follow_jaw(&mut groups, &joints);
-    // Snapshot full GM_*/BM_* skeleton before optional `--rig simple` so companion
-    // `--cloth` export preserves exact garment-morph and body-shape alignment.
-    let cloth_joints_snap = if cloth_out.is_some() && !anim_only {
-        let mut cj: Vec<Joint> = joints.iter().map(|j| Joint { name: j.name.clone(), parent: j.parent, bind: j.bind, pose: j.pose }).collect();
-        if let Some(p) = pose.filter(|p| !p.is_zero()) {
-            p.apply_to_joints(&mut cj);
-        }
-        Some(cj)
-    } else {
-        None
-    };
-    // Optional `--rig clean` / `--rig helpers` / `--rig simple`.
-    let simple_rig = match rig {
-        RigMode::Native => None,
-        RigMode::Clean | RigMode::Simple | RigMode::BakedHelpers => {
-            let rep = simplify_rig_with(&mut groups, &mut joints, rig);
-            if rep.is_none() {
-                warnings.push(format!("rig={}: no core SKEL_* humanoid bones found; native skeleton kept", rig.as_str()));
-            }
-            if let (Some(sr), Some(dst)) = (rep.as_ref(), baked_skins_out) {
-                for (&h, arr) in &sr.baked_skin_by_hash_rage {
-                    dst.insert(h, glam::Mat4::from_cols_array(arr));
-                }
-            }
-            rep
-        }
-    };
-    let pose_joints_turned = pose.filter(|p| !p.is_zero()).map_or(0, |p| p.apply_to_joints(&mut joints));
-    let mut anims = Vec::new();
-    let mut clip_reports = Vec::new();
-    let female = parts.iter().filter_map(|e| e.name.as_deref()).any(crate::pedskel::is_female_name);
-    let mut facial_rigs: Option<Vec<&'static crate::bodyshape::Rig>> = None;
-    let mut face_solver: Option<Option<std::sync::Arc<crate::facegraph::FaceSolver>>> = None;
-    let mut animal_face_solver: Option<Option<std::sync::Arc<crate::facegraph::AnimalFaceSolver>>> = None;
-    let is_animal = parts.iter().filter_map(|e| e.name.as_deref()).any(|n| crate::partskin::animal_root(n).is_some()) || crate::partskin::animal_root(name).is_some();
-    let jaw_joint = joints.iter().position(|j| j.name.eq_ignore_ascii_case("FB_Jaw"));
+    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut prepared = PreparedOutfit::prepare(
+        a,
+        ix,
+        parts,
+        lod,
+        name,
+        dir,
+        o,
+        anim_only,
+        pose,
+        under,
+        rig,
+        cloth_out.is_some(),
+        skin_overlays,
+        baked_skins_out,
+    )?;
+    let mut anims = Vec::with_capacity(clips.len());
+    let mut clip_reports = Vec::with_capacity(clips.len());
     for &(d, c) in clips {
-        if c.kind != 1 {
-            bail!("clip {} has type {} (only animation clips, type 1, are decoded)", c.short_name(), c.kind);
-        }
-        if c.bindings.is_empty() && !c.pending.is_empty() {
-            bail!("clip {} of {}: all {} of its animation windows are streamed in dictionaries that are not loaded (a cutscene's `-N` sections: pick it as cin@<scene>/<clip>)", c.short_name(), d.name, c.pending.len());
-        }
-        if c.bindings.is_empty() {
-            bail!("clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip", c.short_name(), d.name);
-        }
-        let (mut channels, mut stats) = clip_channels(d, c, &joints);
-        let mut morph_channels = Vec::new();
-        let has_facial = stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0;
-        if has_facial && !is_animal {
-            let rigs = facial_rigs.get_or_insert_with(|| load_human_facial_rigs(&crate::export::game_root(a), female));
-            if let Some(fr) = add_facial_rigs(&mut channels, d, c, &joints, rigs) {
-                stats["facial_rig"] = fr;
-                stats["channels"] = channels.len().into();
-            }
-            let solver = face_solver.get_or_insert_with(|| {
-                parts
-                    .iter()
-                    .filter_map(|e| e.name.as_deref())
-                    .find_map(|nm| crate::facegraph::solver_for_head(a, nm, lod > 0))
-                    .or_else(|| {
-                        parts
-                            .iter()
-                            .filter_map(|e| e.name.as_deref())
-                            .find_map(|nm| crate::facegraph::base_solver_for_head(a, nm, lod > 0))
-                    })
-            });
-            if let Some(solver) = solver.as_deref() {
-                let jaw_animated = jaw_joint.is_some_and(|ji| channels.iter().any(|ch| ch.joint == ji));
-                if let Some(fe) = add_facial_expressions(&mut morph_channels, &groups, d, c, solver, jaw_animated) {
-                    stats["facial_expressions"] = fe;
-                }
-            }
-        } else if is_animal {
-            let asolver = animal_face_solver.get_or_insert_with(|| {
-                parts
-                    .iter()
-                    .filter_map(|e| e.name.as_deref())
-                    .chain(std::iter::once(name))
-                    .find_map(|nm| crate::facegraph::animal_solver_for(a, nm))
-            });
-            if let Some(asolver) = asolver.as_deref() {
-                if let Some(afe) = add_animal_facial_expressions(&mut channels, d, c, &joints, asolver) {
-                    stats["animal_facial_expressions"] = afe;
-                    stats["channels"] = channels.len().into();
-                }
-            }
-        }
-        // the clip's own movement over the ground, on the root joint
-        stats["ground_movement"] = match (in_place, if in_place { None } else { add_mover(&mut channels, d, c, &joints) }) {
-            (true, _) => serde_json::json!({"applied": false, "note": "left out (--in-place)"}),
-            (_, Some((metres, degrees))) => serde_json::json!({"applied": true, "metres": metres, "turn_degrees": degrees, "note": "the mover's absolute translation and rotation since the clip's start, on the root joint's translation and rotation; --in-place leaves it out"}),
-            (_, None) => serde_json::json!({"applied": false, "note": "the clip has no mover tracks"}),
-        };
-        if let Some(p) = pose.filter(|p| !p.is_zero()) {
-            p.apply_to_channels(&joints, &mut channels);
-        }
-        stats["dictionary"] = d.name.clone().into();
-        stats["clip"] = c.short_name().into();
-        stats["duration"] = c.duration.into();
-        if c.sections > 1 || !c.pending.is_empty() {
-            stats["sections"] = c.sections.into();
-            stats["missing_windows"] = c.pending.len().into();
-        }
-        stats["frames"] = channels
-            .iter()
-            .map(|ch| ch.times.len())
-            .chain(morph_channels.iter().map(|mc| mc.times.len()))
-            .max()
-            .unwrap_or(0)
-            .into();
+        let (an, stats) = prepared.bake_clip(a, d, c, in_place, pose)?;
+        anims.push(an);
         clip_reports.push(stats);
-        anims.push(crate::gltf::Animation { name: format!("{}/{}", d.name, c.short_name()), channels, morph_channels });
     }
-    // one clip: the report as before (an object); several: a list
-    let clip_report = match clip_reports.len() {
-        0 => serde_json::Value::Null,
-        1 => clip_reports.pop().unwrap(),
-        _ => serde_json::Value::Array(clip_reports),
-    };
-    if anim_only {
-        groups.clear();
-        materials.clear();
-    }
-    let out_is_obj = out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj"));
-    let write_obj = out_is_obj || o.obj;
-    let glb_len = if !out_is_obj {
-        let mut extras = serde_json::json!({"outfit": name, "lod": lod, "rig": rig.as_str(), "parts": parts.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), "coordinate_system": crate::export::COORDS, "anim_only": anim_only});
-        if let Some(sr) = &simple_rig {
-            if let Some(hs) = sr.baked_head_skin_gltf {
-                extras["baked_head_skin"] = serde_json::json!(hs);
-            }
-        }
-        let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true, morph_weights: expr };
-        let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
-        crate::atomic::write(out, &glb)?;
-        Some(glb.len())
-    } else {
-        None
-    };
-    let (obj_written, mtl_written) = if write_obj {
-        if anim_only {
-            warnings.push("OBJ export skipped: --anim-only writes skeleton/animation only (OBJ has no skeleton)".into());
-            (None, None)
-        } else {
-            let obj_path = if out_is_obj { out.to_path_buf() } else { out.with_extension("obj") };
-            let (op, mp) = if expr.is_empty() {
-                crate::obj::write_obj_mtl(&obj_path, name, &groups, &materials)?
-            } else {
-                let mut obj_groups = groups.clone();
-                crate::pedpose::bake_expr_into_groups(&mut obj_groups, expr);
-                crate::obj::write_obj_mtl(&obj_path, name, &obj_groups, &materials)?
-            };
-            (Some(op), Some(mp))
-        }
-    } else {
-        (None, None)
-    };
-    // weighted influences whose bone is in no skeleton (weight moved by the writer)
-    let unresolved_of = |p: &TriPrim| -> usize {
-        let sets = [(&p.joints, &p.weights), (&p.joints1, &p.weights1)];
-        sets.iter().filter_map(|(j, w)| j.as_ref().zip(w.as_ref())).map(|(j, w)| j.iter().zip(w).flat_map(|(a, b)| a.iter().zip(b)).filter(|(&j, &w)| j == u16::MAX && w > 0).count()).sum()
-    };
-    for (g, r) in groups.iter().zip(reports.iter_mut()) {
-        r["unresolved_influences"] = g.prims.iter().map(unresolved_of).sum::<usize>().into();
-    }
-    let unresolved: usize = groups.iter().flat_map(|g| &g.prims).map(unresolved_of).sum();
-    let mut rep = serde_json::json!({
-        "glb": (!out_is_obj).then_some(out), "bytes": glb_len.unwrap_or(0), "outfit": name, "lod": lod, "available_lods": max_available_lods, "parts": reports, "joints": joints.len(),
-        "renamed_joints": joints.iter().filter(|j| j.name.contains('.')).map(|j| j.name.clone()).collect::<Vec<_>>(),
-        "joint_roots": joints.iter().filter(|j| j.parent.is_none()).map(|j| j.name.clone()).collect::<Vec<_>>(),
-        "unresolved_influences": unresolved,
-        "attached": attached.iter().map(|(part, root, at)| serde_json::json!({"part": part, "root": root, "on": at})).collect::<Vec<_>>(),
-        "jaw_keys": jaw_keys,
-        "clip": clip_report, "warnings": warnings,
-    });
-    if let Some(sr) = &simple_rig {
-        rep["rig"] = serde_json::json!({
-            "mode": rig.as_str(),
-            "original_joints": sr.original_joints,
-            "kept_joints": sr.kept_joints,
-            "baked_body_shape": sr.baked_body_shape,
-            "baked_head_skin_rage": sr.baked_head_skin_rage,
-            "baked_head_skin_gltf": sr.baked_head_skin_gltf,
-            "remapped_primitives": sr.remapped_primitives,
-        });
-    }
-    if let Some(p) = pose.filter(|p| !p.is_zero()) {
-        rep["pose"] = serde_json::json!({"spec": p.spec(), "joints_turned": pose_joints_turned});
-    }
-    if !expr.is_empty() {
-        rep["expressions"] = serde_json::json!(expr.iter().map(|(k, v)| serde_json::json!({"name": k, "weight": v})).collect::<Vec<_>>());
-    }
-    if let Some(u) = under_report {
-        rep["hair_under_layers"] = u;
-    }
-    if let (Some(op), Some(mp)) = (obj_written, mtl_written) {
-        rep["obj"] = serde_json::json!(op);
-        rep["mtl"] = serde_json::json!(mp);
-    }
-    if let (Some((work_dir, cloth_path)), Some(ix), Some(cj)) = (cloth_out, ix, cloth_joints_snap.as_ref()) {
-        let part_names: Vec<String> = parts.iter().filter_map(|e| e.name.clone()).collect();
-        match crate::cloth::export_outfit_cloth(main, &ix.entries, work_dir, name, &part_names, cj, cloth_path) {
-            Ok(cr) => rep["cloth"] = cr,
-            Err(e) => warnings.push(format!("--cloth export failed: {e}")),
-        }
-        rep["warnings"] = serde_json::json!(warnings);
-    }
-    Ok(rep)
+    prepared.write_output(a, ix, out, &anims, clip_reports, anim_only, o.obj, pose, expr, cloth_out)
 }
 
 #[cfg(test)]
@@ -4324,5 +4551,143 @@ mod tests {
         assert_eq!(culled, vec![("pants_fr1_000_long_alt_00".to_string(), 1)]);
         // Only the below-rim triangle was removed; the above-rim triangle remains intact
         assert_eq!(groups[1].prims[0].indices, vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn anim_split_mode_parse_and_filename_sanitizer() {
+        assert_eq!(AnimSplitMode::parse("single").unwrap(), AnimSplitMode::Single);
+        assert_eq!(AnimSplitMode::parse("combined").unwrap(), AnimSplitMode::Single);
+        assert_eq!(AnimSplitMode::parse("dict").unwrap(), AnimSplitMode::Dict);
+        assert_eq!(AnimSplitMode::parse("per-dict").unwrap(), AnimSplitMode::Dict);
+        assert_eq!(AnimSplitMode::parse("clip").unwrap(), AnimSplitMode::Clip);
+        assert_eq!(AnimSplitMode::parse("per-clip").unwrap(), AnimSplitMode::Clip);
+        assert!(AnimSplitMode::parse("bogus").is_err());
+
+        assert_eq!(sanitize_anim_filename("demo@locomotion@biped/walk"), "demo_locomotion_biped_walk");
+        assert_eq!(sanitize_anim_filename("   ///  "), "anim");
+        let long_a = format!("demo@locomotion@{}", "segment_".repeat(16)) + "a";
+        let long_b = format!("demo@locomotion@{}", "segment_".repeat(16)) + "b";
+        let sa = sanitize_anim_filename(&long_a);
+        let sb = sanitize_anim_filename(&long_b);
+        assert!(sa.len() <= 88 && sb.len() <= 88, "len={}, {}", sa.len(), sb.len());
+        assert_ne!(sa, sb, "distinct long names must stay unique via hash suffix");
+    }
+
+    #[test]
+    fn prepared_outfit_anim_only_matches_full_model_joint_order_and_animations() {
+        let tmp = std::env::temp_dir().join(format!("sixng_prepared_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let joints = vec![j("SKEL_ROOT", None, 0.0), j("SKEL_Pelvis", Some(0), 0.1), j("SKEL_Spine0", Some(1), 0.2)];
+        let mesh_prim = TriPrim {
+            name: "body/m0".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+            tangents: None,
+            uvs: vec![],
+            colors: None,
+            colors1: None,
+            regions: None,
+            tint: None,
+            indices: vec![0, 1, 2],
+            material: None,
+            joints: Some(vec![[1, 0, 0, 0]; 3]),
+            weights: Some(vec![[255, 0, 0, 0]; 3]),
+            joints1: None,
+            weights1: None,
+            morphs: vec![],
+        };
+        let mut prepared = PreparedOutfit {
+            name: "demo_ped".into(),
+            lod: 0,
+            rig: RigMode::Native,
+            part_names: vec!["demo_body".into()],
+            groups: vec![NodeGroup { name: "demo_body".into(), prims: vec![mesh_prim] }],
+            materials: vec![],
+            joints,
+            reports: vec![serde_json::json!({"name": "demo_body"})],
+            warnings: vec![],
+            max_available_lods: 1,
+            attached: vec![],
+            jaw_keys: serde_json::json!({"applied": false}),
+            simple_rig: None,
+            cloth_joints_snap: None,
+            pose_joints_turned: 0,
+            under_report: None,
+            female: false,
+            is_animal: false,
+            jaw_joint: None,
+            facial_rigs: None,
+            face_solver: None,
+            animal_face_solver: None,
+        };
+
+        let anim_a = crate::gltf::Animation {
+            name: "dict_a/walk".into(),
+            channels: vec![AnimChannel {
+                joint: 1,
+                path: AnimPath::Translation,
+                times: vec![0.0, 0.5],
+                values: vec![[0.0, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0]],
+            }],
+            morph_channels: vec![],
+        };
+        let anim_b = crate::gltf::Animation {
+            name: "dict_a/run".into(),
+            channels: vec![AnimChannel {
+                joint: 2,
+                path: AnimPath::Rotation,
+                times: vec![0.0, 0.5],
+                values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.1, 0.0, 0.995]],
+            }],
+            morph_channels: vec![],
+        };
+        assert!(estimate_anim_bin_bytes(&anim_a) > 0);
+
+        let full_path = tmp.join("demo_ped.glb");
+        let anim_path = tmp.join("dict_a.glb");
+        let dummy_archive = ArchiveInfo {
+            id: "demo.rpf".into(),
+            path: tmp.join("demo.rpf"),
+            size: 0,
+            container: "rpf9".into(),
+        };
+        prepared.write_output(&dummy_archive, None, &full_path, &[], vec![], false, false, None, &[], None).unwrap();
+        let abytes = prepared.write_anim_only_glb(&anim_path, &[anim_a, anim_b], &[]).unwrap();
+        assert!(abytes > 0);
+
+        let parse_doc = |p: &Path| -> serde_json::Value {
+            let raw = std::fs::read(p).unwrap();
+            let jlen = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            serde_json::from_slice(&raw[20..20 + jlen]).unwrap()
+        };
+        let full_doc = parse_doc(&full_path);
+        let anim_doc = parse_doc(&anim_path);
+        let joint_names = |doc: &serde_json::Value| -> Vec<String> {
+            doc["skins"][0]["joints"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|ni| doc["nodes"][ni.as_u64().unwrap() as usize]["name"].as_str().unwrap().to_string())
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    doc["nodes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|n| n["name"].as_str().filter(|s| s.starts_with("SKEL_")).map(str::to_string))
+                        .collect()
+                })
+        };
+        assert_eq!(joint_names(&full_doc), vec!["SKEL_ROOT", "SKEL_Pelvis", "SKEL_Spine0"]);
+        assert_eq!(joint_names(&anim_doc), joint_names(&full_doc));
+        let anames: Vec<&str> = anim_doc["animations"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!(anames, vec!["dict_a/walk", "dict_a/run"]);
+        assert!(anim_doc.get("meshes").and_then(|m| m.as_array()).map_or(true, |m| m.is_empty()));
+        assert!(full_doc["meshes"].as_array().is_some_and(|m| !m.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
