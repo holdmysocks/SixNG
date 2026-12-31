@@ -96,7 +96,7 @@ fn rgb(r: &Resource, o: usize) -> String {
 
 /// One light record (`f54b227b`, 672 bytes) at sys offset `o`. Scalar
 /// fields are picked by member hash, never by resolved name.
-fn light_at(m: &Meta, o: usize) -> Light {
+pub(crate) fn light_at(m: &Meta, o: usize) -> Light {
     let r = m.r;
     let mut f = m.scalars_by_hash(LIGHT, o, &[0, 0x120]);
     // The members the scalar reader leaves out (half floats, bools, 64-bit
