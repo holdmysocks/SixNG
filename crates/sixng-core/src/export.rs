@@ -3060,7 +3060,7 @@ fn bake_ped_tint(
             .copied()
             .or(cloth_fallback.preset)
             .is_some_and(|preset| crate::fabric::fabric(game, preset).is_some());
-        if !will_bake && (o.force || !p.exists()) {
+        let p = if !will_bake && (o.force || !p.exists() || texture::baked_target_written_this_run(&p)) {
             let mut img = image::open(&shade).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
             for (x, y, t) in img.enumerate_pixels_mut() {
@@ -3075,8 +3075,10 @@ fn bake_ped_tint(
                 let g = t.0[1] as f32 / 125.0;
                 t.0 = [(c[0] as f32 * g).min(255.0) as u8, (c[1] as f32 * g).min(255.0) as u8, (c[2] as f32 * g).min(255.0) as u8, if keep_alpha { t.0[3] } else { 255 }];
             }
-            texture::save_png(&p, img.as_raw(), w, h).ok()?;
-        }
+            texture::save_baked_png(&p, img.as_raw(), w, h).ok()?
+        } else {
+            p
+        };
         let rec = serde_json::json!({"shade_texture": src["png"], "shade_source": source, "alpha_preserved": keep_alpha, "png": rel(&o.out, &p), "preset_colours": subs, "per_vertex": ids.is_none(),
             "applied": if ids.is_some() { "base colour = the garment preset's colour of each texel's sub-material (materialid texture, red x 63), times the fabric shade (G / 125); the preset's gradient stops and fabric weave are not applied" } else { "base colour = the fabric shade (G / 125) only; GLB COLOR_0 holds each vertex's garment preset colour (linear), multiplied in: this material has no materialid texture and its parts are numbered per vertex (raw vertex colour green = 4 x id + 2, kept in _COLOR0). The preset's gradient stops and fabric weave are not applied" }});
         return Some((p, rec));
@@ -3103,7 +3105,7 @@ fn bake_ped_tint(
         .or(cloth_fallback.flat_colour);
     if let Some(c) = part_get_flat {
         let p = tdir.join(format!("{stem}_flat_{:02x}{:02x}{:02x}{asuf}.png", c[0], c[1], c[2]));
-        if o.force || !p.exists() {
+        let p = if o.force || !p.exists() || texture::baked_target_written_this_run(&p) {
             let mut img = image::open(&shade).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
             for t in img.pixels_mut() {
@@ -3111,8 +3113,10 @@ fn bake_ped_tint(
                 let g = t.0[1] as f32 / 125.0;
                 t.0 = [(c[0] as f32 * g).min(255.0) as u8, (c[1] as f32 * g).min(255.0) as u8, (c[2] as f32 * g).min(255.0) as u8, if keep_alpha { t.0[3] } else { 255 }];
             }
-            texture::save_png(&p, img.as_raw(), w, h).ok()?;
-        }
+            texture::save_baked_png(&p, img.as_raw(), w, h).ok()?
+        } else {
+            p
+        };
         let rec = serde_json::json!({"shade_texture": src["png"], "shade_source": source, "alpha_preserved": keep_alpha, "png": rel(&o.out, &p), "flat_colour": c,
             "applied": "base colour = the item's stored flat colour times the fabric shade (G / 125)"});
         return Some((p, rec));
@@ -3139,14 +3143,16 @@ fn bake_ped_tint(
         (Some((ph, r)), Some(_), false) => format!("{stem}_tint_{ph:08x}_{:02x}{asuf}.png", r[0]),
         _ => format!("{stem}_shade{asuf}.png"),
     });
-    if o.force || !p.exists() {
+    let p = if o.force || !p.exists() || texture::baked_target_written_this_run(&p) {
         let baked = match (pal, use_3row) {
             (Some((pl, r)), true) => crate::pedtint::bake_tint_3row(img.as_raw(), pl, r, keep_alpha),
             (Some((pl, r)), false) => crate::pedtint::bake_alpha(img.as_raw(), Some((pl, r[0])), keep_alpha),
             (None, _) => crate::pedtint::bake_alpha(img.as_raw(), None, keep_alpha),
         };
-        texture::save_png(&p, &baked, w, h).ok()?;
-    }
+        texture::save_baked_png(&p, &baked, w, h).ok()?
+    } else {
+        p
+    };
     let mut rec = serde_json::json!({"shade_texture": src["png"], "shade_source": source, "alpha_preserved": keep_alpha, "png": rel(&o.out, &p)});
     match (tint, pal) {
         (Some((ph, r)), Some((pl, _))) => {
@@ -5046,9 +5052,9 @@ fn bake_fabric(
                 ));
                 let p_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_mr.png"));
                 let p_nrm = tdir.join(format!("fabric_{preset:08x}_{key:08x}_nrm.png"));
-                let need_nrm = want_tile_nrm && !p_nrm.exists();
-                let stale_mr = !p_mr.exists() || baked_png_cache_stale(&p_mr, bake_res);
-                if o.force || stale_mr || need_nrm {
+                let need_nrm = want_tile_nrm && (!p_nrm.exists() || texture::baked_target_written_this_run(&p_nrm));
+                let stale_mr = !p_mr.exists() || baked_png_cache_stale(&p_mr, bake_res) || texture::baked_target_written_this_run(&p_mr);
+                let (actual_mr, actual_nrm) = if o.force || stale_mr || need_nrm {
                     let flat_shade = vec![128u8, 128, 128, 255].repeat((w as usize) * (h as usize));
                     let spec_arg = spec_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
                     let spec2_arg = spec2_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
@@ -5056,6 +5062,8 @@ fn bake_fabric(
                         .then(|| st.normal.as_ref().and_then(|uri| image::open(dir.join(uri)).ok()).map(|im| im.to_rgba8()))
                         .flatten();
                     let base_nrm_arg = base_nrm_img.as_ref().map(|i| (i.width(), i.height(), i.as_raw().as_slice()));
+                    let mut mr_out = None;
+                    let mut nrm_out = None;
                     if let Some(b) = crate::fabric::bake_with_normal_udim(
                         w,
                         h,
@@ -5073,18 +5081,21 @@ fn bake_fabric(
                         None,
                     ) {
                         if let Some(mr) = &b.mr_px {
-                            let _ = texture::save_png(&p_mr, mr, b.w, b.h);
+                            mr_out = texture::save_baked_png(&p_mr, mr, b.w, b.h).ok();
                         }
                         if let Some(nrm) = &b.nrm_px {
-                            let _ = texture::save_png(&p_nrm, nrm, b.w, b.h);
+                            nrm_out = texture::save_baked_png(&p_nrm, nrm, b.w, b.h).ok();
                         }
                     }
+                    (mr_out, nrm_out)
+                } else {
+                    (p_mr.exists().then_some(p_mr), p_nrm.exists().then_some(p_nrm))
+                };
+                if let Some(ref p_mr) = actual_mr {
+                    st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, p_mr)));
                 }
-                if p_mr.exists() {
-                    st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr)));
-                }
-                if p_nrm.exists() {
-                    st.normal = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_nrm)));
+                if let Some(ref p_nrm) = actual_nrm {
+                    st.normal = Some(format!("{}{}", "../".repeat(up), rel(&o.out, p_nrm)));
                 }
                 let sf = fab.specular_factor(0);
                 if (sf - 1.0).abs() > 0.01 {
@@ -5183,29 +5194,38 @@ fn bake_fabric(
             if let Some(tile) = fab.bake_cutout_tile(&tris, spec_arg, spec2_arg, &ids, true) {
                 let p_tile = tdir.join(format!("fabric_{preset:08x}_{key:08x}_tileuv1.png"));
                 let p_tile_mr = tdir.join(format!("fabric_{preset:08x}_{key:08x}_tileuv1_mr.png"));
-                let stale_tile = !p_tile.exists() || baked_png_cache_stale(&p_tile, bake_res);
-                if o.force || stale_tile {
-                    if texture::save_png(&p_tile, &tile.px, tile.w, tile.h).is_err() {
+                let stale_tile = !p_tile.exists() || baked_png_cache_stale(&p_tile, bake_res) || texture::baked_target_written_this_run(&p_tile);
+                let actual_tile = if o.force || stale_tile {
+                    let Ok(ap) = texture::save_baked_png(&p_tile, &tile.px, tile.w, tile.h) else {
                         continue;
+                    };
+                    ap
+                } else {
+                    p_tile
+                };
+                let actual_tile_mr = if let Some((mw, mh, ref mr)) = tile.mr_px {
+                    if o.force || stale_tile || !p_tile_mr.exists() || texture::baked_target_written_this_run(&p_tile_mr) {
+                        texture::save_baked_png(&p_tile_mr, mr, mw, mh).ok()
+                    } else {
+                        Some(p_tile_mr)
                     }
-                }
-                if let Some((mw, mh, ref mr)) = tile.mr_px {
-                    if o.force || stale_tile || !p_tile_mr.exists() {
-                        let _ = texture::save_png(&p_tile_mr, mr, mw, mh);
-                    }
-                }
+                } else if !o.force && p_tile_mr.exists() {
+                    Some(p_tile_mr)
+                } else {
+                    None
+                };
                 let sf = fab.specular_factor(tile.sub);
                 if (sf - 1.0).abs() > 0.01 {
                     st.muv_specular_factor = Some(sf);
                     rec["specular_factor"] = serde_json::json!(sf);
                 }
-                st.base = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_tile)));
+                st.base = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &actual_tile)));
                 st.base_uv = 1;
-                if p_tile_mr.exists() {
-                    st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_tile_mr)));
-                    rec["metallic_roughness_png"] = rel(&o.out, &p_tile_mr).into();
+                if let Some(ref p_tile_mr) = actual_tile_mr {
+                    st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, p_tile_mr)));
+                    rec["metallic_roughness_png"] = rel(&o.out, p_tile_mr).into();
                 }
-                rec["png"] = rel(&o.out, &p_tile).into();
+                rec["png"] = rel(&o.out, &actual_tile).into();
                 rec["per_vertex"] = false.into();
                 rec["preset"] = format!("{preset:08x}").into();
                 rec["tiled_cutout_uv1"] = true.into();
@@ -5216,9 +5236,14 @@ fn bake_fabric(
             }
         }
         let mut main_sub: Option<usize> = None;
-        let need_nrm = want_tile_nrm && !p_nrm.exists();
-        let stale_fabric = !p.exists() || !p_mr.exists() || need_nrm || baked_png_cache_stale(&p, bake_res);
-        if o.force || stale_fabric {
+        let need_nrm = want_tile_nrm && (!p_nrm.exists() || texture::baked_target_written_this_run(&p_nrm));
+        let stale_fabric = !p.exists()
+            || !p_mr.exists()
+            || need_nrm
+            || baked_png_cache_stale(&p, bake_res)
+            || texture::baked_target_written_this_run(&p)
+            || texture::baked_target_written_this_run(&p_mr);
+        let (actual_p, actual_mr, actual_nrm) = if o.force || stale_fabric {
             let (w, h) = shade.dimensions();
             let base_nrm_img = want_tile_nrm
                 .then(|| st.normal.as_ref().and_then(|uri| image::open(dir.join(uri)).ok()).map(|im| im.to_rgba8()))
@@ -5243,7 +5268,11 @@ fn bake_fabric(
                 // `bake_ped_tint` deferred writing the fallback PNG when `fab` loaded;
                 // write it now so the GLB never references a missing file if no UV1 tris exist.
                 let keep_alpha = rec["alpha_preserved"].as_bool().unwrap_or(false);
-                if let Some(fp) = rec["png"].as_str().map(|s| o.out.join(s)).filter(|fp| o.force || !fp.exists()) {
+                if let Some(fp) = rec["png"]
+                    .as_str()
+                    .map(|s| o.out.join(s))
+                    .filter(|fp| o.force || !fp.exists() || texture::baked_target_written_this_run(fp))
+                {
                     let mut fb = shade.clone();
                     let subs = rec["preset_colours"].as_array();
                     let idm = ids_png.as_ref().and_then(|ip| image::open(ip).ok()).map(|i| i.to_rgba8());
@@ -5266,7 +5295,11 @@ fn bake_fabric(
                         let g = t.0[1] as f32 / 125.0;
                         t.0 = [(c[0] as f32 * g).min(255.0) as u8, (c[1] as f32 * g).min(255.0) as u8, (c[2] as f32 * g).min(255.0) as u8, if keep_alpha { t.0[3] } else { 255 }];
                     }
-                    let _ = texture::save_png(&fp, fb.as_raw(), w, h);
+                    if let Ok(actual_fp) = texture::save_baked_png(&fp, fb.as_raw(), w, h) {
+                        let rel_fp = rel(&o.out, &actual_fp);
+                        rec["png"] = rel_fp.clone().into();
+                        st.base = Some(format!("{}{}", "../".repeat(up), rel_fp));
+                    }
                 }
                 continue;
             };
@@ -5333,30 +5366,29 @@ fn bake_fabric(
                     nrm_to_save = Some(nrm_buf);
                 }
             }
-            if let Some((nw, nh, ref npx)) = nrm_to_save {
-                let _ = texture::save_png(&p_nrm, npx, nw, nh);
-            }
-            if texture::save_png(&p, &b.px, b.w, b.h).is_err() {
+            let saved_nrm = nrm_to_save.as_ref().and_then(|(nw, nh, npx)| texture::save_baked_png(&p_nrm, npx, *nw, *nh).ok());
+            let Ok(saved_p) = texture::save_baked_png(&p, &b.px, b.w, b.h) else {
                 continue;
-            }
-            if let Some(mr) = &b.mr_px {
-                let _ = texture::save_png(&p_mr, mr, b.w, b.h);
-            }
+            };
+            let saved_mr = b.mr_px.as_ref().and_then(|mr| texture::save_baked_png(&p_mr, mr, b.w, b.h).ok());
             main_sub = b.main;
-        }
+            (saved_p, saved_mr, saved_nrm)
+        } else {
+            (p, p_mr.exists().then_some(p_mr), p_nrm.exists().then_some(p_nrm))
+        };
         let sf = fab.specular_factor(main_sub.unwrap_or(0));
         if (sf - 1.0).abs() > 0.01 {
             st.muv_specular_factor = Some(sf);
             rec["specular_factor"] = serde_json::json!(sf);
         }
-        st.base = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p)));
-        if p_mr.exists() {
-            st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr)));
-            rec["metallic_roughness_png"] = rel(&o.out, &p_mr).into();
+        st.base = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &actual_p)));
+        if let Some(ref p_mr) = actual_mr {
+            st.metallic_roughness = Some(format!("{}{}", "../".repeat(up), rel(&o.out, p_mr)));
+            rec["metallic_roughness_png"] = rel(&o.out, p_mr).into();
         }
-        if p_nrm.exists() {
-            st.normal = Some(format!("{}{}", "../".repeat(up), rel(&o.out, &p_nrm)));
-            rec["normal_png"] = rel(&o.out, &p_nrm).into();
+        if let Some(ref p_nrm) = actual_nrm {
+            st.normal = Some(format!("{}{}", "../".repeat(up), rel(&o.out, p_nrm)));
+            rec["normal_png"] = rel(&o.out, p_nrm).into();
         } else if let Some(u2) = udim2 {
             // When UV0 is unfolded 2x wide or 2x tall (e.g. live viewer preview
             // with no baked fabric normal or stitches), tile the raw bumptex to
@@ -5366,16 +5398,20 @@ fn bake_fabric(
                 let nstem = nsrc.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let nout_name = format!("{nstem}{}.png", u2.file_suffix());
                 let nout = nsrc.with_file_name(&nout_name);
-                if o.force || !nout.exists() {
+                let actual_nout = if o.force || !nout.exists() || texture::baked_target_written_this_run(&nout) {
                     if let Ok(im) = image::open(&nsrc) {
                         let rgba = im.to_rgba8();
                         let (nw, nh) = rgba.dimensions();
                         let (ow, oh, tiled) = u2.tile_rgba(rgba.as_raw(), nw, nh);
-                        let _ = texture::save_png(&nout, &tiled, ow, oh);
+                        texture::save_baked_png(&nout, &tiled, ow, oh).ok()
+                    } else {
+                        nout.exists().then_some(nout)
                     }
-                }
-                if nout.exists() {
-                    st.normal = Some(replace_uri_filename(&nrm_uri, &nout_name));
+                } else {
+                    Some(nout)
+                };
+                if let Some(name) = actual_nout.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
+                    st.normal = Some(replace_uri_filename(&nrm_uri, &name));
                 }
             }
         }
@@ -5383,7 +5419,7 @@ fn bake_fabric(
             udim_plans.push((si, udim_plan));
             rec["udim2_unfolded"] = true.into();
         }
-        rec["png"] = rel(&o.out, &p).into();
+        rec["png"] = rel(&o.out, &actual_p).into();
         rec["per_vertex"] = false.into();
         rec["preset"] = format!("{preset:08x}").into();
         rec["applied"] = "base colour = the garment preset's fabric: each sub-material's tile (second UV set) under its colour gradient, optional tintablepatternmap, tint-mask layers (prints, trims), speculartex R/G/B (Colour Set B wear blend, curvature S-curve + Overlay, Linear Light), and seam stitches (ped_stitches_d/ma/n on TEXCOORD_2 via stitchesblendamount + stitchtint[0..2]); metallicRoughnessTexture (G = roughness, B = metallic) = tilematerialmap.R * tileroughnessmultiplier (and tilemetallic, or tilematerialmap.B when tileflags/tilepresetflags bit 0x10000 is set), speculartex2.G pivoted Overlay, tint-mask roughness/metallic layers, and stitch metallic/roughness; normal = garment bumptex RNM-blended with mip-filtered tilenormalmap (detailnormalblendamount) and ped_stitches_n on stitched seams; the sub-material of a texel from the materialid texture (red x 63) or the vertex's part number. Not applied: layer flags other than invert, dirt and sheen".into();
@@ -5441,11 +5477,29 @@ fn decoration_corners(lod_groups: &[Vec<crate::gltf::NodeGroup>], shader: usize,
     out
 }
 
-fn replace_uri_filename(uri: &str, name: &str) -> String {
+pub(crate) fn replace_uri_filename(uri: &str, name: &str) -> String {
     match uri.rfind('/') {
         Some(i) => format!("{}{name}", &uri[..=i]),
         None => name.to_string(),
     }
+}
+
+fn deco_bake_is_cached(out: &Path, aux: &[Option<&Path>], o: &ExportOptions, bake_res: u32) -> bool {
+    out.exists()
+        && !baked_png_cache_stale(out, bake_res)
+        && !texture::baked_target_written_this_run(out)
+        && aux.iter().flatten().all(|p| !texture::baked_target_written_this_run(p))
+        && !(o.force && crate::ttpf::first_write_this_run(out))
+}
+
+struct DecoSaved {
+    stats: crate::peddeco::PbrStats,
+    out: std::path::PathBuf,
+    ov_out: Option<std::path::PathBuf>,
+    nrm_out: Option<std::path::PathBuf>,
+    mr_out: Option<std::path::PathBuf>,
+    spec_out: Option<(usize, std::path::PathBuf)>,
+    spec2_out: Option<(usize, std::path::PathBuf)>,
 }
 
 /// Export native-resolution source PNGs for every decoration record (skin
@@ -5814,13 +5868,26 @@ fn bake_decorations(
             st.decorations = Some(rec);
             continue;
         }
-        let cached = out.exists()
-            && !baked_png_cache_stale(&out, bake_res)
-            && !(o.force && crate::ttpf::first_write_this_run(&out));
+        let aux_paths = [
+            any_garment.then_some(ov_out.as_path()),
+            nrm_paths.as_ref().map(|(_, _, p)| p.as_path()),
+            mr_paths.as_ref().map(|(_, _, p)| p.as_path()),
+            spec_paths.as_ref().map(|(_, _, p)| p.as_path()),
+            spec2_paths.as_ref().map(|(_, _, p)| p.as_path()),
+        ];
+        let cached = deco_bake_is_cached(&out, &aux_paths, o, bake_res);
         let made = if cached {
-            Ok(crate::peddeco::PbrStats::default())
+            Ok(DecoSaved {
+                stats: crate::peddeco::PbrStats::default(),
+                out: out.clone(),
+                ov_out: (any_garment && ov_out.exists()).then_some(ov_out.clone()),
+                nrm_out: nrm_paths.as_ref().and_then(|(_, _, p)| p.exists().then(|| p.clone())),
+                mr_out: mr_paths.as_ref().and_then(|(_, _, p)| p.exists().then(|| p.clone())),
+                spec_out: spec_paths.as_ref().and_then(|(ei, _, p)| p.exists().then(|| (*ei, p.clone()))),
+                spec2_out: spec2_paths.as_ref().and_then(|(ei, _, p)| p.exists().then(|| (*ei, p.clone()))),
+            })
         } else {
-            (|| -> anyhow::Result<crate::peddeco::PbrStats> {
+            (|| -> anyhow::Result<DecoSaved> {
                 let img = image::open(&src)?.to_rgba8();
                 let (w, h) = img.dimensions();
                 let base_mult_done = base_scaled && is_bake_res_multiplier(bake_res);
@@ -6118,101 +6185,115 @@ fn bake_decorations(
                     tone,
                     bake_space,
                 );
-                texture::save_png(&out, &skin.rgba, skin.w, skin.h)?;
-                if let Some(ov) = overlay.filter(|b| b.chunks_exact(4).any(|p| p[3] > 0)) {
-                    let _ = texture::save_png(&ov_out, &ov, skin.w, skin.h);
-                }
-                if stats.normal_layers > 0 || (udim_unfold.is_some() && !nrm_synthesized) {
+                let saved_out = texture::save_baked_png(&out, &skin.rgba, skin.w, skin.h)?;
+                let saved_ov = overlay
+                    .filter(|b| b.chunks_exact(4).any(|p| p[3] > 0))
+                    .and_then(|ov| texture::save_baked_png(&ov_out, &ov, skin.w, skin.h).ok());
+                let saved_nrm = if stats.normal_layers > 0 || (udim_unfold.is_some() && !nrm_synthesized) {
                     if let (Some((_, _, nout)), Some(im)) = (&nrm_paths, &nrm_img) {
                         let changed = !nrm_synthesized || im.rgba.chunks_exact(4).any(|p| p[0] != 128 || p[1] != 128 || p[2] != 255);
-                        if changed {
-                            let _ = texture::save_png(nout, &im.rgba, im.w, im.h);
-                        }
+                        if changed { texture::save_baked_png(nout, &im.rgba, im.w, im.h).ok() } else { None }
+                    } else {
+                        None
                     }
-                }
-                if stats.spec_layers > 0 || (udim_unfold.is_some() && !mr_synthesized) {
-                    if let (Some((_, _, mout)), Some(im)) = (&mr_paths, &mr_img) {
+                } else {
+                    None
+                };
+                let (saved_mr, saved_spec) = if stats.spec_layers > 0 || (udim_unfold.is_some() && !mr_synthesized) {
+                    let mr = if let (Some((_, _, mout)), Some(im)) = (&mr_paths, &mr_img) {
                         let changed = !mr_synthesized || im.rgba.chunks_exact(4).any(|p| p[1] != 217 || p[2] != 0);
-                        if changed {
-                            let _ = texture::save_png(mout, &im.rgba, im.w, im.h);
-                        }
+                        if changed { texture::save_baked_png(mout, &im.rgba, im.w, im.h).ok() } else { None }
+                    } else {
+                        None
+                    };
+                    let sp = if let (Some((ei, _, sout)), Some(im)) = (&spec_paths, &spec_img) {
+                        texture::save_baked_png(sout, &im.rgba, im.w, im.h).ok().map(|p| (*ei, p))
+                    } else {
+                        None
+                    };
+                    (mr, sp)
+                } else {
+                    (None, None)
+                };
+                let saved_spec2 = if stats.spec2_layers > 0 {
+                    if let (Some((ei, _, s2out)), Some(im)) = (&spec2_paths, &spec2_img) {
+                        texture::save_baked_png(s2out, &im.rgba, im.w, im.h).ok().map(|p| (*ei, p))
+                    } else {
+                        None
                     }
-                    if let (Some((_, _, sout)), Some(im)) = (&spec_paths, &spec_img) {
-                        let _ = texture::save_png(sout, &im.rgba, im.w, im.h);
-                    }
-                }
-                if stats.spec2_layers > 0 {
-                    if let (Some((_, _, s2out)), Some(im)) = (&spec2_paths, &spec2_img) {
-                        let _ = texture::save_png(s2out, &im.rgba, im.w, im.h);
-                    }
-                }
-                Ok(stats)
+                } else {
+                    None
+                };
+                Ok(DecoSaved {
+                    stats,
+                    out: saved_out,
+                    ov_out: saved_ov,
+                    nrm_out: saved_nrm,
+                    mr_out: saved_mr,
+                    spec_out: saved_spec,
+                    spec2_out: saved_spec2,
+                })
             })()
         };
-        let done = match made {
-            Ok(stats) => {
-                if stats.skipped.missing > 0 {
-                    rec["layers_without_decal"] = stats.skipped.missing.into();
+        let saved = match made {
+            Ok(saved) => {
+                if saved.stats.skipped.missing > 0 {
+                    rec["layers_without_decal"] = saved.stats.skipped.missing.into();
                 }
                 if !cached {
-                    rec["makeup_layers_left_out"] = stats.skipped.makeup.into();
-                    rec["uncoloured_masks_left_out"] = stats.skipped.uncoloured_masks.into();
-                    if stats.normal_layers > 0 {
-                        rec["normal_layers"] = stats.normal_layers.into();
+                    rec["makeup_layers_left_out"] = saved.stats.skipped.makeup.into();
+                    rec["uncoloured_masks_left_out"] = saved.stats.skipped.uncoloured_masks.into();
+                    if saved.stats.normal_layers > 0 {
+                        rec["normal_layers"] = saved.stats.normal_layers.into();
                     }
-                    if stats.spec_layers > 0 {
-                        rec["spec_layers"] = stats.spec_layers.into();
+                    if saved.stats.spec_layers > 0 {
+                        rec["spec_layers"] = saved.stats.spec_layers.into();
                     }
-                    if stats.spec2_layers > 0 {
-                        rec["spec2_layers"] = stats.spec2_layers.into();
+                    if saved.stats.spec2_layers > 0 {
+                        rec["spec2_layers"] = saved.stats.spec2_layers.into();
                     }
                 }
-                true
+                Some(saved)
             }
             Err(e) => {
                 rec["error"] = e.to_string().into();
-                false
+                None
             }
         };
+        let done = saved.is_some();
         rec["applied"] = done.into();
-        if done {
-            st.base = Some(replace_uri_filename(&base, &out.file_name().unwrap().to_string_lossy()));
-            rec["png"] = rel(&o.out, &out).into();
-            if any_garment && ov_out.exists() {
-                rec["overlay_png"] = rel(&o.out, &ov_out).into();
+        if let Some(saved) = saved {
+            st.base = Some(replace_uri_filename(&base, &saved.out.file_name().unwrap().to_string_lossy()));
+            rec["png"] = rel(&o.out, &saved.out).into();
+            if any_garment {
+                if let Some(ref ov_out) = saved.ov_out {
+                    rec["overlay_png"] = rel(&o.out, ov_out).into();
+                }
             }
             let mut any_pbr_written = false;
-            if let Some((nrm_uri, _, nrm_out)) = &nrm_paths {
-                if nrm_out.exists() {
-                    let base_uri = nrm_uri.as_deref().unwrap_or(&base);
-                    st.normal = Some(replace_uri_filename(base_uri, &nrm_out.file_name().unwrap().to_string_lossy()));
-                    rec["normal_png"] = rel(&o.out, nrm_out).into();
-                    any_pbr_written = true;
-                }
+            if let (Some((nrm_uri, _, _)), Some(ref nrm_out)) = (&nrm_paths, &saved.nrm_out) {
+                let base_uri = nrm_uri.as_deref().unwrap_or(&base);
+                st.normal = Some(replace_uri_filename(base_uri, &nrm_out.file_name().unwrap().to_string_lossy()));
+                rec["normal_png"] = rel(&o.out, nrm_out).into();
+                any_pbr_written = true;
             }
-            if let Some((mr_uri, _, mr_out)) = &mr_paths {
-                if mr_out.exists() {
-                    let base_uri = mr_uri.as_deref().unwrap_or(&base);
-                    st.metallic_roughness = Some(replace_uri_filename(base_uri, &mr_out.file_name().unwrap().to_string_lossy()));
-                    rec["metallic_roughness_png"] = rel(&o.out, mr_out).into();
-                    any_pbr_written = true;
-                }
+            if let (Some((mr_uri, _, _)), Some(ref mr_out)) = (&mr_paths, &saved.mr_out) {
+                let base_uri = mr_uri.as_deref().unwrap_or(&base);
+                st.metallic_roughness = Some(replace_uri_filename(base_uri, &mr_out.file_name().unwrap().to_string_lossy()));
+                rec["metallic_roughness_png"] = rel(&o.out, mr_out).into();
+                any_pbr_written = true;
             }
-            if let Some((ei, _, spec_out)) = &spec_paths {
-                if spec_out.exists() {
-                    let rel_p = rel(&o.out, spec_out);
-                    st.entries[*ei]["png"] = rel_p.clone().into();
-                    rec["spec_png"] = rel_p.into();
-                    any_pbr_written = true;
-                }
+            if let Some((ei, ref spec_out)) = saved.spec_out {
+                let rel_p = rel(&o.out, spec_out);
+                st.entries[ei]["png"] = rel_p.clone().into();
+                rec["spec_png"] = rel_p.into();
+                any_pbr_written = true;
             }
-            if let Some((ei, _, spec2_out)) = &spec2_paths {
-                if spec2_out.exists() {
-                    let rel_p = rel(&o.out, spec2_out);
-                    st.entries[*ei]["png"] = rel_p.clone().into();
-                    rec["spec2_png"] = rel_p.into();
-                    any_pbr_written = true;
-                }
+            if let Some((ei, ref spec2_out)) = saved.spec2_out {
+                let rel_p = rel(&o.out, spec2_out);
+                st.entries[ei]["png"] = rel_p.clone().into();
+                rec["spec2_png"] = rel_p.into();
+                any_pbr_written = true;
             }
             if any_pbr_written {
                 rec["pbr_rule"] = "PS_BakeDecorations multi-target PBR bake (UV0): SV_Target1 normal (textures[1] RG / CONST_NORMAL 0x00200000) rotated by UV Jacobian and blended via RNM (or linear replace for 0x8000 / flat 0x00200200); SV_Target2 spec/roughness (textures[2] / CONST_SPEC 0x00400000) linearly lerped into skin speculartex (R translucency, G roughness, B occlusion) or garment glTF metallicRoughness (G roughness, B metallic from RT2.R); SV_Target4 speculartex2 (textures[4] / CONST_SPEC2 0x01000000) linearly lerped on R/B with discrete overwrite on G (detail-atlas region ID)".into();
@@ -10990,5 +11071,125 @@ mod dictionary_tests {
         let hidden = apply_part_hidden_to_groups(&mut lod_groups, &mut part_groups, &[], &[mask_region_2]);
         assert_eq!(hidden, 1);
         assert_eq!(lod_groups[0][0].prims[0].indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn bake_ped_tint_multi_lod_distinct_materialid_preserves_earlier_lod() {
+        let dir = std::env::temp_dir().join(format!("sixng_ped_tint_lod_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tdir = dir.join("textures").join("ttpf");
+        std::fs::create_dir_all(&tdir).unwrap();
+
+        let shade_px = [255, 125, 0, 255].repeat(4);
+        texture::save_png(&tdir.join("abcd1234.png"), &shade_px, 2, 2).unwrap();
+        let id0_px = [0u8, 0, 0, 255].repeat(4);
+        let id1_px = [4u8, 0, 0, 255].repeat(4);
+        texture::save_png(&tdir.join("id_lod0.png"), &id0_px, 2, 2).unwrap();
+        texture::save_png(&tdir.join("id_lod1.png"), &id1_px, 2, 2).unwrap();
+
+        let mut o = ExportOptions {
+            out: dir.clone(),
+            png: true,
+            dds: false,
+            raw: false,
+            force: true,
+            skip_embedded_textures: true,
+            lod: LodSelection::Default,
+            obj: false,
+            body_shape: Vec::new(),
+            head_skin: 0,
+            animal_coat: 0,
+            paint: None,
+            tex_remap: Default::default(),
+            ped_tints: Default::default(),
+            part_skins: Default::default(),
+            part_decorations: Default::default(),
+            skin_tone: 0,
+            part_colours: Default::default(),
+            part_presets: Default::default(),
+            part_flat_colours: Default::default(),
+            part_hidden: Default::default(),
+            part_layers: Default::default(),
+        };
+        o.part_colours.insert("top".into(), vec![Some([200, 20, 20]), Some([20, 40, 220])]);
+
+        let shader = crate::drawable::Shader {
+            index: 0,
+            record_off: 0,
+            name_hash: "d5ed50f4".into(),
+            param_hashes: Vec::new(),
+            textures: Vec::new(),
+            flags: Vec::new(),
+            constants: Vec::new(),
+        };
+        let idp = format!("{:08x}", crate::meta7a::joaat("materialid"));
+        let make_st = |id_rel: &str| ShaderTextures {
+            entries: vec![
+                serde_json::json!({"param_hash": SPEC_PARAM, "status": "ok", "png": "textures/ttpf/abcd1234.png"}),
+                serde_json::json!({"param_hash": idp, "status": "ok", "png": id_rel}),
+            ],
+            ..Default::default()
+        };
+
+        let game = dir.join("no_game");
+        let (p0, r0) = bake_ped_tint(&make_st("textures/ttpf/id_lod0.png"), &shader, Some("top"), &o, &tdir, &game, ClothSkinFallback::default()).unwrap();
+        let bytes0 = std::fs::read(&p0).unwrap();
+        assert_eq!(r0["png"].as_str().unwrap(), rel(&dir, &p0));
+
+        let (p1, r1) = bake_ped_tint(&make_st("textures/ttpf/id_lod1.png"), &shader, Some("top"), &o, &tdir, &game, ClothSkinFallback::default()).unwrap();
+        assert_ne!(p1, p0, "distinct LOD1 bake must not reuse/overwrite LOD0 filename");
+        assert_eq!(r1["png"].as_str().unwrap(), rel(&dir, &p1));
+        assert_eq!(std::fs::read(&p0).unwrap(), bytes0, "LOD0 baked PNG must stay intact");
+
+        // LOD2 matching LOD1 shares LOD1's disambiguated file.
+        let (p2, _) = bake_ped_tint(&make_st("textures/ttpf/id_lod1.png"), &shader, Some("top"), &o, &tdir, &game, ClothSkinFallback::default()).unwrap();
+        assert_eq!(p2, p1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deco_bake_cache_invalidates_after_first_write_in_run() {
+        let dir = std::env::temp_dir().join(format!("sixng_deco_cache_lod_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tdir = dir.join("textures").join("ttpf");
+        std::fs::create_dir_all(&tdir).unwrap();
+
+        let o = ExportOptions {
+            out: dir.clone(),
+            png: true,
+            dds: false,
+            raw: false,
+            force: true,
+            skip_embedded_textures: true,
+            lod: LodSelection::Default,
+            obj: false,
+            body_shape: Vec::new(),
+            head_skin: 0,
+            animal_coat: 0,
+            paint: None,
+            tex_remap: Default::default(),
+            ped_tints: Default::default(),
+            part_skins: Default::default(),
+            part_decorations: Default::default(),
+            skin_tone: 0,
+            part_colours: Default::default(),
+            part_presets: Default::default(),
+            part_flat_colours: Default::default(),
+            part_hidden: Default::default(),
+            part_layers: Default::default(),
+        };
+
+        let deco_out = tdir.join("head_deco.png");
+        let deco_px = [120u8, 130, 140, 255].repeat(4);
+        assert!(crate::ttpf::first_write_this_run(&deco_out));
+        let saved_deco = texture::save_baked_png(&deco_out, &deco_px, 2, 2).unwrap();
+        // Second LOD pass must not skip baking just because LOD0 already wrote `deco_out`.
+        assert!(!deco_bake_is_cached(&saved_deco, &[], &o, 0));
+        let mut o_noforce = o.clone();
+        o_noforce.force = false;
+        assert!(!deco_bake_is_cached(&saved_deco, &[], &o_noforce, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,7 @@
 use crate::resource::Resource;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TexInfo {
@@ -784,12 +784,175 @@ fn reconstruct_bc5_z(img: &mut [u32]) {
     }
 }
 
-pub fn save_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<()> {
+fn encode_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     let img = image::RgbaImage::from_raw(w, h, rgba.to_vec()).ok_or_else(|| anyhow!("bad image size"))?;
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::from_path(path)?)?;
-    crate::atomic::write(path, buf.into_inner())?;
+    Ok(buf.into_inner())
+}
+
+pub fn save_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<()> {
+    let bytes = encode_png(path, rgba, w, h)?;
+    crate::atomic::write(path, bytes)?;
     Ok(())
+}
+
+#[derive(Clone)]
+struct BakedEntry {
+    path: PathBuf,
+    norm_path: PathBuf,
+    w: u32,
+    h: u32,
+    digest: (u64, u64),
+}
+
+#[derive(Default)]
+struct BakedPngRegistry {
+    by_target: std::collections::HashMap<PathBuf, Vec<BakedEntry>>,
+    actual_digests: std::collections::HashMap<PathBuf, (u32, u32, (u64, u64))>,
+}
+
+fn baked_registry() -> &'static std::sync::Mutex<BakedPngRegistry> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<BakedPngRegistry>> = std::sync::OnceLock::new();
+    REG.get_or_init(Default::default)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::RootDir | std::path::Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn baked_pixel_digest(rgba: &[u8], w: u32, h: u32) -> (u64, u64) {
+    let dims = (w as u64) | ((h as u64) << 32);
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64 ^ mix64(dims);
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64 ^ mix64(dims.wrapping_add(rgba.len() as u64));
+    let (chunks, rem) = rgba.as_chunks::<8>();
+    for ch in chunks {
+        let v = u64::from_le_bytes(*ch);
+        h1 = (h1 ^ v).wrapping_mul(0x100_0000_01b3);
+        h2 = mix64(h2 ^ v.wrapping_mul(0x9e37_79b1_85eb_ca87));
+    }
+    for &b in rem {
+        h1 = (h1 ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        h2 = mix64(h2 ^ (b as u64).wrapping_add(1));
+    }
+    (mix64(h1), mix64(h2))
+}
+
+fn disambiguated_png_path(target: &Path, digest: (u64, u64), attempt: usize) -> PathBuf {
+    let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = target.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".to_string());
+    let tag = (digest.0 ^ (digest.0 >> 32)) as u32;
+    let name = if attempt == 0 {
+        format!("{stem}_{tag:08x}.{ext}")
+    } else {
+        format!("{stem}_{tag:08x}_{attempt}.{ext}")
+    };
+    target.with_file_name(name)
+}
+
+/// True if `save_baked_png` has already recorded `path` during this run.
+/// Prevents same-run subsequent passes (such as later LODs) from blindly
+/// treating an earlier pass's output on disk as a reusable cache hit.
+pub fn baked_target_written_this_run(path: &Path) -> bool {
+    let norm = normalize_path(path);
+    baked_registry()
+        .lock()
+        .map(|reg| reg.by_target.contains_key(&norm) || reg.actual_digests.contains_key(&norm))
+        .unwrap_or(false)
+}
+
+/// Save a baked PNG for `path`, preserving `path` on first write and reusing
+/// any prior identical-content file written for `path` in this run. When
+/// different pixel content targets the same logical `path` again (e.g. a later
+/// LOD writing a distinct UV layout), disambiguates the filename instead of
+/// overwriting the earlier file, and returns the path actually written/reused.
+pub fn save_baked_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<PathBuf> {
+    let expected_len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+    anyhow::ensure!(expected_len == Some(rgba.len()), "bad image size");
+    let norm_target = normalize_path(path);
+    let digest = baked_pixel_digest(rgba, w, h);
+
+    if let Ok(reg) = baked_registry().lock() {
+        if let Some(existing) = reg
+            .by_target
+            .get(&norm_target)
+            .and_then(|entries| entries.iter().find(|e| e.w == w && e.h == h && e.digest == digest))
+        {
+            if existing.path.exists() {
+                return Ok(existing.path.clone());
+            }
+        }
+    }
+
+    let bytes = encode_png(path, rgba, w, h)?;
+    let mut reg = baked_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reuse_slot = reg
+        .by_target
+        .get(&norm_target)
+        .and_then(|entries| entries.iter().find(|e| e.w == w && e.h == h && e.digest == digest))
+        .map(|e| (e.path.clone(), e.norm_path.clone()));
+
+    let (dest, norm_dest) = match reuse_slot {
+        Some((p, _)) if p.exists() => return Ok(p),
+        Some((p, np)) => (p, np),
+        None => {
+            let target_free = !reg.by_target.contains_key(&norm_target) && !reg.actual_digests.contains_key(&norm_target);
+            if target_free {
+                (path.to_path_buf(), norm_target.clone())
+            } else {
+                let mut attempt = 0usize;
+                loop {
+                    let cand = disambiguated_png_path(path, digest, attempt);
+                    let norm_cand = normalize_path(&cand);
+                    match reg.actual_digests.get(&norm_cand) {
+                        None => break (cand, norm_cand),
+                        Some(&d) if d == (w, h, digest) => {
+                            if cand.exists() {
+                                let entries = reg.by_target.entry(norm_target).or_default();
+                                if !entries.iter().any(|e| e.norm_path == norm_cand) {
+                                    entries.push(BakedEntry { path: cand.clone(), norm_path: norm_cand, w, h, digest });
+                                }
+                                return Ok(cand);
+                            }
+                            break (cand, norm_cand);
+                        }
+                        Some(_) => attempt += 1,
+                    }
+                }
+            }
+        }
+    };
+
+    crate::atomic::write(&dest, &bytes)?;
+    reg.actual_digests.insert(norm_dest.clone(), (w, h, digest));
+    let entries = reg.by_target.entry(norm_target).or_default();
+    if !entries.iter().any(|e| e.norm_path == norm_dest) {
+        entries.push(BakedEntry { path: dest.clone(), norm_path: norm_dest, w, h, digest });
+    }
+    Ok(dest)
 }
 
 /// Write a DX10-header DDS with one mip (linear layout).
@@ -1297,5 +1460,56 @@ mod bc_s4k_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod baked_png_tests {
+    use super::*;
+
+    #[test]
+    fn save_baked_png_preserves_first_reuses_matching_and_disambiguates_conflicts() {
+        let dir = std::env::temp_dir().join(format!("sixng_baked_png_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("textures").join("ttpf");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let target = sub.join("fabric_test.png");
+        let dotdot_target = dir.join("textures").join("sub").join("..").join("ttpf").join("fabric_test.png");
+        let px_a = [200u8, 10, 20, 255].repeat(4);
+        let px_b = [10u8, 220, 30, 255].repeat(4);
+        let px_c = [30u8, 40, 240, 255].repeat(4);
+
+        assert!(!baked_target_written_this_run(&target));
+        let p0 = save_baked_png(&target, &px_a, 2, 2).unwrap();
+        assert_eq!(p0, target);
+        assert!(baked_target_written_this_run(&dotdot_target));
+        let orig_bytes = std::fs::read(&p0).unwrap();
+
+        // Identical content (even via non-normalized `..` path) reuses the exact path.
+        let p0_same = save_baked_png(&dotdot_target, &px_a, 2, 2).unwrap();
+        assert_eq!(p0_same, p0);
+
+        // Conflicting content preserves LOD0 file intact and writes a disambiguated path.
+        let p1 = save_baked_png(&target, &px_b, 2, 2).unwrap();
+        assert_ne!(p1, p0);
+        assert_eq!(p1.parent(), p0.parent());
+        assert_eq!(std::fs::read(&p0).unwrap(), orig_bytes, "LOD0 file must not be overwritten");
+        assert_eq!(image::open(&p1).unwrap().to_rgba8().into_raw(), px_b);
+
+        // Another LOD matching the conflicting content shares the disambiguated file.
+        let p1_same = save_baked_png(&target, &px_b, 2, 2).unwrap();
+        assert_eq!(p1_same, p1);
+
+        // A third distinct variant gets its own file without disturbing p0 or p1.
+        let p1_bytes = std::fs::read(&p1).unwrap();
+        let p2 = save_baked_png(&target, &px_c, 2, 2).unwrap();
+        assert_ne!(p2, p0);
+        assert_ne!(p2, p1);
+        assert_eq!(std::fs::read(&p0).unwrap(), orig_bytes);
+        assert_eq!(std::fs::read(&p1).unwrap(), p1_bytes);
+        assert_eq!(image::open(&p2).unwrap().to_rgba8().into_raw(), px_c);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

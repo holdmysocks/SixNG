@@ -2627,6 +2627,79 @@ pub fn export_outfit_lod_full(
     export_outfit_lod_complete(a, ix, parts, lod, name, out, o, clips, anim_only, in_place, pose, expr, under, rig, cloth_out, &[])
 }
 
+/// Save a per-material baked PNG via [`crate::texture::save_baked_png`] and
+/// keep the URI's directory prefix if the filename is disambiguated.
+fn save_baked_uri(dir: &Path, target_uri: &str, px: &[u8], w: u32, h: u32) -> Option<String> {
+    let actual = crate::texture::save_baked_png(&dir.join(target_uri), px, w, h).ok()?;
+    let name = actual.file_name()?.to_string_lossy();
+    Some(crate::export::replace_uri_filename(target_uri, &name))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_skin_overlay_outputs(
+    dir: &Path,
+    m: &mut crate::gltf::Material,
+    pz: u8,
+    painted: usize,
+    orig_uri: &str,
+    target_uri: &str,
+    px: &[u8],
+    w: u32,
+    h: u32,
+    norm_out: Option<(&str, &[u8], u32, u32)>,
+) {
+    let Some(baked_uri) = save_baked_uri(dir, target_uri, px, w, h) else {
+        return;
+    };
+    m.base_color_uri = Some(baked_uri.clone());
+    let baked_norm = norm_out.and_then(|(target_nuri, cur_n, nw, nh)| {
+        let n_uri = save_baked_uri(dir, target_nuri, cur_n, nw, nh)?;
+        m.normal_uri = Some(n_uri.clone());
+        Some(n_uri)
+    });
+    m.extras["skin_overlays"] = serde_json::json!({
+        "zone": pz,
+        "baked_diffuse": baked_uri,
+        "original_diffuse": orig_uri,
+        "baked_normal": baked_norm,
+        "layers_baked": painted,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_under_paint_outputs(
+    dir: &Path,
+    m: &mut crate::gltf::Material,
+    pz: u8,
+    painted: usize,
+    orig_uri: &str,
+    target_uri: &str,
+    px: &[u8],
+    w: u32,
+    h: u32,
+    overlay: Option<(&str, &[u8])>,
+    raw_meta: &[serde_json::Value],
+    under_report: &mut Option<serde_json::Value>,
+) {
+    let Some(baked_uri) = save_baked_uri(dir, target_uri, px, w, h) else {
+        return;
+    };
+    let overlay_uri = overlay.and_then(|(u, ov)| save_baked_uri(dir, u, ov, w, h));
+    m.base_color_uri = Some(baked_uri.clone());
+    let meta = serde_json::json!({
+        "zone": pz,
+        "baked_diffuse": baked_uri,
+        "original_diffuse": orig_uri,
+        "overlay_png": overlay_uri,
+        "layers_baked": painted,
+        "layers": raw_meta,
+    });
+    m.extras["hair_under_layers"] = meta.clone();
+    if pz == 0 && under_report.is_none() {
+        *under_report = Some(meta);
+    }
+}
+
 /// Complete outfit exporter: like [`export_outfit_lod_full`], also baking
 /// retail ped skin overlays (`skin_overlays`: `(zone, OverlayLayer)` pairs
 /// from `skinoverlay`) onto matching skin parts (`0` = head, `1` = upper body
@@ -2942,29 +3015,21 @@ impl PreparedOutfit {
                                 painted += crate::skinoverlay::bake_rgba_ex(&mut px, ntarget, w, h, true, uv_base, uv_norm, uv2, bake_idx, &zone_ovs, base_chromo, &game);
                             }
                             if painted > 0 {
-                                let baked_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
-                                if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
-                                    m.base_color_uri = Some(baked_uri.clone());
-                                    let mut baked_norm: Option<String> = None;
-                                    if let Some((nu, nrm_res_tag, nw, nh, orig_n, cur_n)) = norm_buf {
-                                        if cur_n != orig_n {
-                                            if let Some(nstem) = nu.strip_suffix(".png") {
-                                                let n_uri = format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}{nrm_res_tag}.png");
-                                                if crate::texture::save_png(&dir.join(&n_uri), &cur_n, nw as u32, nh as u32).is_ok() {
-                                                    m.normal_uri = Some(n_uri.clone());
-                                                    baked_norm = Some(n_uri);
-                                                }
-                                            }
-                                        }
+                                let target_uri = format!("{stem}_skinov_{fp:08x}_{part_tag:04x}{res_tag}.png");
+                                let target_norm = norm_buf.as_ref().and_then(|(nu, nrm_res_tag, nw, nh, orig_n, cur_n)| {
+                                    if cur_n == orig_n {
+                                        return None;
                                     }
-                                    m.extras["skin_overlays"] = serde_json::json!({
-                                        "zone": pz,
-                                        "baked_diffuse": baked_uri,
-                                        "original_diffuse": uri,
-                                        "baked_normal": baked_norm,
-                                        "layers_baked": painted,
-                                    });
-                                }
+                                    let nstem = nu.strip_suffix(".png")?;
+                                    Some((
+                                        format!("{nstem}_skinov_{fp:08x}_{part_tag:04x}{nrm_res_tag}.png"),
+                                        cur_n.as_slice(),
+                                        *nw as u32,
+                                        *nh as u32,
+                                    ))
+                                });
+                                let norm_arg = target_norm.as_ref().map(|(u, p, nw, nh)| (u.as_str(), *p, *nw, *nh));
+                                save_skin_overlay_outputs(&dir, m, pz, painted, &uri, &target_uri, &px, w as u32, h as u32, norm_arg);
                             }
                         }
                     }
@@ -3011,30 +3076,16 @@ impl PreparedOutfit {
                                 painted += crate::hairtone::bake_under_rgba(&mut px, overlay.as_deref_mut(), w, h, true, uv_base, uv_face, uv_scalp, &p.indices, &zone_under, &game);
                             }
                             if painted > 0 {
-                                let baked_uri = if pz == 0 {
+                                let target_uri = if pz == 0 {
                                     format!("{stem}_hairunder_{fp:08x}{res_tag}.png")
                                 } else {
                                     format!("{stem}_hairunder_{fp:08x}_{part_tag:04x}{res_tag}.png")
                                 };
-                                if crate::texture::save_png(&dir.join(&baked_uri), &px, w as u32, h as u32).is_ok() {
-                                    let overlay_uri = overlay.as_ref().and_then(|ov| {
-                                        let u = format!("{stem}_scalp_overlay_{fp:08x}{res_tag}.png");
-                                        crate::texture::save_png(&dir.join(&u), ov, w as u32, h as u32).ok().map(|()| u)
-                                    });
-                                    m.base_color_uri = Some(baked_uri.clone());
-                                    let meta = serde_json::json!({
-                                        "zone": pz,
-                                        "baked_diffuse": baked_uri,
-                                        "original_diffuse": uri,
-                                        "overlay_png": overlay_uri,
-                                        "layers_baked": painted,
-                                        "layers": raw_meta,
-                                    });
-                                    m.extras["hair_under_layers"] = meta.clone();
-                                    if pz == 0 && under_report.is_none() {
-                                        under_report = Some(meta);
-                                    }
-                                }
+                                let ov_target = overlay
+                                    .as_deref()
+                                    .map(|ov| (format!("{stem}_scalp_overlay_{fp:08x}{res_tag}.png"), ov));
+                                let ov_arg = ov_target.as_ref().map(|(u, ov)| (u.as_str(), *ov));
+                                save_under_paint_outputs(&dir, m, pz, painted, &uri, &target_uri, &px, w as u32, h as u32, ov_arg, &raw_meta, &mut under_report);
                             }
                         }
                     }
@@ -4689,5 +4740,129 @@ mod tests {
         assert!(full_doc["meshes"].as_array().is_some_and(|m| !m.is_empty()));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_lod_skin_overlays_and_under_paints_disambiguate_conflicts_and_share_matches() {
+        let dir = std::env::temp_dir().join(format!("sixng_outfit_lod_tex_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("textures").join("ttpf")).unwrap();
+
+        let mk_mat = || crate::gltf::Material {
+            name: "skin".into(),
+            base_color_uri: Some("textures/ttpf/head.png".into()),
+            normal_uri: Some("textures/ttpf/head_nrm.png".into()),
+            gltf: serde_json::json!({}),
+            extras: serde_json::json!({}),
+        };
+
+        let px_d0 = [210u8, 150, 130, 255].repeat(4);
+        let px_d1 = [180u8, 110, 90, 255].repeat(4);
+        let px_n0 = [128u8, 128, 255, 255].repeat(4);
+        let px_n1 = [140u8, 120, 250, 255].repeat(4);
+
+        let mut m0 = mk_mat();
+        save_skin_overlay_outputs(
+            &dir,
+            &mut m0,
+            0,
+            1,
+            "textures/ttpf/head.png",
+            "textures/ttpf/head_skinov_deadbeef_0001.png",
+            &px_d0,
+            2,
+            2,
+            Some(("textures/ttpf/head_nrm_skinov_deadbeef_0001.png", &px_n0, 2, 2)),
+        );
+        assert_eq!(m0.base_color_uri.as_deref(), Some("textures/ttpf/head_skinov_deadbeef_0001.png"));
+        assert_eq!(m0.normal_uri.as_deref(), Some("textures/ttpf/head_nrm_skinov_deadbeef_0001.png"));
+        let lod0_d_bytes = std::fs::read(dir.join(m0.base_color_uri.as_ref().unwrap())).unwrap();
+        let lod0_n_bytes = std::fs::read(dir.join(m0.normal_uri.as_ref().unwrap())).unwrap();
+
+        // LOD1 with distinct overlay diffuse & normal gets disambiguated URIs and leaves LOD0 intact.
+        let mut m1 = mk_mat();
+        save_skin_overlay_outputs(
+            &dir,
+            &mut m1,
+            0,
+            1,
+            "textures/ttpf/head.png",
+            "textures/ttpf/head_skinov_deadbeef_0001.png",
+            &px_d1,
+            2,
+            2,
+            Some(("textures/ttpf/head_nrm_skinov_deadbeef_0001.png", &px_n1, 2, 2)),
+        );
+        assert_ne!(m1.base_color_uri, m0.base_color_uri);
+        assert_ne!(m1.normal_uri, m0.normal_uri);
+        assert!(m1.base_color_uri.as_deref().unwrap().starts_with("textures/ttpf/head_skinov_deadbeef_0001_"));
+        assert_eq!(m1.extras["skin_overlays"]["baked_diffuse"], m1.base_color_uri.clone().unwrap());
+        assert_eq!(m1.extras["skin_overlays"]["baked_normal"], m1.normal_uri.clone().unwrap());
+        assert_eq!(std::fs::read(dir.join(m0.base_color_uri.as_ref().unwrap())).unwrap(), lod0_d_bytes);
+        assert_eq!(std::fs::read(dir.join(m0.normal_uri.as_ref().unwrap())).unwrap(), lod0_n_bytes);
+
+        // LOD2 matching LOD0 normal while matching LOD1 diffuse shares each independently.
+        let mut m2 = mk_mat();
+        save_skin_overlay_outputs(
+            &dir,
+            &mut m2,
+            0,
+            1,
+            "textures/ttpf/head.png",
+            "textures/ttpf/head_skinov_deadbeef_0001.png",
+            &px_d1,
+            2,
+            2,
+            Some(("textures/ttpf/head_nrm_skinov_deadbeef_0001.png", &px_n0, 2, 2)),
+        );
+        assert_eq!(m2.base_color_uri, m1.base_color_uri);
+        assert_eq!(m2.normal_uri, m0.normal_uri);
+
+        // Under-paints & scalp overlay also disambiguate conflicts and update extras + report.
+        let px_u0 = [40u8, 30, 20, 255].repeat(4);
+        let px_u1 = [70u8, 55, 45, 255].repeat(4);
+        let px_ov0 = [40u8, 30, 20, 200].repeat(4);
+        let px_ov1 = [70u8, 55, 45, 180].repeat(4);
+        let mut rep0 = None;
+        let mut rep1 = None;
+        save_under_paint_outputs(
+            &dir,
+            &mut m0,
+            0,
+            1,
+            "textures/ttpf/head_skinov_deadbeef_0001.png",
+            "textures/ttpf/head_skinov_deadbeef_0001_hairunder_cafebabe.png",
+            &px_u0,
+            2,
+            2,
+            Some(("textures/ttpf/head_skinov_deadbeef_0001_scalp_overlay_cafebabe.png", &px_ov0)),
+            &[],
+            &mut rep0,
+        );
+        let u0_bytes = std::fs::read(dir.join(m0.base_color_uri.as_ref().unwrap())).unwrap();
+        let ov0_uri = m0.extras["hair_under_layers"]["overlay_png"].as_str().unwrap().to_string();
+        let ov0_bytes = std::fs::read(dir.join(&ov0_uri)).unwrap();
+
+        save_under_paint_outputs(
+            &dir,
+            &mut m1,
+            0,
+            1,
+            "textures/ttpf/head_skinov_deadbeef_0001.png",
+            "textures/ttpf/head_skinov_deadbeef_0001_hairunder_cafebabe.png",
+            &px_u1,
+            2,
+            2,
+            Some(("textures/ttpf/head_skinov_deadbeef_0001_scalp_overlay_cafebabe.png", &px_ov1)),
+            &[],
+            &mut rep1,
+        );
+        assert_ne!(m1.base_color_uri, m0.base_color_uri);
+        assert_ne!(m1.extras["hair_under_layers"]["overlay_png"].as_str().unwrap(), ov0_uri);
+        assert_eq!(rep1.unwrap()["baked_diffuse"], m1.base_color_uri.clone().unwrap());
+        assert_eq!(std::fs::read(dir.join(m0.base_color_uri.as_ref().unwrap())).unwrap(), u0_bytes);
+        assert_eq!(std::fs::read(dir.join(&ov0_uri)).unwrap(), ov0_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
