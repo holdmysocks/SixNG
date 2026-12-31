@@ -2261,7 +2261,7 @@ enum Cmd {
         #[arg(long)]
         masters: bool,
     },
-    /// Decode cutscene timeline events (camera cuts, audio triggers, music cues, 3-mode screen overrides, animated lights, anim/facial/camera clips, fades, hide-entity, weapon-fire, subtitles) across catalogued scene files in <out>/cutscene_events/events.json.
+    /// Decode cutscene timeline events (camera cuts, audio triggers, music cues, 3-mode screen overrides, animated lights, the scene's own lights with the shots that switch them on, clock changes, anim/facial/camera clips, fades, hide-entity, weapon-fire, subtitles) across catalogued scene files in <out>/cutscene_events/events.json.
     CutsceneEvents {
         /// Archive with the cutscenes.
         #[arg(long, default_value = sixng_core::cutscene::STORY_ARCHIVE)]
