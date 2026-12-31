@@ -23,6 +23,10 @@
 //! - `0xc422913a` (`fwAnimSceneMusicEventData`): music cue (`fa288610` music hash)
 //! - `0x1e27ae1b` -> `d40d4130` -> `0xe9e8e1af`: 3-mode screen-texture override (Bink 2 `binkName`, `TTPF` UI hash `495e253b` + rotation `621b14c5`, or streamed TXD `9ab2e19a` + texture `e842b446`)
 //! - `0xfc7e63d7`: animated scene light (`06fb02f2` pos, `f9565146` dir, `colour`, `intensity`)
+//! - `0x6ce15ac9`: switches a rig light on for the interval (target entity = a
+//!   `0x980f6d2a` light of the scene's entity map, see [`RigLight`]). Mostly
+//!   nested in the camera cut it belongs to, so every shot has its own lights.
+//! - `0x718075a5`: sets the clock (`hour` `5fab3980`, `minute` `bad25d99`)
 //! - `0xfca61c6d` (`fwAnimSceneFadeEventData`): screen fade (`69d919fb` colour, `098ce013`/`938693b5` durations)
 //! - `0xa55010a3` (`fwAnimSceneHideEntityEventData`): hide entity interval
 //! - `0x9d90073c` (`fwAnimSceneFireWeaponEventData`): weapon fire (`8138e2ac` target entity, `2e034ec5` target pos)
@@ -56,6 +60,8 @@ pub mod hashes {
     pub const SCREEN_OVERRIDE: u32 = 0x1e27_ae1b;
     pub const SCREEN_OVERRIDE_DATA: u32 = 0xe9e8_e1af;
     pub const LIGHT: u32 = 0xfc7e_63d7;
+    pub const LIGHT_SWITCH: u32 = 0x6ce1_5ac9;
+    pub const CLOCK: u32 = 0x7180_75a5;
     pub const FADE: u32 = 0xfca6_1c6d;
     pub const HIDE_ENTITY: u32 = 0xa550_10a3;
     pub const FIRE_WEAPON: u32 = 0x9d90_073c;
@@ -105,6 +111,19 @@ pub mod hashes {
     pub const LIGHT_COLOUR: u32 = 0xa99e_8d71; // joaat("colour") verified at +0x60
     pub const LIGHT_INTENSITY: u32 = 0x3e62_e20b; // joaat("intensity") verified at +0x88
 
+    pub const CLOCK_HOUR: u32 = 0x5fab_3980; // joaat("hour")
+    pub const CLOCK_MINUTE: u32 = 0xbad2_5d99; // joaat("minute")
+
+    // Rig light entity (0x980f6d2a, 1024 B)
+    pub const RIG_LIGHT: u32 = 0x980f_6d2a;
+    pub const RIG_TRANSFORM: u32 = 0x309e_340d; // inline e19e0658
+    pub const RIG_MATRIX: u32 = 0x31e3_ad46; // joaat("matrix"), 4 rows, row 3 = position
+    pub const RIG_ATTACH: u32 = 0xbe30_9d78; // ptr -> 93e32d47
+    pub const ATTACH_ENTITIES: u32 = 0xccab_9307; // array of 7cadfc52
+    pub const ATTACH_BONE: u32 = 0xca4b_a271; // joaat("boneId")
+    pub const RIG_PROPS: u32 = 0xe9a3_e490; // inline 53ac2774
+    pub const RIG_ATTR: u32 = 0xeadd_2534; // inline f54b227b (CLightAttrDef)
+
     pub const FADE_COLOUR: u32 = 0x69d9_19fb;
     pub const FADE_IN: u32 = 0x098c_e013;
     pub const FADE_OUT: u32 = 0x9386_93b5;
@@ -127,6 +146,8 @@ pub fn event_type_name(h: u32) -> String {
         MUSIC => "fwAnimSceneMusicEventData".into(),
         SCREEN_OVERRIDE => "ScreenOverride(1e27ae1b)".into(),
         LIGHT => "Light(fc7e63d7)".into(),
+        LIGHT_SWITCH => "LightSwitch(6ce15ac9)".into(),
+        CLOCK => "Clock(718075a5)".into(),
         FADE => "fwAnimSceneFadeEventData".into(),
         HIDE_ENTITY => "fwAnimSceneHideEntityEventData".into(),
         FIRE_WEAPON => "fwAnimSceneFireWeaponEventData".into(),
@@ -239,6 +260,56 @@ pub struct LightEvent {
     pub intensity: f32,
 }
 
+/// One interval a rig light is on.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LightOn {
+    /// Key hash of the section the times are relative to.
+    pub section: String,
+    pub start: f32,
+    pub end: f32,
+    /// Camera of the cut the switch is nested in; absent for a light that
+    /// stays on across cuts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
+}
+
+/// A light the scene carries for itself (`0x980f6d2a` in its entity map): the
+/// `CLightAttrDef` placed lights use, with its own transform.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RigLight {
+    pub id: String,
+    /// Row 3 of the matrix, relative to the scene origin (to `attached_to`
+    /// when that is set).
+    pub position: [f32; 3],
+    /// Rows 0..3 of the matrix. The record's own `direction` is zero, the aim
+    /// comes from here.
+    pub axes: [[f32; 3]; 3],
+    /// Entity the light follows and the `boneId` on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attached_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bone_id: Option<u32>,
+    /// 1 point, 2 spot, 4 capsule (as in [`crate::lights::Light`]).
+    pub light_type: u32,
+    pub colour: String,
+    pub intensity: f32,
+    pub range: f32,
+    pub falloff_exponent: f32,
+    pub cone_inner: f32,
+    pub cone_outer: f32,
+    pub vol_intensity: f32,
+    pub time_flags: String,
+    /// When it is on; a light no event switches has none.
+    pub on: Vec<LightOn>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ClockEvent {
+    pub start: f32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FadeEvent {
     pub start: f32,
@@ -285,6 +356,10 @@ pub struct SceneEvents {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lights: Vec<LightEvent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rig_lights: Vec<RigLight>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clock: Vec<ClockEvent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub anims: Vec<PlayAnimEvent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub facial_anims: Vec<PlayAnimEvent>,
@@ -313,6 +388,8 @@ pub struct CutsceneEventsTotals {
     pub screen_ttpf: usize,
     pub screen_txd: usize,
     pub lights: usize,
+    pub rig_lights: usize,
+    pub clock: usize,
     pub anims: usize,
     pub facial_anims: usize,
     pub camera_anims: usize,
@@ -420,6 +497,102 @@ fn walk_list(m: &Meta, list_off: usize, arr_off: usize, depth: usize, dt: f32, o
     }
 }
 
+fn entity_label(h: u32, handles: &HashMap<u32, String>) -> String {
+    handles.get(&h).cloned().unwrap_or_else(|| format!("{h:08x}"))
+}
+
+/// Collect `light id -> intervals` under one event list, remembering the
+/// camera cut each switch is nested in.
+#[allow(clippy::too_many_arguments)]
+fn light_switches(
+    m: &Meta,
+    list_off: usize,
+    arr_off: usize,
+    depth: usize,
+    dt: f32,
+    section: u32,
+    shot: Option<&str>,
+    handles: &HashMap<u32, String>,
+    out: &mut HashMap<u32, Vec<LightOn>>,
+) {
+    use hashes::*;
+    if depth >= 16 {
+        return;
+    }
+    let a = list_off + arr_off;
+    let n = m.r.u32(a) as usize;
+    let Some((_, base)) = m.ptr(m.r.u64(a + 8)).filter(|_| n < 100_000) else { return };
+    for i in 0..n {
+        let Some((eh, eo)) = m.ptr(m.r.u64(base + 8 * i)) else { continue };
+        let start = member_f32(m, eh, eo, ch::EVENT_START).unwrap_or(0.0) + dt;
+        let target = find_member(m, eh, ENTITY_REF_MEMBER)
+            .and_then(|r| member_u32(m, if r.extra != 0 { r.extra } else { ENTITY_REF_STRUCT }, eo + r.off as usize, ENTITY_REF_ID))
+            .filter(|&h| h != 0);
+        if let (LIGHT_SWITCH, Some(id)) = (eh, target) {
+            let end = member_f32(m, eh, eo, ch::EVENT_END).unwrap_or(0.0) + dt;
+            out.entry(id).or_default().push(LightOn { section: format!("{section:08x}"), start, end, shot: shot.map(str::to_string) });
+        }
+        let cut = if eh == CAMERA_CUT { target.map(|h| entity_label(h, handles)) } else { None };
+        if let Some(mem) = find_member(m, eh, ch::EVENT_CHILDREN).filter(|x| x.ty == 0x07) {
+            if let Some((lh, lo)) = m.ptr(m.r.u64(eo + mem.off as usize)) {
+                if lh == ch::EVENT_LIST || lh == 0 {
+                    light_switches(m, lo, arr_off, depth + 1, start, section, cut.as_deref().or(shot), handles, out);
+                }
+            }
+        }
+    }
+}
+
+/// The scene's own lights, from its entity map.
+fn rig_lights(m: &Meta, entries: &[(u32, u32, usize)], mut on: HashMap<u32, Vec<LightOn>>, handles: &HashMap<u32, String>) -> Vec<RigLight> {
+    use hashes::*;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &(key, h, o) in entries {
+        if h != RIG_LIGHT || !seen.insert(o) {
+            continue;
+        }
+        let Some(tm) = find_member(m, RIG_LIGHT, RIG_TRANSFORM) else { continue };
+        let Some(mm) = find_member(m, tm.extra, RIG_MATRIX) else { continue };
+        let Some(pm) = find_member(m, RIG_LIGHT, RIG_PROPS) else { continue };
+        let Some(am) = find_member(m, pm.extra, RIG_ATTR).filter(|x| x.extra == crate::lights::LIGHT) else { continue };
+        let mo = o + tm.off as usize + mm.off as usize;
+        let lo = o + pm.off as usize + am.off as usize;
+        let size = m.structs.get(&crate::lights::LIGHT).map_or(0, |s| s.size as usize);
+        if mo + 64 > m.r.sys.len() || lo + size > m.r.sys.len() {
+            continue;
+        }
+        let row = |i: usize| [m.r.f32(mo + 16 * i), m.r.f32(mo + 16 * i + 4), m.r.f32(mo + 16 * i + 8)];
+        let l = crate::lights::light_at(m, lo);
+        let link = find_member(m, RIG_LIGHT, RIG_ATTACH).and_then(|x| m.ptr(m.r.u64(o + x.off as usize))).and_then(|(ah, ao)| {
+            let arr = find_member(m, ah, ATTACH_ENTITIES)?;
+            m.ptr(m.r.u64(ao + arr.off as usize)).filter(|_| m.r.u16(ao + arr.off as usize + 8) > 0)
+        });
+        out.push(RigLight {
+            id: entity_label(key, handles),
+            position: row(3),
+            axes: [row(0), row(1), row(2)],
+            attached_to: link.and_then(|(eh, eo)| entity_ref(m, eh, eo, ENTITY_REF_MEMBER, handles)),
+            bone_id: link.and_then(|(eh, eo)| member_u32(m, eh, eo, ATTACH_BONE)),
+            light_type: l.light_type,
+            colour: l.colour,
+            intensity: l.intensity,
+            range: l.range,
+            falloff_exponent: l.falloff_exponent,
+            cone_inner: l.cone_inner,
+            cone_outer: l.cone_outer,
+            vol_intensity: l.vol_intensity,
+            time_flags: l.time_flags,
+            on: on.remove(&key).unwrap_or_default(),
+        });
+    }
+    for l in &mut out {
+        l.on.sort_by(|a, b| a.section.cmp(&b.section).then(a.start.total_cmp(&b.start)));
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
 /// Decode all timeline events from a single parsed `0x7a` cutscene scene file.
 /// `handles` maps `joaat(handle_name) -> handle_name` (optional, e.g. from the
 /// scene's clip dictionary).
@@ -441,11 +614,17 @@ pub fn parse_scene_events(id: &str, m: &Meta, scenes: Vec<String>, handles: &Has
 
     let mut raw_events: Vec<(u32, usize, f32)> = Vec::new();
     let entries = cutscene::map_entries(m);
-    for &(_key, h, p) in &entries {
+    let mut on: HashMap<u32, Vec<LightOn>> = HashMap::new();
+    let mut sections = std::collections::HashSet::new();
+    for &(key, h, p) in &entries {
         if h == ch::SECTION {
+            if sections.insert(p) {
+                light_switches(m, p + sec_ev_mem.off as usize, arr_off, 0, 0.0, key, None, handles, &mut on);
+            }
             walk_list(m, p + sec_ev_mem.off as usize, arr_off, 0, 0.0, &mut raw_events);
         }
     }
+    evs.rig_lights = rig_lights(m, &entries, on, handles);
     // Deduplicate by event offset (preserving earliest accumulated time offset).
     let mut seen = HashMap::<usize, usize>::new();
     let mut dedup: Vec<(u32, usize, f32)> = Vec::with_capacity(raw_events.len());
@@ -592,6 +771,13 @@ pub fn parse_scene_events(id: &str, m: &Meta, scenes: Vec<String>, handles: &Has
                     intensity: inten,
                 });
             }
+            CLOCK => {
+                evs.clock.push(ClockEvent {
+                    start,
+                    hour: member_u32(m, eh, eo, CLOCK_HOUR).unwrap_or(0),
+                    minute: member_u32(m, eh, eo, CLOCK_MINUTE).unwrap_or(0),
+                });
+            }
             FADE => {
                 let col = member_u32(m, eh, eo, FADE_COLOUR).unwrap_or(0);
                 evs.fades.push(FadeEvent {
@@ -624,6 +810,7 @@ pub fn parse_scene_events(id: &str, m: &Meta, scenes: Vec<String>, handles: &Has
     evs.music_cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     evs.screen_overrides.sort_by(|a, b| a.start.total_cmp(&b.start));
     evs.lights.sort_by(|a, b| a.start.total_cmp(&b.start));
+    evs.clock.sort_by(|a, b| a.start.total_cmp(&b.start));
     evs.anims.sort_by(|a, b| a.start.total_cmp(&b.start));
     evs.facial_anims.sort_by(|a, b| a.start.total_cmp(&b.start));
     evs.camera_anims.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -718,6 +905,8 @@ pub fn extract_archive_events(
             }
         }
         totals.lights += s.lights.len();
+        totals.rig_lights += s.rig_lights.len();
+        totals.clock += s.clock.len();
         totals.anims += s.anims.len();
         totals.facial_anims += s.facial_anims.len();
         totals.camera_anims += s.camera_anims.len();
@@ -917,5 +1106,85 @@ mod tests {
         assert!((evs.screen_overrides[0].start - 11.0).abs() < 1e-4);
         assert_eq!(evs.screen_overrides[0].ttpf_hash.as_deref(), Some("0123456789abcdef"));
         assert_eq!(evs.screen_overrides[0].rotation_deg, Some(90.0));
+    }
+
+    #[test]
+    fn rig_light_with_the_shot_that_switches_it_on() {
+        use hashes::*;
+        let def = |hash: u32, size: u32, members: Vec<Member>| (hash, StructDef { hash, size, members });
+        let mut cut = base_event_members();
+        cut.push(mem(CUT_NAME, 0x38, 0x4a, 0));
+        let structs: HashMap<u32, StructDef> = [
+            def(ENTITY_REF_STRUCT, 16, vec![mem(ENTITY_REF_ID, 8, 0x4a, 0)]),
+            def(ch::EVENT_LIST, 16, vec![mem(ch::EVENT_LIST_EVENTS, 0, 0x5c, 0)]),
+            def(ch::SECTION, 16, vec![mem(ch::SECTION_EVENTS, 0, 0x05, ch::EVENT_LIST)]),
+            def(0x100, 16, vec![mem(ch::ENTRY_KEY, 0, 0x4a, 0), mem(ch::ENTRY_ITEM, 8, 0x07, 0)]),
+            def(CAMERA_CUT, 64, cut),
+            def(LIGHT_SWITCH, 64, base_event_members()),
+            def(RIG_LIGHT, 768, vec![mem(RIG_TRANSFORM, 0, 0x05, 0xe19e_0658), mem(RIG_ATTACH, 0x48, 0x07, 0), mem(RIG_PROPS, 0x50, 0x05, 0x53ac_2774)]),
+            def(0xe19e_0658, 64, vec![mem(RIG_MATRIX, 0, 0x36, 0)]),
+            def(0x53ac_2774, 688, vec![mem(RIG_ATTR, 0x10, 0x05, crate::lights::LIGHT)]),
+            def(crate::lights::LIGHT, 672, vec![mem(0x1cbb_be30, 0x40, 0x15, 0), mem(0xefcd_993d, 0x44, 0x21, 0)]),
+            def(0x93e3_2d47, 40, vec![mem(ATTACH_ENTITIES, 0, 0x52, 0)]),
+            def(0x7cad_fc52, 32, vec![mem(ENTITY_REF_MEMBER, 0, 0x05, ENTITY_REF_STRUCT), mem(ATTACH_BONE, 0x10, 0x4d, 0)]),
+        ]
+        .into_iter()
+        .collect();
+        // blocks: 1 map entries, 2 section, 3 events, 4 cut, 5 child list,
+        // 6 child events, 7 switch, 8 light, 9 attachment, 10 its entity
+        let mut sys = vec![0u8; 2048];
+        put_u32(&mut sys, 0x40, 0x1111);
+        put_u64(&mut sys, 0x48, pool(2));
+        put_u32(&mut sys, 0x50, 0x2222);
+        put_u64(&mut sys, 0x58, pool(8));
+        put_u32(&mut sys, 0x60, 1);
+        put_u64(&mut sys, 0x68, pool(3));
+        put_u64(&mut sys, 0x80, pool(4));
+        put_u64(&mut sys, 0x100 + 0x08, pool(5));
+        put_u32(&mut sys, 0x100 + 0x20, 0x3333);
+        put_f32(&mut sys, 0x100 + 0x28, 4.0);
+        put_u32(&mut sys, 0x140, 1);
+        put_u64(&mut sys, 0x148, pool(6));
+        put_u64(&mut sys, 0x150, pool(7));
+        put_u32(&mut sys, 0x180 + 0x20, 0x2222);
+        put_f32(&mut sys, 0x180 + 0x2c, 3.5);
+        let l = 0x200;
+        put_f32(&mut sys, l + 0x30, 1.0);
+        put_f32(&mut sys, l + 0x34, 2.0);
+        put_f32(&mut sys, l + 0x38, 3.0);
+        put_f32(&mut sys, l + 0x14, -1.0);
+        put_u64(&mut sys, l + 0x48, pool(9));
+        put_u32(&mut sys, l + 0x60 + 0x40, 2);
+        put_f32(&mut sys, l + 0x60 + 0x44, 250.0);
+        sys[l + 0x60 + 0x288..l + 0x60 + 0x28b].copy_from_slice(&[0xff, 0xbb, 0x58]);
+        put_u64(&mut sys, 0x600, pool(10));
+        sys[0x608] = 1;
+        put_u32(&mut sys, 0x640 + 8, 0x4444);
+        put_u32(&mut sys, 0x640 + 0x10, 0x5555);
+        let r = Resource { sys, gfx: Vec::new(), gfx_base: 0 };
+        let m = Meta {
+            r: &r,
+            structs,
+            blocks: vec![
+                (0x100, 32, 0x40),
+                (ch::SECTION, 16, 0x60),
+                (0x07, 8, 0x80),
+                (CAMERA_CUT, 64, 0x100),
+                (ch::EVENT_LIST, 16, 0x140),
+                (0x07, 8, 0x150),
+                (LIGHT_SWITCH, 64, 0x180),
+                (RIG_LIGHT, 768, 0x200),
+                (0x93e3_2d47, 40, 0x600),
+                (0x7cad_fc52, 32, 0x640),
+            ],
+            pso: false,
+        };
+        let evs = parse_scene_events("test@0", &m, vec![], &HashMap::new());
+        assert_eq!(evs.rig_lights.len(), 1);
+        let l = &evs.rig_lights[0];
+        assert_eq!((l.id.as_str(), l.light_type, l.intensity, l.colour.as_str()), ("00002222", 2, 250.0, "ffbb58"));
+        assert_eq!((l.position, l.axes[1]), ([1.0, 2.0, 3.0], [0.0, -1.0, 0.0]));
+        assert_eq!((l.attached_to.as_deref(), l.bone_id), (Some("00004444"), Some(0x5555)));
+        assert_eq!(l.on, vec![LightOn { section: "00001111".into(), start: 4.0, end: 7.5, shot: Some("00003333".into()) }]);
     }
 }
